@@ -1113,7 +1113,7 @@ check(
   check('chi bao MOT lan: gui xong thi quen khung goc di', /delete agentOriginals\[chatId\];/.test(app));
   check(
     'server nhan origin_chat va truyen xuong hai duong chay',
-    /payload\.get\("origin_chat"\)/.test(mainPy) && /goc_chat=_goc/.test(mainPy),
+    /payload\.get\("origin_chat"\)/.test(mainPy) && (mainPy.match(/goc_chat=origin_chat\b/g) || []).length >= 2,
   );
   check(
     'server day ket qua nguoc ve khung goc (ca khi hong)',

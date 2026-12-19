@@ -31,7 +31,8 @@ function check(name, cond, extra) {
 // ---- 1. Đường số liệu: server -> dải trạng thái -> app ----
 check(
   'dải trạng thái đẩy voice_count sang app',
-  /window\.NaotaOrb\.setVoiceJobs\(\(d && d\.voice_count\) \|\| 0\)/.test(strip),
+  /const voiceJobs = \(answer && answer\.voice_count\) \|\| 0;/.test(strip) &&
+    /window\.NaotaOrb\.setVoiceJobs\(voiceJobs\)/.test(strip),
 );
 check(
   'app nhận qua NaotaOrb.setVoiceJobs',

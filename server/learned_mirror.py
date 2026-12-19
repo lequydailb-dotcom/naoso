@@ -53,9 +53,10 @@ import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 import brain_ident
 import config as cfgmod
@@ -70,9 +71,9 @@ AGENT_REVOKED_MAX = 200  # and this many of the newest revoked agent lessons
 
 _mirror_lock = threading.RLock()
 # Store factories handed over by main.py; each takes `create` and returns the store or None.
-_store_factories: Dict[str, Optional[Callable[[bool], Any]]] = {'resonance': None, 'judge': None}
+_store_factories: dict[str, Callable[[bool], Any] | None] = {'resonance': None, 'judge': None}
 # Stores this module opened itself when main.py gave no factory, by "<prefix>:<path>".
-_cache: Dict[str, Any] = {}
+_cache: dict[str, Any] = {}
 
 _BOT_SECTIONS = ('role_profile', 'tuning', 'lessons', 'threshold_offsets', 'cases')
 _KIND_FOLDERS = (('bot', 'bots'), ('agent', 'agents'))
@@ -80,7 +81,7 @@ _TEAM_NAME_PREFIX = 'team-name:'
 
 
 def configure(
-    resonance: Optional[Callable[[bool], Any]] = None, judge: Optional[Callable[[bool], Any]] = None
+    resonance: Callable[[bool], Any] | None = None, judge: Callable[[bool], Any] | None = None
 ) -> None:
     """Let main.py share its lazily built stores. A factory takes `create` and returns the store,
     or None when the store does not exist and `create` is False."""
@@ -98,7 +99,7 @@ def learned_dir(root: Any) -> Path:
     return Path(root) / 'Naota' / 'learned'
 
 
-def _mirror_paths(brain_root: str, kind: str, stem: str) -> Tuple[Path, Path]:
+def _mirror_paths(brain_root: str, kind: str, stem: str) -> tuple[Path, Path]:
     """(public file, private file) of one mirrored bot or agent."""
     folder = learned_dir(brain_root) / ('bots' if kind == 'bot' else 'agents')
     return folder / (stem + '.json'), folder / (stem + PRIVATE_SUFFIX)
@@ -129,7 +130,7 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _file_digest(path: Path) -> Optional[str]:
+def _file_digest(path: Path) -> str | None:
     try:
         content = path.read_bytes()
     except OSError:
@@ -190,7 +191,7 @@ class _SyncLedger:
         if self.files.pop(str(path), None) is not None:
             self.changed = True
 
-    def brain_roots(self) -> List[str]:
+    def brain_roots(self) -> list[str]:
         """The brain of every tracked file (`<brain>/Naota/learned/<kind>/<file>`)."""
         roots = []
         for tracked in self.files:
@@ -262,7 +263,7 @@ def _table_exists(conn, table: str) -> bool:
     return found is not None
 
 
-def _read_teams() -> List[dict]:
+def _read_teams() -> list[dict]:
     """Rows of `team.sqlite3`, opened read-only; [] when that store is absent."""
     db_file = Path(cfgmod.STATE_DIR) / 'team.sqlite3'
     if not db_file.is_file():
@@ -284,10 +285,10 @@ class _TeamScopes:
     """Translate team scopes of one brain between local team ids and team names. A name used by
     two live teams translates to nothing."""
 
-    def __init__(self, root: str, teams: List[dict]):
+    def __init__(self, root: str, teams: list[dict]):
         in_brain = [team for team in teams if brain_ident.same_brain(team.get('brain_id'), root)]
         self.name_of = {team['team_id']: str(team.get('name') or '').strip() for team in in_brain}
-        live_ids_by_name: Dict[str, List[str]] = {}
+        live_ids_by_name: dict[str, list[str]] = {}
         for team in in_brain:
             if team.get('status') == 'archived':
                 continue
@@ -297,7 +298,7 @@ class _TeamScopes:
             label: ids[0] for label, ids in live_ids_by_name.items() if label and len(ids) == 1
         }
 
-    def scope_out(self, scope: str, key: str) -> Optional[str]:
+    def scope_out(self, scope: str, key: str) -> str | None:
         """Local scope -> portable scope, or None when it cannot travel."""
         local = str(scope or '')
         if local == '*':
@@ -311,7 +312,7 @@ class _TeamScopes:
             return _TEAM_NAME_PREFIX + label
         return None
 
-    def scope_in(self, scope: str, key: str) -> Optional[str]:
+    def scope_in(self, scope: str, key: str) -> str | None:
         """Portable scope -> local scope, or None when this machine has no match."""
         portable = str(scope or '')
         if portable == '*':
@@ -346,7 +347,7 @@ def _number(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _dict_items(value: Any) -> List[dict]:
+def _dict_items(value: Any) -> list[dict]:
     return [item for item in (value or []) if isinstance(item, dict)]
 
 
@@ -371,7 +372,7 @@ def _bot_case_record(row) -> dict:
     }
 
 
-def _bot_knowledge(bot_id: str) -> Tuple[dict, List[dict]]:
+def _bot_knowledge(bot_id: str) -> tuple[dict, list[dict]]:
     """(shareable sections, private cases) of one bot; empty when the judge store is absent."""
     shareable: dict = {
         'role_profile': None,
@@ -380,7 +381,7 @@ def _bot_knowledge(bot_id: str) -> Tuple[dict, List[dict]]:
         'threshold_offsets': [],
         'cases': [],
     }
-    private_cases: List[dict] = []
+    private_cases: list[dict] = []
     if not _reply_policy_db_exists():
         return shareable, private_cases
     store = _reply_policy()
@@ -424,7 +425,7 @@ def _bot_knowledge(bot_id: str) -> Tuple[dict, List[dict]]:
     return shareable, private_cases
 
 
-def _bot_docs(bot: dict) -> Tuple[Optional[dict], Optional[dict]]:
+def _bot_docs(bot: dict) -> tuple[dict | None, dict | None]:
     shareable, private_cases = _bot_knowledge(bot['id'])
     slug = bot.get('slug') or ''
     header = {
@@ -490,7 +491,7 @@ def _insert_bot_cases(
     return inserted
 
 
-def _unique_bot_lessons(store, lessons: List[dict], now: float) -> List[tuple]:
+def _unique_bot_lessons(store, lessons: list[dict], now: float) -> list[tuple]:
     """(line, ts, source) per lesson, the first of lessons with the same words winning."""
     kept, seen_words = [], set()
     for lesson in lessons:
@@ -503,7 +504,7 @@ def _unique_bot_lessons(store, lessons: List[dict], now: float) -> List[tuple]:
     return kept
 
 
-def _import_bot(bot_id: str, pub: Optional[dict], priv: Optional[dict]) -> Dict[str, int]:
+def _import_bot(bot_id: str, pub: dict | None, priv: dict | None) -> dict[str, int]:
     """Fill the still-empty sections of one local bot from its mirror documents and count the
     rows added per section."""
     store = _reply_policy()
@@ -590,7 +591,7 @@ def _import_bot(bot_id: str, pub: Optional[dict], priv: Optional[dict]) -> Dict[
 # ---- Agents: export -----------------------------------------------------------------------------
 
 
-def _agent_rows(rs) -> Optional[List[dict]]:
+def _agent_rows(rs) -> list[dict] | None:
     """The live agents, or None when their registry cannot be read (agent files are then left as
     they are)."""
     query = (
@@ -620,7 +621,7 @@ _PRESENTATION_FIELDS = (
 _JUDGE_CASE_FIELDS = ('text_sha', 'label', 'weight', 'source', 'created_at')
 
 
-def _agent_lesson_records(conn, agent_key: str, scopes: _TeamScopes) -> List[dict]:
+def _agent_lesson_records(conn, agent_key: str, scopes: _TeamScopes) -> list[dict]:
     if not _table_exists(conn, 'agent_lessons'):
         return []
     records = []
@@ -645,7 +646,7 @@ def _agent_lesson_records(conn, agent_key: str, scopes: _TeamScopes) -> List[dic
     return records
 
 
-def _presentation_records(conn, brain_id: str, agent_key: str) -> List[dict]:
+def _presentation_records(conn, brain_id: str, agent_key: str) -> list[dict]:
     rows = conn.execute(
         'SELECT * FROM lessons WHERE brain_id=? AND agent_key=? '
         "AND lane='presentation' AND status='active' AND goal_id='' ORDER BY created_at, id",
@@ -654,7 +655,7 @@ def _presentation_records(conn, brain_id: str, agent_key: str) -> List[dict]:
     return [{field: row[field] for field in _PRESENTATION_FIELDS} for row in rows]
 
 
-def _judge_export(conn, agent_key: str, scopes: _TeamScopes) -> Tuple[dict, List[dict]]:
+def _judge_export(conn, agent_key: str, scopes: _TeamScopes) -> tuple[dict, list[dict]]:
     """(judge section of the shareable file, judge cases for the private file)."""
     judge: dict = {}
     profile = conn.execute('SELECT * FROM profiles WHERE agent_key=?', (agent_key,)).fetchone()
@@ -692,17 +693,17 @@ def _judge_export(conn, agent_key: str, scopes: _TeamScopes) -> Tuple[dict, List
     return judge, cases
 
 
-def _agent_docs(agent: dict, teams: _TeamScopes) -> Tuple[Optional[dict], Optional[dict]]:
+def _agent_docs(agent: dict, teams: _TeamScopes) -> tuple[dict | None, dict | None]:
     agent_key, brain_id = agent['agent_key'], agent['brain_id']
-    lessons: List[dict] = []
-    presentation: List[dict] = []
+    lessons: list[dict] = []
+    presentation: list[dict] = []
     goals = _resonance(False)
     if goals is not None:
         with closing(goals._conn()) as conn:
             lessons = _agent_lesson_records(conn, agent_key, teams)
             presentation = _presentation_records(conn, brain_id, agent_key)
     judge: dict = {}
-    judge_cases: List[dict] = []
+    judge_cases: list[dict] = []
     judges = _judge(False)
     if judges is not None:
         with closing(judges._conn()) as conn:
@@ -735,15 +736,15 @@ def _agent_docs(agent: dict, teams: _TeamScopes) -> Tuple[Optional[dict], Option
 # ---- Agents: import -----------------------------------------------------------------------------
 
 
-def _lessons_to_insert(lesson_api, entries: List[dict], agent_key: str, scopes, now: float):
+def _lessons_to_insert(lesson_api, entries: list[dict], agent_key: str, scopes, now: float):
     """Choose which mirrored agent lessons to insert, as ((scope, kind, text, norm, source,
     created, entry), status) sorted oldest first.
 
     Per scope, duplicates of the same words keep their newest copy and the store's active cap is
     honoured with the owner's lessons first; only the newest revoked lessons are taken.
     """
-    active_by_scope: Dict[str, List[tuple]] = {}
-    revoked: List[tuple] = []
+    active_by_scope: dict[str, list[tuple]] = {}
+    revoked: list[tuple] = []
     for entry in entries:
         scope = scopes.scope_in(entry.get('scope'), agent_key)
         text = lesson_api.clean_text(entry.get('text'))
@@ -772,9 +773,9 @@ def _lessons_to_insert(lesson_api, entries: List[dict], agent_key: str, scopes, 
     def created(candidate):
         return candidate[5]
 
-    chosen: List[tuple] = []
+    chosen: list[tuple] = []
     for candidates in active_by_scope.values():
-        newest_per_text: Dict[str, tuple] = {}
+        newest_per_text: dict[str, tuple] = {}
         for candidate in candidates:
             newest_per_text[candidate[3]] = candidate
         ranked = sorted(
@@ -843,7 +844,7 @@ def _import_presentation(goals, conn, brain_id, agent_key, entries, now) -> int:
     return added
 
 
-def _import_judge(judge: dict, cases: List[dict], agent_key, scopes, now, counts) -> None:
+def _import_judge(judge: dict, cases: list[dict], agent_key, scopes, now, counts) -> None:
     import agent_judge_store
 
     judges = _judge(True)
@@ -914,8 +915,8 @@ def _import_judge(judge: dict, cases: List[dict], agent_key, scopes, now, counts
 
 
 def _import_agent(
-    agent: dict, teams: _TeamScopes, pub: Optional[dict], priv: Optional[dict]
-) -> Dict[str, int]:
+    agent: dict, teams: _TeamScopes, pub: dict | None, priv: dict | None
+) -> dict[str, int]:
     agent_key, brain_id = agent['agent_key'], agent['brain_id']
     counts = dict.fromkeys(
         ('lessons', 'presentation', 'judge_profile', 'judge_offsets', 'judge_cases'), 0
@@ -966,8 +967,8 @@ class _Entity:
         kind: str,
         name: str,
         ident: str,
-        build: Callable[[], Tuple[Optional[dict], Optional[dict]]],
-        load: Callable[[Optional[dict], Optional[dict]], Dict[str, int]],
+        build: Callable[[], tuple[dict | None, dict | None]],
+        load: Callable[[dict | None, dict | None], dict[str, int]],
     ):
         self.kind = kind
         self.name = name
@@ -976,7 +977,7 @@ class _Entity:
         self.load = load  # (public doc, private doc) -> imported row counts
 
 
-def _read_doc(path: Path) -> Optional[dict]:
+def _read_doc(path: Path) -> dict | None:
     """A mirror document this version understands, or None."""
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
@@ -987,7 +988,7 @@ def _read_doc(path: Path) -> Optional[dict]:
         return None
 
 
-def _remove_mirror_file(ledger: _SyncLedger, path: Path, on_disk: Optional[str], force: bool):
+def _remove_mirror_file(ledger: _SyncLedger, path: Path, on_disk: str | None, force: bool):
     record = ledger.entry(path)
     if on_disk is None:
         ledger.forget(path)
@@ -1003,7 +1004,7 @@ def _remove_mirror_file(ledger: _SyncLedger, path: Path, on_disk: Optional[str],
     return 'deleted'
 
 
-def _write_or_delete(ledger: _SyncLedger, path: Path, doc: Optional[dict], force: bool) -> str:
+def _write_or_delete(ledger: _SyncLedger, path: Path, doc: dict | None, force: bool) -> str:
     """Make one mirror file match the local data: 'wrote', 'deleted' or '' (nothing done)."""
     on_disk = _file_digest(path)
     if doc is None:
@@ -1040,11 +1041,11 @@ def _process(
     root: str,
     kind: str,
     name: str,
-    ent: Optional[_Entity],
+    ent: _Entity | None,
     *,
     blocked: bool = False,
     force: bool = False,
-    report: Optional[dict] = None,
+    report: dict | None = None,
 ) -> None:
     """Import new mirror content into `ent` (empty sections only), then export its current data.
 
@@ -1061,7 +1062,7 @@ def _process(
                     _bump(report, 'deleted')
         return
     incoming = {'public': None, 'private': None}
-    changed_files: List[Tuple[Path, str]] = []
+    changed_files: list[tuple[Path, str]] = []
     for which, path in (('public', public_path), ('private', private_path)):
         on_disk = _file_digest(path)
         if on_disk is not None and on_disk != ledger.entry(path).get('seen'):
@@ -1092,7 +1093,7 @@ def _process(
             _bump(report, outcome)
 
 
-def _mirror_stem(file_name: str) -> Optional[str]:
+def _mirror_stem(file_name: str) -> str | None:
     if file_name.endswith(PRIVATE_SUFFIX):
         return file_name[: -len(PRIVATE_SUFFIX)]
     if file_name.endswith('.json'):
@@ -1100,9 +1101,9 @@ def _mirror_stem(file_name: str) -> Optional[str]:
     return None
 
 
-def _listed(root: str) -> Dict[Tuple[str, str], bool]:
+def _listed(root: str) -> dict[tuple[str, str], bool]:
     """(kind, name) of every mirror file found in the brain."""
-    found: Dict[Tuple[str, str], bool] = {}
+    found: dict[tuple[str, str], bool] = {}
     for kind, folder in _KIND_FOLDERS:
         try:
             file_names = os.listdir(learned_dir(root) / folder)
@@ -1125,7 +1126,7 @@ def _bot_root(bot: dict) -> str:
     return ''
 
 
-def _load_bots() -> Optional[List[dict]]:
+def _load_bots() -> list[dict] | None:
     try:
         import chatbot_store
 
@@ -1140,46 +1141,44 @@ class _World:
     """The local bots and agents at one moment, grouped by brain folder."""
 
     def __init__(self):
-        self.bots = _load_bots()
-        self.bot_ok = self.bots is not None
-        self.bot_by: Dict[str, Dict[str, List[dict]]] = {}
-        for bot in self.bots or []:
+        self.bot_list = _load_bots()
+        self.bots_readable = self.bot_list is not None
+        self.bot_by: dict[str, dict[str, list[dict]]] = {}
+        for bot in self.bot_list or []:
             brain, stem = _bot_root(bot), _file_stem(bot.get('slug'))
             if brain and stem:
                 self.bot_by.setdefault(brain, {}).setdefault(stem, []).append(bot)
         goals = _resonance(False)
         agents = [] if goals is None else _agent_rows(goals)
-        self.agent_ok = agents is not None
-        self.agent_by: Dict[str, Dict[str, dict]] = {}
+        self.agents_readable = agents is not None
+        self.agent_by: dict[str, dict[str, dict]] = {}
         for agent in agents or []:
             brain = brain_ident.canonical(agent.get('brain_id'))
             stem = _file_stem(agent.get('slug'))
             if brain and stem and os.path.isdir(brain):
                 self.agent_by.setdefault(brain, {})[stem] = agent
-        self._team_rows: Optional[List[dict]] = None
+        self._team_rows: list[dict] | None = None
 
     def teams(self, root: str) -> _TeamScopes:
         if self._team_rows is None:
             self._team_rows = _read_teams()
         return _TeamScopes(root, self._team_rows)
 
-    def roots(self, extra: List[str]) -> List[str]:
-        brains: List[str] = []
+    def roots(self, extra: list[str]) -> list[str]:
+        brains: list[str] = []
         for candidate in [*self.bot_by, *self.agent_by, *extra]:
             brain = brain_ident.canonical(candidate)
             if brain and brain not in brains and os.path.isdir(brain):
                 brains.append(brain)
         return brains
 
-    def _bot_entity(self, root: str, name: str) -> Tuple[Optional[_Entity], bool]:
-        if not self.bot_ok:
-            return None, True
-        same_slug = self.bot_by.get(root, {}).get(name) or []
+    def _bot_entity(self, root: str, name: str) -> tuple[_Entity | None, bool]:
+        same_slug = self.bot_by.get(root, {}).get(name) or [] if self.bots_readable else []
         if len(same_slug) > 1:
             _log(f'{len(same_slug)} bots share the slug {name!r} in {root}: not mirrored')
-            return None, True
-        if not same_slug:
-            return None, False
+        if len(same_slug) != 1:
+            # Blocked when the store is unreadable or the slug is shared; simply absent otherwise.
+            return None, not self.bots_readable or bool(same_slug)
         bot = same_slug[0]
 
         def build():
@@ -1190,12 +1189,10 @@ class _World:
 
         return _Entity('bot', name, bot['id'], build, load), False
 
-    def _agent_entity(self, root: str, name: str) -> Tuple[Optional[_Entity], bool]:
-        if not self.agent_ok:
-            return None, True
-        agent = self.agent_by.get(root, {}).get(name)
+    def _agent_entity(self, root: str, name: str) -> tuple[_Entity | None, bool]:
+        agent = self.agent_by.get(root, {}).get(name) if self.agents_readable else None
         if agent is None:
-            return None, False
+            return None, not self.agents_readable
         scopes = self.teams(root)
 
         def build():
@@ -1206,7 +1203,7 @@ class _World:
 
         return _Entity('agent', name, agent['agent_key'], build, load), False
 
-    def entity(self, root: str, kind: str, name: str) -> Tuple[Optional[_Entity], bool]:
+    def entity(self, root: str, kind: str, name: str) -> tuple[_Entity | None, bool]:
         """(entity, blocked); blocked means hands off the files (ambiguous slug, unreadable store)."""
         if kind == 'bot':
             return self._bot_entity(root, name)
@@ -1216,7 +1213,7 @@ class _World:
 # ---- Public entry points ------------------------------------------------------------------------
 
 
-def _tracked_entities(ledger: _SyncLedger, brain: str) -> List[Tuple[str, str]]:
+def _tracked_entities(ledger: _SyncLedger, brain: str) -> list[tuple[str, str]]:
     """(kind, name) of every file the ledger tracks inside this brain."""
     found = []
     for tracked in ledger.files:
@@ -1235,15 +1232,15 @@ def _tracked_entities(ledger: _SyncLedger, brain: str) -> List[Tuple[str, str]]:
     return found
 
 
-def sync_brain(root: Any, world: Optional[_World] = None, st: Optional[_SyncLedger] = None) -> dict:
+def sync_brain(root: Any, world: _World | None = None, st: _SyncLedger | None = None) -> dict:
     """Import, then export, every mirrored bot and agent of one brain; returns counts."""
-    report: dict = {}
+    counts = {}
     with _mirror_lock:
         ledger = st if st is not None else _SyncLedger()
         snapshot = world or _World()
         brain = brain_ident.canonical(root)
         if not brain or not os.path.isdir(brain):
-            return report
+            return counts
         wanted = dict(_listed(brain))
         for stem in snapshot.bot_by.get(brain, {}):
             wanted[('bot', stem)] = True
@@ -1253,10 +1250,10 @@ def sync_brain(root: Any, world: Optional[_World] = None, st: Optional[_SyncLedg
             wanted[pair] = True
         for kind, name in sorted(wanted):
             ent, blocked = snapshot.entity(brain, kind, name)
-            _process(ledger, brain, kind, name, ent, blocked=blocked, report=report)
+            _process(ledger, brain, kind, name, ent, blocked=blocked, report=counts)
         if st is None:
             ledger.flush()
-    return report
+    return counts
 
 
 def sync_all() -> dict:
@@ -1276,20 +1273,20 @@ def sync_all() -> dict:
 def sync_bot(bot_id: str, force: bool = False) -> dict:
     """Sync one bot right away. `force` also deletes mirror files another machine wrote; it is
     used straight after the owner's "forget" so the forgotten chat text leaves the brain at once."""
-    report: dict = {}
+    counts = {}
     with _mirror_lock:
         snapshot = _World()
-        bot = next((item for item in snapshot.bots or [] if item.get('id') == bot_id), None)
+        bot = next((item for item in snapshot.bot_list or [] if item.get('id') == bot_id), None)
         if bot is None:
-            return report
+            return counts
         brain, stem = _bot_root(bot), _file_stem(bot.get('slug'))
         if not brain or not stem:
-            return report
+            return counts
         ent, blocked = snapshot.entity(brain, 'bot', stem)
         ledger = _SyncLedger()
-        _process(ledger, brain, 'bot', stem, ent, blocked=blocked, force=force, report=report)
+        _process(ledger, brain, 'bot', stem, ent, blocked=blocked, force=force, report=counts)
         ledger.flush()
-    return report
+    return counts
 
 
 def remove_bot(bot: dict) -> int:
@@ -1297,19 +1294,18 @@ def remove_bot(bot: dict) -> int:
     still uses that slug. Returns how many files went."""
     bot = bot or {}
     brain, stem = _bot_root(bot), _file_stem(bot.get('slug'))
-    if not brain or not stem:
-        return 0
-    removed = 0
+    gone = []
     with _mirror_lock:
-        snapshot = _World()
-        if snapshot.bot_ok and snapshot.bot_by.get(brain, {}).get(stem):
-            return 0
-        ledger = _SyncLedger()
-        for path in _mirror_paths(brain, 'bot', stem):
-            if _write_or_delete(ledger, path, None, True) == 'deleted':
-                removed += 1
-        ledger.flush()
-    return removed
+        snapshot = _World() if brain and stem else None
+        in_use = snapshot is None or (
+            snapshot.bots_readable and bool(snapshot.bot_by.get(brain, {}).get(stem))
+        )
+        if not in_use:
+            ledger = _SyncLedger()
+            for path in _mirror_paths(brain, 'bot', stem):
+                gone.append(_write_or_delete(ledger, path, None, True) == 'deleted')
+            ledger.flush()
+    return sum(gone)
 
 
 def on_bot_created(bot: dict) -> None:
@@ -1329,12 +1325,11 @@ def on_agent_key(brain_id: str, slug: str, agent_key: str) -> None:
         if not brain or not stem or not os.path.isdir(brain):
             return
         with _mirror_lock:
-            ent, blocked = _World().entity(brain, 'agent', stem)
-            if ent is None or ent.ident != agent_key:
-                return
-            ledger = _SyncLedger()
-            _process(ledger, brain, 'agent', stem, ent, blocked=blocked)
-            ledger.flush()
+            found, blocked = _World().entity(brain, 'agent', stem)
+            if found is not None and found.ident == agent_key:
+                ledger = _SyncLedger()
+                _process(ledger, brain, 'agent', stem, found, blocked=blocked)
+                ledger.flush()
     except Exception as exc:  # noqa: BLE001 - the mirror must never make agent registration fail
         _log(f'agent import failed: {type(exc).__name__}: {exc}')
 
@@ -1343,9 +1338,9 @@ def _register_hook() -> None:
     try:
         import resonance_store
 
-        hooks = getattr(resonance_store, 'AGENT_KEY_HOOKS', None)
-        if hooks is not None and on_agent_key not in hooks:
-            hooks.append(on_agent_key)
+        listeners = getattr(resonance_store, 'AGENT_KEY_HOOKS', None)
+        if listeners is not None and on_agent_key not in listeners:
+            listeners.append(on_agent_key)
     except Exception as exc:  # noqa: BLE001
         _log(f'hook not registered: {type(exc).__name__}: {exc}')
 

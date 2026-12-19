@@ -182,9 +182,9 @@ check('the store accepts the switch from the form', 'quota_fallback' in chatbot_
 src = (SERVER / 'chatbot_store.py').read_text(encoding='utf-8')
 check(
     "a new bot keeps the form's value",
-    '"quota_fallback": clean_bat(data.get("quota_fallback"))' in src,
+    "'quota_fallback': clean_bat(field('quota_fallback'))" in src,
 )
-check('an edit keeps it', 'b["quota_fallback"] = clean_bat(v)' in src)
+check('an edit keeps it', "'quota_fallback': _switch('quota_fallback')" in src)
 mainsrc = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'creating a bot accepts it',

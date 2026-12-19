@@ -1,37 +1,31 @@
-"""Ngôn ngữ của một lượt chat: phần con người GHIM, và phần bộ dò phục vụ các cổng chặn.
+"""Language of one chat turn: what a person PINNED, plus a detector for the places with no model.
 
-AI QUYẾT ĐỊNH NGÔN NGỮ TRẢ LỜI. Câu trả lời là: **model**, không phải file này.
-Không ai ghim gì thì prompt bảo model "trả lời bằng đúng thứ tiếng người dùng vừa viết", và
-thế là xong - nó bám đúng cho MỌI thứ tiếng.
+The MODEL picks the reply language. With nothing pinned, the prompt tells it to answer in the
+language the user just wrote, and that works for every language. An earlier version detected the
+language and pinned it itself; measured on real questions it got English right 16 times out of 18,
+and Thai, Japanese, French or Spanish writers were always answered in Vietnamese because those
+languages were missing from the registry. So `resolve()` now only handles pins (a dedicated bot,
+the Settings choice, an explicit request in the message) and background work, where no user turn
+exists to follow.
 
-Đây là một bước LÙI có chủ ý của module này, và lý do là số liệu đo được từ chính bản trước:
+The detector stays for code that runs without a model in the loop:
+  - the gates that read the QUESTION (to pick a lexicon), before the model;
+  - the false-claim gate that reads the ANSWER, after the model;
+  - choosing a TTS voice by language code.
 
-  - bộ dò tự chốt ngôn ngữ trả lời, và dò tiếng Anh trên câu hỏi thật chỉ đạt 16/18 - tức vẫn
-    có câu người ta gõ tiếng Anh mà Naota đáp tiếng Việt;
-  - người viết tiếng Thái, Nhật, Pháp, Tây Ban Nha thì LUÔN bị đáp tiếng Việt, kể cả khi bộ
-    dò nhận ra đúng, vì các thứ tiếng đó không có trong sổ đăng ký nên rơi hết về mặc định.
+Three separate language settings (spec 4.1), never merge them:
+  ui_lang       on-screen text         chosen by the user, stored per device
+  reply_lang    what Naota answers in  NOT a setting since 2026-11-15: the model follows the
+                                       writer ("the language setting only sets the interface");
+                                       settings.json keeps "auto", see
+                                       main.migrate_reply_lang_to_profile
+  content_lang  text in the brain      the user's own, Naota leaves it alone
 
-Nói cách khác: mình đã tự dựng một bản kém hơn của thứ model vốn làm miễn phí. Nay `resolve()`
-chỉ còn lo phần con người ghim (bot chuyên trách, lựa chọn ở Cài đặt, lệnh thẳng trong lượt),
-và phần việc chạy nền - nơi không có lượt người dùng nào để mà bám.
-
-BỘ DÒ VẪN CÒN, và vẫn cần, ở những chỗ KHÔNG CÓ MODEL trong vòng lặp:
-  - cổng chặn đọc câu HỎI (chọn bộ từ vựng), chạy trước model;
-  - cổng bắt khai man đọc câu TRẢ LỜI, chạy sau model;
-  - giọng đọc TTS, chọn bằng mã ngôn ngữ trong code.
-
-Ba biến ngôn ngữ tách rời (spec mục 4.1), đừng nhập một:
-  ui_lang       chữ trên màn hình      - user chọn, lưu theo thiết bị
-  reply_lang    Naota trả lời          - since 2026-11-15 NOT a setting: the model follows whoever writes
-                                         (owner: "the language setting only sets the interface"). The
-                                         key stays "auto" in settings.json, see main.migrate_reply_lang_to_profile
-  content_lang  nội dung trong brain   - của user, Naota không đụng
-
-Dò ngôn ngữ KHÔNG dùng thư viện ngoài. Chỉ cần phân biệt giữa các ngôn ngữ ĐÃ ĐĂNG KÝ, nên
-hai tầng là đủ: nhận hệ chữ qua khoảng mã Unicode (xong ngay tiếng Nhật, Thái, Hàn, Ả Rập,
-Nga), rồi chấm điểm hư từ cho các thứ tiếng chữ Latin. Cả hai tầng đều đọc dữ liệu từ
-`lang_registry`, nên thêm ngôn ngữ vẫn là thêm DỮ LIỆU.
+Detection uses no outside library. It only has to tell registered languages apart: first the
+script by Unicode block (Japanese, Thai, Korean, Arabic, Russian, Chinese), then a stopword score
+for Latin-script languages. Both read `lang_registry`, so a new language is new DATA.
 """
+
 from __future__ import annotations
 
 import re
@@ -40,527 +34,450 @@ from dataclasses import dataclass
 
 import lang_registry
 
-
-# Văn bản ngắn hơn ngần này thì không đủ căn cứ để dò ("ok", "cảm ơn", "yes"). Trả về ngôn
-# ngữ rỗng - nơi gọi PHẢI hiểu đó là "chưa biết", không phải "tiếng Việt".
-DO_DAI_TOI_THIEU = 12
+# Below this many characters there is not enough to go on ("ok", "cảm ơn", "yes"): the detector
+# answers "" and callers must read that as "unknown", never as Vietnamese.
+MIN_DETECT_CHARS = 12
 
 
 @dataclass(frozen=True)
 class LangDecision:
-    lang: str            # ngôn ngữ để NÊU TÊN khi cần nêu (đồng hồ, danh sách skill, giọng đọc)
-    source: str          # turn | chatbot | setting | brain | channel | detect | ui | default
+    lang: str  # language to NAME where one must be named (clock line, skill list, voice)
+    source: str  # turn | chatbot | setting | brain | channel | detect | ui | default
     confidence: float
-    has_lexicon: bool    # có bộ từ vựng cho ngôn ngữ này không (xem server/lexicon/)
-    detected: str = ""   # ngôn ngữ dò được từ lượt này, kể cả khi không được dùng
-    # True = KHÔNG ai ghim gì, cứ để model bám theo thứ tiếng người dùng vừa viết.
-    # False = có lựa chọn rõ ràng của con người (hoặc không có lượt người dùng nào để bám).
+    has_lexicon: bool  # whether server/lexicon/ has a word list for `lang`
+    detected: str = ''  # what this turn's text looked like, used or not
+    # True: nobody pinned anything, the model follows the language the user writes in.
+    # False: a person made a choice, or there is no user turn to follow.
     theo_nguoi_dung: bool = False
 
     @property
     def lang_cau_hoi(self) -> str:
-        """Ngôn ngữ của CÂU HỎI, dành cho các CỔNG CHẶN. Có thể là "" (chưa dò ra).
+        """Language the user is WRITING in, for the gates; "" when unknown.
 
-        KHÁC `self.lang`, và phân biệt được hai cái là chuyện sống còn:
-
-      - `lang`        = Naota TRẢ LỜI bằng tiếng gì. Không bao giờ rỗng (rơi về mặc định).
-      - `lang_cau_hoi` = người dùng đang VIẾT tiếng gì. Rỗng nghĩa là chưa biết.
-
-        Cổng chặn đọc CÂU HỎI, nên nó phải dùng cái thứ hai. Đưa nhầm `lang` xuống cổng là
-        đúng con bệnh đã đo được: user ghim trả lời tiếng Anh rồi hỏi tiếng Việt thì cổng
-        chấm câu tiếng Việt bằng bộ từ vựng tiếng Anh, và ngược lại. Tệ hơn nữa, `lang`
-        không bao giờ rỗng nên nhánh an toàn "chưa biết ngôn ngữ thì chạy DENY của mọi bộ
-        từ vựng" thành mã chết - cổng luôn tưởng mình biết chắc.
-        """
-        # Chỉ có một câu trả lời đúng: thứ dò được từ CHÍNH lượt này. Không dò được (câu quá
-        # ngắn: "ok thanks", "cho anh xem") thì trả rỗng, và cổng chặn phải suy biến an toàn.
-        #
-        # TUYỆT ĐỐI không mượn `self.lang` khi nó đến từ một cái GHIM: cái ghim nói Naota phải
-        # TRẢ LỜI bằng tiếng gì, nó không nói gì về ngôn ngữ người dùng đang VIẾT. Mượn nhầm
-        # là đúng con bệnh đã đo được - user ghim trả lời tiếng Anh rồi hỏi tiếng Việt thì
-        # cổng đem bộ từ vựng tiếng Anh ra chấm một câu tiếng Việt.
+        Not the same as `lang`, which is what Naota answers in and is never empty. A gate reads the
+        question, so it needs this one. Handing it `lang` was a measured bug: a user who pinned
+        English replies and asked in Vietnamese had the Vietnamese question scored with the English
+        lexicon, and since `lang` is never empty the safe "unknown language" branch never ran.
+        A pin says nothing about what the user writes, so only this turn's detection counts; a
+        message too short to read ("ok thanks") gives "" and the gate must fall back safely."""
         return self.detected
 
     @property
     def capsule_lang(self) -> str:
-        """Language to NAME in a prompt that carries no full language block (a compiled capsule), "" = follow.
+        """Language to NAME in a prompt without the full language block (a compiled capsule).
 
-        Only a language a person pinned (Settings, a bot, a command in this message). Owner, 2026-11-15:
-        "Claude and ChatGPT already follow the user's language, let the model handle it." The old code
-        named a guess here, the interface language when nothing was detected, so a short English message
-        ("ok do 2") on a Vietnamese interface was answered in Vietnamese.
-        """
-        return "" if self.theo_nguoi_dung else self.lang
+        Only a person's pin (Settings, a bot, a request in this message); "" means follow the user.
+        Owner, 2026-11-15: "Claude and ChatGPT already follow the user's language, let the model
+        handle it." Naming a guess here (the interface language) answered "ok do 2" in Vietnamese."""
+        if self.theo_nguoi_dung:
+            return ''
+        return self.lang
 
     def as_trace(self) -> dict:
-        return {"lang": self.lang, "lang_source": self.source,
-                "lang_confidence": round(float(self.confidence), 3),
-                "lang_has_lexicon": self.has_lexicon,
-                "lang_detected": self.detected,
-                # Đọc trace mà không có cờ này thì `lang` gây hiểu nhầm: nó là ngôn ngữ để
-                # NÊU TÊN ở vài chỗ trong prompt, không phải ngôn ngữ Naota đã trả lời.
-                "lang_theo_nguoi_dung": self.theo_nguoi_dung}
+        # `lang_theo_nguoi_dung` matters when reading a trace: `lang` is only the language NAMED
+        # in a few prompt spots, not necessarily the one Naota answered in.
+        return {
+            'lang': self.lang,
+            'lang_source': self.source,
+            'lang_confidence': round(float(self.confidence), 3),
+            'lang_has_lexicon': self.has_lexicon,
+            'lang_detected': self.detected,
+            'lang_theo_nguoi_dung': self.theo_nguoi_dung,
+        }
 
 
-# ---------------------------------------------------------------- dò ngôn ngữ
+# ---------------------------------------------------------------- detection
 
-# Khoảng mã Unicode -> mã ngôn ngữ, XẾP THEO ĐỘ ƯU TIÊN chứ không theo thứ tự gặp trong câu.
-#
-# Thứ tự quan trọng và đã cắn một lần: câu tiếng Nhật "今日の売上..." mở đầu bằng KANJI, mà
-# kanji nằm trong khoảng Hán. Duyệt từng ký tự rồi trả về ngay khi khớp thì câu đó ra "zh".
-# Phải quét HẾT chuỗi, thu tất cả hệ chữ có mặt, rồi mới chọn theo ưu tiên: thấy kana là
-# tiếng Nhật, bất kể có bao nhiêu kanji đứng trước.
-_KHOANG_CHU = (
-    ((0x3040, 0x30FF), "ja"),      # hiragana + katakana - PHẢI đứng trước Hán
-    ((0x0E00, 0x0E7F), "th"),      # thai
-    ((0xAC00, 0xD7AF), "ko"),      # hangul
-    ((0x0600, 0x06FF), "ar"),      # arabic
-    ((0x0400, 0x04FF), "ru"),      # cyrillic
-    ((0x4E00, 0x9FFF), "zh"),      # han - chỉ kết luận khi KHÔNG có kana nào trong câu
+# Unicode blocks of non-Latin scripts, IN PRIORITY ORDER. The whole text is scanned and the
+# highest-priority script present wins: a Japanese sentence that opens with kanji ("今日の売上...")
+# must still be Japanese, so kana comes before the Han block.
+_SCRIPT_BLOCKS = (
+    (0x3040, 0x30FF, 'ja'),  # hiragana and katakana: must precede Han
+    (0x0E00, 0x0E7F, 'th'),
+    (0xAC00, 0xD7AF, 'ko'),
+    (0x0600, 0x06FF, 'ar'),
+    (0x0400, 0x04FF, 'ru'),
+    (0x4E00, 0x9FFF, 'zh'),  # Han: Chinese only when no kana appears anywhere
 )
 
-_TU = re.compile(r"[^\W_]+", re.UNICODE)
+_WORD = re.compile(r'[^\W_]+', re.UNICODE)
 
-# Ba lớp bằng chứng NGƯỢC, và phải tách bạch vì chúng chắc chắn khác nhau.
-#
-# `_CHU_NGOAI`: ký tự tiếng Việt KHÔNG BAO GIỜ dùng. Thấy một chữ là chắc chắn không phải
-# tiếng Việt. Chú ý â ê ô KHÔNG có ở đây vì tiếng Việt dùng cả ba.
-_CHU_NGOAI = re.compile(r"[ñçüäößåæøœîûëï¿¡]", re.I)
+# Letters Vietnamese never uses: one of them rules Vietnamese out (â ê ô are Vietnamese too).
+_FOREIGN_LETTERS = re.compile(r'[ñçüäößåæøœîûëï¿¡]', re.I)
 
-# `_TU_NGOAI`: hư từ của các thứ tiếng Latin khác, những chữ tiếng Việt không có.
-#
-# Vì sao cần lớp này dù đã có `_CHU_NGOAI`. Người ta gõ thiếu dấu, và câu Âu châu gõ thiếu
-# dấu thì KHÔNG còn ký tự nào lạ để mà bắt. Đo được: "les ventes du mois de juin sont bonnes"
-# bị chấm là tiếng Việt (0.67) chỉ vì đúng một chữ "de", và "je voudrais le rapport de la
-# semaine" cũng vậy nhờ "de" với "la". Danh sách hư từ tiếng Việt viết không dấu đầy những
-# chữ hai ký tự trùng hư từ tiếng Âu, nên một câu tiếng Pháp bất kỳ gần như luôn trúng vài
-# chữ - còn tiếng Pháp thì không có bộ từ vựng, nên nhận nhầm sang tiếng Việt là ĐEM BỘ TỪ
-# VỰNG TIẾNG VIỆT ra chấm một câu tiếng Pháp. Đó đúng là kiểu hỏng mà cả tầng này sinh ra
-# để chặn: nửa bộ từ vựng nguy hiểm hơn không có bộ nào.
-#
-# Chỉ nhặt chữ KHÔNG phải tiếng Việt không dấu. Cố ý bỏ qua: que (quê), con, hay, sao, nao
-# (não), den (đến), dem (đêm), le (lê), no (nó) - mỗi chữ trong số đó là một chữ tiếng Việt
-# có thật, và bắt chúng là làm hỏng đúng nhóm người dùng đông nhất.
-_TU_NGOAI = frozenset((
-    # Pháp
-    "les", "des", "une", "sont", "est", "vous", "nous", "dans", "avec", "pour", "cette",
-    "mais", "tous", "leur", "elle", "ils", "sur", "aux", "être", "etre", "voudrais",
-    # Tây Ban Nha / Bồ Đào Nha
-    "las", "los", "una", "unos", "unas", "por", "para", "del", "esta", "este", "como",
-    "pero", "sus", "muy", "quiero", "tambien", "dos", "das", "uma", "foram", "deste",
-    # Ý
-    "della", "delle", "questo", "questa", "gli", "molto", "sono", "sul",
-    # Đức
-    "und", "ich", "nicht", "sind", "von", "mit", "auch", "sehr", "eine", "einen",
-    # Hà Lan. KHÔNG lấy "het": nó là "hết" tiếng Việt viết không dấu, và bản đầu có nó nên
-    # "xoa het don hang cua toi" bị loại khỏi cuộc chấm điểm rồi trả về rỗng.
-    "deze", "niet", "een", "wil", "zien",
-))
-# Bao nhiêu chữ lạ thì kết luận. MỘT là đủ: những chữ trên không xuất hiện trong tiếng Việt,
-# kể cả không dấu, nên một chữ đã là bằng chứng chắc. Đòi hai thì "quiero ver las ventas de
-# este mes" (trúng quiero, las, este) qua được nhưng câu ngắn hơn thì không.
-_TU_NGOAI_TOI_THIEU = 1
+# Function words of other Latin-script languages that are not Vietnamese words, even without
+# diacritics. Needed because European text typed without accents has no odd letter left: "les
+# ventes du mois de juin sont bonnes" scored as Vietnamese (0.67) on "de" alone, and judging
+# French with the Vietnamese lexicon is exactly the failure this layer exists to stop.
+# Left out on purpose because they are real unaccented Vietnamese: que (quê), con, hay, sao,
+# nao (não), den (đến), dem (đêm), le (lê), no (nó), and Dutch "het" (hết).
+_TU_NGOAI = frozenset(
+    {
+        # French
+        'les', 'des', 'une', 'sont', 'est', 'vous', 'nous', 'dans', 'avec', 'pour', 'cette',
+        'mais', 'tous', 'leur', 'elle', 'ils', 'sur', 'aux', 'être', 'etre', 'voudrais',
+        # Spanish, Portuguese
+        'las', 'los', 'una', 'unos', 'unas', 'por', 'para', 'del', 'esta', 'este', 'como',
+        'pero', 'sus', 'muy', 'quiero', 'tambien', 'dos', 'das', 'uma', 'foram', 'deste',
+        # Italian
+        'della', 'delle', 'questo', 'questa', 'gli', 'molto', 'sono', 'sul',
+        # German
+        'und', 'ich', 'nicht', 'sind', 'von', 'mit', 'auch', 'sehr', 'eine', 'einen',
+        # Dutch
+        'deze', 'niet', 'een', 'wil', 'zien',
+    }
+)  # fmt: skip
+# One such word is proof enough (none of them occur in Vietnamese); asking for two let "quiero
+# ver las ventas de este mes" through but missed shorter sentences.
+_FOREIGN_WORDS_NEEDED = 1
 
+# Acute, grave and hook-less marks on plain vowels. Vietnamese uses them, so do French, Spanish,
+# Portuguese and Italian: alone they decide nothing and only raise the stopword threshold.
+_SHARED_ACCENTS = re.compile(r'[éáíóúàèìòù]', re.I)
 
-def _tu_ngoai_trong(s: str) -> set:
-    """Các chữ lạ có trong câu, CHỈ tính khi văn bản gốc viết thường.
-
-    Vì sao phải xét chữ hoa. Hư từ của một thứ tiếng luôn nằm giữa câu và viết thường; còn
-    những chỗ chữ lạ tình cờ trùng thì gần như luôn viết hoa vì chúng là MÃ hoặc TÊN RIÊNG.
-    Đo được hai ca thật trong ngữ cảnh tiếng Việt: "tim don hang co ma DES-2024" (mã đơn trùng
-    `des` tiếng Pháp) và "san pham nay ban o Los Angeles" (địa danh trùng `los` tiếng Tây Ban
-    Nha) - cả hai bị loại khỏi cuộc chấm điểm rồi trả về rỗng.
-
-    Câu tiếng Pháp mở đầu bằng "Les" viết hoa vẫn bắt được, vì phần còn lại của câu còn hư từ
-    viết thường ("sont", "de", "voudrais").
-    """
-    return {w for w in _TU.findall(str(s or "")) if w.islower()} & _TU_NGOAI
-
-# `_DAU_CHUNG`: dấu sắc/huyền/hỏi trên nguyên âm trần. Tiếng Việt DÙNG chúng ("cá", "bà"),
-# nhưng tiếng Pháp, Tây Ban Nha, Bồ Đào Nha, Ý cũng vậy - nên một mình nó không kết luận
-# được gì. Nó chỉ dùng để SIẾT ngưỡng, xem chỗ chấm điểm bên dưới.
-_DAU_CHUNG = re.compile(r"[éáíóúàèìòù]", re.I)
-
-# Dấu RIÊNG của tiếng Việt. Cố ý KHÔNG lấy cả bộ dấu: à á è é ì í ò ó ù ú â ê ô dùng chung
-# với tiếng Pháp, Tây Ban Nha, Bồ Đào Nha, Ý. Bản đầu vơ hết vào đây, nên
-# "Peux-tu me résumer les ventes du mois de juin ?" bị nhận là tiếng Việt với độ tin 0.97
-# chỉ vì một chữ "é", rồi Naota được lệnh trả lời người Pháp bằng tiếng Việt.
-#
-# Còn lại đây là những ký tự gần như chỉ tiếng Việt dùng: ă đ ơ ư, cùng các tổ hợp dấu hỏi,
-# ngã, nặng. Một ký tự trong nhóm này là đủ chắc.
-_DAU_VIET = re.compile(
-    r"[ăđơư"
-    r"ảãạằắẳẵặầấẩẫậ"
-    r"ẻẽẹềếểễệ"
-    r"ỉĩị"
-    r"ỏõọồốổỗộờớởỡợ"
-    r"ủũụừứửữự"
-    r"ỳỷỹỵ]", re.I)
+# Marks almost only Vietnamese uses: ă đ ơ ư and the hook, tilde and dot-below forms. One is
+# enough. The shared marks are left out: with them, "Peux-tu me résumer les ventes du mois de
+# juin ?" was Vietnamese at 0.97 because of one "é".
+_VIETNAMESE_MARKS = re.compile(
+    '[ăđơư' 'ảãạằắẳẵặầấẩẫậ' 'ẻẽẹềếểễệ' 'ỉĩị' 'ỏõọồốổỗộờớởỡợ' 'ủũụừứửữự' 'ỳỷỹỵ]',
+    re.I,
+)
 
 
-def _he_chu(text: str) -> str:
-    """Hệ chữ ngoài Latin -> mã ngôn ngữ. "" nếu là chữ Latin hoặc không nhận ra.
+def _foreign_words(text: str) -> set:
+    """Foreign function words in `text`, counting only words written in lower case.
 
-    Quét hết chuỗi rồi mới chọn theo ưu tiên của `_KHOANG_CHU` - lý do ở ngay trên đó.
-    """
-    thay = set()
-    for ch in text:
-        ma = ord(ch)
-        for (lo, hi), code in _KHOANG_CHU:
-            if lo <= ma <= hi:
-                thay.add(code)
-                break
-    for _, code in _KHOANG_CHU:
-        if code in thay:
-            return code
-    return ""
+    Function words sit mid-sentence in lower case, while accidental matches are codes and names
+    written in capitals: "tim don hang co ma DES-2024", "san pham nay ban o Los Angeles". A French
+    sentence opening with "Les" is still caught by its lower-case words further on."""
+    lowered = {word for word in _WORD.findall(str(text or '')) if word.islower()}
+    return lowered & _TU_NGOAI
+
+
+def _script_language(text: str) -> str:
+    """Code of the highest-priority non-Latin script in `text`, "" for Latin or unknown."""
+    seen = set()
+    for char in text:
+        point = ord(char)
+        code = next((c for low, high, c in _SCRIPT_BLOCKS if low <= point <= high), None)
+        if code:
+            seen.add(code)
+    return next((code for _, _, code in _SCRIPT_BLOCKS if code in seen), '')
 
 
 def _bo_dau(text: str) -> str:
-    """Bỏ dấu + hạ chữ thường. `đ` KHÔNG phân rã qua NFKD nên phải map tay - cùng cái bẫy đã
-    ăn một lần ở `fast_path_runtime._norm`."""
-    raw = str(text or "").replace("đ", "d").replace("Đ", "D")
-    raw = unicodedata.normalize("NFKD", raw.casefold())
-    return "".join(c for c in raw if not unicodedata.combining(c))
+    """Casefold and strip diacritics. NFKD does not split `đ`, so it is mapped by hand (the same
+    trap `fast_path_runtime._norm` fell into)."""
+    plain = str(text or '').replace('đ', 'd').replace('Đ', 'D')
+    decomposed = unicodedata.normalize('NFKD', plain.casefold())
+    return ''.join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _stopword_scores(words: set, excluded: set) -> dict:
+    scores = {}
+    for code in lang_registry.ma_list():
+        if code not in excluded:
+            stopwords = {_bo_dau(word) for word in lang_registry.get(code).stopwords}
+            scores[code] = len(words & stopwords)
+    return scores
 
 
 def detect(text: str) -> tuple[str, float]:
-    """Dò ngôn ngữ của một đoạn văn bản. Trả (mã, độ tin cậy).
+    """Guess the language of `text`: (code, confidence).
 
-    Trả ("", 0.0) khi không đủ căn cứ - nơi gọi PHẢI hiểu đó là "giữ nguyên ngôn ngữ đang
-    dùng", không phải "rơi về tiếng Việt".
+    ("", 0.0) means not enough evidence, and callers must keep the language in use rather than
+    fall back to Vietnamese. The code may be one the registry does not list ("ja", "th"): the gates
+    need to know "Japanese, and we have no Japanese lexicon" to degrade safely."""
+    sample = str(text or '').strip()
+    if len(sample) < MIN_DETECT_CHARS:
+        return '', 0.0
+    script = _script_language(sample)
+    if script:
+        return script, 0.97
+    if _VIETNAMESE_MARKS.search(sample):
+        return 'vi', 0.97
+    words = set(_WORD.findall(_bo_dau(sample)))
+    if not words:
+        return '', 0.0
+    # Vietnamese leaves the contest when the text carries a foreign letter (accented text) or a
+    # foreign function word (unaccented text, where no odd letter is left). Otherwise one "de" in
+    # a French sentence is enough to make it Vietnamese, since many short unaccented Vietnamese
+    # stopwords match French, Spanish, Portuguese and Italian ones.
+    ruled_out = set()
+    if _FOREIGN_LETTERS.search(sample) or len(_foreign_words(sample)) >= _FOREIGN_WORDS_NEEDED:
+        ruled_out.add('vi')
+    scores = _stopword_scores(words, ruled_out)
+    if not scores:
+        return '', 0.0
+    leader = max(scores, key=lambda code: scores[code])
+    ranking = sorted(scores.values(), reverse=True)
+    top = ranking[0]
+    if top == 0:
+        return '', 0.0
+    lead = top - (ranking[1] if len(ranking) > 1 else 0)
+    # A tie means mixed languages, and forcing one side would be a guess.
+    if lead <= 0:
+        return '', 0.0
+    # One stopword is normally enough, but two are needed when the text has shared accents and no
+    # Vietnamese-only mark. Always asking for two breaks short unaccented Vietnamese ("entropy la
+    # gi" hits one word) and its cheap fast path; never asking lets one "de" turn French into
+    # Vietnamese. Real accented Vietnamese nearly always has a Vietnamese-only mark anyway.
+    accented_foreign = _SHARED_ACCENTS.search(sample) and not _VIETNAMESE_MARKS.search(sample)
+    if top < (2 if accented_foreign else 1):
+        return '', 0.0
+    return leader, min(0.95, 0.55 + 0.12 * lead)
 
-    Ngôn ngữ dò ra có thể là ngôn ngữ CHƯA ĐĂNG KÝ (vd "ja", "th"). Đó là cố ý và quan trọng:
-    các cổng chặn cần biết "người này đang viết tiếng Nhật mà ta không có bộ từ vựng tiếng
-    Nhật" để suy biến an toàn, chứ không phải bị nói dối rằng đây là tiếng Việt.
-    """
-    s = str(text or "").strip()
-    if len(s) < DO_DAI_TOI_THIEU:
-        return "", 0.0
 
-    ngoai_latin = _he_chu(s)
-    if ngoai_latin:
-        return ngoai_latin, 0.97
+# The verb "translate" in any form: a message with it is never a request to switch languages.
+_TRANSLATE_VERB = re.compile(
+    r'\b(dich|bien dich|chuyen ngu|translate|translation|localize|localise)\b'
+)
 
-    if _DAU_VIET.search(s):
-        return "vi", 0.97
+# Verbs about ANSWERING. An early version also took "dung", "viet", "write", "use", so "anh dùng
+# app học tiếng Anh nào tốt" switched languages and even overrode the Settings pin.
+_ANSWER_VERBS = (
+    r'tra loi|tra loi bang|noi|noi bang|chuyen sang|doi sang|answer|reply|respond|speak|switch to'
+)
 
-    tu = set(_TU.findall(_bo_dau(s)))
-    if not tu:
-        return "", 0.0
+# A why-question just before "answer in X" makes it a complaint, not a request.
+_WHY = re.compile(r'\b(sao|tai sao|vi sao|why|how come)\b')
 
-    # Loại thẳng tiếng Việt khỏi cuộc chấm điểm khi câu mang dấu của thứ tiếng Latin khác.
-    # Không có bước này thì một chữ "de" trong "les ventes du mois de juin" đủ để cả câu tiếng
-    # Pháp bị chấm thành tiếng Việt, vì danh sách hư từ tiếng Việt viết không dấu chứa nhiều
-    # chữ rất ngắn trùng với hư từ của tiếng Pháp, Tây Ban Nha, Bồ Đào Nha, Ý.
-    # Hai đường loại tiếng Việt khỏi cuộc chấm điểm: ký tự lạ (câu có dấu), hoặc hư từ lạ
-    # (câu gõ thiếu dấu, lúc đó không còn ký tự nào để mà bắt).
-    loai = set()
-    if _CHU_NGOAI.search(s) or len(_tu_ngoai_trong(s)) >= _TU_NGOAI_TOI_THIEU:
-        loai.add("vi")
 
-    diem: dict[str, int] = {}
+def _is_complaint(text: str, at: int) -> bool:
+    """The phrase at `at` sits in a why-question ("sao em lại trả lời bằng tiếng Anh?").
+
+    The old code pinned English for exactly that question, answering a complaint in the language
+    being complained about. Only the short stretch before the phrase, within the same sentence, is
+    read, so a polite "trả lời bằng tiếng Anh được không" still counts as a request."""
+    window = text[max(0, at - 30) : at]
+    last_sentence = re.split(r'[.!?\n]', window)[-1]
+    return _WHY.search(last_sentence) is not None
+
+
+def _request_words():
+    """(code, unaccented request word) for every registered language, in registry order."""
     for code in lang_registry.ma_list():
-        if code in loai:
-            continue
-        hu_tu = {_bo_dau(w) for w in lang_registry.get(code).stopwords}
-        diem[code] = len(tu & hu_tu)
-
-    tot_nhat = max(diem, key=lambda k: diem[k]) if diem else ""
-    if not tot_nhat or diem[tot_nhat] == 0:
-        return "", 0.0
-
-    nhi = sorted(diem.values(), reverse=True)
-    cach_biet = nhi[0] - (nhi[1] if len(nhi) > 1 else 0)
-    # Trúng nhiều hư từ VÀ bỏ xa đối thủ thì mới dám chắc. Hai ngôn ngữ hoà nhau nghĩa là
-    # câu đó trộn tiếng, và ép nó về một bên là đoán bừa.
-    if cach_biet <= 0:
-        return "", 0.0
-    # Ngưỡng hư từ: bình thường MỘT là đủ, nhưng siết lên HAI khi câu có dấu sắc/huyền trên
-    # nguyên âm trần mà KHÔNG có một chữ riêng nào của tiếng Việt.
-    #
-    # Vì sao phải phân biệt tinh đến vậy. Đòi hai hư từ ở mọi trường hợp thì phá đúng nhóm
-    # người dùng đông nhất: tiếng Việt viết KHÔNG DẤU và ngắn ("entropy la gi") chỉ trúng một
-    # chữ, mất sạch đường tắt tiết kiệm token. Còn để một hư từ ở mọi trường hợp thì một chữ
-    # "de" trong "les ventes du mois de juin" đủ biến câu tiếng Pháp thành tiếng Việt, vì danh
-    # sách hư từ tiếng Việt không dấu đầy những chữ hai ký tự trùng với tiếng Âu.
-    #
-    # Câu tiếng Việt CÓ DẤU thật gần như luôn mang ít nhất một chữ riêng (ă đ ơ ư hoặc dấu
-    # hỏi/ngã/nặng), nên nó không rơi vào nhánh siết.
-    nguong = 2 if (_DAU_CHUNG.search(s) and not _DAU_VIET.search(s)) else 1
-    if nhi[0] < nguong:
-        return "", 0.0
-    tin = min(0.95, 0.55 + 0.12 * cach_biet)
-    return tot_nhat, tin
+        for word in lang_registry.get(code).request_words:
+            yield code, re.escape(_bo_dau(word))
 
 
-# Động từ "dịch". Chỉ cần nó có mặt là câu đó không được tính là lệnh đổi ngôn ngữ.
-_DONG_TU_DICH = re.compile(r"\b(dich|bien dich|chuyen ngu|translate|translation|localize|"
-                           r"localise)\b")
+def _explicit_request(text: str) -> str:
+    """Language the user asks for outright in this message ("trả lời bằng tiếng Anh"), else "".
+
+    An answering verb must stand near the language name. "anh cần dịch bài này sang tiếng Anh" is a
+    translation job, not a request to change Naota's language, though the words look alike."""
+    plain = _bo_dau(text)
+    if not plain or _TRANSLATE_VERB.search(plain):
+        return ''
+    for code, word in _request_words():
+        pattern = rf'\b({_ANSWER_VERBS})\b[^.!?\n]{{0,24}}?\b{word}\b'
+        for found in re.finditer(pattern, plain):
+            if not _is_complaint(plain, found.start()):
+                return code
+    # The inverted form ("in English please", "bang tieng Anh nhe") counts only when the whole
+    # message is a short request. A longer one merely MENTIONS a language: "File hợp đồng bằng
+    # tiếng Anh nằm ở đâu trong brain" asks where a file is.
+    if len(plain) > 40:
+        return ''
+    for code, word in _request_words():
+        found = re.search(rf'\b(bang|in|sang)\s+{word}\b', plain)
+        if found and not _is_complaint(plain, found.start()):
+            return code
+    return ''
 
 
-def _yeu_cau_thang(text: str) -> str:
-    """Người dùng ra lệnh THẲNG trong lượt này ("trả lời bằng tiếng Anh"). "" nếu không.
+# ---------------------------------------------------------------- lexicons
 
-    Cố ý đòi một ĐỘNG TỪ ra lệnh đứng gần tên ngôn ngữ, chứ không chỉ thấy chữ "tiếng Anh" là
-    đổi. Câu "anh cần dịch bài này sang tiếng Anh" là một YÊU CẦU DỊCH, không phải yêu cầu
-    Naota đổi ngôn ngữ trả lời, mà hai câu đó rất giống nhau ở mặt chữ.
-    """
-    s = _bo_dau(text)
-    if not s:
-        return ""
-
-    # Câu có ĐỘNG TỪ DỊCH thì KHÔNG bao giờ là lệnh đổi ngôn ngữ, dù mặt chữ giống hệt.
-    # "dịch bài này sang tiếng Anh" là một YÊU CẦU LÀM VIỆC; hiểu nó thành "từ giờ nói tiếng
-    # Anh với tôi" là đổi ngôn ngữ của cả cuộc trò chuyện vì một câu nhờ dịch. Chính test của
-    # file này bắt được lỗi đó.
-    if _DONG_TU_DICH.search(s):
-        return ""
-
-    # Động từ phải nói về việc TRẢ LỜI. Bản đầu nhận cả "dung", "viet", "write", "use" - quá
-    # rộng, nên "anh dùng app học tiếng Anh nào tốt" bị hiểu là lệnh đổi ngôn ngữ, và nó còn
-    # đè lên cả lựa chọn user đã ghim ở Cài đặt (mức 1 đứng trên mức 3).
-    dong_tu = (r"tra loi|tra loi bang|noi|noi bang|chuyen sang|doi sang|"
-               r"answer|reply|respond|speak|switch to")
-    for code in lang_registry.ma_list():
-        for tu in lang_registry.get(code).request_words:
-            t = re.escape(_bo_dau(tu))
-            for m in re.finditer(rf"\b({dong_tu})\b[^.!?\n]{{0,24}}?\b{t}\b", s):
-                if not _la_cau_than(s, m.start()):
-                    return code
-    # Dạng đảo ("in English please", "bang tieng Anh nhe") CHỈ tính khi cả tin nhắn là một
-    # câu ra lệnh ngắn. Câu dài chỉ NHẮC TỚI một ngôn ngữ thì không phải lệnh: "File hợp đồng
-    # bằng tiếng Anh nằm ở đâu trong brain" là một câu hỏi về vị trí file, không phải yêu cầu
-    # Naota đổi sang tiếng Anh - mà bản đầu hiểu đúng thành lệnh và đổi cả cuộc trò chuyện.
-    if len(s) <= 40:
-        for code in lang_registry.ma_list():
-            for tu in lang_registry.get(code).request_words:
-                t = re.escape(_bo_dau(tu))
-                m = re.search(rf"\b(bang|in|sang)\s+{t}\b", s)
-                if m and not _la_cau_than(s, m.start()):
-                    return code
-    return ""
-
-
-# Từ hỏi lý do. Đứng ngay trước cụm "trả lời bằng tiếng X" thì câu đó là THAN chứ không phải lệnh.
-_HOI_LY_DO = re.compile(r"\b(sao|tai sao|vi sao|why|how come)\b")
-
-
-def _la_cau_than(s: str, vt: int) -> bool:
-    """Cụm ở vị trí `vt` nằm trong câu hỏi lý do ("sao em lại trả lời bằng tiếng Anh?").
-
-    Lỗi đã gặp: người dùng hỏi đúng câu đó và bản cũ ghim tiếng Anh cho lượt ấy, tức là trả lời câu
-    than bằng chính thứ tiếng đang bị than. Chỉ xét đoạn ngắn ngay trước cụm, trong cùng một câu,
-    nên "trả lời bằng tiếng Anh được không" (nhờ lịch sự) vẫn là lệnh."""
-    truoc = re.split(r"[.!?\n]", s[max(0, vt - 30):vt])[-1]
-    return bool(_HOI_LY_DO.search(truoc))
-
-
-# ---------------------------------------------------------------- bộ từ vựng
 
 def co_lexicon(code: str) -> bool:
-    """Ngôn ngữ này có bộ từ vựng cho các cổng chặn không.
+    """Whether the gates have a lexicon for `code`.
 
-    Import muộn để `lang.py` không kéo theo `lexicon` trên mọi đường nạp, và để một lexicon
-    hỏng cú pháp không giết luôn cả việc dò ngôn ngữ.
-    """
+    Imported late so loading `lang` never drags `lexicon` in, and a broken lexicon file cannot take
+    language detection down with it."""
     try:
         import lexicon
+
         return lexicon.co(code)
     except Exception:
         return False
 
 
-# ---------------------------------------------------------------- quyết định
+# ---------------------------------------------------------------- decision
 
-def resolve(*, turn_text: str = "", reply_pref: str = "auto", chatbot_pin: str = "",
-            brain_pin: str = "", channel_default: str = "", ui_lang: str = "") -> LangDecision:
-    """Chốt xem lượt này Naota trả lời bằng tiếng gì.
 
-    NGUYÊN TẮC (đổi sau khi đo): **model tự bám theo ngôn ngữ người dùng, hàm này
-    chỉ lo phần con người đã GHIM.**
+def resolve(
+    *,
+    turn_text: str = '',
+    reply_pref: str = 'auto',
+    chatbot_pin: str = '',
+    brain_pin: str = '',
+    channel_default: str = '',
+    ui_lang: str = '',
+) -> LangDecision:
+    """Decide what language this turn answers in.
 
-    Vì sao đổi. Bản trước tự dò rồi tự chốt ngôn ngữ trả lời, và mình đã đo được nó làm việc
-    đó tệ hơn hẳn thứ model làm miễn phí:
+    The model follows the user's language on its own; this function only handles what a person
+    PINNED. Pins, highest first:
+      1. an explicit request in this message ("trả lời bằng tiếng Anh")
+      2. the chatbot's language (a bot serving strangers does not follow its owner)
+      3. `reply_pref` other than "auto": pinned in Settings
+      4. the brain's language
+      5. the language a voice call was spoken in (`call_language`); no channel has a fixed
+         language since 2026-11-15 (Zalo owner chats used to default to Vietnamese)
 
-      - dò tiếng Anh trên câu hỏi thật: 16/18, tức vẫn có câu người ta gõ tiếng Anh mà bị trả
-        lời tiếng Việt;
-      - người viết tiếng Thái, Nhật, Pháp, Tây Ban Nha thì LUÔN bị trả lời tiếng Việt, vì các
-        thứ tiếng đó không có trong sổ đăng ký nên rơi hết về mặc định.
+    No pin but the user typed something: let the model follow (`theo_nguoi_dung=True`). No pin and
+    no text (loops, reminders, Kanban, learning): nothing to follow, so name `ui_lang` or the default.
 
-    Model thì bám đúng ngôn ngữ người dùng cho MỌI thứ tiếng, không cần ai khai gì. Nên việc
-    của hàm này rút lại còn: có ai ghim không? Có thì nêu tên ngôn ngữ đó. Không thì bảo model
-    tự bám (`theo_nguoi_dung=True`).
+    `turn_text` is always detected, even when the model chooses, because the gates need to know
+    what the user really writes to pick the right lexicon, and no model runs there."""
+    detected, certainty = detect(turn_text)
 
-    Thứ tự GHIM, cao xuống thấp:
-      1. user ra lệnh thẳng trong lượt này ("trả lời bằng tiếng Anh")
-      2. ngôn ngữ ghim của chatbot (bot phục vụ khách lạ, không theo ngôn ngữ của chủ)
-      3. `reply_pref` khác "auto" - user đã ghim ở Cài đặt
-      4. ngôn ngữ ghim của brain
-      5. the language a voice call was spoken in (`call_language`); no channel has a fixed language since
-         2026-11-15 (Zalo owner chats used to default to Vietnamese)
+    def decided(lang: str, source: str, confidence: float, follow: bool = False) -> LangDecision:
+        code = lang_registry.reply_code(lang) or lang_registry.MAC_DINH
+        return LangDecision(code, source, confidence, co_lexicon(code), detected, follow)
 
-    Không ghim gì mà CÓ chữ người dùng gõ -> để model bám. Không ghim và cũng KHÔNG có chữ
-    nào (việc chạy nền: loop, nhắc hẹn, Kanban, tự học) -> không có gì để bám, phải nêu tên
-    một ngôn ngữ, lấy từ `ui_lang` rồi tới mặc định.
-
-    `turn_text` LUÔN được dò, kể cả khi ngôn ngữ trả lời do model tự lo, vì các CỔNG CHẶN cần
-    biết người dùng đang thật sự viết tiếng gì để chọn đúng bộ từ vựng. Đó là chỗ không có
-    model nào trong vòng lặp, nên vẫn phải tự dò.
-    """
-    do_duoc, tin = detect(turn_text)
-
-    def _xong(lang: str, source: str, conf: float, theo=False) -> LangDecision:
-        ma = lang_registry.reply_code(lang) or lang_registry.MAC_DINH
-        return LangDecision(ma, source, conf, co_lexicon(ma), do_duoc, theo)
-
-    thang = _yeu_cau_thang(turn_text)
-    if thang:
-        return _xong(thang, "turn", 0.99)
-
+    asked = _explicit_request(turn_text)
+    if asked:
+        return decided(asked, 'turn', 0.99)
     if lang_registry.reply_code(chatbot_pin):
-        return _xong(chatbot_pin, "chatbot", 1.0)
-
-    pref = lang_registry.reply_code(reply_pref)
-    if pref:
-        return _xong(pref, "setting", 1.0)
-
-    if lang_registry.reply_code(brain_pin):
-        return _xong(brain_pin, "brain", 1.0)
-
-    if lang_registry.reply_code(channel_default):
-        return _xong(channel_default, "channel", 0.9)
-
-    if str(turn_text or "").strip():
-        # Có chữ của người dùng: model bám theo. `lang` ở đây KHÔNG phải ngôn ngữ trả lời,
-        # nó chỉ là ngôn ngữ để nêu tên ở những chỗ buộc phải nêu (đồng hồ trong prompt, danh
-        # sách skill, giọng đọc dự phòng) - lấy ngôn ngữ dò được nếu có, không thì cấu hình.
-        # 2026-11-15: a detected language Naota can NAME (Japanese, Thai, Korean...) is named too, not
-        # only vi/en: the fast-path capsule then says "answer in Japanese" instead of the interface's.
-        neu_ten = lang_registry.reply_code(do_duoc) or ui_lang
-        return _xong(neu_ten, "detect" if do_duoc else "ui", max(tin, 0.5), theo=True)
-
-    # Việc chạy nền: không có lượt người dùng nào để mà bám.
+        return decided(chatbot_pin, 'chatbot', 1.0)
+    setting = lang_registry.reply_code(reply_pref)
+    if setting:
+        return decided(setting, 'setting', 1.0)
+    for pin, source, confidence in ((brain_pin, 'brain', 1.0), (channel_default, 'channel', 0.9)):
+        if lang_registry.reply_code(pin):
+            return decided(pin, source, confidence)
+    if str(turn_text or '').strip():
+        # The model follows the user. `lang` is only what gets NAMED where something must be (the
+        # clock line, the skill list, a fallback voice): the detected language when Naota can name
+        # it (Japanese, Thai, Korean too since 2026-11-15, so the fast-path capsule says "answer in
+        # Japanese"), else the interface language.
+        named = lang_registry.reply_code(detected) or ui_lang
+        source = 'detect' if detected else 'ui'
+        return decided(named, source, max(certainty, 0.5), follow=True)
+    # Background work: there is no user turn to follow.
     if lang_registry.chuan_hoa(ui_lang):
-        return _xong(ui_lang, "ui", 0.7)
-
-    return _xong(lang_registry.MAC_DINH, "default", 0.5)
-
-
-def resolve_background(*, ui_lang: str = "") -> LangDecision:
-    """Language of work that has no chat turn: Kanban tasks, reminders, loops, learning (2026-11-15).
-
-    The model follows the language of the TASK itself, which the owner wrote: a reminder written in
-    Japanese reports in Japanese. Before, `build_system_prompt` without a language named Vietnamese
-    for every brain, so an English or Japanese owner got every background report in Vietnamese.
-    `ui_lang` only names the language of the clock line and the skill list.
-    """
-    ui = lang_registry.chuan_hoa(ui_lang) or lang_registry.MAC_DINH
-    return LangDecision(ui, "ui", 0.7, co_lexicon(ui), "", True)
+        return decided(ui_lang, 'ui', 0.7)
+    return decided(lang_registry.MAC_DINH, 'default', 0.5)
 
 
-# ---------------------------------------------------------------- chữ cho prompt
+def resolve_background(*, ui_lang: str = '') -> LangDecision:
+    """Language of work with no chat turn: Kanban tasks, reminders, loops, learning (2026-11-15).
 
-def call_language(said: str, recognition_lang: str = "") -> str:
-    """Ngôn ngữ ghim cho bộ não chính khi việc tới từ CUỘC GỌI giọng nói, "" = để model tự bám.
-
-    Lấy theo câu người dùng VỪA NÓI, không theo câu giao việc mà model giọng nói viết lại (có
-    lúc là tiếng Anh dù người dùng nói tiếng Việt). Không dò ra thì theo ngôn ngữ nhận dạng của
-    mic ("vi-VN"); mic để "auto" thì không ghim gì."""
-    code, _ = detect(said)
-    # Any nameable language (2026-11-15): a call in Japanese pins Japanese, as one in Vietnamese pins Vietnamese.
-    return lang_registry.reply_code(code) or lang_registry.reply_code(recognition_lang)
+    The model follows the language the owner wrote the TASK in, so a reminder written in Japanese
+    reports in Japanese. Before, `build_system_prompt` named Vietnamese for every brain. `ui_lang`
+    only names the language of the clock line and the skill list."""
+    code = lang_registry.chuan_hoa(ui_lang) or lang_registry.MAC_DINH
+    return LangDecision(code, 'ui', 0.7, co_lexicon(code), '', True)
 
 
-# Why the pin holds, in the block and in the per-turn line. Background work and an unknown source
-# name no reason: there is no person behind it to quote.
+# ---------------------------------------------------------------- prompt text
+
+
+def call_language(said: str, recognition_lang: str = '') -> str:
+    """Reply language pinned when the work comes from a VOICE CALL, "" to let the model follow.
+
+    Read from what the user just SAID, not from the task the voice model rewrote (sometimes in
+    English for a Vietnamese speaker). Undetected, fall back to the microphone's recognition
+    language ("vi-VN"); a microphone on "auto" pins nothing. Any language Naota can name counts."""
+    spoken = detect(said)[0]
+    return lang_registry.reply_code(spoken) or lang_registry.reply_code(recognition_lang)
+
+
+# Why a pin holds, said in the block. Background work and unknown sources give no reason: there
+# is no person behind them to quote.
 _PIN_REASON = {
-    "turn": "asked for in this message",
-    "setting": "set in Settings",
-    "chatbot": "the language of this bot",
-    "brain": "the language of this brain",
-    "channel": "the language of this channel or call",
+    'turn': 'asked for in this message',
+    'setting': 'set in Settings',
+    'chatbot': 'the language of this bot',
+    'brain': 'the language of this brain',
+    'channel': 'the language of this channel or call',
 }
 
-# The prompt around this block is mostly Vietnamese (the blocks Naota inserts, the channel rules,
-# tool results, system skills), and its examples address the reader as mình/bạn. Measured
-# 2026-11-15: after the English kernel, the last ~13,000 characters before the model writes are
-# about 80% Vietnamese words. A model reads that as a hint; this line says it is none.
-_NOT_A_HINT = ("These rules are in English, while tool results, the brain and Naota's own labels may be in "
-               "Vietnamese or another language. That is NEVER a hint about the reply language.")
-# 2026-11-16 (owner's screenshot): on a long technical turn, Claude Code's notes between tool calls drifted into English
-# for a Vietnamese user. The rule said "the WHOLE reply", and a model reads its working notes as scratch, not the reply.
-_EVERY_LINE = ("This covers every line the user sees: the notes you write between tool calls while you work, status "
-               "lines and the final answer. Code, logs and tool results in another language never change it.")
-_KEEP_AS_IS = ("Do not translate: proper nouns, file paths, tool names, brain names, code blocks, and "
-               "verbatim excerpts from the brain or a tool result. Content in another language is read "
-               "as it is; only the REPLY follows this block.")
+# Most of the prompt around this block is Vietnamese (Naota's inserted blocks, channel rules, tool
+# results, system skills); measured 2026-11-15, about 80% of the last ~13,000 characters before
+# the model writes. A model takes that as a hint, so the block says plainly that it is not one.
+_NOT_A_HINT = (
+    "These rules are in English, while tool results, the brain and Naota's own labels may be in "
+    'Vietnamese or another language. That is NEVER a hint about the reply language.'
+)
+# 2026-11-16, from the owner's screenshot: on a long technical turn Claude Code's notes between
+# tool calls drifted into English for a Vietnamese user, read as scratch rather than "the reply".
+_EVERY_LINE = (
+    'This covers every line the user sees: the notes you write between tool calls while you work, '
+    'status lines and the final answer. Code, logs and tool results in another language never '
+    'change it.'
+)
+_KEEP_AS_IS = (
+    'Do not translate: proper nouns, file paths, tool names, brain names, code blocks, and '
+    'verbatim excerpts from the brain or a tool result. Content in another language is read as '
+    'it is; only the REPLY follows this block.'
+)
+
+_HEADER = '# === NGÔN NGỮ ==='
+
+# Nothing pinned: the model follows, which it does better than the detector and for every
+# language. A reply language the person STATED (profile, memory, earlier in the chat) must still
+# win over "the language of the last message"; this block comes after the profile, and saying
+# nothing about it was the root of "it keeps forgetting I want English".
+_FOLLOW_LINES = (
+    "Reply in the language of the user's latest message: Vietnamese gets Vietnamese, "
+    'English gets English, any other language gets that language.',
+    'A reply language the user has STATED wins over that rule: in the user profile, in '
+    'long-term memory, or earlier in this conversation ("English please", "always answer '
+    'me in Vietnamese"). Keep it on every later turn, even when they type in another '
+    'language, until they ask for a different one. If they say to ALWAYS use a language, '
+    'also save it as a `preference` memory.',
+    'Write the WHOLE reply in that one language, headings, labels, units, warnings and '
+    'questions back included. Do not mix two languages in one reply.',
+    _EVERY_LINE,
+    'A message too short to tell ("ok", "do 2") keeps the language already in use in '
+    'this conversation.',
+    _NOT_A_HINT,
+    _KEEP_AS_IS,
+)
+
+
+def _display_name(info) -> str:
+    """ "English (en)" or "Japanese (日本語, ja)": the native name helps tell close languages apart."""
+    if info.english == info.native:
+        return f'{info.english} ({info.code})'
+    return f'{info.english} ({info.native}, {info.code})'
 
 
 def khoi_ngon_ngu(quyet_dinh: LangDecision) -> str:
-    """Khối "# === NGÔN NGỮ ===" nối vào system prompt.
+    """The "# === NGÔN NGỮ ===" block appended to the system prompt.
 
-    Written in ENGLISH since 2026-11-15. The old reason to keep it Vietnamese ("one CLAUDE.md, the
-    rules are not translated N times") lapsed when CLAUDE.md itself moved to English; what was left
-    was a Vietnamese rule about the reply language sitting in a Vietnamese tail, read by an English
-    speaker's turn. The header stays `# === NGÔN NGỮ ===`: CLAUDE.md points at it by that name and
-    `context_runtime` measures blocks by their header. The last line of a pinned block is the
-    registry `nudge`, written in the target language itself, for small models that drift with
-    the language of the prompt.
-    """
-    l = lang_registry.reply_info(quyet_dinh.lang)
-    # "English (en)", "Japanese (日本語, ja)": the native name helps a model tell close languages apart.
-    ten = f"{l.english} ({l.code})" if l.english == l.native else f"{l.english} ({l.native}, {l.code})"
-
+    English since 2026-11-15, when CLAUDE.md itself moved to English. The header keeps its
+    Vietnamese name: CLAUDE.md refers to it, and `context_runtime` measures blocks by header. A
+    pinned block ends with the registry `nudge`, written in the target language, for small models
+    that drift with the language of the prompt."""
     if quyet_dinh.theo_nguoi_dung:
-        # Không ai ghim gì: để model bám. Nó làm việc này tốt hơn bộ dò của mình, và làm được
-        # với MỌI thứ tiếng chứ không riêng hai thứ có trong sổ đăng ký. But a reply language the
-        # person STATED (profile, memory, earlier in the chat) used to lose to "the language of
-        # the last message" here, because this block sits after the profile and said nothing
-        # about it: the root of "it keeps forgetting I want English".
-        return "\n".join([
-            "",
-            "",
-            "# === NGÔN NGỮ ===",
-            "Reply in the language of the user's latest message: Vietnamese gets Vietnamese, "
-            "English gets English, any other language gets that language.",
-            "A reply language the user has STATED wins over that rule: in the user profile, in "
-            "long-term memory, or earlier in this conversation (\"English please\", \"always answer "
-            "me in Vietnamese\"). Keep it on every later turn, even when they type in another "
-            "language, until they ask for a different one. If they say to ALWAYS use a language, "
-            "also save it as a `preference` memory.",
-            "Write the WHOLE reply in that one language, headings, labels, units, warnings and "
-            "questions back included. Do not mix two languages in one reply.",
+        return '\n'.join(('', '', _HEADER, *_FOLLOW_LINES))
+    info = lang_registry.reply_info(quyet_dinh.lang)
+    reason = _PIN_REASON.get(quyet_dinh.source, '')
+    ending = f', {reason}.' if reason else '.'
+    lines = ['', '', _HEADER, f'Reply language: {_display_name(info)}{ending}']
+    written = quyet_dinh.detected
+    if written and written != info.code:
+        lines.append(
+            f'(The user is writing in: {written}. Still reply in {info.english}, as pinned.)'
+        )
+    lines.extend(
+        (
+            f'Write the WHOLE reply in {info.english}, headings, labels, units, warnings and '
+            'questions back included.',
             _EVERY_LINE,
-            "A message too short to tell (\"ok\", \"do 2\") keeps the language already in use in "
-            "this conversation.",
             _NOT_A_HINT,
             _KEEP_AS_IS,
-        ])
-
-    why = _PIN_REASON.get(quyet_dinh.source, "")
-    dong = [
-        "",
-        "",
-        "# === NGÔN NGỮ ===",
-        f"Reply language: {ten}" + (f", {why}." if why else "."),
-    ]
-    if quyet_dinh.detected and quyet_dinh.detected != l.code:
-        dong.append(f"(The user is writing in: {quyet_dinh.detected}. Still reply in "
-                    f"{l.english}, as pinned.)")
-    dong += [
-        f"Write the WHOLE reply in {l.english}, headings, labels, units, warnings and "
-        "questions back included.",
-        _EVERY_LINE,
-        _NOT_A_HINT,
-        _KEEP_AS_IS,
-    ]
-    if quyet_dinh.source in ("turn", "setting"):
-        dong.append("If the user now asks for another language, use that one.")
-    dong.append(l.nudge)
-    return "\n".join(dong)
+        )
+    )
+    if quyet_dinh.source in ('turn', 'setting'):
+        lines.append('If the user now asks for another language, use that one.')
+    lines.append(info.nudge)
+    return '\n'.join(lines)
 
 
 def nudge_dau_luot(code: str) -> str:
-    """Câu nhắc ngắn viết bằng chính ngôn ngữ đích, dán lên đầu tin nhắn user cho engine yếu."""
+    """Short reminder in the target language itself, put before the user's message for weak engines."""
     return lang_registry.reply_info(code).nudge

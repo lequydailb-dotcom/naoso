@@ -1,231 +1,504 @@
-// ============================================================
-// Naota - Bộ phán xử hội thoại nhóm: phần giao diện.
-//
-// KHÔNG còn ô cài đặt nào cho bộ phán xử. Chọn "Tự đánh giá" ở phần Bot trả lời ai là xong: máy tự
-// chọn mức hăng hái, tự tra tài liệu hay dựa vào vai, tự học từ phản ứng trong nhóm. Chủ chỉ còn hai việc, đều
-// làm ngay trên dữ liệu thật: bấm Đúng/Sai ở từng quyết định, và bấm "Đặt làm chủ bot" ở tin của mình để bot nghe lời dạy.
-//
-// Hai mảnh, cả hai do chatbots.js gọi:
-//   - formHtml(): một dòng giải thích trong FORM bot, chỉ hiện khi chọn "Tự đánh giá".
-//   - openPanel(bot): PANEL "Bộ phán xử" của một bot: mọi quyết định gần đây KỂ CẢ lúc bot im, nút Đúng/Sai để
-//     dạy, ca đã học, bài học, nút Quên hết.
-//     The bot card lists this panel for EVERY bot (12/11/2026). `openPanel(bot, { idle: true, onEdit })` adds a line
-//     on top saying the judge is idle for this bot (it is not in Auto-judge mode) with a button that opens the bot form.
-//
-// Đặc tả: bo-phan-xu-nhom. Mọi chữ hiện ra lấy từ từ điển
-// (khoá `rp.*`); mã im (`silence_code`) và nhãn là DỮ LIỆU trong bảng bên dưới, không ghép chuỗi khoá.
-// ============================================================
+/* Group chat judge: the screens.
+
+   The judge has no settings of its own any more. Choosing "Auto-judge" under who the bot answers
+   is enough: it picks how eager to be, whether to look things up or lean on its role, and learns
+   from how the group reacts. The owner is left with two jobs, both on real data: press Right or
+   Wrong on a decision, and press "Make bot owner" on one of their own messages so the bot takes
+   their teaching.
+
+   chatbots.js calls two pieces:
+     - formHtml(): one explaining line in the bot FORM, visible only with "Auto-judge" chosen.
+     - openPanel(bot): the "Judge" PANEL of a bot, with every recent decision (silent ones too),
+       Right/Wrong buttons to teach it, learnt cases, lessons and a Forget all button. The bot
+       card offers this panel for every bot (12/11/2026); `openPanel(bot, { idle: true, onEdit })`
+       adds a top line saying the judge does not run for this bot, with a button to the bot form.
+
+   Spec: bo-phan-xu-nhom. Every visible word comes from the dictionary (`rp.*` keys). Silence
+   codes and labels map to full keys in the tables below; no key is glued together. */
 (function () {
-  "use strict";
+	'use strict';
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function el(html) { var d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstChild; }
-  function tt(k, v) { return window.t(k, v); }
-  // (i) button (info-tip.js): explanations sit behind it; without the helper (Node tests) they draw open.
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tt("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
-  function loc() { return (window.NaotaI18n && window.NaotaI18n.locale()) || "vi-VN"; }
-  function gio(ts) {
-    if (!ts) return "";
-    try { return new Date(ts * 1000).toLocaleString(loc()); } catch (e) { return ""; }
-  }
-  async function api(url, opts) {
-    var r = await fetch(url, opts || {});
-    var d = null;
-    try { d = await r.json(); } catch (e) { d = {}; }
-    if (!r.ok || d.ok === false) throw new Error((d && d.error) || tt("cb.loi_ma", { ma: r.status }));
-    return d;
-  }
-  function fd(obj) {
-    var f = new FormData();
-    Object.keys(obj || {}).forEach(function (k) { if (obj[k] != null) f.append(k, obj[k]); });
-    return f;
-  }
+	var ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  var CODE_LB = {
-    no_signal: "rp.code_no_signal", junk: "rp.code_junk", addressed_other: "rp.code_addressed_other",
-    no_grounding: "rp.code_no_grounding", rate_limited: "rp.code_rate_limited",
-    rate_limited_user: "rp.code_rate_limited", just_spoke: "rp.code_just_spoke",
-    policy_error: "rp.code_policy_error", owner_typing: "rp.code_owner_typing",
-    judge_silent: "rp.code_judge_silent", below_threshold: "rp.code_below_threshold",
-    agent_silent: "rp.code_agent_silent", taken_over: "rp.code_taken_over",
-  };
-  var LABEL_LB = { correct: "rp.label_correct", missed: "rp.label_missed", intruded: "rp.label_intruded",
-                   taught: "rp.label_taught" };
-  var SOURCE_LB = { auto: "rp.source_auto", owner: "rp.source_owner", bootstrap: "rp.source_bootstrap" };
+	function esc(value) {
+		var text = value == null ? '' : String(value);
+		return text.replace(/[&<>"']/g, function (ch) {
+			return ENTITIES[ch];
+		});
+	}
 
-  // Nhãn đọc được của một mã im (`silence_code`); mã lạ thì trả nguyên mã. Hòm thư dùng cho dòng "Bot im: ...".
-  function codeLabel(code) { return CODE_LB[code] ? tt(CODE_LB[code]) : String(code || ""); }
+	function nodeFrom(markup) {
+		var holder = document.createElement('div');
+		holder.innerHTML = markup.trim();
+		return holder.firstChild;
+	}
 
-  // ---------------------------------------------------------------- khối trong form
-  // Chỉ một dòng giải thích. `#cbRpBox` giữ nguyên để chatbots.js bật/tắt theo lựa chọn "Tự đánh giá".
-  // only the name stays visible, the explanation opens from (i).
-  function formHtml() {
-    return '<div id="cbRpBox" class="cb-hint cb-rp-note" style="display:none">' + esc(tt("rp.menu")) + infoBtn() +
-      infoBody(esc(tt("rp.auto_note"))) + '</div>';
-  }
+	function tt(key, vars) {
+		return window.t(key, vars);
+	}
 
-  // Một dòng tóm tắt cho thẻ bot; "" khi bot không ở chế độ Tự đánh giá (thẻ không cần nói gì).
-  function summary(b) {
-    return b && b.reply_when === "auto" ? tt("rp.tt_on") : "";
-  }
+	// The (i) helper of info-tip.js. Without it (node tests) explanations are drawn open.
+	function infoHelper() {
+		return typeof window !== 'undefined' && window.NaotaInfo;
+	}
 
-  // ---------------------------------------------------------------- panel của một bot
-  // `opts.idle`: the bot is not in Auto-judge mode, so the judge does not run for it. `opts.onEdit`: opens the bot form.
-  async function openPanel(bot, opts) {
-    opts = opts || {};
-    var box = el('<div class="cb-modal"><div class="cb-form cb-rp-form">' +
-      '<h3>' + esc(tt("rp.title", { name: bot.name })) + '</h3>' +
-      '<div class="cb-rp-body"><div class="pg-loading">' + esc(tt("common.loading")) + '</div></div>' +
-      '<div class="cb-form-acts">' +
-        '<button class="s-btn-ghost" id="rpForget" type="button">' + esc(tt("rp.forget")) + '</button>' +
-        '<button class="s-btn" id="rpClose" type="button">' + esc(tt("common.close")) + '</button>' +
-      '</div></div></div>');
-    document.body.appendChild(box);
-    var dong = function () { if (box.parentNode) box.parentNode.removeChild(box); };
-    box.onmousedown = function (e) { if (e.target === box) dong(); };
-    box.querySelector("#rpClose").onclick = dong;
-    var than = box.querySelector(".cb-rp-body");
-    var base = "/chatbots/" + encodeURIComponent(bot.id) + "/reply-policy";
-    var soloSilent = false, d = null;
+	function infoBtn() {
+		var info = infoHelper();
+		return info ? info.btn(tt('info.more')) : '';
+	}
 
-    async function tai() {
-      try { d = await api(base + "?limit=100" + (soloSilent ? "&only_silent=true" : "")); }
-      catch (e) { than.textContent = tt("rp.load_err") + " " + e.message; return; }
-      ve();
-    }
+	function infoBody(markup) {
+		var info = infoHelper();
+		if (info) return info.body(markup);
+		return '<div class="info-body">' + markup + '</div>';
+	}
 
-    // The judge only runs in groups for a bot in Auto-judge mode. Say so up front instead of an empty list nobody
-    // can explain; how to turn it on opens from (i).
-    function idleHtml() {
-      if (!opts.idle) return "";
-      return '<div class="cb-rp-idle"><span>' + esc(tt("rp.idle")) + infoBtn() + '</span>' +
-        (opts.onEdit ? '<button type="button" class="s-btn-ghost rp-edit">' + esc(tt("common.edit")) + '</button>' : '') +
-        '</div>' + infoBody(esc(tt("rp.idle_h")));
-    }
+	function currentLocale() {
+		var i18n = window.NaotaI18n;
+		return (i18n && i18n.locale()) || 'vi-VN';
+	}
 
-    function chip(cls, text) { return '<span class="cb-rp-chip ' + cls + '">' + esc(text) + '</span>'; }
+	function whenText(seconds) {
+		if (!seconds) return '';
+		try {
+			return new Date(seconds * 1000).toLocaleString(currentLocale());
+		} catch (err) {
+			return '';
+		}
+	}
 
-    // Danh sách chủ bot (`trainer_ids`) chỉ lưu id người gửi. Tên đọc từ các quyết định đang tải; id chưa có tên
-    // (người không còn trong 100 tin gần nhất) vẫn hiện được để bỏ.
-    function chuBot() { return (d.config && d.config.trainer_ids) || []; }
-    function tenNguoi(sid) {
-      var ds = d.decisions || [];
-      for (var i = 0; i < ds.length; i++) if (ds[i].sender_id === sid && ds[i].sender) return ds[i].sender;
-      return tt("rp.owner_unknown");
-    }
-    async function luuChu(ids) {
-      await api("/chatbots/" + encodeURIComponent(bot.id) + "/update",
-                { method: "POST", body: fd({ reply_policy: JSON.stringify({ trainer_ids: ids }) }) });
-      await tai();
-    }
-    function khoiChu() {
-      var ids = chuBot();
-      var h = '<div class="cb-rp-owners"><div class="cb-sub">' + esc(tt("rp.owner_lb")) + (ids.length ? infoBtn() : "") + '</div>';
-      // Chưa có chủ: MỘT đoạn nói rõ hệ quả và cách đặt. Có chủ: danh sách kèm một dòng ngắn (điện thoại không nên nhồi chữ).
-      // with owners, the note opens from (i); with none, the state and what to press stay open.
-      h += ids.length
-        ? '<div class="cb-rp-ownlist">' + ids.map(function (sid) {
-            return '<span class="cb-rp-own">' + chip("ok", tenNguoi(sid)) +
-              ' <button type="button" class="cb-rp-lnk rp-unowner" data-sid="' + esc(sid) + '" title="' + esc(tt("rp.owner_remove_tip")) + '">' +
-              esc(tt("rp.owner_remove")) + '</button></span>';
-          }).join("") + '</div>' + infoBody(esc(tt("rp.owner_h")))
-        : '<div class="cb-hint">' + esc(tt("rp.owner_none")) + '</div>';
-      return h + '</div>';
-    }
+	async function call(url, init) {
+		var reply = await fetch(url, init || {});
+		var body;
+		try {
+			body = await reply.json();
+		} catch (err) {
+			body = {};
+		}
+		var failed = !reply.ok || body.ok === false;
+		if (failed) throw new Error((body && body.error) || tt('cb.loi_ma', { ma: reply.status }));
+		return body;
+	}
 
-    function dongQuyetDinh(x) {
-      var noi = x.verdict === "reply";
-      var diem = (x.score == null) ? "" : (Number(x.score).toFixed(2) + (x.threshold != null ? " / " + Number(x.threshold).toFixed(2) : ""));
-      var ly = x.silence_code ? (CODE_LB[x.silence_code] ? tt(CODE_LB[x.silence_code]) : x.silence_code) : (x.reason || "");
-      return '<div class="cb-rp-row" data-id="' + x.id + '">' +
-        '<div class="cb-rp-h">' + chip(noi ? "ok" : "off", tt(noi ? "rp.verdict_reply" : "rp.verdict_silent")) +
-          ' <b>' + esc(x.sender || "") + '</b>' +
-          (x.sender_id && chuBot().indexOf(x.sender_id) >= 0 ? ' ' + chip("ok", tt("rp.owner_badge")) : '') +
-          (x.sender_id && chuBot().indexOf(x.sender_id) < 0
-            ? ' <button type="button" class="cb-rp-lnk rp-owner" data-sid="' + esc(x.sender_id) + '" title="' + esc(tt("rp.is_owner_tip")) + '">' +
-              esc(tt("rp.is_owner")) + '</button>' : '') +
-          ' <span class="cb-rp-ts">' + esc(gio(x.ts)) + '</span></div>' +
-        '<div class="cb-rp-t">' + esc(x.text || "") + '</div>' +
-        '<div class="cb-rp-m">' + esc(ly) + (diem ? ' · ' + esc(diem) : '') +
-          (x.label ? ' ' + chip(x.label === "correct" ? "ok" : "warn", tt(LABEL_LB[x.label] || "rp.label_correct")) : '') +
-          (x.candidate ? ' <button type="button" class="cb-rp-lnk rp-thumb" data-t="up" title="' +
-              esc(tt(noi ? "rp.thumb_up_reply" : "rp.thumb_up_silent")) + '">' + esc(tt("rp.thumb_up")) + '</button>' +
-            '<button type="button" class="cb-rp-lnk rp-thumb" data-t="down" title="' +
-              esc(tt(noi ? "rp.thumb_down_reply" : "rp.thumb_down_silent")) + '">' + esc(tt("rp.thumb_down")) + '</button>' : '') +
-        '</div></div>';
-    }
+	function formOf(fields) {
+		var form = new FormData();
+		var source = fields || {};
+		Object.keys(source).forEach(function (name) {
+			var value = source[name];
+			if (value !== null && value !== undefined) form.append(name, value);
+		});
+		return form;
+	}
 
-    function ve() {
-      var s = d.stats || {};
-      var h = idleHtml() + '<div class="cb-sum">' + esc(tt("rp.stats", { decisions: s.decisions || 0, silent: s.silent || 0,
-        labeled: s.labeled || 0, cases: s.cases || 0, lessons: s.lessons || 0 })) + '</div>';
-      // What the Right/Wrong buttons mean opens from (i) after the panel hint.
-      h += '<div class="cb-hint">' + esc(tt("rp.panel_h")) + infoBtn() + '</div>' + infoBody(esc(tt("rp.thumb_hint")));
-      h += khoiChu();
-      h += '<label class="cb-rp-learn"><input type="checkbox" id="rpSolo"' + (soloSilent ? " checked" : "") + '> ' +
-        esc(tt("rp.only_silent")) + '</label>';
-      h += '<div class="cb-rp-list">' + ((d.decisions || []).length
-        ? d.decisions.map(dongQuyetDinh).join("")
-        : '<div class="cb-empty">' + esc(opts.idle ? tt("rp.empty_idle") : tt("rp.empty")) + '</div>') + '</div>';
-      h += '<div class="cb-sub">' + esc(tt("rp.lessons")) + '</div>' + ((d.lessons || []).length
-        ? '<ul class="cb-rp-ul">' + d.lessons.map(function (x) { return '<li>' + esc(x.text) + '</li>'; }).join("") + '</ul>'
-        : '<div class="cb-hint">' + esc(tt("rp.no_lessons")) + '</div>');
-      h += '<div class="cb-sub">' + esc(tt("rp.cases")) + '</div>' + ((d.cases || []).length
-        ? '<div class="cb-rp-list">' + d.cases.map(function (c) {
-            return '<div class="cb-rp-row" data-case="' + c.id + '"><div class="cb-rp-h">' +
-              chip(c.correct_verdict === "reply" ? "ok" : "off", tt(c.correct_verdict === "reply" ? "rp.verdict_reply" : "rp.verdict_silent")) +
-              ' ' + chip("", tt(SOURCE_LB[c.source] || "rp.source_auto")) +
-              ' <button type="button" class="cb-rp-lnk rp-case-del">' + esc(tt("rp.case_del")) + '</button></div>' +
-              '<div class="cb-rp-t">' + esc(c.text || "") + '</div></div>';
-          }).join("") + '</div>'
-        : '<div class="cb-hint">' + esc(tt("rp.no_cases")) + '</div>');
-      if (d.role_profile) h += '<div class="cb-sub">' + esc(tt("rp.role_lb")) + '</div><pre class="cb-rp-pre">' + esc(d.role_profile) + '</pre>';
-      than.innerHTML = h;
-      var edit = than.querySelector(".rp-edit");
-      if (edit) edit.onclick = function () { dong(); opts.onEdit(); };
-      var solo = than.querySelector("#rpSolo");
-      if (solo) solo.onchange = function () { soloSilent = solo.checked; tai(); };
-      than.querySelectorAll(".rp-thumb").forEach(function (b) {
-        b.onclick = async function () {
-          var id = b.closest(".cb-rp-row").dataset.id;
-          try { await api(base + "/label", { method: "POST", body: fd({ decision_id: id, thumb: b.dataset.t }) }); await tai(); }
-          catch (e) { window.alert(e.message); }
-        };
-      });
-      than.querySelectorAll(".rp-owner").forEach(function (b) {
-        b.onclick = async function () {
-          try { await luuChu(chuBot().concat([b.dataset.sid])); } catch (e) { window.alert(e.message); }
-        };
-      });
-      than.querySelectorAll(".rp-unowner").forEach(function (b) {
-        b.onclick = async function () {
-          var sid = b.dataset.sid;
-          try { await luuChu(chuBot().filter(function (x) { return x !== sid; })); } catch (e) { window.alert(e.message); }
-        };
-      });
-      than.querySelectorAll(".rp-case-del").forEach(function (b) {
-        b.onclick = async function () {
-          var id = b.closest(".cb-rp-row").dataset["case"];
-          try { await api(base + "/cases/" + encodeURIComponent(id) + "/delete", { method: "POST" }); await tai(); }
-          catch (e) { window.alert(e.message); }
-        };
-      });
-    }
+	function postForm(url, fields) {
+		return call(url, { method: 'POST', body: formOf(fields) });
+	}
 
-    box.querySelector("#rpForget").onclick = async function () {
-      if (!window.confirm(tt("rp.forget_confirm"))) return;
-      try { await api(base + "/forget", { method: "POST", body: fd({}) }); await tai(); }
-      catch (e) { window.alert(e.message); }
-    };
-    await tai();
-  }
+	var SILENCE_LABELS = {
+		no_signal: 'rp.code_no_signal',
+		junk: 'rp.code_junk',
+		addressed_other: 'rp.code_addressed_other',
+		no_grounding: 'rp.code_no_grounding',
+		rate_limited: 'rp.code_rate_limited',
+		rate_limited_user: 'rp.code_rate_limited',
+		just_spoke: 'rp.code_just_spoke',
+		policy_error: 'rp.code_policy_error',
+		owner_typing: 'rp.code_owner_typing',
+		judge_silent: 'rp.code_judge_silent',
+		below_threshold: 'rp.code_below_threshold',
+		agent_silent: 'rp.code_agent_silent',
+		taken_over: 'rp.code_taken_over',
+	};
+	var VERDICT_LABELS = {
+		correct: 'rp.label_correct',
+		missed: 'rp.label_missed',
+		intruded: 'rp.label_intruded',
+		taught: 'rp.label_taught',
+	};
+	var CASE_SOURCES = {
+		auto: 'rp.source_auto',
+		owner: 'rp.source_owner',
+		bootstrap: 'rp.source_bootstrap',
+	};
 
-  window.NaotaReplyPolicy = { formHtml: formHtml, summary: summary, openPanel: openPanel, codeLabel: codeLabel };
+	// Readable name of a silence code, or the code itself when it is unknown. The inbox uses it
+	// for its "Bot stayed silent: ..." line.
+	function codeLabel(code) {
+		var key = SILENCE_LABELS[code];
+		if (key) return tt(key);
+		return String(code || '');
+	}
+
+	// The single explaining line inside the bot form. chatbots.js shows or hides `#cbRpBox`
+	// with the "Auto-judge" choice; only the name shows, the detail opens from (i).
+	function formHtml() {
+		var detail = infoBody(esc(tt('rp.auto_note')));
+		return (
+			'<div id="cbRpBox" class="cb-hint cb-rp-note" style="display:none">' +
+			esc(tt('rp.menu')) +
+			infoBtn() +
+			detail +
+			'</div>'
+		);
+	}
+
+	// Short line for the bot card, empty when the bot is not in Auto-judge mode.
+	function summary(b) {
+		if (!b || b.reply_when !== 'auto') return '';
+		return tt('rp.tt_on');
+	}
+
+	function chip(kind, text) {
+		return '<span class="cb-rp-chip ' + kind + '">' + esc(text) + '</span>';
+	}
+
+	function verdictChip(spoke) {
+		return chip(spoke ? 'ok' : 'off', tt(spoke ? 'rp.verdict_reply' : 'rp.verdict_silent'));
+	}
+
+	function twoDecimals(n) {
+		return Number(n).toFixed(2);
+	}
+
+	function scoreText(row) {
+		if (row.score == null) return '';
+		var limit = row.threshold != null ? ' / ' + twoDecimals(row.threshold) : '';
+		return twoDecimals(row.score) + limit;
+	}
+
+	function linkButton(cls, attrs, label) {
+		return (
+			'<button type="button" class="cb-rp-lnk ' + cls + '"' + attrs + '>' + esc(label) + '</button>'
+		);
+	}
+
+	function thumbButtons(spoke) {
+		var upTip = tt(spoke ? 'rp.thumb_up_reply' : 'rp.thumb_up_silent');
+		var downTip = tt(spoke ? 'rp.thumb_down_reply' : 'rp.thumb_down_silent');
+		return (
+			' ' +
+			linkButton('rp-thumb', ' data-t="up" title="' + esc(upTip) + '"', tt('rp.thumb_up')) +
+			linkButton('rp-thumb', ' data-t="down" title="' + esc(downTip) + '"', tt('rp.thumb_down'))
+		);
+	}
+
+	function caseRow(item) {
+		var source = tt(CASE_SOURCES[item.source] || 'rp.source_auto');
+		return (
+			'<div class="cb-rp-row" data-case="' +
+			item.id +
+			'"><div class="cb-rp-h">' +
+			verdictChip(item.correct_verdict === 'reply') +
+			' ' +
+			chip('', source) +
+			' ' +
+			linkButton('rp-case-del', '', tt('rp.case_del')) +
+			'</div><div class="cb-rp-t">' +
+			esc(item.text || '') +
+			'</div></div>'
+		);
+	}
+
+	function lessonItem(lesson) {
+		return '<li>' + esc(lesson.text) + '</li>';
+	}
+
+	function section(titleKey, items, filled, emptyKey) {
+		var head = '<div class="cb-sub">' + esc(tt(titleKey)) + '</div>';
+		if (items.length) return head + filled(items);
+		return head + '<div class="cb-hint">' + esc(tt(emptyKey)) + '</div>';
+	}
+
+	// The panel of one bot. `opts.idle`: the bot is not in Auto-judge mode, so the judge never
+	// runs for it. `opts.onEdit`: opens the bot form.
+	async function openPanel(bot, opts) {
+		opts = opts || {};
+		var box = nodeFrom(
+			'<div class="cb-modal"><div class="cb-form cb-rp-form"><h3>' +
+				esc(tt('rp.title', { name: bot.name })) +
+				'</h3>' +
+				'<div class="cb-rp-body"><div class="pg-loading">' +
+				esc(tt('common.loading')) +
+				'</div></div><div class="cb-form-acts">' +
+				'<button class="s-btn-ghost" id="rpForget" type="button">' +
+				esc(tt('rp.forget')) +
+				'</button><button class="s-btn" id="rpClose" type="button">' +
+				esc(tt('common.close')) +
+				'</button></div></div></div>',
+		);
+		document.body.appendChild(box);
+		var view = box.querySelector('.cb-rp-body');
+		var base = '/chatbots/' + encodeURIComponent(bot.id) + '/reply-policy';
+		var silentOnly = false;
+		var data = null;
+
+		function closePanel() {
+			if (box.parentNode) box.parentNode.removeChild(box);
+		}
+		box.onmousedown = function (e) {
+			if (e.target === box) closePanel();
+		};
+		box.querySelector('#rpClose').onclick = closePanel;
+
+		async function reload() {
+			var query = '?limit=100' + (silentOnly ? '&only_silent=true' : '');
+			try {
+				data = await call(base + query);
+			} catch (err) {
+				view.textContent = tt('rp.load_err') + ' ' + err.message;
+				return;
+			}
+			render();
+		}
+
+		// The judge only works in groups for an Auto-judge bot. Say that first rather than show an
+		// empty list nobody can explain; how to switch it on opens from (i).
+		function idleHtml() {
+			if (!opts.idle) return '';
+			var editButton = opts.onEdit
+				? '<button type="button" class="s-btn-ghost rp-edit">' +
+					esc(tt('common.edit')) +
+					'</button>'
+				: '';
+			var line = '<span>' + esc(tt('rp.idle')) + infoBtn() + '</span>' + editButton;
+			return '<div class="cb-rp-idle">' + line + '</div>' + infoBody(esc(tt('rp.idle_h')));
+		}
+
+		// Bot owners (`trainer_ids`) are stored as sender ids only. Their names come from the
+		// decisions on screen; an id with no recent message still shows, so it can be removed.
+		function owners() {
+			return (data.config && data.config.trainer_ids) || [];
+		}
+
+		function isOwner(senderId) {
+			return owners().indexOf(senderId) !== -1;
+		}
+
+		function ownerName(senderId) {
+			var match = (data.decisions || []).find(function (row) {
+				return row.sender_id === senderId && row.sender;
+			});
+			return match ? match.sender : tt('rp.owner_unknown');
+		}
+
+		async function saveOwners(ids) {
+			var policy = JSON.stringify({ trainer_ids: ids });
+			await postForm('/chatbots/' + encodeURIComponent(bot.id) + '/update', {
+				reply_policy: policy,
+			});
+			await reload();
+		}
+
+		function ownerEntry(senderId) {
+			var removeTip =
+				' data-sid="' + esc(senderId) + '" title="' + esc(tt('rp.owner_remove_tip')) + '"';
+			return (
+				'<span class="cb-rp-own">' +
+				chip('ok', ownerName(senderId)) +
+				' ' +
+				linkButton('rp-unowner', removeTip, tt('rp.owner_remove')) +
+				'</span>'
+			);
+		}
+
+		// No owner yet: one open paragraph with the consequence and what to press. With owners: a
+		// list and the note behind (i), because a phone has little room for text.
+		function ownersBlock() {
+			var ids = owners();
+			var head =
+				'<div class="cb-rp-owners"><div class="cb-sub">' +
+				esc(tt('rp.owner_lb')) +
+				(ids.length ? infoBtn() : '') +
+				'</div>';
+			var bodyHtml = ids.length
+				? '<div class="cb-rp-ownlist">' +
+					ids.map(ownerEntry).join('') +
+					'</div>' +
+					infoBody(esc(tt('rp.owner_h')))
+				: '<div class="cb-hint">' + esc(tt('rp.owner_none')) + '</div>';
+			return head + bodyHtml + '</div>';
+		}
+
+		function senderBits(row) {
+			if (!row.sender_id) return '';
+			if (isOwner(row.sender_id)) return ' ' + chip('ok', tt('rp.owner_badge'));
+			var attrs =
+				' data-sid="' + esc(row.sender_id) + '" title="' + esc(tt('rp.is_owner_tip')) + '"';
+			return ' ' + linkButton('rp-owner', attrs, tt('rp.is_owner'));
+		}
+
+		function decisionRow(row) {
+			var spoke = row.verdict === 'reply';
+			var score = scoreText(row);
+			var why = row.silence_code ? codeLabel(row.silence_code) : row.reason || '';
+			var tag = '';
+			if (row.label) {
+				var tagKind = row.label === 'correct' ? 'ok' : 'warn';
+				tag = ' ' + chip(tagKind, tt(VERDICT_LABELS[row.label] || 'rp.label_correct'));
+			}
+			var header =
+				'<div class="cb-rp-h">' +
+				verdictChip(spoke) +
+				' <b>' +
+				esc(row.sender || '') +
+				'</b>' +
+				senderBits(row) +
+				' <span class="cb-rp-ts">' +
+				esc(whenText(row.ts)) +
+				'</span></div>';
+			var meta =
+				'<div class="cb-rp-m">' +
+				esc(why) +
+				(score ? ' · ' + esc(score) : '') +
+				tag +
+				(row.candidate ? thumbButtons(spoke) : '') +
+				'</div>';
+			return (
+				'<div class="cb-rp-row" data-id="' +
+				row.id +
+				'">' +
+				header +
+				'<div class="cb-rp-t">' +
+				esc(row.text || '') +
+				'</div>' +
+				meta +
+				'</div>'
+			);
+		}
+
+		function statsLine() {
+			var counts = data.stats || {};
+			var shown = {};
+			['decisions', 'silent', 'labeled', 'cases', 'lessons'].forEach(function (name) {
+				shown[name] = counts[name] || 0;
+			});
+			return '<div class="cb-sum">' + esc(tt('rp.stats', shown)) + '</div>';
+		}
+
+		function decisionsList() {
+			var rows = data.decisions || [];
+			var inner = rows.length
+				? rows.map(decisionRow).join('')
+				: '<div class="cb-empty">' +
+					esc(opts.idle ? tt('rp.empty_idle') : tt('rp.empty')) +
+					'</div>';
+			return '<div class="cb-rp-list">' + inner + '</div>';
+		}
+
+		function rolePart() {
+			if (!data.role_profile) return '';
+			return (
+				'<div class="cb-sub">' +
+				esc(tt('rp.role_lb')) +
+				'</div><pre class="cb-rp-pre">' +
+				esc(data.role_profile) +
+				'</pre>'
+			);
+		}
+
+		// Wraps a click handler so a failed request ends in an alert, never an unhandled promise.
+		function guarded(work) {
+			return async function () {
+				try {
+					await work();
+				} catch (err) {
+					window.alert(err.message);
+				}
+			};
+		}
+
+		function onEach(selector, makeHandler) {
+			view.querySelectorAll(selector).forEach(function (button) {
+				button.onclick = guarded(function () {
+					return makeHandler(button);
+				});
+			});
+		}
+
+		function wire() {
+			var edit = view.querySelector('.rp-edit');
+			if (edit)
+				edit.onclick = function () {
+					closePanel();
+					opts.onEdit();
+				};
+			var toggle = view.querySelector('#rpSolo');
+			if (toggle)
+				toggle.onchange = function () {
+					silentOnly = toggle.checked;
+					reload();
+				};
+			onEach('.rp-thumb', async function (button) {
+				var decisionId = button.closest('.cb-rp-row').dataset.id;
+				await postForm(base + '/label', { decision_id: decisionId, thumb: button.dataset.t });
+				await reload();
+			});
+			onEach('.rp-owner', function (button) {
+				return saveOwners(owners().concat([button.dataset.sid]));
+			});
+			onEach('.rp-unowner', function (button) {
+				var dropped = button.dataset.sid;
+				return saveOwners(
+					owners().filter(function (id) {
+						return id !== dropped;
+					}),
+				);
+			});
+			onEach('.rp-case-del', async function (button) {
+				var caseId = button.closest('.cb-rp-row').dataset['case'];
+				await call(base + '/cases/' + encodeURIComponent(caseId) + '/delete', { method: 'POST' });
+				await reload();
+			});
+		}
+
+		function render() {
+			var parts = [
+				idleHtml(),
+				statsLine(),
+				// What Right and Wrong mean opens from (i) after the panel hint.
+				'<div class="cb-hint">' + esc(tt('rp.panel_h')) + infoBtn() + '</div>',
+				infoBody(esc(tt('rp.thumb_hint'))),
+				ownersBlock(),
+				'<label class="cb-rp-learn"><input type="checkbox" id="rpSolo"' +
+					(silentOnly ? ' checked' : '') +
+					'> ' +
+					esc(tt('rp.only_silent')) +
+					'</label>',
+				decisionsList(),
+				section(
+					'rp.lessons',
+					data.lessons || [],
+					function (lessons) {
+						return '<ul class="cb-rp-ul">' + lessons.map(lessonItem).join('') + '</ul>';
+					},
+					'rp.no_lessons',
+				),
+				section(
+					'rp.cases',
+					data.cases || [],
+					function (cases) {
+						return '<div class="cb-rp-list">' + cases.map(caseRow).join('') + '</div>';
+					},
+					'rp.no_cases',
+				),
+				rolePart(),
+			];
+			view.innerHTML = parts.join('');
+			wire();
+		}
+
+		box.querySelector('#rpForget').onclick = guarded(async function () {
+			if (!window.confirm(tt('rp.forget_confirm'))) return;
+			await postForm(base + '/forget', {});
+			await reload();
+		});
+		await reload();
+	}
+
+	window.NaotaReplyPolicy = {
+		formHtml: formHtml,
+		summary: summary,
+		openPanel: openPanel,
+		codeLabel: codeLabel,
+	};
 })();

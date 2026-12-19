@@ -387,7 +387,7 @@ main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('agent chat prompt states its web:<id>', 'This chat is `web:{conv_sid}`' in main_src)
 check(
     'dashboard turn stamps the assistant of the session',
-    '_luot_turn["assistant"] = _session_assistant(conv_sid, brain, store.get_session)' in main_src,
+    'identity["assistant"] = _session_assistant(conv_sid, brain, store.get_session)' in main_src,
 )
 check(
     "incident post routes to the job's chat",

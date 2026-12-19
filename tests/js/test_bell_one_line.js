@@ -1,4 +1,4 @@
-// Owner, 19/11/2026: "headline and content the same: show one line, not two". Runs the bell card's own dongPhu()
+// Owner, 19/11/2026: "headline and content the same: show one line, not two". Runs the bell card's own secondLine()
 // from dashboard/notifications.js on the cases the owner saw and the near misses around them.
 //   node tests/js/test_bell_one_line.js
 const assert = require('assert');
@@ -9,12 +9,12 @@ const src = fs.readFileSync(
   path.join(__dirname, '..', '..', 'dashboard', 'notifications.js'),
   'utf8',
 );
-const m = src.match(/ {2}function dongPhu\(item\) \{[\s\S]*?\n {2}\}\n/);
-assert.ok(m, 'dongPhu() is in notifications.js');
-// dongPhu() reads a markdown link's words through plainLinks(), so the helper is loaded with it.
-const helper = src.match(/ {2}function plainLinks\(s\) \{[\s\S]*?\n {2}\}\n/);
-assert.ok(helper, 'plainLinks() is in notifications.js');
-const dongPhu = new Function(helper[0] + m[0] + '; return dongPhu;')();
+const m = src.match(/\tfunction secondLine\(item\) \{[\s\S]*?\n\t\}\n/);
+assert.ok(m, 'secondLine() is in notifications.js');
+// secondLine() reads a markdown link's words through linkWords(), so the helper is loaded with it.
+const helper = src.match(/\tfunction linkWords\(s\) \{[\s\S]*?\n\t\}\n/);
+assert.ok(helper, 'linkWords() is in notifications.js');
+const dongPhu = new Function(helper[0] + m[0] + '; return secondLine;')();
 
 const T = 'Em kiểm tra hướng dẫn và lượt nhắc đến hạn, rồi đối chiếu lịch sử khách trước khi gửi.';
 assert.strictEqual(

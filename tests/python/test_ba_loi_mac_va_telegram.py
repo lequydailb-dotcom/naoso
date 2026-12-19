@@ -218,8 +218,8 @@ check('mạng rớt cũng vào cùng một chỗ báo lỗi, không nổ ra ngo�
 _src_tg = (SERVER / 'telegram_bot.py').read_text(encoding='utf-8')
 check(
     'CANARY: không còn chỗ nào gọi setMyCommands mà bỏ qua kết quả',
-    _src_tg.count('setMyCommands') == 2  # 1 trong _day_menu_lenh + 1 trong câu log
-    and 'd.get("ok")' in _src_tg,
+    _src_tg.count('setMyCommands') == 1  # chỉ một chỗ gọi, trong _day_menu_lenh
+    and "answer.get('ok')" in _src_tg,
 )
 check('vòng khởi động bot đi qua đúng hàm đó', 'await self._day_menu_lenh(client)' in _src_tg)
 

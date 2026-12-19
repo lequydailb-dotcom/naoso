@@ -206,7 +206,7 @@ check(
     f'{with_plan}/{frames}',
 )
 steer_src = (SERVER / 'codex_steer.py').read_text(encoding='utf-8')
-check('codex_steer: turn/plan/updated is read', 'method == "turn/plan/updated"' in steer_src)
+check('codex_steer: turn/plan/updated is read', "method == 'turn/plan/updated'" in steer_src)
 cli_src = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
 check('codex exec: todo_list items are passed on', "'name': 'todo_list'" in cli_src)
 

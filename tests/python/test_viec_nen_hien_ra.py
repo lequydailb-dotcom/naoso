@@ -216,11 +216,12 @@ check(
 )
 check(
     'dashboard: lượt xong thì kiểm lời hứa rồi đẩy đính chính vào đúng phiên',
-    '_canh_bao_hua_suong(' in MAIN and 'await push_to_chat(conv_sid, _canh_bao)' in MAIN,
+    '_canh_bao_hua_suong(' in MAIN and 'await push_to_chat(t.sid, warning)' in MAIN,
 )
 check(
     'telegram: đính chính nối vào cuối tin nhắn (tin chưa gửi đi)',
-    'out["text"] = (out.get("text") or "") + "\\n\\n" + _canh_bao' in MAIN,
+    '_append_note(out, await _canh_bao_hua_suong(brain, str(chat_id or ""), out.get("text") or "", runtime_trace))'
+    in MAIN,
 )
 check(
     'bot chuyên trách KHÔNG bị dán đính chính nội bộ',
@@ -298,17 +299,18 @@ check(
 )
 check(
     'dải hỏi /background kèm brain + chat_id',
-    '"/background?brain="' in STRIP and 'chat_id=' in STRIP,
+    "'/background?brain='" in STRIP and 'chat_id=' in STRIP,
 )
-check('dải dùng tiền tố web: đúng như _notify_owner mong đợi', '"web:" + s' in STRIP)
-check('dải ẩn hẳn khi không có việc nào', 'hide();' in STRIP and 'e.hidden = true' in STRIP)
+check('dải dùng tiền tố web: đúng như _notify_owner mong đợi', "'web:' + session" in STRIP)
+check('dải ẩn hẳn khi không có việc nào', 'return clearStrip();' in STRIP and 'box.hidden = true' in STRIP)
 check(
     'dải ẩn luôn khi chỉ còn việc chờ tới giờ (mức idle)',
-    'muc !== "run" && muc !== "stall"' in STRIP,
+    "const visibleLevel = level === 'run' || level === 'stall';" in STRIP
+    and '!items.length || !visibleLevel' in STRIP,
 )
 check(
     'dải chỉ vẽ đúng việc gây ra mức đó, không đổ cả hàng đợi',
-    'x.status === "running" : !!x.stalled' in STRIP,
+    "isRun ? item.status === 'running' : !!item.stalled" in STRIP,
 )
 check('dải có trần số chip', 'MAX_CHIP' in STRIP)
 check(
@@ -324,7 +326,7 @@ check(
 )
 check(
     'dải không vẽ lại DOM khi trạng thái không đổi (đỡ nháy)',
-    'lastKey' in STRIP and 'if (key === lastKey) { capNhatTuoi(); return; }' in STRIP,
+    'lastKey' in STRIP and 'if (stateKey === lastKey) return refreshAges();' in STRIP,
 )
 check(
     'app.js làm tươi dải khi lượt xong và khi việc nền báo về',

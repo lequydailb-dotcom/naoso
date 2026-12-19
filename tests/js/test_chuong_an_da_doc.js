@@ -201,12 +201,13 @@ const list = el('notificationList');
   // ---- source contract for the click paths a fake page cannot click ----
   check(
     'Xoá trong menu ... gọi /inbox/delete',
-    /fetch\("\/inbox\/delete"/.test(JS) &&
+    /postJson\('\/inbox\/delete'/.test(JS) &&
       /else if \(act === "delete"\) A\.xoaThu\(x\.it\);/.test(PANEL),
   );
   check(
     'Ẩn tin tức trong menu ... ẩn hẳn tin đó trên máy này',
-    /function anTin\(id\)/.test(JS) &&
+    /function hideNews\(id\)/.test(JS) &&
+      /anTin: hideNews/.test(JS) &&
       /S\.an\.has\(String\(x\.id\)\)/.test(PANEL) &&
       /else if \(act === "hide"\) A\.anTin\(x\.it\.id\);/.test(PANEL),
   );
@@ -217,14 +218,14 @@ const list = el('notificationList');
   check(
     'Có ích / Không cần báo vẫn gửi cho Naota Core qua /inbox/react',
     /A\.guiPhanHoi\(x\.it, act\)/.test(PANEL) &&
-      /"\/inbox\/react"/.test(JS) &&
+      /'\/inbox\/react'/.test(JS) &&
       /data-pa="' \+ act/.test(PANEL) &&
       /b\("needed", "bell"/.test(PANEL) &&
       /b\("not_needed", "bell-off"/.test(PANEL),
   );
   check(
     'Không cần báo cũng đánh dấu đã đọc, nên thẻ rời danh sách',
-    /if \(body\.axis === "not_needed"\) \{[\s\S]{0,200}item\.read = true;/.test(JS),
+    /if \(body\.axis === 'not_needed'\) \{[\s\S]{0,200}item\.read = true;/.test(JS),
   );
 
   for (const k of [

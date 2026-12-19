@@ -127,13 +127,19 @@ check(
 # `_api_stream_mcp`'s last branch is Ollama and `_api_stream_goc`'s is Anthropic: a missing
 # branch sends a DeepSeek key and model name to the wrong company.
 _DISPATCH = 'if prov == "deepseek":\n'
-for _fn in (main._api_stream_mcp, main._bot_stream_co_tool):
-    _src = inspect.getsource(_fn)
-    _at = _src.find(_DISPATCH)
-    check(
-        f'{_fn.__name__} has its own deepseek branch calling deepseek_chat_with_mcp',
-        _at >= 0 and _src[_at : _at + 200].find('engine.deepseek_chat_with_mcp(') > 0,
-    )
+_src = inspect.getsource(main._api_stream_mcp)
+_at = _src.find(_DISPATCH)
+check(
+    '_api_stream_mcp has its own deepseek branch calling deepseek_chat_with_mcp',
+    _at >= 0 and _src[_at : _at + 200].find('engine.deepseek_chat_with_mcp(') > 0,
+)
+# The bot path names each API provider's tool loop in one table, read by `_bot_stream_co_tool`.
+check(
+    '_bot_stream_co_tool has its own deepseek entry calling deepseek_chat_with_mcp',
+    main._BOT_API_TOOL_LOOPS.get('deepseek') == 'deepseek_chat_with_mcp'
+    and callable(getattr(main.engine, 'deepseek_chat_with_mcp', None))
+    and '_BOT_API_TOOL_LOOPS.get(prov)' in inspect.getsource(main._bot_stream_co_tool),
+)
 check(
     '_api_stream_mcp discovers hub tools for deepseek',
     'deepseek' in main._API_TOOL_PROVIDERS

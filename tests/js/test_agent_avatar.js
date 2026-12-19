@@ -9,7 +9,10 @@ const path = require('path');
 const root = path.join(__dirname, '../..');
 const pet = fs.readFileSync(path.join(root, 'dashboard/pet.js'), 'utf8');
 // Lấy catalog THẬT để phát hiện khi thư viện pet đổi hình hay màu.
-const catalog = pet.slice(pet.indexOf('  var SHAPES ='), pet.indexOf('  // Cỡ pet.'));
+const catalog = pet.slice(
+  pet.indexOf('const outline ='),
+  pet.indexOf('// END OF CATALOGUE'),
+);
 const nghe = {};
 const dom = { '.agent-avatar': [], '.aa-colors [data-palette]': [] };
 const ctx = {
@@ -51,8 +54,8 @@ assert(html.includes('aa-eyes') && html.includes('aa-gaze'));
 
 // html() là hàm CÔNG KHAI: chỗ gọi khác có thể ném thẳng chuỗi lạ vào, nên hai thuộc tính
 // data-* phải đi qua esc() chứ không nối trần.
-assert(/data-shape="' \+ esc\(a\.shape\)/.test(nguon), 'data-shape phải escape');
-assert(/data-palette="' \+ esc\(a\.palette\)/.test(nguon), 'data-palette phải escape');
+assert(/data-shape="' \+\s*esc\(identity\.shape\)/.test(nguon), 'data-shape phải escape');
+assert(/data-palette="' \+\s*esc\(identity\.palette\)/.test(nguon), 'data-palette phải escape');
 // Object.hasOwn cần Safari 15.4+; repo này còn đỡ iPhone cũ nên không được dùng.
 assert(!/Object\.hasOwn\b/.test(nguon), 'không dùng Object.hasOwn trong dashboard');
 
@@ -140,7 +143,7 @@ assert.equal(swatch[1], '#112233');
   assert(o.liecX < 0, 'liếc sang TRÁI');
   assert(o.liecY > 0, 'và hơi XUỐNG dưới');
   assert(
-    /html\(\{avatar:value\}, 100, "idle", \{liec:"trai_duoi"\}\)/.test(nguon),
+    /html\(\{ avatar: value \}, 100, 'idle', \{ liec: 'trai_duoi' \}\)/.test(nguon),
     'ô xem thử trong picker phải truyền hướng liếc đó',
   );
   // Tâm co của nhịp chớp mắt phải đi theo mắt, không thì mắt vừa nhắm vừa trượt đi.
@@ -239,8 +242,8 @@ assert.equal(swatch[1], '#112233');
   );
   // Picker dùng đúng bộ chỉnh của linh vật, không dựng bản riêng.
   assert(
-    /P\.editorHtml\(value, \{\}\)/.test(nguon) &&
-      /P\.editorBind\(host\.querySelector\('\.aa-editor'\)/.test(nguon),
+    /editor\.editorHtml\(value, \{\}\)/.test(nguon) &&
+      /editor\.editorBind\(\s*host\.querySelector\('\.aa-editor'\)/.test(nguon),
     'cài đặt avatar phải dùng bộ chỉnh chung NaotaPet.editorHtml/editorBind',
   );
 }

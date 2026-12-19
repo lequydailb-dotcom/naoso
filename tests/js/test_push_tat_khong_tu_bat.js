@@ -158,11 +158,14 @@ const soLanThuBat = () => goi.filter((u) => u === '/push/key').length;
   check('bật lại rồi thì tải trang lại tự nối như cũ', soLanThuBat() === 1, goi);
 
   const nguon = SRC;
-  check('chỉ bat() thành công mới bỏ dấu đã tắt', /if \(d\.ok\) nhoTat\(false\);/.test(nguon));
+  check(
+    'chỉ bat() thành công mới bỏ dấu đã tắt',
+    /if \(!reply\.ok\)\s*return [^\n]*\n\s*rememberOff\(false\);/.test(nguon),
+  );
   check(
     'tat() nhớ trước khi huỷ (huỷ hỏng giữa chừng cũng không tự bật lại)',
-    nguon.indexOf('nhoTat(true)') > nguon.indexOf('async function tat()') &&
-      nguon.indexOf('nhoTat(true)') <
+    nguon.indexOf('rememberOff(true)') > nguon.indexOf('async function tat()') &&
+      nguon.indexOf('rememberOff(true)') <
         nguon.indexOf('pushManager.getSubscription()', nguon.indexOf('async function tat()')),
   );
 

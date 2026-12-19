@@ -1,49 +1,51 @@
-"""Cài và GỠ gói mở rộng: mở file zip, soi, hỏi, rồi mới đặt vào kho.
+"""Installing and removing extension packs: open the zip, inspect it, ask, and only then shelve it.
 
-Vì sao tách khỏi `packs.py`
----------------------------
-`packs.py` nằm trên ĐƯỜNG NÓNG: `mcp_catalog.load()` gọi nó mỗi lượt chat, và nó có luật chỉ
-được import `config`, `secrets_store`, `fastyaml` và stdlib để không bao giờ vướng vòng import
-hay deadlock với `plugins_host`. File này thì ngược lại - cài gói là việc HIẾM, xảy ra vài lần
-trong đời một bản cài, và nó cần chạm `purge`, `mcp_hub`, `mcp_store`. Hai nhịp khác nhau thì
-để hai chỗ.
+Why this is not part of `packs.py`
+----------------------------------
+`packs.py` sits on the hot path: `mcp_catalog.load()` reaches it on every chat turn, so it may import
+only `config`, `secrets_store`, `fastyaml` and the standard library, which keeps it clear of import
+cycles and of deadlocks with `plugins_host`. Installing is the opposite: it happens a handful of
+times in the life of an install and has to touch `purge`, `mcp_hub` and `mcp_store`. Two different
+rhythms, two modules.
 
-Cài hai bước, và bước một KHÔNG đặt gì vào kho
----------------------------------------------
-`soi()` mở zip, kiểm mọi luật, giải nén vào `packs-staging/` rồi trả về đúng những gì sắp xảy
-ra kèm `sha256` của file. `cai()` chỉ nhận nếu người gọi đưa lại đúng cái sha256 đó. Ràng buộc
-này làm **cái đã hiện ra trên màn hình phải chính là cái được cài**: không có khe nào để nội
-dung đổi giữa lúc người dùng đọc và lúc họ bấm.
+Two steps, and the first one shelves NOTHING
+--------------------------------------------
+`soi()` opens the zip, applies every rule, extracts into `packs-staging/` and reports exactly what is
+about to happen, together with the file's `sha256`. `cai()` goes ahead only when the caller hands
+that same sha256 back. That ties **what was on the screen to what gets installed**: nothing can
+change between the moment the owner reads the consent screen and the moment they press Install.
 
-Staging nằm NGOÀI `packs/` có chủ ý: `packs._quet()` chỉ quét `packs/`, nên một gói đang chờ
-xác nhận không bao giờ được nạp nửa chừng.
+Staging lives OUTSIDE `packs/` on purpose: `packs._quet()` only scans `packs/`, so a pack waiting
+for consent can never be half loaded.
 
-Luật zip: mặc định TỪ CHỐI
---------------------------
-Một file zip từ người lạ là dữ liệu thù địch cho tới khi chứng minh ngược lại. Các luật dưới
-đây đều từng là lỗ thật ở đâu đó, không phải phòng xa:
+Zip rules: refuse by default
+----------------------------
+A zip from a stranger is hostile data until shown otherwise. Each rule below closed a real hole
+somewhere, none of them is hypothetical:
 
-- **Traversal** (`../../x`) và **đường dẫn tuyệt đối**: ghi đè file ngoài thư mục gói.
-- **Symlink**: một member tên `plugin.py` trỏ tới `.secret_key` sẽ được mọi endpoint đọc file
-  phục vụ lại nguyên vẹn. `zipfile` KHÔNG tự chặn, phải soi `external_attr`.
-- **Bit thực thi**: không bao giờ nghe mode trong archive, luôn đặt 0o644 / 0o755.
-- **Tỉ lệ nén**: 42 KB nở thành 4 GB là một cách làm hết đĩa máy chủ.
-- **Tên nhạy cảm** (`.env`, `*.pem`, `id_rsa*`): không phải thứ một gói cần mang theo, mà lại
-  đúng thứ trông giống file thật khi lẫn vào cây thư mục.
-- **Chỉ zip, không tar**: `TarFile.extractall` trên Python 3.12 vẫn mặc định `filter=None`,
-  tức vẫn theo symlink và đường dẫn tuyệt đối. Không mở cửa đó.
-- **Trần kích thước manifest** trước khi `safe_load`: `SafeLoader` vẫn nở anchor, và vài MB
-  alias là một lần OOM.
+- **Traversal** (`../../x`) and **absolute paths** overwrite files outside the pack folder.
+- **Symlinks**: a member called `plugin.py` that points at `.secret_key` would be served back whole
+  by any endpoint that reads files. `zipfile` does not stop this; `external_attr` has to be checked.
+- **Exec bits**: the mode stored in the archive is never trusted; files always get 0o644.
+- **Compression ratio**: 42 KB growing into 4 GB is a way to fill the server's disk.
+- **Sensitive names** (`.env`, `*.pem`, `id_rsa*`): nothing a pack needs to carry, and exactly what
+  passes for a real file once it sits in the tree.
+- **Zip only, never tar**: Python 3.12's tar extraction still defaults to `filter=None`, which
+  follows symlinks and absolute paths. That door stays shut.
+- **Manifest size cap** before `safe_load`: `SafeLoader` still expands anchors, and a few MB of
+  aliases is an out-of-memory crash.
 
-Gỡ thì phải sạch, và kết nối theo gói bị xoá THEO
--------------------------------------------------
-Không có đường "giữ kết nối lại cho chắc". Một kết nối mồ côi là một hàng vẫn giữ command,
-url và secret của nó; `mcp_store.resolved` nay từ chối dựng dial spec cho nó, nhưng để lại một
-hàng chết mang credential thì vẫn là để lại credential. Hộp thoại nêu tên từng kết nối và người
-dùng xác nhận, chứ không có đường im lặng.
+Removal is clean, and the pack's connections go WITH it
+-------------------------------------------------------
+There is no "keep the connection, just in case". An orphaned connection is a row that still holds
+its command, url and secret. `mcp_store.resolved` refuses to build a dial spec for it now, but a
+dead row carrying a credential is still a credential left behind. The dialog names every connection
+and the owner confirms; nothing is removed silently.
 """
+
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -58,756 +60,1004 @@ import packs
 import localefmt
 from config import STATE_DIR
 
-LEDGER = STATE_DIR / "packs.json"
-STAGING = STATE_DIR / "packs-staging"
+LEDGER = STATE_DIR / 'packs.json'
+STAGING = STATE_DIR / 'packs-staging'
 
-# Trần. Con số chọn rộng rãi so với một gói thật (manifest + vài YAML + vài icon), nhưng đủ
-# chặt để một file ác ý không làm hết đĩa.
-MAX_ZIP = 25 * 1024 * 1024        # file nén tải lên
-MAX_GIAI_NEN = 40 * 1024 * 1024   # tổng sau khi giải nén
-MAX_MOT_TEP = 5 * 1024 * 1024
+# Limits: generous next to a real pack (a manifest, some YAML, a few icons), tight enough that a
+# hostile file cannot eat the disk.
+MAX_ZIP = 25 * 1024 * 1024  # the uploaded archive
+MAX_GIAI_NEN = 40 * 1024 * 1024  # everything once extracted
+MAX_MOT_TEP = 5 * 1024 * 1024  # any single member
 MAX_SO_TEP = 500
-MAX_TI_LE = 100                   # nén/giải nén, chống zip bomb
+MAX_TI_LE = 100  # extracted / compressed, against zip bombs
 MAX_MANIFEST = 256 * 1024
-STAGING_TTL = 30 * 60             # dọn thứ soi mà không cài, sau 30 phút
+STAGING_TTL = 30 * 60  # an inspected pack nobody installed is cleared after 30 minutes
 
-# Thư mục cấp một được phép có trong gói. Cái lạ thì BỎ QUA im lặng (gói có thể mang theo
-# README, LICENSE, .github...), nhưng tên nhạy cảm thì TỪ CHỐI cả gói.
-_TOP_CHO_PHEP = ("connectors", "plugins", "assets", "pages", "docs")
-_TEN_CAM = (".env", ".git", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
-_DUOI_CAM = (".pem", ".p12", ".pfx", ".key", ".ppk")
+# Top-level folders a pack may carry. Anything else is skipped without a word (README, LICENSE,
+# .github...), but a sensitive name rejects the whole pack.
+_ALLOWED_TOP_FOLDERS = ('connectors', 'plugins', 'assets', 'pages', 'docs')
+_FORBIDDEN_NAMES = ('.env', '.git', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519')
+_FORBIDDEN_SUFFIXES = ('.pem', '.p12', '.pfx', '.key', '.ppk')
+
+_PLUGIN_ENTRY_FILES = ('plugin.py', '__init__.py')
 
 
 def _now() -> float:
     return time.time()
 
 
-# ─────────────────────────── sổ cài đặt ───────────────────────────
+def _say(vi: str, en: str) -> str:
+    return localefmt.chu(vi, en)
+
+
+def _failure(stage: str, error: str, **extra) -> dict:
+    """The error reply every step of install and removal hands back."""
+    reply = {'ok': False, 'stage': stage, 'error': error}
+    reply.update(extra)
+    return reply
+
+
+def _slash_path(name: str) -> str:
+    return name.replace('\\', '/')
+
+
+def _manifest_file(folder: Path):
+    """The pack manifest inside `folder`, under whichever accepted name it uses; None when absent."""
+    for name in packs.MANIFEST_TEN:
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _plugin_folders(pack_dir: Path) -> list:
+    """Names of the folders under `<pack>/plugins`, sorted; [] when the pack has none."""
+    plugins_dir = pack_dir / 'plugins'
+    if not plugins_dir.is_dir():
+        return []
+    return sorted(entry.name for entry in plugins_dir.iterdir() if entry.is_dir())
+
+
+# ---------------------------------------------------------------- the install ledger
+
 
 def doc_so() -> dict:
+    """The install ledger: pack id -> what was installed, when, from where and whether it is on."""
     try:
-        d = json.loads(LEDGER.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        data = json.loads(LEDGER.read_text(encoding='utf-8'))
     except OSError:
         return {}
-    except Exception as e:
-        print(f"[packs] sổ cài đặt hỏng: {e}", file=sys.stderr)
-        # Sổ hỏng thì thử bản .bak. Mất sổ nghĩa là mất bản ghi ĐỒNG Ý cho gói có mã, và hệ
-        # quả đúng hướng an toàn: gói đó sẽ hỏi lại chứ không tự chạy.
+    except Exception as exc:
+        print(f'[packs] sổ cài đặt hỏng: {exc}', file=sys.stderr)
+        # A broken ledger falls back to the .bak copy. Losing the ledger means losing the CONSENT
+        # record of packs that run code, and the consequence points the safe way: such a pack asks
+        # again instead of starting on its own.
         try:
-            return json.loads(LEDGER.with_suffix(".json.bak").read_text(encoding="utf-8"))
+            return json.loads(LEDGER.with_suffix('.json.bak').read_text(encoding='utf-8'))
         except Exception:
             return {}
-
+    return data if isinstance(data, dict) else {}
 
 
 def companion_packs(catalog: dict, connector_ids) -> list:
-    """Connected services whose extra tools live in a store pack (catalog field `companion_pack`).
+    """Connected services whose extra tools ship in a store pack (catalog field `companion_pack`).
 
-    The three Zalo plugins (send images, tag people, read group images) moved out of the app into
-    the store pack `naota.zalo`, so people who never use Zalo no longer carry them. The Zalo connection
-    stays in the app (QR sign-in cannot be declared by a pack). Naota never installs a pack on its own, so
-    a machine that already used Zalo would silently lose those tools: this list lets the Connect page say
-    so and open the pack's consent screen. `state` is installed | disabled | missing."""
+    The three Zalo plugins (send images, tag people, read group images) left the app for the store
+    pack `naota.zalo`, so people who never use Zalo do not carry them. The Zalo connection itself
+    stayed in the app, because a pack cannot declare the QR sign-in. Naota never installs a pack on
+    its own, so a machine that already used Zalo would lose those tools without a word: this list
+    lets the Connect page say so and open the pack's consent screen. `state` is installed |
+    disabled | missing."""
     ledger = doc_so()
-    used = set(connector_ids or ())
-    out = []
-    for cid, con in (catalog or {}).items():
-        pid = str((con or {}).get("companion_pack") or "").strip()
-        if not pid or cid not in used:
+    in_use = set(connector_ids or ())
+    found = []
+    for connector_id, entry in (catalog or {}).items():
+        entry = entry or {}
+        pack_id = str(entry.get('companion_pack') or '').strip()
+        if not pack_id or connector_id not in in_use:
             continue
-        row = ledger.get(pid)
+        row = ledger.get(pack_id)
         if row:
-            state = "disabled" if row.get("enabled") is False else "installed"
+            state = 'disabled' if row.get('enabled') is False else 'installed'
+        elif (packs.PACKS_DIR / pack_id).is_dir():
+            # Copied in by hand, so no ledger row: that counts as installed, the rule `packs.py` uses.
+            state = 'installed'
         else:
-            # Dropped in by hand (no ledger row) counts as installed, same rule as `packs.py`.
-            state = "installed" if (packs.PACKS_DIR / pid).is_dir() else "missing"
-        out.append({"connector_id": cid, "name": (con or {}).get("name") or cid, "pack": pid, "state": state})
-    return out
+            state = 'missing'
+        found.append(
+            {
+                'connector_id': connector_id,
+                'name': entry.get('name') or connector_id,
+                'pack': pack_id,
+                'state': state,
+            }
+        )
+    return found
 
-def _ghi_so(d: dict) -> None:
+
+def _ghi_so(ledger: dict) -> None:
+    """Write the ledger atomically, keeping the previous one as .bak, then drop the packs cache."""
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
     if LEDGER.is_file():
-        try:
-            shutil.copy2(LEDGER, LEDGER.with_suffix(".json.bak"))
-        except OSError:
-            pass
-    tmp = LEDGER.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(LEDGER)
+        with contextlib.suppress(OSError):
+            shutil.copy2(LEDGER, LEDGER.with_suffix('.json.bak'))
+    pending = LEDGER.with_suffix('.json.tmp')
+    pending.write_text(json.dumps(ledger, ensure_ascii=False, indent=1), encoding='utf-8')
+    pending.replace(LEDGER)
     packs.invalidate()
 
 
-# ─────────────────────────── luật zip ───────────────────────────
-
-def _la_symlink(info: zipfile.ZipInfo) -> bool:
-    return stat.S_ISLNK((info.external_attr >> 16) & 0o170000)
+# ---------------------------------------------------------------- zip rules
 
 
-def _ten_xau(ten: str) -> str:
-    """Lý do từ chối một member, hoặc chuỗi rỗng nếu member đó ổn."""
-    t = ten.replace("\\", "/")
-    if t.startswith("/") or (len(t) > 1 and t[1] == ":"):
-        return localefmt.chu("đường dẫn tuyệt đối", "absolute path")
-    phan = [x for x in t.split("/") if x]
-    if any(x == ".." for x in phan):
-        return localefmt.chu("đường dẫn leo ra ngoài", "path escapes the folder")
-    for x in phan:
-        thap = x.lower()
-        if thap in _TEN_CAM or thap.startswith("id_rsa"):
-            return localefmt.chu(f"tên tệp không cho phép: {x}", f"file name not allowed: {x}")
-        if any(thap.endswith(d) for d in _DUOI_CAM):
-            return localefmt.chu(f"tệp khoá riêng không cho phép: {x}", f"private key file not allowed: {x}")
-    return ""
+def _is_symlink(info: zipfile.ZipInfo) -> bool:
+    file_type = (info.external_attr >> 16) & 0o170000
+    return stat.S_ISLNK(file_type)
 
 
-def _goc_chung(ten_list) -> str:
-    """Thư mục gốc chung nếu zip được nén kèm một lớp thư mục bọc ngoài.
-
-    GitHub zipball và cách nén tay phổ biến đều gói mọi thứ trong một thư mục
-    `<repo>-<sha>/`. Nhận ra và bóc nó ra, nếu không thì manifest nằm sâu một tầng và gói nào
-    cũng bị báo là thiếu manifest."""
-    goc = set()
-    for t in ten_list:
-        phan = [x for x in t.replace("\\", "/").split("/") if x]
-        if len(phan) < 2:
-            return ""      # có file ở cấp một -> không có lớp bọc
-        goc.add(phan[0])
-    return goc.pop() if len(goc) == 1 else ""
-
-
-def _kiem_zip(zf: zipfile.ZipFile) -> tuple[list, str, str]:
-    """Duyệt mọi member, áp mọi luật. Trả (danh sách member giữ lại, gốc chung, lý do từ chối)."""
-    infos = [i for i in zf.infolist() if not i.is_dir()]
-    if not infos:
-        return [], "", localefmt.chu("tệp nén rỗng", "the archive is empty")
-    if len(infos) > MAX_SO_TEP:
-        return [], "", localefmt.chu(f"quá nhiều tệp ({len(infos)} > {MAX_SO_TEP})", f"too many files ({len(infos)} > {MAX_SO_TEP})")
-    tong = 0
-    for i in infos:
-        if _la_symlink(i):
-            return [], "", localefmt.chu(f"chứa liên kết tượng trưng: {i.filename}", f"contains a symbolic link: {i.filename}")
-        vs = _ten_xau(i.filename)
-        if vs:
-            return [], "", f"{vs} ({i.filename})"
-        if i.file_size > MAX_MOT_TEP:
-            return [], "", localefmt.chu(f"tệp quá lớn: {i.filename}", f"file too large: {i.filename}")
-        if i.compress_size and i.file_size / max(i.compress_size, 1) > MAX_TI_LE:
-            return [], "", localefmt.chu(f"tỉ lệ nén bất thường ở {i.filename}", f"abnormal compression ratio in {i.filename}")
-        tong += i.file_size
-        if tong > MAX_GIAI_NEN:
-            return [], "", localefmt.chu("tổng dung lượng sau giải nén vượt trần", "total size after extraction exceeds the limit")
-    return infos, _goc_chung([i.filename for i in infos]), ""
+def _member_problem(member_name: str) -> str:
+    """Why a member is refused, or '' when it is fine."""
+    path = _slash_path(member_name)
+    if path.startswith('/') or (len(path) > 1 and path[1] == ':'):
+        return _say('đường dẫn tuyệt đối', 'absolute path')
+    parts = [part for part in path.split('/') if part]
+    if '..' in parts:
+        return _say('đường dẫn leo ra ngoài', 'path escapes the folder')
+    for part in parts:
+        lowered = part.lower()
+        if lowered in _FORBIDDEN_NAMES or lowered.startswith('id_rsa'):
+            return _say(f'tên tệp không cho phép: {part}', f'file name not allowed: {part}')
+        if lowered.endswith(_FORBIDDEN_SUFFIXES):
+            return _say(
+                f'tệp khoá riêng không cho phép: {part}', f'private key file not allowed: {part}'
+            )
+    return ''
 
 
-def _giai_nen(zf, infos, goc, dich: Path) -> None:
-    """Giải nén thủ công, không dùng extractall: mode do MÌNH đặt, không nghe archive."""
-    for i in infos:
-        ten = i.filename.replace("\\", "/")
-        if goc:
-            ten = ten[len(goc) + 1:] if ten.startswith(goc + "/") else ten
-        if not ten:
+def _wrapper_folder(member_names) -> str:
+    """The single folder every member sits in, when the zip was made with one around everything.
+
+    A GitHub zipball and most hand-made zips put it all inside `<repo>-<sha>/`. Recognising that
+    folder and peeling it off matters: otherwise the manifest is one level down and every such
+    pack is reported as having none."""
+    tops = set()
+    for name in member_names:
+        parts = [part for part in _slash_path(name).split('/') if part]
+        if len(parts) < 2:
+            return ''  # a file at the top level: there is no wrapper
+        tops.add(parts[0])
+    return tops.pop() if len(tops) == 1 else ''
+
+
+def _zip_rule_broken(info: zipfile.ZipInfo) -> str:
+    """The first rule a single member breaks, '' when it keeps them all (the running total aside)."""
+    name = info.filename
+    if _is_symlink(info):
+        return _say(f'chứa liên kết tượng trưng: {name}', f'contains a symbolic link: {name}')
+    problem = _member_problem(name)
+    if problem:
+        return f'{problem} ({name})'
+    if info.file_size > MAX_MOT_TEP:
+        return _say(f'tệp quá lớn: {name}', f'file too large: {name}')
+    if info.compress_size and info.file_size / max(info.compress_size, 1) > MAX_TI_LE:
+        return _say(f'tỉ lệ nén bất thường ở {name}', f'abnormal compression ratio in {name}')
+    return ''
+
+
+def _check_members(zf: zipfile.ZipFile) -> tuple[list, str, str]:
+    """Walk every member through every rule: (members to keep, wrapper folder, refusal reason)."""
+    members = [info for info in zf.infolist() if not info.is_dir()]
+    if not members:
+        return [], '', _say('tệp nén rỗng', 'the archive is empty')
+    if len(members) > MAX_SO_TEP:
+        count = len(members)
+        return (
+            [],
+            '',
+            _say(
+                f'quá nhiều tệp ({count} > {MAX_SO_TEP})',
+                f'too many files ({count} > {MAX_SO_TEP})',
+            ),
+        )
+    unpacked_total = 0
+    for info in members:
+        reason = _zip_rule_broken(info)
+        if reason:
+            return [], '', reason
+        unpacked_total += info.file_size
+        if unpacked_total > MAX_GIAI_NEN:
+            return (
+                [],
+                '',
+                _say(
+                    'tổng dung lượng sau giải nén vượt trần',
+                    'total size after extraction exceeds the limit',
+                ),
+            )
+    return members, _wrapper_folder([info.filename for info in members]), ''
+
+
+def _extract_members(zf, members, wrapper: str, target: Path) -> None:
+    """Extract by hand rather than with the library's bulk call, so the file mode is OURS."""
+    target_root = target.resolve()
+    prefix = wrapper + '/'
+    for info in members:
+        relative = _slash_path(info.filename)
+        if wrapper and relative.startswith(prefix):
+            relative = relative[len(prefix) :]
+        if not relative:
             continue
-        ra = (dich / ten).resolve()
-        if dich.resolve() not in ra.parents:
-            raise ValueError(f"member thoát khỏi thư mục đích: {i.filename}")
-        ra.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(i) as src, open(ra, "wb") as f:
-            shutil.copyfileobj(src, f, 64 * 1024)
-        try:
-            os.chmod(ra, 0o644)
-        except OSError:
-            pass
+        out_path = (target / relative).resolve()
+        if target_root not in out_path.parents:
+            raise ValueError(f'member thoát khỏi thư mục đích: {info.filename}')
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as source, open(out_path, 'wb') as sink:
+            shutil.copyfileobj(source, sink, 64 * 1024)
+        with contextlib.suppress(OSError):
+            os.chmod(out_path, 0o644)
 
 
-# ─────────────────────────── soi rồi cài ───────────────────────────
+# ---------------------------------------------------------------- inspect, then install
+
 
 def zip_too_large(du_lieu: bytes) -> dict:
-    """The upload size cap, as the error dict both installers return; {} when it fits."""
+    """{} when the upload is within MAX_ZIP; otherwise the error dict both installers send back."""
     if len(du_lieu) <= MAX_ZIP:
         return {}
-    return {"ok": False, "stage": "verify",
-            "error": localefmt.chu(f"tệp quá lớn ({len(du_lieu) // 1024 // 1024}MB, trần "
-                                   f"{MAX_ZIP // 1024 // 1024}MB)",
-                                   f"file too large ({len(du_lieu) // 1024 // 1024}MB, limit "
-                                   f"{MAX_ZIP // 1024 // 1024}MB)")}
+    size_mb = len(du_lieu) // 1024 // 1024
+    cap_mb = MAX_ZIP // 1024 // 1024
+    return _failure(
+        'verify',
+        _say(
+            f'tệp quá lớn ({size_mb}MB, trần {cap_mb}MB)',
+            f'file too large ({size_mb}MB, limit {cap_mb}MB)',
+        ),
+    )
 
 
 def extract_checked(du_lieu: bytes, kho: Path, tam_zip: Path) -> dict:
-    """Apply every zip rule above, then extract into `kho` with modes WE set.
+    """Check the zip against every rule above, then unpack it into `kho`, choosing file modes ourselves.
 
-    Shared by the pack installer and the plugin-zip installer (`plugin_install.py`) so there is
-    exactly one zip extractor to keep safe. Returns {"ok": True, "root": <stripped wrapper
-    folder or "">} or the error dict to hand straight back to the caller."""
+    The pack installer and the plugin-zip installer (`plugin_install.py`) both use it, so there is
+    exactly one zip extractor to keep safe. Returns {"ok": True, "root": <wrapper folder peeled
+    off, or "">} or the error dict to hand straight back to the caller."""
     tam_zip.parent.mkdir(parents=True, exist_ok=True)
     tam_zip.write_bytes(du_lieu)
     try:
         with zipfile.ZipFile(tam_zip) as zf:
-            infos, goc, vs = _kiem_zip(zf)
-            if vs:
-                return {"ok": False, "stage": "verify", "error": vs}
+            members, wrapper, reason = _check_members(zf)
+            if reason:
+                return _failure('verify', reason)
             kho.mkdir(parents=True, exist_ok=True)
-            _giai_nen(zf, infos, goc, kho)
+            _extract_members(zf, members, wrapper, kho)
     except zipfile.BadZipFile:
-        return {"ok": False, "stage": "verify", "error": localefmt.chu("không phải tệp .zip hợp lệ", "not a valid .zip file")}
-    except Exception as e:
+        return _failure('verify', _say('không phải tệp .zip hợp lệ', 'not a valid .zip file'))
+    except Exception as exc:
         shutil.rmtree(kho, ignore_errors=True)
-        return {"ok": False, "stage": "extract", "error": f"{type(e).__name__}: {e}"}
+        return _failure('extract', f'{type(exc).__name__}: {exc}')
     finally:
-        try:
+        with contextlib.suppress(OSError):
             tam_zip.unlink()
-        except OSError:
-            pass
-    return {"ok": True, "root": goc}
+    return {'ok': True, 'root': wrapper}
 
 
-# Staging folders are named by the first 16 hex characters of the zip's sha256, not all 64.
-# Windows caps a path at 260 characters unless long paths are switched on, and a pack with a
-# deeply nested skill already came to about 262 under a 93-character data folder: the full sha
-# alone spent 48 of them and extraction failed with FileNotFoundError. 16 hex digits (64 bits)
-# still never collide in practice; staging_id and sha256 stay the full hash, so the consent check
-# in cai() and plugin_install.install() is unchanged.
+# A staging folder is named after the first 16 hex characters of the zip's sha256, not all 64.
+# Windows limits a path to 260 characters unless long paths are on, and a pack with a deeply nested
+# skill already reached about 262 under a 93-character data folder: the full hash alone took 48 of
+# them and extraction died with FileNotFoundError. 64 bits still never collide in practice, and
+# staging_id and sha256 remain the full hash, so the consent check in cai() and in
+# plugin_install.install() is untouched.
 STAGING_NAME_LEN = 16
 
 
 def is_sha256(value: str) -> bool:
-    """A full lowercase sha256 hex digest, the only staging_id cai() accepts."""
-    return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    """True for a complete 64-character lowercase sha256 hex digest: the only staging_id cai() takes."""
+    return len(value) == 64 and all(c in '0123456789abcdef' for c in value)
 
 
 def staging_dir(root: Path, sha: str) -> Path:
-    """The wrapper folder a staged zip with this sha256 lives in, under `root`."""
+    """Where, under `root`, the wrapper folder of a staged zip with this sha256 sits."""
     return root / sha[:STAGING_NAME_LEN]
 
 
 def don_staging(ttl: int = STAGING_TTL, root: Path = None) -> int:
-    """Dọn thứ đã soi mà không cài. Trả về số mục đã dọn.
+    """Clear what was inspected but never installed; returns how many entries went.
 
-    `root` lets the plugin-zip installer (`plugin_install.py`) clean its own staging folder with
-    the same rule; omitted, it is the pack staging folder."""
-    base = root if root is not None else STAGING
+    `root` lets the plugin-zip installer (`plugin_install.py`) clean its own staging folder by the
+    same rule; left out, it is the pack staging folder."""
+    base = STAGING if root is None else root
     if not base.is_dir():
         return 0
-    # ttl <= 0 nghĩa là "không giữ gì", nên phải dọn CẢ thứ vừa tạo xong. So sánh chặt với
-    # `_now() - 0` thì một thư mục tạo cùng nhịp đồng hồ lại thoát - đúng ca mà người gọi
-    # `don_staging(0)` muốn dọn nhất.
-    han, n = (_now() + 1 if ttl <= 0 else _now() - ttl), 0
-    for p in list(base.iterdir()):
+    # ttl <= 0 means "keep nothing", so even an entry made this very instant has to go. A strict
+    # comparison with now - 0 would spare a folder created within the same clock tick, which is
+    # precisely the one a caller of don_staging(0) wants gone.
+    cutoff = _now() + 1 if ttl <= 0 else _now() - ttl
+    removed = 0
+    for entry in list(base.iterdir()):
         try:
-            if p.stat().st_mtime < han:
-                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink()
-                n += 1
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+            removed += 1
         except OSError:
             continue
-    return n
+    return removed
 
 
-def soi(du_lieu: bytes, ten_tep: str = "") -> dict:
-    """Mở zip, kiểm mọi luật, giải nén vào staging. KHÔNG đặt gì vào kho.
+def _connectors_already_taken(pack_id: str, manifest: dict, ledger: dict) -> tuple[set, list]:
+    """Connector ids other packs or the app already use, and the installed packs this one replaces.
 
-    Trả về đúng cái sẽ hiện lên màn hình xác nhận, kèm `sha256` để `cai()` đối chiếu."""
-    don_staging()
-    qua = zip_too_large(du_lieu)
-    if qua:
-        return qua
-    sha = hashlib.sha256(du_lieu).hexdigest()
-    # Bố cục staging: STAGING/<sha16>/<pid>/. Lớp <sha16> là thư mục BỌC, còn <pid> mới là thư mục
-    # gói - `packs._nap_mot` lấy TÊN THƯ MỤC làm id, nên nó phải đúng bằng id trong manifest,
-    # y hệt lúc đã cài thật. Thiếu lớp bọc thì tên thư mục thành `<sha>` và mọi gói đều bị báo
-    # "tên thư mục không hợp lệ làm id". The wrapper takes a short sha prefix: see staging_dir().
-    boc = staging_dir(STAGING, sha)
-    kho = boc / "_giai-nen"
-    STAGING.mkdir(parents=True, exist_ok=True)
-    if boc.is_dir():
-        shutil.rmtree(boc, ignore_errors=True)
-
-    ra = extract_checked(du_lieu, kho, STAGING / f"{boc.name}.zip")
-    if not ra.get("ok"):
-        return ra
-
-    manifest = next((kho / t for t in packs.MANIFEST_TEN if (kho / t).is_file()), None)
-    if manifest is None:
-        shutil.rmtree(kho, ignore_errors=True)
-        return {"ok": False, "stage": "validate", "error": localefmt.chu("trong gói không có naota-pack.yaml", "the pack has no naota-pack.yaml")}
-    if manifest.stat().st_size > MAX_MANIFEST:
-        shutil.rmtree(kho, ignore_errors=True)
-        return {"ok": False, "stage": "validate", "error": localefmt.chu("manifest quá lớn", "manifest too large")}
-
-    # Id là TÊN THƯ MỤC, mà zip thì chưa có thư mục nào - nên lấy từ manifest rồi đổi tên thư
-    # mục staging cho khớp, để `packs._nap_mot` kiểm được đúng như lúc đã cài thật.
-    try:
-        m = packs._doc_file(manifest)
-        pid = str((m or {}).get("id") or "").strip()
-    except Exception as e:
-        shutil.rmtree(kho, ignore_errors=True)
-        return {"ok": False, "stage": "validate", "error": localefmt.chu(f"manifest lỗi: {e}", f"manifest error: {e}")}
-    if not packs._ID_RE.match(pid):
-        shutil.rmtree(kho, ignore_errors=True)
-        return {"ok": False, "stage": "validate", "error": localefmt.chu(f"id gói không hợp lệ: {pid!r}", f"invalid pack id: {pid!r}")}
-
-    tam = boc / pid
-    if tam.is_dir():
-        shutil.rmtree(tam, ignore_errors=True)
-    kho.replace(tam)
-
+    An upgrade of the same pack does not clash with its own old connectors, or every upgrade would
+    report itself as a duplicate. The same goes for a pack it replaces under a new id (`replaces`):
+    those connectors are its own too."""
     try:
         import mcp_catalog
-        da_co = set(mcp_catalog.tat_ca()) | set(packs.connector_layers())
+
+        taken = set(mcp_catalog.tat_ca()) | set(packs.connector_layers())
     except Exception:
-        da_co = set()
-    so_hien = doc_so()
-    da_cai = so_hien.get(pid)
-    if da_cai:
-        # Nâng cấp chính gói này: connector cũ của nó không tính là "đã có", nếu không thì
-        # mọi bản nâng cấp đều tự báo trùng với chính mình.
-        da_co -= set(da_cai.get("connectors") or [])
-    # gói đổi mã thay gói cũ (`replaces`). Connector của gói cũ cũng là của chính nó.
-    thay = [o for o in packs.ma_thay_the(m, pid) if o in so_hien]
-    for o in thay:
-        da_co -= set((so_hien.get(o) or {}).get("connectors") or [])
+        taken = set()
+    current = ledger.get(pack_id)
+    if current:
+        taken -= set(current.get('connectors') or [])
+    replaced = [old for old in packs.ma_thay_the(manifest, pack_id) if old in ledger]
+    for old in replaced:
+        taken -= set((ledger.get(old) or {}).get('connectors') or [])
+    return taken, replaced
 
-    ban = packs._nap_mot(tam, da_co)
-    py = sorted(str(p.relative_to(tam)).replace("\\", "/") for p in tam.rglob("*.py"))
 
-    # Plugin trong gói: liệt kê để hiện lên màn hình xác nhận, và TỪ CHỐI nếu trùng tên một
-    # plugin đi kèm app. Chặn ở đây chứ không lúc nạp, vì một gói lặng lẽ thay `naota_task`
-    # hay `naota_schedule` dưới một màn hình chỉ nói "gói này chạy mã" là đúng kiểu bất ngờ
-    # không nên có - người dùng phải thấy lý do TRƯỚC khi có gì rơi xuống đĩa.
-    plugin_slugs = []
-    goc_pl = tam / "plugins"
-    if goc_pl.is_dir():
-        for d in sorted(goc_pl.iterdir()):
-            if d.is_dir() and any((d / e).is_file() for e in ("plugin.py", "__init__.py")):
-                plugin_slugs.append(d.name)
+def _bundled_name_clashes(plugin_slugs: list) -> list:
+    """Plugins of the pack named like a plugin that ships with Naota."""
     try:
         import plugins_host
-        trung = sorted(set(plugin_slugs) & plugins_host._slug_bundled())
+
+        return sorted(set(plugin_slugs) & plugins_host._slug_bundled())
     except Exception:
-        trung = []
-    if trung:
-        shutil.rmtree(boc, ignore_errors=True)
-        return {"ok": False, "stage": "validate",
-                "error": localefmt.chu("gói mang plugin trùng tên plugin có sẵn của Naota: "
-                                       + ", ".join(trung) + ". Đổi tên trong gói rồi thử lại.",
-                                       "the pack carries a plugin with the same name as a built-in Naota plugin: "
-                                       + ", ".join(trung) + ". Rename it in the pack and try again.")}
+        return []
+
+
+def soi(du_lieu: bytes, ten_tep: str = '') -> dict:
+    """Open the zip, check every rule, extract into staging. Shelve NOTHING.
+
+    Returns exactly what the consent screen shows, plus the `sha256` that `cai()` checks against."""
+    don_staging()
+    too_large = zip_too_large(du_lieu)
+    if too_large:
+        return too_large
+    sha = hashlib.sha256(du_lieu).hexdigest()
+    # Staging layout: STAGING/<sha16>/<pack id>/. <sha16> is only a WRAPPER; <pack id> is the pack
+    # folder, because `packs._nap_mot` takes the FOLDER NAME as the id, so it must equal the id in
+    # the manifest, exactly as once installed. Without the wrapper the folder would be named after
+    # the hash and every pack would be told "folder name is not a valid id". The wrapper uses a
+    # short hash prefix: see staging_dir().
+    wrapper_dir = staging_dir(STAGING, sha)
+    unpacked = wrapper_dir / '_giai-nen'
+    STAGING.mkdir(parents=True, exist_ok=True)
+    if wrapper_dir.is_dir():
+        shutil.rmtree(wrapper_dir, ignore_errors=True)
+
+    extracted = extract_checked(du_lieu, unpacked, STAGING / f'{wrapper_dir.name}.zip')
+    if not extracted.get('ok'):
+        return extracted
+
+    def refuse(error: str) -> dict:
+        shutil.rmtree(unpacked, ignore_errors=True)
+        return _failure('validate', error)
+
+    manifest_path = _manifest_file(unpacked)
+    if manifest_path is None:
+        return refuse(_say('trong gói không có naota-pack.yaml', 'the pack has no naota-pack.yaml'))
+    if manifest_path.stat().st_size > MAX_MANIFEST:
+        return refuse(_say('manifest quá lớn', 'manifest too large'))
+
+    # The id is the FOLDER NAME, and a zip has no folder yet: read the id from the manifest and
+    # rename the staging folder to match, so `packs._nap_mot` checks it just as it will installed.
+    try:
+        manifest = packs._doc_file(manifest_path)
+        pack_id = str((manifest or {}).get('id') or '').strip()
+    except Exception as exc:
+        return refuse(_say(f'manifest lỗi: {exc}', f'manifest error: {exc}'))
+    if not packs._ID_RE.match(pack_id):
+        return refuse(_say(f'id gói không hợp lệ: {pack_id!r}', f'invalid pack id: {pack_id!r}'))
+
+    pack_dir = wrapper_dir / pack_id
+    if pack_dir.is_dir():
+        shutil.rmtree(pack_dir, ignore_errors=True)
+    unpacked.replace(pack_dir)
+
+    ledger = doc_so()
+    previous = ledger.get(pack_id)
+    taken, replaced = _connectors_already_taken(pack_id, manifest, ledger)
+    report = packs._nap_mot(pack_dir, taken)
+    code_files = sorted(_slash_path(str(p.relative_to(pack_dir))) for p in pack_dir.rglob('*.py'))
+
+    # The pack's plugins are listed for the consent screen, and a name that matches a plugin bundled
+    # with the app is REFUSED. Here rather than at load time: a pack quietly replacing `naota_task`
+    # or `naota_schedule` behind a screen that only says "this pack runs code" is exactly the kind
+    # of surprise to avoid, and the owner has to see why BEFORE anything lands on disk.
+    plugin_slugs = []
+    plugins_dir = pack_dir / 'plugins'
+    if plugins_dir.is_dir():
+        for entry in sorted(plugins_dir.iterdir()):
+            if entry.is_dir() and any((entry / f).is_file() for f in _PLUGIN_ENTRY_FILES):
+                plugin_slugs.append(entry.name)
+    clashes = _bundled_name_clashes(plugin_slugs)
+    if clashes:
+        shutil.rmtree(wrapper_dir, ignore_errors=True)
+        names = ', '.join(clashes)
+        return _failure(
+            'validate',
+            _say(
+                f'gói mang plugin trùng tên plugin có sẵn của Naota: {names}. '
+                'Đổi tên trong gói rồi thử lại.',
+                f'the pack carries a plugin with the same name as a built-in Naota plugin: {names}. '
+                'Rename it in the pack and try again.',
+            ),
+        )
+
+    if previous:
+        installed_before = {'version': previous.get('version')}
+    elif replaced:
+        installed_before = {
+            'version': (ledger.get(replaced[0]) or {}).get('version'),
+            'replaces': replaced,
+        }
+    else:
+        installed_before = None
+    valid = report['ok']
     return {
-        "ok": bool(ban["ok"]), "stage": "" if ban["ok"] else "validate",
-        "error": ban["error"] if not ban["ok"] else "",
-        "warning": ban["error"] if ban["ok"] else "",
-        "staging_id": sha, "sha256": sha, "filename": ten_tep,
-        "id": pid, "name": ban["name"], "description": ban["description"],
-        "version": ban["version"], "author": ban.get("author") or {},
-        "tier": ban["tier"], "connectors": ban["connectors"], "plugins": plugin_slugs,
-        # Inbox channels the pack adds (`provides.channels`). The consent screen spells out what a channel may do:
-        # it talks to customers under the shop's name and opens a public webhook, which "runs code" alone does not say.
-        "channels": list(ban.get("channels") or []),
-        # Agent, workflow và skill ghi vào BRAIN của người dùng chứ không nằm trong thư mục
-        # gói, nên chúng phải hiện lên màn hình xác nhận rõ ràng hơn cả connector: đây là thứ
-        # duy nhất trong gói đụng tới nơi người dùng tự viết.
-        "vault": _liet_ke_vault(tam),
-        "py_files": py, "size": len(du_lieu),
-        "da_cai": ({"version": da_cai.get("version")} if da_cai else
-                   {"version": (so_hien.get(thay[0]) or {}).get("version"), "replaces": thay} if thay else None),
-        # Gói đã cài mà gói này thay (đổi mã). Màn hình xác nhận nói ra: cài xong gói cũ được gỡ.
-        "replaces": thay,
+        'ok': bool(valid),
+        'stage': '' if valid else 'validate',
+        'error': '' if valid else report['error'],
+        'warning': report['error'] if valid else '',
+        'staging_id': sha,
+        'sha256': sha,
+        'filename': ten_tep,
+        'id': pack_id,
+        'name': report['name'],
+        'description': report['description'],
+        'version': report['version'],
+        'author': report.get('author') or {},
+        'tier': report['tier'],
+        'connectors': report['connectors'],
+        'plugins': plugin_slugs,
+        # Inbox channels the pack adds (`provides.channels`). The consent screen spells out what a
+        # channel may do: speak to customers in the shop's name and open a public webhook, which
+        # "runs code" alone does not convey.
+        'channels': list(report.get('channels') or []),
+        # Agents, workflows and skills are written into the owner's BRAIN, not the pack folder, so
+        # they show on the consent screen more plainly than connectors: they are the only part of a
+        # pack that reaches where the owner writes their own things.
+        'vault': _vault_contents(pack_dir),
+        'py_files': code_files,
+        'size': len(du_lieu),
+        'da_cai': installed_before,
+        # Installed packs this one replaces (new id); the consent screen says the old one is removed.
+        'replaces': replaced,
     }
 
 
-def _liet_ke_vault(thu_muc):
-    """Năng lực ghi vào brain mà gói mang theo. Rỗng nếu module lỗi - không chặn việc cài."""
+def _vault_contents(folder):
+    """What the pack would write into a brain; {} when that module fails, which never blocks install."""
     try:
         import pack_vault
-        return pack_vault.liet_ke(thu_muc)
-    except Exception as e:
-        print(f"[packs] không đọc được năng lực brain của gói: {e}", file=sys.stderr)
+
+        return pack_vault.liet_ke(folder)
+    except Exception as exc:
+        print(f'[packs] không đọc được năng lực brain của gói: {exc}', file=sys.stderr)
         return {}
 
 
-def cai(staging_id: str, consent_sha256: str, *, enable: bool = False,
-        nguon: dict = None, brain_root: str = "") -> dict:
-    """Đặt gói đã soi vào kho. Nguyên tử, hỏng ở bước nào cũng trả lại nguyên trạng."""
-    sha = str(staging_id or "").strip()
-    boc = staging_dir(STAGING, sha)
-    if not is_sha256(sha) or not boc.is_dir() or STAGING.resolve() not in boc.resolve().parents:
-        return {"ok": False, "stage": "commit", "error": localefmt.chu("bản soi đã hết hạn, hãy chọn lại tệp", "the preview has expired, please choose the file again")}
+def _write_to_brain(pack_id: str, pack_dir: Path, brain_root: str) -> dict:
+    """Copy the pack's agents, workflows and skills into the brain; failures come back under 'loi'."""
+    try:
+        import pack_vault
+
+        return pack_vault.cai_moi_brain(pack_id, pack_dir, brain_root)
+    except Exception as exc:
+        print(f'[packs] ghi năng lực vào brain: {exc}', file=sys.stderr)
+        return {'loi': [str(exc)]}
+
+
+def _swap_in(staged: Path, destination: Path, trash: Path, keep_old=None) -> str:
+    """Move the staged pack to its final folder, parking any old copy in `trash` first.
+
+    os.replace onto a folder that is NOT empty fails on Windows and POSIX alike, so the old copy has
+    to move aside before the new one moves in. Returns '' or the error text; on failure the old
+    copy is put back when it can be. Once the new one is in place the old copy is handed to
+    `keep_old(trash)` (an update keeps it for pack_rollback) and deleted when that declines."""
+    parked = False
+    try:
+        if destination.exists():
+            destination.replace(trash)
+            parked = True
+        shutil.move(str(staged), str(destination))
+    except Exception as exc:
+        if parked and not destination.exists():
+            with contextlib.suppress(OSError):
+                trash.replace(destination)
+        return f'{type(exc).__name__}: {exc}'
+    finally:
+        if parked and trash.exists() and destination.exists():
+            if not (keep_old and keep_old(trash)):
+                shutil.rmtree(trash, ignore_errors=True)
+    return ''
+
+
+def cai(
+    staging_id: str,
+    consent_sha256: str,
+    *,
+    enable: bool = False,
+    nguon: dict = None,
+    brain_root: str = '',
+) -> dict:
+    """Shelve an inspected pack. All or nothing: whichever step fails, things stay as they were."""
+    sha = str(staging_id or '').strip()
+    wrapper_dir = staging_dir(STAGING, sha)
+    known = (
+        is_sha256(sha)
+        and wrapper_dir.is_dir()
+        and STAGING.resolve() in wrapper_dir.resolve().parents
+    )
+    if not known:
+        return _failure(
+            'commit',
+            _say(
+                'bản soi đã hết hạn, hãy chọn lại tệp',
+                'the preview has expired, please choose the file again',
+            ),
+        )
     if not consent_sha256 or consent_sha256 != sha:
-        # Ràng buộc cốt lõi của luồng hai bước: cái đã hiện ra phải chính là cái được cài.
-        return {"ok": False, "stage": "commit",
-                "error": localefmt.chu("nội dung gói đã đổi so với lúc xem, hãy xem lại", "the pack changed since you previewed it, please review it again")}
-    con = [d for d in boc.iterdir() if d.is_dir()]
-    if len(con) != 1:
-        return {"ok": False, "stage": "commit", "error": localefmt.chu("bản soi hỏng, hãy chọn lại tệp", "the preview is broken, please choose the file again")}
-    tam, pid = con[0], con[0].name
-    if not packs._ID_RE.match(pid):
-        return {"ok": False, "stage": "commit", "error": localefmt.chu("id gói không hợp lệ", "invalid pack id")}
-    # Từ chối cài lại đúng thứ bản soi đã báo hỏng. Không có nó thì một gói manifest sai vẫn
-    # vào được kho chỉ vì người dùng bấm qua màn hình cảnh báo.
-    kiem = packs._nap_mot(tam, set())
-    if not kiem["ok"]:
-        return {"ok": False, "stage": "validate", "error": kiem["error"]}
+        # The heart of the two-step flow: what was shown is what gets installed.
+        return _failure(
+            'commit',
+            _say(
+                'nội dung gói đã đổi so với lúc xem, hãy xem lại',
+                'the pack changed since you previewed it, please review it again',
+            ),
+        )
+    staged = [entry for entry in wrapper_dir.iterdir() if entry.is_dir()]
+    if len(staged) != 1:
+        return _failure(
+            'commit',
+            _say(
+                'bản soi hỏng, hãy chọn lại tệp',
+                'the preview is broken, please choose the file again',
+            ),
+        )
+    staged_dir = staged[0]
+    pack_id = staged_dir.name
+    if not packs._ID_RE.match(pack_id):
+        return _failure('commit', _say('id gói không hợp lệ', 'invalid pack id'))
+    # Refuse to install what the inspection reported broken. Without this a pack with a bad
+    # manifest would still get in just because the owner clicked through the warning.
+    recheck = packs._nap_mot(staged_dir, set())
+    if not recheck['ok']:
+        return _failure('validate', recheck['error'])
 
     packs.PACKS_DIR.mkdir(parents=True, exist_ok=True)
-    dich = packs.PACKS_DIR / pid
-    rac = packs.PACKS_DIR / f".trash-{pid}-{int(_now())}"
-    da_doi = False
+    pack_dir = packs.PACKS_DIR / pack_id
+    trash = packs.PACKS_DIR / f'.trash-{pack_id}-{int(_now())}'
     # The row of the version this install replaces: an update keeps that version aside so the
     # owner can go back to it from the Store (pack_rollback).
-    old_row = doc_so().get(pid)
-    kept = False
-    try:
-        if dich.exists():
-            # os.replace lên một thư mục KHÔNG rỗng ném lỗi trên cả Windows lẫn POSIX, nên
-            # phải dời bản cũ đi trước rồi mới đặt bản mới vào.
-            dich.replace(rac)
-            da_doi = True
-        shutil.move(str(tam), str(dich))
-        shutil.rmtree(boc, ignore_errors=True)
-    except Exception as e:
-        if da_doi and not dich.exists():
-            try:
-                rac.replace(dich)
-            except OSError:
-                pass
-        return {"ok": False, "stage": "commit", "error": f"{type(e).__name__}: {e}"}
-    finally:
-        if da_doi and rac.exists() and dich.exists():
-            import pack_rollback
-            kept = pack_rollback.keep(pid, rac, old_row, sha)
-            if not kept:
-                shutil.rmtree(rac, ignore_errors=True)
+    old_row = doc_so().get(pack_id)
+    kept = []
 
-    # gói này THAY gói cũ (đổi mã). Chuyển những gì gói cũ để lại sang mã mới rồi gỡ
-    # nó. Làm TRƯỚC khi đọc lại danh sách gói (connector của gói cũ còn nằm đó thì connector cùng
-    # tên của gói mới bị coi là trùng) và trước khi ghi năng lực vào brain (sổ năng lực của gói cũ
-    # phải về tên mới trước, không thì mọi skill nó đã đặt bị coi là "của người khác").
-    thay = _thay_the(packs.ma_thay_the(_manifest(dich), pid), pid, dich)
+    def keep_old(parked: Path) -> bool:
+        import pack_rollback
+
+        kept.append(bool(pack_rollback.keep(pack_id, parked, old_row, sha)))
+        return kept[-1]
+
+    error = _swap_in(staged_dir, pack_dir, trash, keep_old)
+    if error:
+        return _failure('commit', error)
+    shutil.rmtree(wrapper_dir, ignore_errors=True)
+
+    # A pack that REPLACES older ones (new id): move what they left behind to the new id and remove
+    # them. This comes BEFORE the pack list is reread (an old pack's connector still on disk would
+    # make the new pack's connector of the same name a duplicate) and before writing into the brain
+    # (the old pack's capability record must carry the new name first, or every skill it placed
+    # would look like someone else's).
+    takeover = _thay_the(packs.ma_thay_the(_manifest(pack_dir), pack_id), pack_id, pack_dir)
 
     packs.invalidate()
-    ban = next((p for p in packs.installed() if p["id"] == pid), None)
-    if kept and not (ban or {}).get("ok"):
+    installed = next((p for p in packs.installed() if p['id'] == pack_id), None) or {}
+    if any(kept) and not installed.get('ok'):
         # The new version does not load here: the version that ran before goes back in place,
         # rather than leaving the owner with a pack that does nothing.
         import pack_rollback
-        why = (ban or {}).get("error") or ""
-        if pack_rollback.undo_failed_update(pid):
-            return {"ok": False, "stage": "validate", "code": "update_rolled_back",
-                    "error": localefmt.chu(f"Bản mới không chạy được ({why}). Naota giữ bản đang dùng.",
-                                           f"The new version does not run ({why}). Naota kept the version in use.")}
 
-    # Ghi agent/workflow/skill vào brain. Làm SAU khi thư mục gói đã yên vị, để nếu bước này
-    # hỏng thì gói vẫn ở trạng thái cài được chứ không nửa vời.
-    bao_vault = {}
-    if brain_root:
-        try:
-            import pack_vault
-            bao_vault = pack_vault.cai_moi_brain(pid, dich, brain_root)
-        except Exception as e:
-            print(f"[packs] ghi năng lực vào brain: {e}", file=sys.stderr)
-            bao_vault = {"loi": [str(e)]}
+        why = installed.get('error') or ''
+        if pack_rollback.undo_failed_update(pack_id):
+            return {
+                'ok': False,
+                'stage': 'validate',
+                'code': 'update_rolled_back',
+                'error': _say(
+                    f'Bản mới không chạy được ({why}). Naota giữ bản đang dùng.',
+                    f'The new version does not run ({why}). Naota kept the version in use.',
+                ),
+            }
 
-    so = doc_so()
-    for o in thay["ids"]:
-        so.pop(o, None)
-    so[pid] = {
-        "version": (ban or {}).get("version", ""),
-        # Gói cũ đang bật thì bản thay nó cũng bật: cập nhật không được lặng lẽ tắt thứ đang chạy.
-        # NHƯNG chỉ khi đúng là bản của kho chính thức (vá bảo mật): `replaces` do chính
-        # gói tự khai, nên một gói lạ khai `replaces: ["naota.zalo"]` từng được bật luôn dù chủ để
-        # công tắc tắt, và chạy plugin.py trong máy chủ với dữ liệu Zalo của gói cũ.
-        "enabled": _bat_sau_cai(enable, thay, pid, sha),
-        "tier": (ban or {}).get("tier", "data"),
-        "installed_at": _now(),
-        "sha256": sha,
-        "source": nguon or {"kind": "zip"},
-        # Chữ ký nội dung mã: giai đoạn sau đối chiếu lại lúc NẠP, không chỉ lúc cài. Ai ghi
-        # được plugin.py thì cũng ghi được sổ này, nên chốt phải nằm ở chỗ nạp.
-        "code_digest": _digest_ma(dich),
-        "connectors": (ban or {}).get("connectors") or [],
-        "plugins": sorted(d.name for d in (dich / "plugins").iterdir()
-                          if d.is_dir()) if (dich / "plugins").is_dir() else [],
+    # Agents, workflows and skills go into the brain AFTER the pack folder is settled, so if this
+    # part fails the pack is still properly installed rather than half done.
+    vault_report = _write_to_brain(pack_id, pack_dir, brain_root) if brain_root else {}
+
+    # When an enabled pack is replaced the new one is enabled too, since an update must not quietly
+    # switch off something that runs. BUT only for the official store's release (security fix):
+    # `replaces` is declared by the pack itself, so a stranger's pack claiming
+    # `replaces: ["naota.zalo"]` used to come up enabled though the owner left it off, and ran its
+    # plugin.py inside the server with the old pack's Zalo data.
+    enabled = _bat_sau_cai(enable, takeover, pack_id, sha)
+    ledger = doc_so()
+    for old in takeover['ids']:
+        ledger.pop(old, None)
+    row = {
+        'version': installed.get('version', ''),
+        'enabled': enabled,
+        'tier': installed.get('tier', 'data'),
+        'installed_at': _now(),
+        'sha256': sha,
+        'source': nguon or {'kind': 'zip'},
+        # Fingerprint of the code: a later stage checks it again at LOAD time, not only at install.
+        # Whoever can write plugin.py can write this ledger too, so the gate belongs at loading.
+        'code_digest': _digest_ma(pack_dir),
+        'connectors': installed.get('connectors') or [],
+        'plugins': _plugin_folders(pack_dir),
     }
-    if thay["aliases"]:
-        so[pid]["plugin_aliases"] = thay["aliases"]
-    if thay["ids"]:
-        so[pid]["replaced"] = thay["ids"]
-    _ghi_so(so)
-    return {"ok": True, "id": pid, "enabled": _bat_sau_cai(enable, thay, pid, sha),
-            "replaced": thay["ids"],
-            "tier": (ban or {}).get("tier", "data"),
-            "connectors": (ban or {}).get("connectors") or [],
-            "vault": bao_vault,
-            "warning": (ban or {}).get("error") or ""}
+    if takeover['aliases']:
+        row['plugin_aliases'] = takeover['aliases']
+    if takeover['ids']:
+        row['replaced'] = takeover['ids']
+    ledger[pack_id] = row
+    _ghi_so(ledger)
+    return {
+        'ok': True,
+        'id': pack_id,
+        'enabled': enabled,
+        'replaced': takeover['ids'],
+        'tier': installed.get('tier', 'data'),
+        'connectors': installed.get('connectors') or [],
+        'vault': vault_report,
+        'warning': installed.get('error') or '',
+    }
 
 
 def _manifest(thu_muc: Path) -> dict:
-    m = next((thu_muc / t for t in packs.MANIFEST_TEN if (thu_muc / t).is_file()), None)
+    """The pack manifest of an installed folder as a dict; {} when missing or unreadable."""
+    path = _manifest_file(thu_muc)
     try:
-        d = packs._doc_file(m) if m else {}
-        return d if isinstance(d, dict) else {}
+        data = packs._doc_file(path) if path else {}
     except Exception:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _ban_kho_chinh_thuc(pid: str, sha: str) -> bool:
-    """The zip with this sha256 is the one the OFFICIAL store index lists for this pack id.
+    """True when the OFFICIAL store index lists exactly this sha256 as the zip of this pack id.
 
-    The index is fetched over HTTPS from the default store URL (a custom `store_url` does not count), so a pack id and
-    hash found there were published by the Naota store, not chosen by whoever built the zip."""
+    The index comes over HTTPS from the default store URL (a custom `store_url` does not count), so
+    a pack id and hash found there were published by the Naota store, not picked by whoever built
+    the zip."""
     try:
         import packs_store
+
         if packs_store.url_kho() != packs_store.STORE_MAC_DINH:
             return False
-        for m in (packs_store._doc_cache().get("packs") or []):
-            if isinstance(m, dict) and m.get("id") == pid:
-                return bool(sha) and str((m.get("download") or {}).get("sha256") or "").lower() == sha.lower()
+        for listing in packs_store._doc_cache().get('packs') or []:
+            if not isinstance(listing, dict) or listing.get('id') != pid:
+                continue
+            listed_sha = str((listing.get('download') or {}).get('sha256') or '')
+            return bool(sha) and listed_sha.lower() == sha.lower()
     except Exception:  # noqa: BLE001
         return False
     return False
 
 
 def _bat_sau_cai(enable, thay: dict, pid: str, sha: str) -> bool:
-    """On/off state of a freshly installed pack: what the owner chose, or the replaced pack's state when (and only when)
-    this zip is the official store's release of that pack id."""
-    if bool(enable):
+    """On/off for a freshly installed pack: what the owner chose, or the replaced pack's state when
+    (and only when) this zip is the official store's release of that pack id."""
+    if enable:
         return True
-    return bool(thay.get("enabled")) and _ban_kho_chinh_thuc(pid, sha)
+    return bool(thay.get('enabled')) and _ban_kho_chinh_thuc(pid, sha)
+
+
+def _plugin_pairs(old_plugins: list, new_plugins: list) -> dict:
+    """Old plugin slug -> new one: same name means the same plugin, and one on each side pair up."""
+    pairs = {slug: slug for slug in old_plugins if slug in new_plugins}
+    if not pairs and len(old_plugins) == 1 and len(new_plugins) == 1:
+        pairs = {old_plugins[0]: new_plugins[0]}
+    return pairs
 
 
 def _thay_the(ma_cu: list, pid: str, dich: Path) -> dict:
-    """Gói `pid` thay các gói `ma_cu` (đổi mã). Chuyển phần gói cũ để lại sang tên mới rồi gỡ gói cũ.
+    """Pack `pid` replaces the packs `ma_cu` (new id): carry over what they left, then remove them.
 
-    Chuyển: dữ liệu riêng của plugin (`plugin-data/<slug>`: token, cài đặt), sổ năng lực trong brain
-    (`packs-state/<id>.json`), và ghi `plugin_aliases` để địa chỉ `/ext/<slug cũ>/` đã dán ra ngoài
-    vẫn tới plugin mới. KHÔNG xoá kết nối hay năng lực trong brain của gói cũ: chúng đi theo gói mới.
-    Hỏng ở bước nào thì ghi lỗi rồi đi tiếp: gói mới đã yên vị, thiếu một mảnh dữ liệu cũ không đáng
-    làm hỏng cả lần cài."""
-    so = doc_so()
-    ra = {"ids": [], "enabled": False, "aliases": {}, "errors": []}
-    moi_pl = sorted(d.name for d in (dich / "plugins").iterdir() if d.is_dir()) \
-        if (dich / "plugins").is_dir() else []
-    du_lieu = STATE_DIR / "plugin-data"
-    for o in ma_cu:
-        hang = so.get(o)
-        if not isinstance(hang, dict) or o == pid:
+    Carried over: each plugin's private data (`plugin-data/<slug>`: tokens, settings), the brain
+    capability record (`packs-state/<id>.json`), and `plugin_aliases` so an `/ext/<old slug>/`
+    address already pasted somewhere still reaches the new plugin. The old pack's connections and
+    brain capabilities are NOT deleted: they belong to the new pack now. A step that fails is logged
+    and skipped; the new pack is already in place, and a missing piece of old data is no reason to
+    fail the whole install."""
+    ledger = doc_so()
+    result = {'ids': [], 'enabled': False, 'aliases': {}, 'errors': []}
+    errors = result['errors']
+    new_plugins = _plugin_folders(dich)
+    plugin_data = STATE_DIR / 'plugin-data'
+    for old_id in ma_cu:
+        old_row = ledger.get(old_id)
+        if old_id == pid or not isinstance(old_row, dict):
             continue
-        ra["ids"].append(o)
-        ra["enabled"] = ra["enabled"] or bool(hang.get("enabled", True))
-        cu_pl = [str(x) for x in (hang.get("plugins") or [])]
-        # Ghép plugin cũ với plugin mới: cùng tên thì là một; mỗi bên đúng một plugin thì là một.
-        cap = {x: x for x in cu_pl if x in moi_pl}
-        if len(cu_pl) == 1 and len(moi_pl) == 1 and not cap:
-            cap = {cu_pl[0]: moi_pl[0]}
-        # Bí danh cũ hơn nữa (gói từng đổi tên một lần) đi tiếp theo về tên mới.
-        for c, m in (hang.get("plugin_aliases") or {}).items():
-            if m in cap:
-                ra["aliases"][str(c)] = cap[m]
-        for c, m in cap.items():
-            if c != m:
-                ra["aliases"][c] = m
-                a, b = du_lieu / c, du_lieu / m
-                try:
-                    if a.is_dir() and not b.exists():
-                        a.replace(b)
-                except OSError as e:
-                    ra["errors"].append(f"plugin-data {c}: {e}")
+        result['ids'].append(old_id)
+        result['enabled'] = result['enabled'] or bool(old_row.get('enabled', True))
+        old_plugins = [str(slug) for slug in (old_row.get('plugins') or [])]
+        pairs = _plugin_pairs(old_plugins, new_plugins)
+        # Aliases from an even older rename keep pointing on to the new name.
+        for alias, target in (old_row.get('plugin_aliases') or {}).items():
+            if target in pairs:
+                result['aliases'][str(alias)] = pairs[target]
+        for old_slug, new_slug in pairs.items():
+            if old_slug == new_slug:
+                continue
+            result['aliases'][old_slug] = new_slug
+            source, destination = plugin_data / old_slug, plugin_data / new_slug
+            try:
+                if source.is_dir() and not destination.exists():
+                    source.replace(destination)
+            except OSError as exc:
+                errors.append(f'plugin-data {old_slug}: {exc}')
         try:
             import plugins_host
-            for slug in cu_pl:
+
+            for slug in old_plugins:
                 plugins_host.unload(slug)
-        except Exception as e:
-            ra["errors"].append(f"unload {o}: {e}")
+        except Exception as exc:
+            errors.append(f'unload {old_id}: {exc}')
         try:
             import pack_vault
-            a, b = pack_vault._so_path(o), pack_vault._so_path(pid)
-            if a.is_file() and not b.exists():
-                a.replace(b)
-        except OSError as e:
-            ra["errors"].append(f"packs-state {o}: {e}")
-        thu_muc = packs.PACKS_DIR / o
-        if thu_muc.is_dir() and packs.PACKS_DIR.resolve() in thu_muc.resolve().parents:
-            rac = packs.PACKS_DIR / f".trash-{o}-{int(_now())}"
+
+            old_record, new_record = pack_vault._so_path(old_id), pack_vault._so_path(pid)
+            if old_record.is_file() and not new_record.exists():
+                old_record.replace(new_record)
+        except OSError as exc:
+            errors.append(f'packs-state {old_id}: {exc}')
+        old_dir = packs.PACKS_DIR / old_id
+        if old_dir.is_dir() and packs.PACKS_DIR.resolve() in old_dir.resolve().parents:
+            trash = packs.PACKS_DIR / f'.trash-{old_id}-{int(_now())}'
             try:
-                thu_muc.replace(rac)
-                shutil.rmtree(rac, ignore_errors=True)
-            except OSError as e:
-                ra["errors"].append(f"{o}: {e}")
-    for loi in ra["errors"]:
-        print(f"[packs] thay gói cũ bằng {pid}: {loi}", file=sys.stderr)
-    if ra["ids"]:
+                old_dir.replace(trash)
+                shutil.rmtree(trash, ignore_errors=True)
+            except OSError as exc:
+                errors.append(f'{old_id}: {exc}')
+    for message in errors:
+        print(f'[packs] thay gói cũ bằng {pid}: {message}', file=sys.stderr)
+    if result['ids']:
         try:
             import plugins_host
+
             plugins_host.invalidate()
         except Exception:
             pass
         packs.invalidate()
-    return ra
+    return result
 
 
 def _digest_ma(thu_muc: Path) -> str:
-    """SHA256 của mọi file .py trong gói, theo thứ tự đường dẫn. Rỗng nếu gói không có mã."""
-    h = hashlib.sha256()
-    co = False
-    for p in sorted(thu_muc.rglob("*.py")):
+    """SHA256 over every .py file of the pack, in path order; '' when the pack has no code.
+
+    plugins_host computes the same value at load time and compares, so both must agree bit for bit:
+    for each file, its slash-separated relative path (UTF-8) and then its bytes."""
+    digest = hashlib.sha256()
+    hashed_any = False
+    for path in sorted(thu_muc.rglob('*.py')):
         try:
-            h.update(str(p.relative_to(thu_muc)).replace("\\", "/").encode("utf-8"))
-            h.update(p.read_bytes())
-            co = True
+            relative = _slash_path(str(path.relative_to(thu_muc)))
+            digest.update(relative.encode('utf-8'))
+            digest.update(path.read_bytes())
         except OSError:
             continue
-    return h.hexdigest() if co else ""
+        hashed_any = True
+    return digest.hexdigest() if hashed_any else ''
 
 
 def dat_bat_tat(pid: str, bat: bool) -> dict:
-    so = doc_so()
-    if pid not in so:
-        return {"ok": False, "error": localefmt.chu("gói này không có trong sổ cài đặt", "this pack is not in the install ledger")}
-    so[pid]["enabled"] = bool(bat)
-    _ghi_so(so)
-    return {"ok": True, "enabled": bool(bat)}
+    """Switch an installed pack on or off in the ledger."""
+    ledger = doc_so()
+    if pid not in ledger:
+        return {
+            'ok': False,
+            'error': _say(
+                'gói này không có trong sổ cài đặt', 'this pack is not in the install ledger'
+            ),
+        }
+    ledger[pid]['enabled'] = bool(bat)
+    _ghi_so(ledger)
+    return {'ok': True, 'enabled': bool(bat)}
 
 
-# ─────────────────────────── gỡ ───────────────────────────
+# ---------------------------------------------------------------- removal
+
 
 def quet_tuong_thich() -> list:
-    """Lúc khởi động: TẮT gói có dải `compat.app` không còn khớp phiên bản Naota hiện tại.
+    """At startup, switch OFF every pack whose `compat.app` range no longer fits this Naota version.
 
-    Vì sao cần dù trình cài đã kiểm: `update.sh` chạy `git pull` và `updater.py` chạy
-    `git reset --hard`, không cái nào chạy lại trình cài. Không có lượt quét này thì dải
-    `compat` chỉ có tác dụng đúng một lần, ở lần cài đầu tiên - tức là trang trí.
+    Needed although the installer checked: `update.sh` runs `git pull` and `updater.py` runs
+    `git reset --hard`, and neither runs the installer again. Without this pass the `compat` range
+    would act once, at the first install, and be decoration after that.
 
-    TẮT chứ không xoá, và ghi lý do: hạ cấp Naota rồi nâng lại là gói tự chạy tiếp."""
-    ra = []
-    so = doc_so()
-    doi = False
-    for ban in packs.installed():
-        pid = ban["id"]
-        hang = so.get(pid)
-        if not hang or not hang.get("enabled", True):
+    OFF rather than deleted, with the reason recorded: downgrade Naota and upgrade again, and the
+    pack simply runs again."""
+    disabled = []
+    ledger = doc_so()
+    changed = False
+    for installed in packs.installed():
+        pack_id = installed['id']
+        row = ledger.get(pack_id)
+        if not row or not row.get('enabled', True):
             continue
-        mf = Path(ban["dir"])
-        m = next((mf / x for x in packs.MANIFEST_TEN if (mf / x).is_file()), None)
-        if m is None:
+        manifest_path = _manifest_file(Path(installed['dir']))
+        if manifest_path is None:
             continue
         try:
-            dai = ((packs._doc_file(m) or {}).get("compat") or {}).get("app")
+            app_range = ((packs._doc_file(manifest_path) or {}).get('compat') or {}).get('app')
         except Exception:
             continue
-        ok, vi_sao = packs._hop_compat(dai)
-        if not ok:
-            hang["enabled"] = False
-            hang["disabled_reason"] = vi_sao
-            doi = True
-            ra.append({"id": pid, "reason": vi_sao})
-            print(f"[packs] tắt '{pid}': {vi_sao}", file=sys.stderr)
-    if doi:
-        _ghi_so(so)
-    return ra
+        fits, why = packs._hop_compat(app_range)
+        if fits:
+            continue
+        row['enabled'] = False
+        row['disabled_reason'] = why
+        changed = True
+        disabled.append({'id': pack_id, 'reason': why})
+        print(f"[packs] tắt '{pack_id}': {why}", file=sys.stderr)
+    if changed:
+        _ghi_so(ledger)
+    return disabled
+
+
+def _folder_bytes(folder: Path) -> int:
+    try:
+        return sum(f.stat().st_size for f in folder.rglob('*') if f.is_file())
+    except OSError:
+        return 0
 
 
 def ke_hoach_go(pid: str) -> dict:
-    """Gỡ gói này thì mất những gì. Hộp thoại vẽ từ đúng kết quả này."""
-    ban = next((p for p in packs.installed() if p["id"] == pid), None)
-    if ban is None:
-        return {"ok": False, "error": localefmt.chu("không tìm thấy gói", "pack not found")}
+    """What removing this pack takes away. The removal dialog is drawn from exactly this."""
+    installed = next((p for p in packs.installed() if p['id'] == pid), None)
+    if installed is None:
+        return {'ok': False, 'error': _say('không tìm thấy gói', 'pack not found')}
+    pack_connectors = set(installed['connectors'])
     try:
         import mcp_store
-        ket_noi = [{"id": c["id"], "label": c.get("label") or c["id"]}
-                   for c in mcp_store.list_connections()
-                   if c.get("connector_id") in set(ban["connectors"])]
+
+        connections = [
+            {'id': c['id'], 'label': c.get('label') or c['id']}
+            for c in mcp_store.list_connections()
+            if c.get('connector_id') in pack_connectors
+        ]
     except Exception:
-        ket_noi = []
-    thu_muc = Path(ban["dir"])
-    try:
-        co = sum(f.stat().st_size for f in thu_muc.rglob("*") if f.is_file())
-    except OSError:
-        co = 0
-    du_lieu = STATE_DIR / "plugin-data"
-    co_du_lieu = [d.name for d in du_lieu.iterdir()
-                  if d.is_dir() and (thu_muc / "plugins" / d.name).is_dir()] \
-        if du_lieu.is_dir() else []
+        connections = []
+    pack_dir = Path(installed['dir'])
+    data_root = STATE_DIR / 'plugin-data'
+    plugin_data = []
+    if data_root.is_dir():
+        plugin_data = [
+            entry.name
+            for entry in data_root.iterdir()
+            if entry.is_dir() and (pack_dir / 'plugins' / entry.name).is_dir()
+        ]
     try:
         import pack_vault
+
         vault = pack_vault.ke_hoach_go(pid)
     except Exception:
-        vault = {"xoa": [], "giu": []}
-    return {"ok": True, "id": pid, "name": ban["name"], "tier": ban["tier"],
-            "connectors": ban["connectors"], "connections": ket_noi,
-            "bytes": co, "plugin_data": co_du_lieu, "vault": vault}
+        vault = {'xoa': [], 'giu': []}
+    return {
+        'ok': True,
+        'id': pid,
+        'name': installed['name'],
+        'tier': installed['tier'],
+        'connectors': installed['connectors'],
+        'connections': connections,
+        'bytes': _folder_bytes(pack_dir),
+        'plugin_data': plugin_data,
+        'vault': vault,
+    }
 
 
 async def go(pid: str, *, purge_data: bool = False, purge_audit: bool = False) -> dict:
-    """Gỡ gói và dọn theo. Kết nối tạo từ connector của gói bị xoá THEO, không có đường giữ lại.
+    """Remove the pack and what hangs off it. Connections made from its connectors go WITH it.
 
-    Vì sao không cho giữ: một kết nối mồ côi vẫn là một hàng mang command, url và secret của
-    nó. `mcp_store.resolved` nay từ chối dựng dial spec cho nó, nên nó không chạy - nhưng để
-    lại một hàng chết mang credential thì vẫn là để lại credential. Hộp thoại nêu tên từng cái
-    và người dùng xác nhận trước; đó là chỗ để quyết định, không phải một ô tick ẩn."""
-    ke = ke_hoach_go(pid)
-    if not ke.get("ok"):
-        return ke
-    bao = {"ok": True, "id": pid, "connections_purged": [], "errors": []}
+    Why keeping them is not offered: an orphaned connection is still a row with its command, url
+    and secret. `mcp_store.resolved` now refuses to build a dial spec for it, so it cannot run, but
+    a dead row carrying a credential is still a credential left lying around. The dialog names each
+    one and the owner confirms first; that is where the decision is made, not in a hidden checkbox."""
+    plan = ke_hoach_go(pid)
+    if not plan.get('ok'):
+        return plan
+    report = {'ok': True, 'id': pid, 'connections_purged': [], 'errors': []}
+    errors = report['errors']
 
     import purge
-    for kn in ke["connections"]:
-        try:
-            r = await purge.purge_connection(kn["id"], mode="trash", purge_audit=purge_audit)
-            if r.get("busy"):
-                return {"ok": False, "busy": True,
-                        "error": localefmt.chu(f"Kết nối '{kn['label']}' đang chạy dở một việc. "
-                                               f"Chờ nó xong rồi gỡ.",
-                                               f"Connection '{kn['label']}' is in the middle of a job. "
-                                               f"Wait for it to finish, then uninstall.")}
-            bao["connections_purged"].append(kn["label"])
-        except Exception as e:
-            bao["errors"].append(f"{kn['label']}: {e}")
 
-    # DỪNG plugin của gói trước khi đụng tới thư mục: `unload` chạy on_unload rồi pop module
-    # khỏi sys.modules. Thiếu bước này thì gói đã gỡ mà mã của nó còn sống trong tiến trình,
-    # cùng mọi thread hay socket nó mở ra - một câu khó nói cho xuôi.
+    for connection in plan['connections']:
+        label = connection['label']
+        try:
+            outcome = await purge.purge_connection(
+                connection['id'], mode='trash', purge_audit=purge_audit
+            )
+            if outcome.get('busy'):
+                return {
+                    'ok': False,
+                    'busy': True,
+                    'error': _say(
+                        f"Kết nối '{label}' đang chạy dở một việc. Chờ nó xong rồi gỡ.",
+                        f"Connection '{label}' is in the middle of a job. "
+                        'Wait for it to finish, then uninstall.',
+                    ),
+                }
+            report['connections_purged'].append(label)
+        except Exception as exc:
+            errors.append(f'{label}: {exc}')
+
+    # STOP the pack's plugins before touching the folder: `unload` runs on_unload and drops the
+    # module from sys.modules. Skip it and the pack is gone while its code still lives in the
+    # process, along with any thread or socket it opened.
     try:
         import plugins_host
-        for slug in (doc_so().get(pid) or {}).get("plugins") or []:
+
+        for slug in (doc_so().get(pid) or {}).get('plugins') or []:
             plugins_host.unload(slug)
         plugins_host.invalidate()
-    except Exception as e:
-        bao["errors"].append(localefmt.chu(f"dừng plugin của gói: {e}", f"stopping the pack plugins: {e}"))
+    except Exception as exc:
+        errors.append(_say(f'dừng plugin của gói: {exc}', f'stopping the pack plugins: {exc}'))
 
-    thu_muc = packs.PACKS_DIR / pid
-    if thu_muc.is_dir() and packs.PACKS_DIR.resolve() in thu_muc.resolve().parents:
-        rac = packs.PACKS_DIR / f".trash-{pid}-{int(_now())}"
+    pack_dir = packs.PACKS_DIR / pid
+    if pack_dir.is_dir() and packs.PACKS_DIR.resolve() in pack_dir.resolve().parents:
+        trash = packs.PACKS_DIR / f'.trash-{pid}-{int(_now())}'
         try:
-            thu_muc.replace(rac)
-            shutil.rmtree(rac, ignore_errors=True)
-        except OSError as e:
-            bao["errors"].append(localefmt.chu(f"xoá thư mục gói: {e}", f"deleting the pack folder: {e}"))
+            pack_dir.replace(trash)
+            shutil.rmtree(trash, ignore_errors=True)
+        except OSError as exc:
+            errors.append(_say(f'xoá thư mục gói: {exc}', f'deleting the pack folder: {exc}'))
 
     if purge_data:
-        for slug in ke.get("plugin_data") or []:
-            d = STATE_DIR / "plugin-data" / slug
-            if d.is_dir() and (STATE_DIR / "plugin-data").resolve() in d.resolve().parents:
-                shutil.rmtree(d, ignore_errors=True)
+        data_root = STATE_DIR / 'plugin-data'
+        for slug in plan.get('plugin_data') or []:
+            data_dir = data_root / slug
+            if data_dir.is_dir() and data_root.resolve() in data_dir.resolve().parents:
+                shutil.rmtree(data_dir, ignore_errors=True)
 
-    # Xoá năng lực trong brain, và CHỈ thứ còn y nguyên. Người dùng đã sửa thì giữ lại và
-    # nói ra - gói cài lại được trong ba giây, còn thứ họ viết thì không.
+    # Remove the brain capabilities, and ONLY those still untouched. Whatever the owner edited is
+    # kept and reported: the pack reinstalls in three seconds, what they wrote does not.
     try:
         import pack_vault
-        bao["vault"] = pack_vault.go(pid)
-    except Exception as e:
-        bao["errors"].append(localefmt.chu(f"dọn năng lực trong brain: {e}", f"cleaning capabilities in the brain: {e}"))
 
-    so = doc_so()
-    so.pop(pid, None)
-    _ghi_so(so)
+        report['vault'] = pack_vault.go(pid)
+    except Exception as exc:
+        errors.append(
+            _say(f'dọn năng lực trong brain: {exc}', f'cleaning capabilities in the brain: {exc}')
+        )
+
+    ledger = doc_so()
+    ledger.pop(pid, None)
+    _ghi_so(ledger)
     try:
         import pack_rollback
+
         pack_rollback.forget(pid)
-    except Exception as e:
-        bao["errors"].append(f"packs-previous: {e}")
+    except Exception as exc:
+        errors.append(f'packs-previous: {exc}')
 
     try:
         import mcp_hub
+
         mcp_hub.invalidate_cache()
-    except Exception as e:
-        bao["errors"].append(localefmt.chu(f"làm mới cache: {e}", f"refreshing the cache: {e}"))
-    return bao
+    except Exception as exc:
+        errors.append(_say(f'làm mới cache: {exc}', f'refreshing the cache: {exc}'))
+    return report

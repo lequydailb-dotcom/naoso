@@ -1,319 +1,375 @@
-"""Danh sách model LIVE từ chính Codex CLI.
+"""The live model list, asked of the Codex CLI itself.
 
-Codex app-server là giao diện ổn định mà các client Codex dùng để dựng model
-picker.  Hỏi ``model/list`` ở đây giúp Naota tự thấy model mới, model mặc định
-và các đợt ẩn/deprecate mà không phải ghim version model trong source.
-"""
+`codex app-server` is the stable interface Codex clients use to build their model picker. Asking it
+``model/list`` lets Naota notice new models, the current default, and models that were hidden or
+deprecated, without pinning any model version in the source."""
+
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import queue
 import subprocess
 import threading
 import time
-from typing import Any, Optional
+from contextlib import suppress
+from typing import Any
 
 import claude_cli
 from claude_cli import codex_env, find_codex_cli
 
 
 def _no_window() -> int:
-    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    if os.name == 'nt':
+        return subprocess.CREATE_NO_WINDOW
+    return 0
 
 
-# Thang effort mỗi model Codex nhận, do CHÍNH Codex khai trong `model/list`. Nhớ trong RAM,
-# ghi mỗi lần `list_models` chạy trót lọt.
-#
-# Vì sao phải nhớ chứ không hỏi lại lúc cần: `list_models` đẻ một tiến trình `codex app-server`
-# và mất vài giây - không được phép nằm trên đường chat. Bù lại, đường lấy danh sách model
-# (trang Models, hộp chọn model, /provider/models) đều gọi qua đây, nên máy đang chạy thì bảng
-# này gần như luôn có sẵn. Chưa có thì `efforts_for` trả rỗng và caller KHÔNG truyền effort -
-# lượt chat chạy bằng mặc định của Codex, đúng như trước, chứ không hỏng.
-_EFFORTS: dict = {}
+# The effort ladder each Codex model accepts, as Codex itself declares it in `model/list`. Held in
+# memory and refreshed on every successful `list_models`.
+# Why remember instead of asking when needed: `list_models` starts a `codex app-server` process and
+# takes a few seconds, which must never sit on the chat path. In exchange every way of reading the
+# model list (the Models page, the model picker, /provider/models) goes through here, so on a
+# running server this table is nearly always filled. Until it is, `efforts_for` returns nothing and
+# the caller passes NO effort: the chat turn runs on Codex's default, exactly as before, and still
+# works.
+_EFFORTS: dict[str, list] = {}
 
-# Codex writes the same ladders to `models_cache.json` in its own home each time it fetches its model list. Read as a
-# fallback so the ladder is known right after Naota restarts, before anything asks `model/list` again:
-# until then a bot set to "xhigh" ran at Codex's default. Parsed again only when the file changes.
-_CACHE_FILE = "models_cache.json"
-_CACHE_LOCK = threading.Lock()
-_cache: dict = {"key": None, "efforts": {}}
+# Each time Codex fetches its model list it writes the same ladders to `models_cache.json` in its
+# home. That file is the fallback, so the ladder is known right after Naota restarts and before
+# anything asks `model/list` again (a bot set to "xhigh" used to run at Codex's default meanwhile).
+# It is parsed again only when the file changes.
+_CACHE_FILE = 'models_cache.json'
+_DISK_GUARD = threading.Lock()
+_disk_ladders: dict = {'key': None, 'efforts': {}}
 
 
-def _cached_efforts() -> dict:
-    """{model slug: [effort, ...]} from Codex's own models cache, {} when it is missing or unreadable. Never raises."""
-    try:
-        path = claude_cli._codex_home() / _CACHE_FILE
-        st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size)
-    except Exception:  # noqa: BLE001 - no cache yet (Codex never ran here), or no home folder
+def _distinct_levels(entries) -> list:
+    found = []
+    for entry in entries or []:
+        raw = entry.get('effort') if isinstance(entry, dict) else entry
+        name = str(raw or '').strip()
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def _parse_cache(cache_path) -> dict:
+    """Ladders by model slug from one cache file. Raises on a file that cannot be read."""
+    with open(cache_path, encoding='utf-8') as handle:
+        content = json.load(handle)
+    listed = content.get('models') if isinstance(content, dict) else None
+    ladders: dict = {}
+    for entry in listed or []:
+        if isinstance(entry, dict):
+            slug = str(entry.get('slug') or '').strip()
+            ladder = _distinct_levels(entry.get('supported_reasoning_levels'))
+            if slug and ladder:
+                ladders[slug] = ladder
+    return ladders
+
+
+def _disk_efforts() -> dict:
+    """{model slug: [effort, ...]} read from Codex's own model cache; {} when the file is missing
+    or unreadable. Never raises."""
+    stamp = None
+    with suppress(Exception):  # Codex never ran here yet, or there is no home folder
+        cache_path = claude_cli._codex_home() / _CACHE_FILE
+        info = cache_path.stat()
+        stamp = (str(cache_path), info.st_mtime_ns, info.st_size)
+    if stamp is None:
         return {}
-    with _CACHE_LOCK:
-        if _cache["key"] == key:
-            return _cache["efforts"]
-    efforts: dict = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        for item in (data.get("models") if isinstance(data, dict) else None) or []:
-            if not isinstance(item, dict):
-                continue
-            slug = str(item.get("slug") or "").strip()
-            levels = []
-            for x in item.get("supported_reasoning_levels") or []:
-                level = str((x.get("effort") if isinstance(x, dict) else x) or "").strip()
-                if level and level not in levels:
-                    levels.append(level)
-            if slug and levels:
-                efforts[slug] = levels
-    except Exception:  # noqa: BLE001 - a half-written or reshaped file: no ladder from it, as before the cache
-        efforts = {}
-    with _CACHE_LOCK:
-        _cache.update(key=key, efforts=efforts)
-    return efforts
+    with _DISK_GUARD:
+        if _disk_ladders['key'] == stamp:
+            return _disk_ladders['efforts']
+    # A half-written or reshaped file gives no ladder, as before the cache existed.
+    ladders: dict = {}
+    with suppress(Exception):
+        ladders = _parse_cache(cache_path)
+    with _DISK_GUARD:
+        _disk_ladders.update(key=stamp, efforts=ladders)
+    return ladders
+
+
+def _clean(model) -> str:
+    return str(model or '').strip()
 
 
 def efforts_for(model: str) -> list:
-    """Các mức effort model này nhận, theo lời của chính Codex. [] = chưa biết.
+    """The effort levels this model accepts, in Codex's own words. [] means not known yet.
 
-    The live `model/list` answer first; Codex's own models cache when that has not run since the restart."""
-    model = str(model or "").strip()
-    if not model:
-        return []
-    return list(_EFFORTS.get(model) or _cached_efforts().get(model) or [])
+    The live `model/list` answer comes first, then Codex's own model cache when the live list has
+    not run since the restart."""
+    name = _clean(model)
+    known = (_EFFORTS.get(name) or _disk_efforts().get(name)) if name else None
+    return list(known or [])
 
 
-_TIERS: dict = {}
+_TIERS: dict[str, list] = {}
 
 
 def tiers_for(model: str) -> list:
-    """Service tier ids this Codex model declares (e.g. ["priority"] for Fast). [] = unknown/none."""
-    return list(_TIERS.get(str(model or "").strip()) or [])
+    """The service tier ids a Codex model declares, e.g. ["priority"] for Fast; [] when it declares
+    none or is unknown."""
+    return list(_TIERS.get(_clean(model)) or [])
 
 
-# What Codex says each model is, in its own words (`description` of model/list). Kept so the automatic
-# background picker (auto_background.py) can read it without starting another app-server.
-_DESCRIPTIONS: dict = {}
+# What Codex says each model is, in its own words (the `description` from model/list), kept so the
+# automatic background picker (auto_background.py) can read it without starting another app-server.
+_DESCRIPTIONS: dict[str, str] = {}
 
 
 def description_for(model: str) -> str:
-    return str(_DESCRIPTIONS.get(str(model or "").strip()) or "")
+    return str(_DESCRIPTIONS.get(_clean(model)) or '')
 
 
-def _nho_mo_ta(items) -> None:
-    for x in items or []:
-        if x.get("id"):
-            _DESCRIPTIONS[x["id"]] = " ".join(str(x.get("display_name") or "").split() + ["-"]
-                                              + str(x.get("description") or "").split()).strip(" -")
+def _remember_descriptions(models) -> None:
+    for entry in models or []:
+        if entry.get('id'):
+            words = str(entry.get('display_name') or '').split()
+            words += ['-'] + str(entry.get('description') or '').split()
+            _DESCRIPTIONS[entry['id']] = ' '.join(words).strip(' -')
 
 
-def _nho_tiers(items) -> None:
-    for x in items or []:
-        if x.get("id"):
-            _TIERS[x["id"]] = list(x.get("service_tiers") or [])
+def _remember_tiers(models) -> None:
+    for entry in models or []:
+        if entry.get('id'):
+            _TIERS[entry['id']] = list(entry.get('service_tiers') or [])
 
 
-def _nho_efforts(items) -> None:
-    for x in items or []:
-        muc = [m for m in (x.get("supported_reasoning_efforts") or []) if m]
-        if x.get("id") and muc:
-            _EFFORTS[x["id"]] = muc
+def _remember_efforts(models) -> None:
+    for entry in models or []:
+        declared = [level for level in entry.get('supported_reasoning_efforts') or [] if level]
+        if entry.get('id') and declared:
+            _EFFORTS[entry['id']] = declared
 
 
-# Thang effort của Codex, xếp từ nhẹ tới nặng. Chỉ dùng để SẮP XẾP thang mà model tự khai,
-# không phải để quyết định model nhận mức nào - cái đó là lời của Codex.
-_THANG = ("minimal", "low", "medium", "high", "xhigh", "max")
+# Codex's effort scale from lightest to heaviest. It only ORDERS the ladder a model declares; which
+# levels a model takes is still Codex's word.
+_SCALE = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 
 
-def muc_cho(model: str, muc_naota: str) -> str:
-    """Mức của Naota -> mức effort của Codex, lấy từ THANG CỦA CHÍNH MODEL ĐÓ. "" = đừng truyền.
+def muc_cho(model: str, level: str) -> str:
+    """Naota's level to a Codex effort, taken from THAT MODEL'S OWN ladder. "" means pass none.
 
-    Không có bảng dịch chép tay, và đó là chủ ý: Codex đổi thang theo từng model và từng đợt
-    (`minimal` chỉ vài model có, `xhigh` mới thêm sau). Bảng chép tay thì sai lặng lẽ, còn giá
-    trị model không nhận thì hỏng cả lượt chat. Ở đây mọi giá trị trả ra đều LẤY TỪ danh sách
-    mà chính Codex vừa khai cho model đó, nên không bao giờ gửi một mức nó không hiểu.
+    There is deliberately no hand-written translation table: Codex changes its ladder per model and
+    per release (`minimal` exists on only a few models, `xhigh` came later). A copied table goes
+    wrong silently, and a value the model does not accept breaks the whole chat turn. Every value
+    returned here comes from the list Codex just declared for that model, so it never sends a
+    level the model does not understand.
 
-    Luật: "ultra" là nấc trên cùng của Naota nên luôn ra nấc CAO NHẤT model có. Mấy nấc còn
-    lại lấy đúng tên nếu model có, không thì lùi xuống nấc thấp hơn gần nhất - lùi chứ không
-    tiến, vì tiến là tiêu nhiều tiền hơn mức người dùng chọn.
-    """
-    thang = [m for m in _THANG if m in efforts_for(model)]
-    if not thang or not muc_naota or muc_naota == "off":
-        return ""
-    if muc_naota == "ultra":
-        return thang[-1]
-    if muc_naota in thang:
-        return muc_naota
-    if muc_naota not in _THANG:
-        return ""
-    i = _THANG.index(muc_naota)
-    thap_hon = [m for m in thang if _THANG.index(m) < i]
-    return thap_hon[-1] if thap_hon else thang[0]
+    Rule: "ultra" is Naota's top step, so it always maps to the HIGHEST level the model has. The
+    other steps keep their own name when the model has it, otherwise fall back to the nearest LOWER
+    level: down, never up, because up spends more than the user chose."""
+    accepted = efforts_for(model)
+    ladder = [step for step in _SCALE if step in accepted]
+    if not ladder or not level or level == 'off':
+        return ''
+    if level == 'ultra':
+        return ladder[-1]
+    if level in ladder:
+        return level
+    if level not in _SCALE:
+        return ''
+    rank = _SCALE.index(level)
+    below = [step for step in ladder if _SCALE.index(step) < rank]
+    return below[-1] if below else ladder[0]
+
+
+def _tier_ids(declared) -> list:
+    return [
+        str(tier.get('id')) for tier in declared or [] if isinstance(tier, dict) and tier.get('id')
+    ]
+
+
+def _effort_ids(declared) -> list:
+    return [
+        str(option.get('reasoningEffort'))
+        for option in declared or []
+        if isinstance(option, dict) and option.get('reasoningEffort')
+    ]
+
+
+def _picker_entry(raw: dict, ident: str) -> dict:
+    return dict(
+        id=ident,
+        display_name=str(raw.get('displayName') or ident),
+        description=str(raw.get('description') or ''),
+        is_default=bool(raw.get('isDefault')),
+        default_reasoning_effort=raw.get('defaultReasoningEffort'),
+        supported_reasoning_efforts=_effort_ids(raw.get('supportedReasoningEfforts')),
+        upgrade=raw.get('upgrade'),
+        # Fast mode: the tier ids the model declares ("priority" is Fast).
+        service_tiers=_tier_ids(raw.get('serviceTiers')),
+        default_service_tier=raw.get('defaultServiceTier'),
+    )
 
 
 def _normalize_items(items: Any) -> list[dict]:
-    """Chuẩn hoá model/list, giữ nguyên thứ tự picker của Codex và bỏ bản ẩn."""
-    if not isinstance(items, list):
-        return []
-    out: list[dict] = []
-    seen: set[str] = set()
-    for raw in items:
-        if not isinstance(raw, dict) or raw.get("hidden"):
-            continue
-        model_id = str(raw.get("id") or raw.get("model") or "").strip()
-        if not model_id or model_id in seen:
-            continue
-        seen.add(model_id)
-        out.append({
-            "id": model_id,
-            "display_name": str(raw.get("displayName") or model_id),
-            "description": str(raw.get("description") or ""),
-            "is_default": bool(raw.get("isDefault")),
-            "default_reasoning_effort": raw.get("defaultReasoningEffort"),
-            "supported_reasoning_efforts": [
-                str(x.get("reasoningEffort"))
-                for x in (raw.get("supportedReasoningEfforts") or [])
-                if isinstance(x, dict) and x.get("reasoningEffort")
-            ],
-            "upgrade": raw.get("upgrade"),
-            # Fast mode: the tier ids the model declares ("priority" is Fast).
-            "service_tiers": [
-                str(t.get("id")) for t in (raw.get("serviceTiers") or [])
-                if isinstance(t, dict) and t.get("id")
-            ],
-            "default_service_tier": raw.get("defaultServiceTier"),
-        })
-    # Codex thường đã xếp default đầu tiên. Bảo đảm điều đó để fallback của
-    # Naota cũng dùng đúng default hiện hành nếu upstream đổi thứ tự.
-    out.sort(key=lambda x: not x["is_default"])
-    return out
+    """Tidy a model/list answer: Codex's picker order is kept and hidden entries are dropped."""
+    rows = items if isinstance(items, list) else []
+    tidy: list[dict] = []
+    taken: set[str] = set()
+    for raw in rows:
+        if isinstance(raw, dict) and not raw.get('hidden'):
+            ident = str(raw.get('id') or raw.get('model') or '').strip()
+            if ident and ident not in taken:
+                taken.add(ident)
+                tidy.append(_picker_entry(raw, ident))
+    # Codex usually lists the default first already. Make sure of it, so Naota's fallback also picks
+    # the current default should upstream change the order.
+    tidy.sort(key=lambda entry: not entry['is_default'])
+    return tidy
 
 
-def list_models(timeout: float = 20.0, cli_path: Optional[str] = None,
-                popen_factory=subprocess.Popen, codex_home: Optional[str] = None) -> Optional[dict]:
-    """Gọi Codex app-server ``model/list``.
+_HANDSHAKE = {
+    'method': 'initialize',
+    'id': 0,
+    'params': {'clientInfo': {'name': 'naota', 'title': 'NAOTA', 'version': '1.0'}},
+}
+# How the app-server is started: line-buffered text pipes, stderr thrown away.
+_PIPES = {
+    'stdin': subprocess.PIPE,
+    'stdout': subprocess.PIPE,
+    'stderr': subprocess.DEVNULL,
+    'text': True,
+    'encoding': 'utf-8',
+    'errors': 'replace',
+    'bufsize': 1,
+}
+# Failures that mean "no live list", so the caller falls back.
+_LAUNCH_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
+# What the inbox wait leaves when nothing came in time.
+_NOTHING = object()
 
-    Trả ``None`` khi CLI cũ/chưa cài/chưa đăng nhập để caller dùng nguồn dự
-    phòng. Không để subprocess sống sót sau request.
 
-    ``codex_home``: the login folder of an extra ChatGPT account (plan_accounts), so the list is that account's own.
-    None asks account 1's folder, as before.
-    """
-    cli = cli_path or find_codex_cli()
-    if not cli:
-        return None
+class _AppServer:
+    """One short-lived `codex app-server`: JSON lines in, replies matched by request id."""
 
-    proc = None
-    messages: queue.Queue = queue.Queue()
-    deadline = time.monotonic() + max(1.0, float(timeout))
+    def __init__(self, deadline: float):
+        self.deadline = deadline
+        self.process = None
+        self.inbox: queue.Queue = queue.Queue()
 
-    def remaining() -> float:
-        return max(0.05, deadline - time.monotonic())
-
-    def send(payload: dict) -> None:
-        assert proc is not None and proc.stdin is not None
-        proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
-
-    def reader() -> None:
-        assert proc is not None and proc.stdout is not None
-        try:
-            for line in iter(proc.stdout.readline, ""):
-                try:
-                    messages.put(json.loads(line))
-                except (TypeError, json.JSONDecodeError):
-                    continue
-        finally:
-            messages.put(None)
-
-    def response(request_id: int) -> Optional[dict]:
-        while time.monotonic() < deadline:
-            try:
-                msg = messages.get(timeout=remaining())
-            except queue.Empty:
-                return None
-            if msg is None:
-                return None
-            if isinstance(msg, dict) and msg.get("id") == request_id:
-                return msg
-        return None
-
-    try:
-        proc = popen_factory(
-            [cli, "app-server"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=_no_window(),
-            env=codex_env(codex_home),
+    def start(self, command: list, popen_factory, codex_home) -> None:
+        self.process = popen_factory(
+            command, **_PIPES, creationflags=_no_window(), env=codex_env(codex_home)
         )
-        threading.Thread(target=reader, name="naota-codex-models", daemon=True).start()
-        send({
-            "method": "initialize",
-            "id": 0,
-            "params": {
-                "clientInfo": {
-                    "name": "naota",
-                    "title": "NAOTA",
-                    "version": "1.0",
-                }
-            },
-        })
-        init = response(0)
-        if not init or init.get("error"):
-            return None
-        send({"method": "initialized", "params": {}})
+        threading.Thread(target=self._listen, name='naota-codex-models', daemon=True).start()
 
-        all_items: list[dict] = []
-        cursor = None
-        request_id = 1
-        while time.monotonic() < deadline:
-            params: dict[str, Any] = {"limit": 100, "includeHidden": False}
-            if cursor:
-                params["cursor"] = cursor
-            send({"method": "model/list", "id": request_id, "params": params})
-            msg = response(request_id)
-            if not msg or msg.get("error"):
-                return None
-            result = msg.get("result") or {}
-            all_items.extend(result.get("data") or [])
-            cursor = result.get("nextCursor")
-            if not cursor:
+    def _listen(self) -> None:
+        process = self.process
+        assert process is not None and process.stdout is not None
+        try:
+            for raw in iter(process.stdout.readline, ''):
+                with suppress(TypeError, json.JSONDecodeError):
+                    self.inbox.put(json.loads(raw))
+        finally:
+            # None tells waiters the stream ended.
+            self.inbox.put(None)
+
+    def send(self, payload: dict) -> None:
+        process = self.process
+        assert process is not None and process.stdin is not None
+        process.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        process.stdin.flush()
+
+    def reply_to(self, request_id: int) -> dict | None:
+        """The reply carrying this id; None when the stream ends or time runs out."""
+        while time.monotonic() < self.deadline:
+            message = _NOTHING
+            with suppress(queue.Empty):
+                message = self.inbox.get(timeout=max(0.05, self.deadline - time.monotonic()))
+            if message is _NOTHING or message is None:
                 break
-            request_id += 1
-
-        models = _normalize_items(all_items)
-        if not models:
-            return None
-        _nho_efforts(models)
-        _nho_tiers(models)
-        _nho_mo_ta(models)
-        default = next((x["id"] for x in models if x["is_default"]), models[0]["id"])
-        return {
-            "models": [x["id"] for x in models],
-            "items": models,
-            "default_model": default,
-            "source": "codex-app-server",
-        }
-    except (OSError, ValueError, subprocess.SubprocessError):
+            if isinstance(message, dict) and message.get('id') == request_id:
+                return message
         return None
+
+    def ask(self, request: dict) -> dict | None:
+        self.send(request)
+        return self.reply_to(request['id'])
+
+    def all_models(self) -> list | None:
+        """Every page of model/list; None when a page fails."""
+        gathered: list = []
+        next_page = None
+        for request_id in itertools.count(1):
+            if time.monotonic() >= self.deadline:
+                break
+            params: dict[str, Any] = {'limit': 100, 'includeHidden': False}
+            if next_page:
+                params['cursor'] = next_page
+            page = self.ask({'method': 'model/list', 'id': request_id, 'params': params})
+            if not page or page.get('error'):
+                return None
+            body = page.get('result') or {}
+            gathered.extend(body.get('data') or [])
+            next_page = body.get('nextCursor')
+            if not next_page:
+                break
+        return gathered
+
+    def shut(self) -> None:
+        """Never leave the app-server running after the request."""
+        process = self.process
+        if process is None:
+            return
+        with suppress(Exception):
+            if process.stdin:
+                process.stdin.close()
+        try:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=2)
+        except Exception:  # noqa: BLE001 - terminate failed or it would not stop: force it
+            with suppress(Exception):
+                process.kill()
+
+
+def _summary(models: list) -> dict:
+    _remember_efforts(models)
+    _remember_tiers(models)
+    _remember_descriptions(models)
+    fallback = models[0]['id']
+    return dict(
+        models=[entry['id'] for entry in models],
+        items=models,
+        default_model=next((entry['id'] for entry in models if entry['is_default']), fallback),
+        source='codex-app-server',
+    )
+
+
+def list_models(
+    timeout: float = 20.0,
+    cli_path: str | None = None,
+    popen_factory=subprocess.Popen,
+    codex_home: str | None = None,
+) -> dict | None:
+    """Ask Codex app-server for ``model/list``.
+
+    Returns ``None`` when the CLI is old, missing or signed out, so the caller can use its fallback
+    source. The subprocess never outlives the request.
+
+    ``codex_home``: the login folder of an extra ChatGPT account (plan_accounts), so the list is
+    that account's own. None asks account 1's folder, as before."""
+    binary = cli_path or find_codex_cli()
+    if not binary:
+        return None
+    server = _AppServer(time.monotonic() + max(1.0, float(timeout)))
+    answer = None
+    try:
+        server.start([binary, 'app-server'], popen_factory, codex_home)
+        greeting = server.ask(_HANDSHAKE)
+        if greeting and not greeting.get('error'):
+            server.send({'method': 'initialized', 'params': {}})
+            listed = server.all_models()
+            models = [] if listed is None else _normalize_items(listed)
+            if models:
+                answer = _summary(models)
+    except _LAUNCH_ERRORS:
+        answer = None
     finally:
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        server.shut()
+    return answer

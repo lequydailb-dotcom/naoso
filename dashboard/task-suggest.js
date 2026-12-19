@@ -1,231 +1,406 @@
-/* task-suggest.js - goi y task kieu plugin obsidian-tasks, BAN GON cho editor Naota.
-   Hoat dong trong ban render dang sua (.ne-wys, ca editor cay lan khung sua tu chat):
+/* task-suggest.js: a small obsidian-tasks style helper for the Naota editor. It works inside the
+   editable rendered view (.ne-wys), both in the tree editor and in the edit frame opened from chat.
 
-   1) Go "- [ ]" roi AN CACH o dau mot dong thuong -> tu bien thanh task that (checkbox).
-   2) Dung CUOI mot dong task, AN CACH -> bung menu goi y NGAN (6 muc, khong ngop nhu
-      Obsidian): 📅 han chot, ⏳ du kien, 🛫 bat dau, ⏫🔼🔽 uu tien.
-   3) Chon muc ngay -> bung tiep: Hom nay / Ngay mai / Cuoi tuan / Tuan sau / Chon ngay...
-      -> chen "📅 2026-07-28 " ngay tai cho. Esc dong menu, go tiep thi menu tu tat.
+   1) Typing "- [ ]" at the start of a plain line and pressing Space turns it into a real
+      checkbox task.
+   2) Pressing Space at the END of a task line opens a SHORT menu (six entries, far fewer than
+      Obsidian): due date, scheduled date, start date, and high / medium / low priority.
+   3) A date entry opens a second list: Today / Tomorrow / Weekend / Next week / Pick a date...,
+      and the marker plus the date (for example "📅 2026-07-28 ") is typed at the caret.
+      Esc closes the menu; typing anything else closes it too.
 
-   Ky hieu chen ra dung chuan obsidian-tasks nen dataview/tasks block va server deu hieu.
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau. */
+   The markers follow the obsidian-tasks syntax, so dataview/tasks blocks and the server read
+   them. No em dash anywhere in this file. */
 (function () {
-  "use strict";
+	'use strict';
 
-  // File nay chay hai che do: trong trinh duyet va duoi node (test require no).
-  // Duoi node khong co window nen khong co ic() - tra ve chuoi rong de phan logic
-  // van test duoc ma khong phai keo ca tang icon vao.
-  var ic = (typeof window !== "undefined" && window.ic) ? window.ic : function () { return ""; };
+	// Two environments: the browser, and node when a test requires this file. Node has no
+	// window, hence no ic(); an empty string keeps the pure logic testable without the icon layer.
+	var ic =
+		typeof window !== 'undefined' && window.ic
+			? window.ic
+			: function () {
+					return '';
+				};
 
-  // Chu hien ra lay tu tu dien. Trong trinh duyet la window.t (i18n/index.js nap dau tien);
-  // duoi node khong co window nen doc thang vi.json, nho vay ban node van ra chu that chu
-  // khong phai ma khoa tran. Cung mot ly do voi ic() o tren.
-  function tw(khoa) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa);
-    try { return require("./i18n/vi.json")[khoa] || khoa; } catch (e) { return khoa; }
-  }
+	// Labels come from the dictionary: window.t in the browser (i18n/index.js loads first), the
+	// vi.json file under node, so the node build still shows real words instead of bare keys.
+	function tw(key) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key);
+		try {
+			return require('./i18n/vi.json')[key] || key;
+		} catch (err) {
+			return key;
+		}
+	}
 
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function pad(n) { return (n < 10 ? "0" : "") + n; }
-  function iso(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
-  function addDays(d, n) { var x = new Date(d.getTime()); x.setDate(x.getDate() + n); return x; }
+	var HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  // Cac lua chon ngay (thuan, test duoc): thu 7 / thu 2 GAN NHAT phia truoc mat
-  function tsDateOptions(now) {
-    now = now || new Date();
-    var dow = now.getDay();                       // 0 CN .. 6 T7
-    var toSat = (6 - dow + 7) % 7 || 7;
-    var toMon = (1 - dow + 7) % 7 || 7;
-    return [
-      { label: tw("cs.uz_today"), date: iso(now) },
-      { label: tw("tsug.ngay_mai"), date: iso(addDays(now, 1)) },
-      { label: tw("tsug.cuoi_tuan"), date: iso(addDays(now, toSat)) },
-      { label: tw("tsug.tuan_sau"), date: iso(addDays(now, toMon)) },
-      { label: tw("tsug.chon_ngay"), pick: true },
-    ];
-  }
-  // Dong vua go xong co phai khung task "- [ ]" / "- [x]" tron? (nbsp cua contenteditable -> space)
-  function tsTaskStart(text) {
-    return /^\s*[-*+]\s+\[(?: |x|X)?\]\s*$/.test(String(text == null ? "" : text).replace(/ /g, " "));
-  }
+	function esc(value) {
+		var text = value == null ? '' : String(value);
+		return text.replace(/[&<>"']/g, function (ch) {
+			return HTML_ENTITIES[ch];
+		});
+	}
 
-  // Hai thu KHAC NHAU trong bang nay, dung lan la sai:
-  //   menuIcon = ten icon Lucide, chi de HIEN trong menu goi y.
-  //   token / text = ky tu THAT duoc chen vao file .md. Day la cu phap cua
-  //     Obsidian Tasks nen BUOC phai giu nguyen emoji - doi la Obsidian khong
-  //     doc duoc nua va test_dataview_tasks.py se do.
-  // Ham chu khong phai hang: nhan phai lay tu dien lai moi lan mo menu, vi nguoi dung
-  // co the doi ngon ngu giua chung ma khong tai lai trang.
-  function mainItems() {
-    return [
-      { menuIcon: "calendar", label: tw("tsug.han_chot"), kind: "date", token: "📅" },
-      { menuIcon: "hourglass", label: tw("tsug.ngay_du_kien"), kind: "date", token: "⏳" },
-      { menuIcon: "plane-takeoff", label: tw("tsug.ngay_bat_dau"), kind: "date", token: "🛫" },
-      { menuIcon: "chevrons-up", label: tw("tsug.uu_tien_cao"), kind: "insert", text: "⏫ " },
-      { menuIcon: "chevron-up", label: tw("tsug.uu_tien_vua"), kind: "insert", text: "🔼 " },
-      { menuIcon: "chevron-down", label: tw("tsug.uu_tien_thap"), kind: "insert", text: "🔽 " },
-    ];
-  }
+	// contenteditable hands out non-breaking spaces; the checks below want ordinary ones.
+	var NBSP = /\u00a0/g;
 
-  // ---------------------------------------------------------------- popup (chi khi co DOM)
-  if (typeof document !== "undefined") {
-    var pop = null, items = [], sel = 0, mode = "main", token = "", savedRange = null;
+	function plainSpaces(text) {
+		return text.replace(NBSP, ' ');
+	}
 
-    function closePop() {
-      if (pop) { pop.remove(); pop = null; }
-      mode = "main"; token = ""; savedRange = null;
-    }
-    function renderPop() {
-      pop.innerHTML = items.map(function (it, i) {
-        return '<div class="ts-item' + (i === sel ? " sel" : "") + '" data-i="' + i + '">' +
-          (it.menuIcon ? '<span class="ts-ic">' + ic(it.menuIcon) + "</span>" : "") + esc(it.label) +
-          (it.date ? ' <span class="ts-date">' + esc(it.date) + "</span>" : "") + "</div>";
-      }).join("");
-    }
-    function openPop(list) {
-      items = list; sel = 0;
-      if (!pop) {
-        pop = document.createElement("div");
-        pop.className = "ts-pop";
-        document.body.appendChild(pop);
-        pop.addEventListener("mousedown", function (e) {
-          if (!e.target.closest(".ts-datein")) e.preventDefault();   // giu caret trong editor
-        });
-        pop.addEventListener("click", function (e) {
-          var it = e.target.closest(".ts-item");
-          if (it) choose(+it.dataset.i);
-        });
-      }
-      renderPop();
-      var s = window.getSelection();
-      if (s && s.rangeCount) {
-        var r = s.getRangeAt(0).getBoundingClientRect();
-        var left = r.left || 0, top = r.bottom || 0;
-        if (!left && !top && s.anchorNode) {   // caret o node rong: lay theo block
-          var elx = s.anchorNode.nodeType === 1 ? s.anchorNode : s.anchorNode.parentElement;
-          if (elx && elx.getBoundingClientRect) { var b = elx.getBoundingClientRect(); left = b.left; top = b.bottom; }
-        }
-        pop.style.left = Math.max(8, Math.min(left, window.innerWidth - 270)) + "px";
-        pop.style.top = Math.min(top + 4, window.innerHeight - 250) + "px";
-      }
-    }
-    function insertText(t) {
-      try { document.execCommand("insertText", false, t); } catch (e) {}
-    }
-    function restoreCaret() {
-      if (!savedRange) return;
-      try {
-        var s = window.getSelection();
-        s.removeAllRanges(); s.addRange(savedRange);
-      } catch (e) {}
-    }
-    function choose(i) {
-      var it = items[i];
-      if (!it) return;
-      if (mode === "main") {
-        if (it.kind === "insert") { insertText(it.text); closePop(); return; }
-        token = it.token; mode = "date";
-        openPop(tsDateOptions());
-        return;
-      }
-      if (it.pick) { showDatePicker(); return; }
-      insertText(token + " " + it.date + " ");
-      closePop();
-    }
-    function showDatePicker() {
-      try { savedRange = window.getSelection().getRangeAt(0).cloneRange(); } catch (e) { savedRange = null; }
-      pop.innerHTML = '<input type="date" class="ts-datein">';
-      var inp = pop.querySelector("input");
-      inp.addEventListener("change", function () {
-        var v = inp.value;
-        restoreCaret();
-        if (v) insertText(token + " " + v + " ");
-        closePop();
-      });
-      inp.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") { e.stopPropagation(); restoreCaret(); closePop(); }
-      });
-      setTimeout(function () {
-        try { inp.focus(); if (inp.showPicker) inp.showPicker(); } catch (e) {}
-      }, 0);
-    }
-    function placeCaretEnd(el) {
-      var r = document.createRange();
-      r.selectNodeContents(el); r.collapse(false);
-      var s = window.getSelection();
-      s.removeAllRanges(); s.addRange(r);
-    }
-    function caretAtEnd(li, s) {
-      try {
-        var r2 = document.createRange();
-        r2.selectNodeContents(li);
-        r2.setStart(s.anchorNode, s.anchorOffset);
-        return r2.toString().replace(/ /g, " ").trim() === "";
-      } catch (e) { return false; }
-    }
-    var CB_HTML = '<input type="checkbox" class="md-cb" contenteditable="false"> ';
-    function convertToTask(block, checked) {
-      var ul = document.createElement("ul");
-      var li = document.createElement("li");
-      li.className = "task-item" + (checked ? " task-done" : "");
-      li.innerHTML = checked ? CB_HTML.replace("> ", " checked> ") : CB_HTML;
-      ul.appendChild(li);
-      block.replaceWith(ul);
-      placeCaretEnd(li);
-    }
-    function convertLiToTask(li, checked) {
-      li.classList.add("task-item");
-      li.innerHTML = checked ? CB_HTML.replace("> ", " checked> ") : CB_HTML;
-      placeCaretEnd(li);
-    }
+	function twoDigits(n) {
+		return n < 10 ? '0' + n : String(n);
+	}
 
-    // AN CACH trong editor: (a) "- [ ]" tron -> task that; (b) cuoi dong task -> menu goi y
-    document.addEventListener("keyup", function (e) {
-      if (e.key !== " ") return;
-      var wys = e.target && e.target.closest ? e.target.closest(".ne-wys") : null;
-      if (!wys) return;
-      var s = window.getSelection();
-      if (!s || !s.rangeCount || !s.isCollapsed) return;
-      var node = s.anchorNode;
-      var elx = node && (node.nodeType === 1 ? node : node.parentElement);
-      if (!elx || !wys.contains(elx)) return;
-      var li = elx.closest ? elx.closest("li") : null;
-      if (li && li.classList.contains("task-item")) {
-        if (caretAtEnd(li, s)) { mode = "main"; openPop(mainItems()); }
-        return;
-      }
-      var block = li || (elx.closest ? elx.closest("p,div,h1,h2,h3,h4,h5,h6") : null);
-      if (!block || block === wys || block.classList.contains("ne-wys")) return;
-      var txt = (block.textContent || "").replace(/ /g, " ");
-      if (li) {
-        // trong li thuong (danh sach bullet): go "[ ]" + cach -> chuyen li thanh task
-        if (/^\s*\[(?: |x|X)?\]\s*$/.test(txt)) convertLiToTask(li, /[xX]/.test(txt));
-        return;
-      }
-      if (tsTaskStart(txt)) convertToTask(block, /\[[xX]\]/.test(txt));
-    });
+	function isoDay(day) {
+		return [day.getFullYear(), twoDigits(day.getMonth() + 1), twoDigits(day.getDate())].join('-');
+	}
 
-    // Dieu huong menu bang phim (capture + stopImmediate de khong dung Esc/Enter cua editor)
-    document.addEventListener("keydown", function (e) {
-      if (!pop) return;
-      if (pop.querySelector(".ts-datein")) return;   // dang o o chon ngay: input tu xu ly
-      if (e.key === "ArrowDown") { sel = (sel + 1) % items.length; renderPop(); e.preventDefault(); e.stopImmediatePropagation(); }
-      else if (e.key === "ArrowUp") { sel = (sel - 1 + items.length) % items.length; renderPop(); e.preventDefault(); e.stopImmediatePropagation(); }
-      else if (e.key === "Enter") { e.preventDefault(); e.stopImmediatePropagation(); choose(sel); }
-      else if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); closePop(); }
-      else if (e.key.length === 1) closePop();       // go tiep (ke ca cach) -> menu tu tat
-    }, true);
-    document.addEventListener("mousedown", function (e) {
-      if (pop && !pop.contains(e.target)) closePop();
-    });
-    window.addEventListener("scroll", function () { closePop(); }, true);
-  }
+	function shiftDays(day, count) {
+		var moved = new Date(day.getTime());
+		moved.setDate(moved.getDate() + count);
+		return moved;
+	}
 
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { tsDateOptions: tsDateOptions, tsTaskStart: tsTaskStart };
-  }
+	// Days from `today` to the next `weekday` (0 = Sunday): 1 to 7, never 0, so standing on that
+	// weekday points at the following week.
+	function daysUntil(weekday, today) {
+		var gap = (weekday - today.getDay() + 7) % 7;
+		return gap === 0 ? 7 : gap;
+	}
+
+	// Date choices (pure, tested): the NEXT Saturday and the NEXT Monday ahead.
+	function tsDateOptions(now) {
+		var today = now || new Date();
+		return [
+			{ label: tw('cs.uz_today'), date: isoDay(today) },
+			{ label: tw('tsug.ngay_mai'), date: isoDay(shiftDays(today, 1)) },
+			{ label: tw('tsug.cuoi_tuan'), date: isoDay(shiftDays(today, daysUntil(6, today))) },
+			{ label: tw('tsug.tuan_sau'), date: isoDay(shiftDays(today, daysUntil(1, today))) },
+			{ label: tw('tsug.chon_ngay'), pick: true },
+		];
+	}
+
+	var BARE_TASK_LINE = /^\s*[-*+]\s+\[(?: |x|X)?\]\s*$/;
+
+	// Is the line just typed an empty "- [ ]" / "- [x]" task frame and nothing else?
+	function tsTaskStart(text) {
+		var line = text == null ? '' : String(text);
+		return BARE_TASK_LINE.test(plainSpaces(line));
+	}
+
+	// Each entry carries two different things that must not be mixed up:
+	//   menuIcon      a Lucide icon name, only DRAWN in the menu;
+	//   token / text  the real characters written into the .md file. They are Obsidian Tasks
+	//                 syntax and must stay these emoji, or Obsidian stops reading them and
+	//                 test_dataview_tasks.py fails.
+	// A function, not a constant: the labels are looked up each time the menu opens, because the
+	// person may switch language without reloading the page.
+	function menuEntries() {
+		return [
+			{ menuIcon: 'calendar', label: tw('tsug.han_chot'), kind: 'date', token: '📅' },
+			{ menuIcon: 'hourglass', label: tw('tsug.ngay_du_kien'), kind: 'date', token: '⏳' },
+			{ menuIcon: 'plane-takeoff', label: tw('tsug.ngay_bat_dau'), kind: 'date', token: '🛫' },
+			{ menuIcon: 'chevrons-up', label: tw('tsug.uu_tien_cao'), kind: 'insert', text: '⏫ ' },
+			{ menuIcon: 'chevron-up', label: tw('tsug.uu_tien_vua'), kind: 'insert', text: '🔼 ' },
+			{ menuIcon: 'chevron-down', label: tw('tsug.uu_tien_thap'), kind: 'insert', text: '🔽 ' },
+		];
+	}
+
+	// Everything below needs a page.
+	if (typeof document !== 'undefined') {
+		var popup = null;
+		var entries = [];
+		var active = 0;
+		var stage = 'main';
+		var marker = '';
+		var keptRange = null;
+		var CHECKBOX = '<input type="checkbox" class="md-cb" contenteditable="false"> ';
+		var CHECKBOX_DONE = CHECKBOX.replace('> ', ' checked> ');
+
+		function hideMenu() {
+			if (popup) {
+				popup.remove();
+				popup = null;
+			}
+			stage = 'main';
+			marker = '';
+			keptRange = null;
+		}
+
+		function entryHtml(entry, index) {
+			var classes = index === active ? 'ts-item sel' : 'ts-item';
+			var icon = entry.menuIcon ? '<span class="ts-ic">' + ic(entry.menuIcon) + '</span>' : '';
+			var when = entry.date ? ' <span class="ts-date">' + esc(entry.date) + '</span>' : '';
+			return (
+				'<div class="' +
+				classes +
+				'" data-i="' +
+				index +
+				'">' +
+				icon +
+				esc(entry.label) +
+				when +
+				'</div>'
+			);
+		}
+
+		function drawMenu() {
+			popup.innerHTML = entries.map(entryHtml).join('');
+		}
+
+		function buildPopup() {
+			var box = document.createElement('div');
+			box.className = 'ts-pop';
+			document.body.appendChild(box);
+			box.addEventListener('mousedown', function (e) {
+				// Keep the caret in the editor, except when the date input is being used.
+				if (!e.target.closest('.ts-datein')) e.preventDefault();
+			});
+			box.addEventListener('click', function (e) {
+				var row = e.target.closest('.ts-item');
+				if (row) choose(Number(row.dataset.i));
+			});
+			return box;
+		}
+
+		// Where the caret is on screen. A caret in an empty node reports a zero box, so the
+		// enclosing element's box is used instead.
+		function caretPoint(selection) {
+			var box = selection.getRangeAt(0).getBoundingClientRect();
+			var point = { left: box.left || 0, top: box.bottom || 0 };
+			if (point.left || point.top || !selection.anchorNode) return point;
+			var anchor = selection.anchorNode;
+			var holder = anchor.nodeType === 1 ? anchor : anchor.parentElement;
+			if (holder && holder.getBoundingClientRect) {
+				var outer = holder.getBoundingClientRect();
+				point.left = outer.left;
+				point.top = outer.bottom;
+			}
+			return point;
+		}
+
+		function showMenu(list) {
+			entries = list;
+			active = 0;
+			if (!popup) popup = buildPopup();
+			drawMenu();
+			var selection = window.getSelection();
+			if (!selection || !selection.rangeCount) return;
+			var point = caretPoint(selection);
+			var left = Math.min(point.left, window.innerWidth - 270);
+			popup.style.left = Math.max(8, left) + 'px';
+			popup.style.top = Math.min(point.top + 4, window.innerHeight - 250) + 'px';
+		}
+
+		function insertText(text) {
+			try {
+				document.execCommand('insertText', false, text);
+			} catch (err) {
+				// Nothing to do: the browser refused the edit.
+			}
+		}
+
+		function putCaretBack() {
+			if (!keptRange) return;
+			try {
+				var selection = window.getSelection();
+				selection.removeAllRanges();
+				selection.addRange(keptRange);
+			} catch (err) {
+				// The saved range no longer fits the document; leave the caret alone.
+			}
+		}
+
+		function writeDated(day) {
+			insertText(marker + ' ' + day + ' ');
+		}
+
+		function choose(index) {
+			var entry = entries[index];
+			if (!entry) return;
+			if (stage !== 'main') {
+				if (entry.pick) {
+					askForDate();
+					return;
+				}
+				writeDated(entry.date);
+				hideMenu();
+				return;
+			}
+			if (entry.kind === 'insert') {
+				insertText(entry.text);
+				hideMenu();
+				return;
+			}
+			marker = entry.token;
+			stage = 'date';
+			showMenu(tsDateOptions());
+		}
+
+		function askForDate() {
+			try {
+				keptRange = window.getSelection().getRangeAt(0).cloneRange();
+			} catch (err) {
+				keptRange = null;
+			}
+			popup.innerHTML = '<input type="date" class="ts-datein">';
+			var field = popup.querySelector('input');
+			field.addEventListener('change', function () {
+				var picked = field.value;
+				putCaretBack();
+				if (picked) writeDated(picked);
+				hideMenu();
+			});
+			field.addEventListener('keydown', function (e) {
+				if (e.key !== 'Escape') return;
+				e.stopPropagation();
+				putCaretBack();
+				hideMenu();
+			});
+			setTimeout(function () {
+				try {
+					field.focus();
+					if (field.showPicker) field.showPicker();
+				} catch (err) {
+					// showPicker needs a user gesture in some browsers; focus alone is fine.
+				}
+			}, 0);
+		}
+
+		function caretToEnd(el) {
+			var range = document.createRange();
+			range.selectNodeContents(el);
+			range.collapse(false);
+			var selection = window.getSelection();
+			selection.removeAllRanges();
+			selection.addRange(range);
+		}
+
+		// True when only whitespace follows the caret inside this list item.
+		function caretAtEnd(item, selection) {
+			try {
+				var rest = document.createRange();
+				rest.selectNodeContents(item);
+				rest.setStart(selection.anchorNode, selection.anchorOffset);
+				return plainSpaces(rest.toString()).trim() === '';
+			} catch (err) {
+				return false;
+			}
+		}
+
+		function fillAsTask(item, checked) {
+			item.innerHTML = checked ? CHECKBOX_DONE : CHECKBOX;
+			caretToEnd(item);
+		}
+
+		function blockToTask(block, checked) {
+			var list = document.createElement('ul');
+			var item = document.createElement('li');
+			item.className = checked ? 'task-item task-done' : 'task-item';
+			list.appendChild(item);
+			block.replaceWith(list);
+			fillAsTask(item, checked);
+		}
+
+		function itemToTask(item, checked) {
+			item.classList.add('task-item');
+			fillAsTask(item, checked);
+		}
+
+		function elementOf(node) {
+			if (!node) return null;
+			return node.nodeType === 1 ? node : node.parentElement;
+		}
+
+		// Space in the editor: (a) a bare "- [ ]" becomes a real task; (b) at the end of a task
+		// line the suggestion menu opens.
+		document.addEventListener('keyup', function (e) {
+			if (e.key !== ' ') return;
+			var target = e.target;
+			var editor = target && target.closest ? target.closest('.ne-wys') : null;
+			if (!editor) return;
+			var selection = window.getSelection();
+			if (!selection || !selection.rangeCount || !selection.isCollapsed) return;
+			var here = elementOf(selection.anchorNode);
+			if (!here || !editor.contains(here)) return;
+			var item = here.closest ? here.closest('li') : null;
+			if (item && item.classList.contains('task-item')) {
+				if (caretAtEnd(item, selection)) {
+					stage = 'main';
+					showMenu(menuEntries());
+				}
+				return;
+			}
+			var block = item;
+			if (!block && here.closest) block = here.closest('p,div,h1,h2,h3,h4,h5,h6');
+			if (!block || block === editor || block.classList.contains('ne-wys')) return;
+			var line = plainSpaces(block.textContent || '');
+			if (!item) {
+				if (tsTaskStart(line)) blockToTask(block, /\[[xX]\]/.test(line));
+				return;
+			}
+			// A plain bullet: typing "[ ]" then Space turns that item into a task.
+			if (/^\s*\[(?: |x|X)?\]\s*$/.test(line)) itemToTask(item, /[xX]/.test(line));
+		});
+
+		function swallow(e) {
+			e.preventDefault();
+			e.stopImmediatePropagation();
+		}
+
+		function moveSelection(step) {
+			active = (active + step + entries.length) % entries.length;
+			drawMenu();
+		}
+
+		// Menu keys, in the capture phase and stopped there, so the editor never also acts on
+		// Esc or Enter.
+		document.addEventListener(
+			'keydown',
+			function (e) {
+				if (!popup) return;
+				// While the date input is open it handles its own keys.
+				if (popup.querySelector('.ts-datein')) return;
+				switch (e.key) {
+					case 'ArrowDown':
+						moveSelection(1);
+						swallow(e);
+						break;
+					case 'ArrowUp':
+						moveSelection(-1);
+						swallow(e);
+						break;
+					case 'Enter':
+						swallow(e);
+						choose(active);
+						break;
+					case 'Escape':
+						swallow(e);
+						hideMenu();
+						break;
+					default:
+						// Any other printable key (Space included) means the person kept typing.
+						if (e.key.length === 1) hideMenu();
+				}
+			},
+			true,
+		);
+		document.addEventListener('mousedown', function (e) {
+			if (popup && !popup.contains(e.target)) hideMenu();
+		});
+		window.addEventListener(
+			'scroll',
+			function () {
+				hideMenu();
+			},
+			true,
+		);
+	}
+
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = { tsDateOptions: tsDateOptions, tsTaskStart: tsTaskStart };
+	}
 })();

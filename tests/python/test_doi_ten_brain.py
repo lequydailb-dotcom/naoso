@@ -108,7 +108,7 @@ check(
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'Telegram /brain khớp cả tên mới lẫn tên thư mục',
-    'return [x.lower() for x in (b.get("label") or "", b["name"]) if x]' in src,
+    'return [name.lower() for name in (entry.get("label") or "", entry["name"]) if name]' in src,
 )
 check(
     'không còn chỗ hiện tên brain bằng Path(_brain_root(...)).name',
@@ -141,8 +141,12 @@ check('ô chọn brain hiện label', '(b.label || b.name) + n' in js)
 lenh = (ROOT / 'dashboard' / 'chat-lenh.js').read_text(encoding='utf-8')
 check(
     'lệnh /brain trong chat nhận cả tên thư mục cũ',
-    'if (!k.hit && !k.nhieu.length) k = khopTen(brains, arg, function (b) { return b.name; });'
-    in lenh,
+    re.search(
+        r'if \(!match\.hit && match\.nhieu\.length === 0\) \{\s*'
+        r'match = khopTen\(brains, arg, function \(b\) \{\s*return b\.name;',
+        lenh,
+    )
+    is not None,
 )
 cs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 # trang Việc cũ rời console.js; trang Nhiệm vụ (tasks.js) chọn brain để chuyển, sao chép việc.
@@ -160,7 +164,7 @@ check(
 bp = (ROOT / 'dashboard' / 'brain-picker.js').read_text(encoding='utf-8')
 check(
     'mỗi dòng trong khung chọn não có nút Đổi tên',
-    'actBtn("rename", "pencil"' in bp and 'root.NaotaBrains.rename(edit.value, edit.text)' in bp,
+    "actBtn('rename', 'pencil'" in bp and 'api.rename(form.value, form.text)' in bp,
 )
 import json  # noqa: E402
 

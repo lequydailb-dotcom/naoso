@@ -1,291 +1,551 @@
-/* Chatbot v5 inbox pieces, used by conversations.js.
+/* HTML builders for the Chatbot v5 inbox, used by conversations.js.
  *
- * Pure HTML builders, so node can test them without a DOM: the channel picker (tick several accounts), the two-level
- * "Filter" menu, the "Who replies" bar of a chat, the draft box, the quick "who" filters and the sentence for each
- * "who is handling it" code the server sends (server/inbox_state.py). Drawing and events stay in conversations.js.
+ * Every function returns a string, so node can test them without a DOM: the channel picker
+ * (several accounts can be ticked), the two-level Filter menu, the "who replies" bar of a chat,
+ * the draft box, the "who" views of the list and the sentence for each "who is handling it" code
+ * the server sends (server/inbox_state.py). Rendering and event wiring live in conversations.js.
  *
- * Words on screen: "A.I." with dots and "bạn" in Vietnamese; keys `ib.*` in dashboard/i18n. */
+ * On screen Vietnamese writes "A.I." with dots and says "bạn"; the keys are `ib.*` in
+ * dashboard/i18n. */
 (function () {
-  "use strict";
+	'use strict';
 
-  function tt(k, v) { return window.t(k, v); }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  function noIcon() { return ""; }
+	const say = (key, vars) => window.t(key, vars);
+	const ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ENTITIES[ch]);
+	const noIcon = () => '';
+	const num = (value) => Number(value) || 0;
+	const sumOf = (values) => values.reduce((total, value) => total + num(value), 0);
+	const unique = (items) => items.filter((item, index) => items.indexOf(item) === index);
 
-  // The four colours of "who is handling it", and the label of each.
-  var WHO = ["you", "ai", "owner", "log"];
-  function whoLabel(who) { return tt("ib.who_" + (WHO.indexOf(who) >= 0 ? who : "log")); }
+	// The four "who is handling it" colours; unknown values fall back to the log.
+	const WHO = ['you', 'ai', 'owner', 'log'];
+	const whoLabel = (who) => say('ib.who_' + (WHO.includes(who) ? who : 'log'));
 
-  // One sentence about the chat, for the coloured bar under its name. `khi` is the bot's "reply when" in groups.
-  function whoSentence(c) {
-    var x = c || {}, code = String(x.who_code || "");
-    if (code === "pending") return tt("ib.wc_pending", { n: Number(x.ai_pending) || 1 });
-    if (code === "ai" && x.chat_type === "group" && x.reply_when) return tt("ib.wc_ai_group", { khi: tt("ib.khi_" + x.reply_when) });
-    var known = ["draft_ready", "waiting", "waiting_you", "bot_off_waiting", "ai", "draft_mode", "you", "not_allowed", "no_bot",
-                 "no_bot_wanted", "bot_off"];
-    return tt("ib.wc_" + (known.indexOf(code) >= 0 ? code : "not_allowed"));
-  }
+	// Codes that have their own sentence; anything else reads as "not allowed".
+	const WHO_SENTENCES = [
+		'draft_ready',
+		'waiting',
+		'waiting_you',
+		'bot_off_waiting',
+		'ai',
+		'draft_mode',
+		'you',
+		'not_allowed',
+		'no_bot',
+		'no_bot_wanted',
+		'bot_off',
+	];
 
-  // The "who" view of the list: one dropdown instead of four chips that wrapped onto two lines in
-  // the narrow list column. The button keeps the current view and its count in sight; the menu says what each one
-  // means. `counts` = server who_counts; null on the first paint, when no number is shown yet.
-  var WHO_VIEWS = ["you", "ai", "owner", ""];
-  function whoCount(w, counts) {
-    var n = counts || {};
-    if (w) return Number(n[w]) || 0;
-    return ["you", "ai", "owner", "log"].reduce(function (s, k) { return s + (Number(n[k]) || 0); }, 0);
-  }
-  function whoMark(w, I) { return w ? '<span class="ib-dot w-' + w + '"></span>' : I("inbox"); }
-  function whoButtonHtml(current, counts, icon) {
-    var I = icon || noIcon, w = WHO_VIEWS.indexOf(current || "") >= 0 ? current || "" : "";
-    return whoMark(w, I) + '<span class="ib-who-t">' + esc(tt("ib.wq_" + (w || "all"))) + '</span>' +
-      (counts ? '<span class="ib-qn' + (w === "you" ? " you" : "") + '">' + whoCount(w, counts) + '</span>' : "") + I("chevron-down");
-  }
-  function whoMenuHtml(current, counts, icon) {
-    var I = icon || noIcon;
-    return WHO_VIEWS.map(function (w) {
-      var on = (current || "") === w;
-      return '<button type="button" class="ib-wm-o' + (on ? " on" : "") + (w ? "" : " all") + '" role="menuitemradio" aria-checked="' + on +
-        '" data-who="' + w + '">' + whoMark(w, I) + '<span class="ib-wm-t"><b>' + esc(tt("ib.wq_" + (w || "all"))) + '</b><small>' +
-        esc(tt("ib.wq_" + (w || "all") + "_d")) + '</small></span>' + (counts ? '<span class="ib-qn">' + whoCount(w, counts) + '</span>' : "") +
-        '<span class="ib-wm-ck">' + (on ? I("check") : "") + '</span></button>';
-    }).join("");
-  }
+	// One sentence for the coloured bar under the chat's name. In groups `khi` is the bot's
+	// "reply when" setting.
+	function whoSentence(chat) {
+		const info = chat || {};
+		const code = String(info.who_code || '');
+		if (code === 'pending') return say('ib.wc_pending', { n: Number(info.ai_pending) || 1 });
+		const groupAi = code === 'ai' && info.chat_type === 'group' && info.reply_when;
+		if (groupAi) return say('ib.wc_ai_group', { khi: say('ib.khi_' + info.reply_when) });
+		return say('ib.wc_' + (WHO_SENTENCES.includes(code) ? code : 'not_allowed'));
+	}
 
-  // ---- the channel picker -------------------------------------------------------------------------------------------
-  // `accounts`: the brain's channel accounts (GET /channels/accounts: account_key, channel, label, bot_name...).
-  // `sel`: ticked account keys (empty = every channel). `you`: "Needs you" per account key. `logo(channel)`: the
-  // channel's real logo (Icons.kenh). `labelOf(channel)`: the channel's name.
-  function pickerSummary(accounts, sel) {
-    var picked = (accounts || []).filter(function (a) { return (sel || []).indexOf(a.account_key) >= 0; });
-    if (!picked.length) return { title: tt("ib.pk_all"), sub: tt("ib.pk_merge", { n: (accounts || []).length }), channels: [] };
-    var chans = [];
-    picked.forEach(function (a) { if (chans.indexOf(a.channel) < 0) chans.push(a.channel); });
-    if (picked.length === 1) return { title: picked[0].label || "", sub: "", channels: chans, one: picked[0] };
-    return { title: tt("ib.pk_n", { n: picked.length }), sub: picked.map(function (a) { return a.label; }).join(", "), channels: chans };
-  }
+	// The "who" view of the list is one dropdown rather than four chips (they wrapped onto two
+	// lines in the narrow list column). The button shows the current view and its count; the
+	// menu explains each view. `counts` is the server's who_counts, null on the first paint.
+	const WHO_VIEWS = ['you', 'ai', 'owner', ''];
+	function whoCount(view, counts) {
+		const table = counts || {};
+		return view ? num(table[view]) : sumOf(WHO.map((key) => table[key]));
+	}
+	const whoMark = (view, icon) => (view ? `<span class="ib-dot w-${view}"></span>` : icon('inbox'));
+	const viewKey = (view) => 'ib.wq_' + (view || 'all');
 
-  function pickerHtml(accounts, sel, you, q, logo, labelOf, icon) {
-    var I = icon || noIcon, L = logo || noIcon, s = sel || [], y = you || {}, qq = String(q || "").toLowerCase();
-    var total = Object.keys(y).reduce(function (n, k) { return n + (Number(y[k]) || 0); }, 0);
-    var all = !s.length;
-    var h = '<div class="ib-pk-search"><span class="ib-sicon">' + I("search") + '</span><input type="search" class="ib-pk-q" placeholder="' +
-      esc(tt("ib.pk_search")) + '" value="' + esc(q || "") + '"></div>' +
-      '<label class="ib-pk-it' + (all ? " on" : "") + '"><input type="checkbox" class="ib-pk-all"' + (all ? " checked" : "") + '>' +
-        '<span class="ib-pk-logo">' + I("layers") + '</span><span class="ib-pk-t"><b>' + esc(tt("ib.pk_all")) + '</b><small>' +
-        esc(tt("ib.pk_all_sub")) + '</small></span>' + (total ? '<span class="ib-cnt">' + total + '</span>' : "") + '</label>';
-    var order = [];
-    (accounts || []).forEach(function (a) { if (order.indexOf(a.channel) < 0) order.push(a.channel); });
-    order.forEach(function (ch) {
-      var ds = (accounts || []).filter(function (a) {
-        return a.channel === ch && (!qq || String(a.label || "").toLowerCase().indexOf(qq) >= 0 ||
-                                    String(a.bot_name || "").toLowerCase().indexOf(qq) >= 0);
-      });
-      if (!ds.length) return;
-      var nOn = ds.filter(function (a) { return s.indexOf(a.account_key) >= 0; }).length;
-      // a channel is
-      // a section title, not one more row shaped like its accounts. A tinted band, the name in small capitals with how
-      // many nicks or Pages it holds, and the "tick the whole channel" box at the right end instead of the left, where
-      // every account row has its own.
-      var name = labelOf ? labelOf(ch) : ch;
-      h += '<label class="ib-pk-grp" title="' + esc(tt("ib.pk_grp_all", { channel: name })) + '">' +
-        '<span class="ib-pk-glogo">' + L(ch) + '</span><span class="ib-pk-gname">' + esc(name) + '</span>' +
-        '<span class="ib-pk-gn">' + ds.length + '</span>' +
-        '<input type="checkbox" class="ib-pk-ch" aria-label="' + esc(tt("ib.pk_grp_all", { channel: name })) + '" data-ch="' + esc(ch) + '"' +
-        (nOn === ds.length ? " checked" : "") + (nOn && nOn < ds.length ? ' data-half="1"' : "") + '></label>';
-      ds.forEach(function (a) {
-        var on = s.indexOf(a.account_key) >= 0, n = Number(y[a.account_key]) || 0;
-        h += '<label class="ib-pk-it' + (on ? " on" : "") + '"><input type="checkbox" class="ib-pk-acc" data-k="' + esc(a.account_key) + '"' +
-          (on ? " checked" : "") + '><span class="ib-pk-logo">' + L(a.channel) + '</span><span class="ib-pk-t"><b>' + esc(a.label) + '</b><small>' +
-          esc(a.bot_name ? tt("ib.pk_ai", { bot: a.bot_name }) : tt("ib.pk_no_ai")) + '</small></span>' +
-          (n ? '<span class="ib-cnt">' + n + '</span>' : "") + '</label>';
-      });
-    });
-    return h + '<div class="ib-pk-foot"><button type="button" class="ib-link ib-pk-manage">' + I("plus") + ' ' + esc(tt("ib.pk_manage")) + '</button>' +
-      '<span class="ib-pk-acts">' + (s.length ? '<button type="button" class="s-btn-ghost ib-pk-clear">' + esc(tt("ib.pk_clear")) + '</button>' : "") +
-      '<button type="button" class="s-btn ib-pk-done">' + esc(tt("ib.pk_done")) + (s.length ? " (" + s.length + ")" : "") + '</button></span></div>';
-  }
+	function whoButtonHtml(current, counts, icon) {
+		const draw = icon || noIcon;
+		const view = WHO_VIEWS.includes(current || '') ? current || '' : '';
+		const badge = counts
+			? `<span class="ib-qn${view === 'you' ? ' you' : ''}">${whoCount(view, counts)}</span>`
+			: '';
+		return (
+			whoMark(view, draw) +
+			`<span class="ib-who-t">${esc(say(viewKey(view)))}</span>` +
+			badge +
+			draw('chevron-down')
+		);
+	}
 
-  // ---- the "Filter" menu: categories on the left, the options of the open one on the right (like Pancake's) ----------
-  // `st`: the sanitised filter state; `tags`: the owner's tags; `facets`, `bots`: from the list endpoint.
-  function filterCats(st) {
-    var s = st || {};
-    return [
-      { id: "time", icon: "calendar", key: "ib.f_time", n: s.when ? 1 : 0 },
-      { id: "tagsAny", icon: "tag", key: "ib.f_tags_any", n: (s.tagsAny || []).length },
-      { id: "tagsNone", icon: "tag", key: "ib.f_tags_none", n: (s.tagsNone || []).length },
-      { id: "type", icon: "users", key: "ib.f_type", n: s.type ? 1 : 0 },
-      { id: "bot", icon: "headset", key: "ib.f_bot", n: s.bot ? 1 : 0 },
-      { id: "status", icon: "mail", key: "ib.f_status", n: s.status ? 1 : 0 },
-      { id: "last", icon: "message-circle", key: "ib.f_last", n: s.lastBy ? 1 : 0 },
-      { id: "contact", icon: "phone", key: "ib.f_info", n: (s.contact ? 1 : 0) + (s.pinned ? 1 : 0) },
-    ];
-  }
+	function whoMenuHtml(current, counts, icon) {
+		const draw = icon || noIcon;
+		const option = (view) => {
+			const picked = (current || '') === view;
+			const classes = 'ib-wm-o' + (picked ? ' on' : '') + (view ? '' : ' all');
+			const badge = counts ? `<span class="ib-qn">${whoCount(view, counts)}</span>` : '';
+			return (
+				`<button type="button" class="${classes}" role="menuitemradio" aria-checked="${picked}" data-who="${view}">` +
+				whoMark(view, draw) +
+				`<span class="ib-wm-t"><b>${esc(say(viewKey(view)))}</b><small>${esc(say(viewKey(view) + '_d'))}</small></span>` +
+				badge +
+				`<span class="ib-wm-ck">${picked ? draw('check') : ''}</span></button>`
+			);
+		};
+		return WHO_VIEWS.map(option).join('');
+	}
 
-  function radio(name, value, cur, text) {
-    var on = String(value) === String(cur || "");
-    return '<label class="ib-fm-o"><input type="radio" name="' + name + '" data-v="' + esc(value) + '"' + (on ? " checked" : "") + '> <span>' +
-      esc(text) + '</span></label>';
-  }
+	// ---- Channel picker -------------------------------------------------------------------
+	// `accounts`: the brain's channel accounts (GET /channels/accounts: account_key, channel,
+	// label, bot_name...). `sel`: ticked account keys, empty meaning every channel. `you`:
+	// "needs you" count per account key. `logo(channel)`: the channel's real logo
+	// (Icons.kenh). `labelOf(channel)`: the channel's display name.
+	function pickerSummary(accounts, sel) {
+		const all = accounts || [];
+		const ticked = sel || [];
+		const picked = all.filter((account) => ticked.includes(account.account_key));
+		if (picked.length === 0) {
+			return { title: say('ib.pk_all'), sub: say('ib.pk_merge', { n: all.length }), channels: [] };
+		}
+		const channels = unique(picked.map((account) => account.channel));
+		if (picked.length === 1) {
+			return { title: picked[0].label || '', sub: '', channels, one: picked[0] };
+		}
+		return {
+			title: say('ib.pk_n', { n: picked.length }),
+			sub: picked.map((account) => account.label).join(', '),
+			channels,
+		};
+	}
 
-  function filterMenuHtml(st, cat, tags, facets, bots, icon, tagChip) {
-    var I = icon || noIcon, s = st || {}, f = facets || {}, c = cat || "time";
-    var cats = filterCats(s).map(function (k) {
-      return '<button type="button" class="ib-fm-cat' + (k.id === c ? " on" : "") + '" data-cat="' + k.id + '">' + I(k.icon) +
-        '<span>' + esc(tt(k.key)) + '</span>' + (k.n ? '<span class="ib-fm-n">' + k.n + '</span>' : "") + '</button>';
-    }).join("");
-    var o = "";
-    if (c === "tagsAny" || c === "tagsNone") {
-      var on = s[c] || [];
-      o = (tags || []).length ? (tags || []).map(function (g) {
-        var y = on.indexOf(String(g.id)) >= 0;
-        return '<label class="ib-fm-o"><input type="checkbox" data-tag="' + esc(g.id) + '"' + (y ? " checked" : "") + '> ' +
-          (tagChip ? tagChip(g) : esc(g.name)) + '</label>';
-      }).join("") : '<div class="ib-fm-none">' + esc(tt("ib.f_no_tags")) + '</div>';
-    } else if (c === "type") {
-      var t = f.type || {};
-      o = radio("ib-type", "", s.type, tt("ht.f_type_all")) + radio("ib-type", "group", s.type, tt("ht.f_type_group", { n: Number(t.group) || 0 })) +
-        radio("ib-type", "private", s.type, tt("ht.f_type_private", { n: Number(t.private) || 0 }));
-    } else if (c === "bot") {
-      o = radio("ib-bot", "", s.bot, tt("ht.f_bot_all", { n: Number(f.tong) || 0 }));
-      (bots || []).slice().sort(function (a, b) { return String(a.name).localeCompare(String(b.name), "vi"); }).forEach(function (b) {
-        o += radio("ib-bot", b.id, s.bot, b.name + " (" + (Number(b.tong) || 0) + ")");
-      });
-      var none = f.bots && f.bots[""];
-      if (none) o += radio("ib-bot", "-", s.bot, tt("ht.f_bot_none", { n: Number(none.tong) || 0 }));
-    } else if (c === "status") {
-      var stt = f.status || {};
-      o = radio("ib-st", "", s.status, tt("ht.f_st_all")) + radio("ib-st", "unread", s.status, tt("ht.f_st_unread", { n: Number(stt.unread) || 0 })) +
-        radio("ib-st", "waiting", s.status, tt("ht.f_st_wait", { n: Number(stt.need_reply) || 0 })) +
-        radio("ib-st", "hidden", s.status, tt("ht.f_st_hidden", { n: Number(stt.hidden) || 0 }));
-    } else if (c === "time") {
-      // The calendar for any days first (it is the one a long list would hide), then the quick ranges (date-range.js).
-      var DR = window.NaotaDateRange, cur = s.when && s.when.preset ? s.when.preset : s.when ? "custom" : "";
-      o = '<button type="button" class="s-btn-ghost ib-fm-cal' + (cur === "custom" ? " on" : "") + '">' + I("calendar") + ' ' +
-        esc(cur === "custom" && DR ? DR.label(s.when) : tt("ib.f_time_pick")) + '</button>' +
-        radio("ib-time", "", cur, tt("dr.all")) + ((DR && DR.PRESETS) || []).map(function (p) {
-          return radio("ib-time", p, cur, DR.label({ preset: p }));
-        }).join("");
-    } else if (c === "last") {
-      o = radio("ib-last", "", s.lastBy, tt("ib.f_last_any")) + radio("ib-last", "customer", s.lastBy, tt("ib.f_last_customer")) +
-        radio("ib-last", "ai", s.lastBy, tt("ib.f_last_ai")) + radio("ib-last", "human", s.lastBy, tt("ib.f_last_you"));
-    } else {
-      o = '<label class="ib-fm-o"><input type="checkbox" class="ib-fm-contact"' + (s.contact ? " checked" : "") + '> <span>' +
-        esc(tt("ht.f_st_contact", { n: Number(f.has_contact) || 0 })) + '</span></label>' +
-        '<label class="ib-fm-o"><input type="checkbox" class="ib-fm-pinned"' + (s.pinned ? " checked" : "") + '> <span>' +
-        esc(tt("ib.f_pinned")) + '</span></label>';
-    }
-    return '<div class="ib-fm-cats"><div class="ib-fm-h">' + esc(tt("ib.f_title")) + '</div>' + cats + '</div>' +
-      '<div class="ib-fm-opts" data-cat="' + c + '">' + o + '</div>' +
-      '<div class="ib-fm-ft"><button type="button" class="ib-link ib-fm-clear">' + esc(tt("ib.f_clear")) + '</button>' +
-      '<button type="button" class="s-btn ib-fm-done">' + esc(tt("ib.f_done")) + '</button></div>';
-  }
+	const lower = (value) => String(value || '').toLowerCase();
 
-  // Chips for the active filters under the quick filters, each with an "x". Returns [{k, v, text}].
-  function activeChips(st, tags, bots) {
-    var s = st || {}, out = [], DR = window.NaotaDateRange;
-    if (s.when) out.push({ k: "when", v: "", text: tt("ib.fc_time", { t: DR ? DR.label(s.when) : "" }) });
-    var name = function (id) { var g = (tags || []).filter(function (x) { return String(x.id) === String(id); })[0]; return g ? g.name : "#" + id; };
-    (s.tagsAny || []).forEach(function (id) { out.push({ k: "tagsAny", v: id, text: tt("ib.fc_tag", { t: name(id) }) }); });
-    (s.tagsNone || []).forEach(function (id) { out.push({ k: "tagsNone", v: id, text: tt("ib.fc_notag", { t: name(id) }) }); });
-    if (s.type) out.push({ k: "type", v: "", text: tt(s.type === "group" ? "ib.fc_group" : "ib.fc_private") });
-    if (s.bot) {
-      var b = (bots || []).filter(function (x) { return x.id === s.bot; })[0];
-      out.push({ k: "bot", v: "", text: s.bot === "-" ? tt("ib.fc_nobot") : tt("ib.fc_bot", { bot: b ? b.name : s.bot }) });
-    }
-    if (s.status) out.push({ k: "status", v: "", text: tt("ib.fc_st_" + s.status) });
-    var LAST = { customer: "ib.fc_last_customer", ai: "ib.fc_last_ai", human: "ib.fc_last_human" };
-    if (LAST[s.lastBy]) out.push({ k: "lastBy", v: "", text: tt(LAST[s.lastBy]) });
-    if (s.contact) out.push({ k: "contact", v: "", text: tt("ib.fc_contact") });
-    if (s.pinned) out.push({ k: "pinned", v: "", text: tt("ib.fc_pinned") });
-    return out;
-  }
+	function pickerAllRow(everything, total, draw) {
+		const count = total ? `<span class="ib-cnt">${total}</span>` : '';
+		return (
+			`<label class="ib-pk-it${everything ? ' on' : ''}">` +
+			`<input type="checkbox" class="ib-pk-all"${everything ? ' checked' : ''}>` +
+			`<span class="ib-pk-logo">${draw('layers')}</span>` +
+			`<span class="ib-pk-t"><b>${esc(say('ib.pk_all'))}</b><small>${esc(say('ib.pk_all_sub'))}</small></span>` +
+			count +
+			'</label>'
+		);
+	}
 
-  // ---- "Who replies" bar of a chat ----------------------------------------------------------------------------------
-  // `c`: the conversation with the who fields. Returns the controls; the sentence is `whoSentence(c)`.
-  function modeBarHtml(c, icon) {
-    var I = icon || noIcon, x = c || {};
-    if (x.ai_pending && !x.ai_allowed && x.bot_id) {
-      return '<button type="button" class="s-btn ib-allow" data-on="1">' + I("check") + ' ' + esc(tt("ib.allow")) + '</button>' +
-        '<button type="button" class="s-btn-ghost ib-allow" data-on="0">' + esc(tt("ib.dismiss")) + '</button>';
-    }
-    if (!x.bot_id) return x.who_code === "no_bot_wanted" ? "" : '<button type="button" class="s-btn-ghost ib-make-bot">' + I("plus") + ' ' + esc(tt("ib.make_bot")) + '</button>';
-    if (!x.ai_allowed) return '<button type="button" class="s-btn ib-allow" data-on="1">' + I("sparkles") + ' ' + esc(tt("ib.allow_here")) + '</button>';
-    var mode = x.mode === "human" ? "human" : x.mode === "draft" ? "draft" : "ai";
-    return '<span class="ib-mode-l">' + esc(tt("ib.ai_lbl")) + '</span><span class="ib-mode" role="group" aria-label="' + esc(tt("ib.ai_lbl")) + '">' +
-      [["ai", "sparkles"], ["draft", "pen-line"], ["human", "hand"]].map(function (m) {
-        var on = m[0] === mode;
-        return '<button type="button" class="ib-m m-' + m[0] + (on ? " on" : "") + '" data-m="' + m[0] + '" aria-pressed="' + on + '">' + I(m[1]) +
-          '<span class="ib-l-long">' + esc(tt("ib.m_" + m[0])) + '</span><span class="ib-l-short">' + esc(tt("ib.m_" + m[0] + "_s")) + '</span></button>';
-      }).join("") + '</span>';
-  }
+	// A channel is a section title rather than one more row shaped like its accounts: a tinted
+	// band with the name in small capitals, how many accounts it holds, and the "tick the whole
+	// channel" box on the right, away from the per-account boxes on the left.
+	function pickerGroupRow(channel, name, size, tickedCount, drawLogo) {
+		const hint = esc(say('ib.pk_grp_all', { channel: name }));
+		const full = tickedCount === size ? ' checked' : '';
+		const half = tickedCount && tickedCount < size ? ' data-half="1"' : '';
+		return (
+			`<label class="ib-pk-grp" title="${hint}">` +
+			`<span class="ib-pk-glogo">${drawLogo(channel)}</span>` +
+			`<span class="ib-pk-gname">${esc(name)}</span>` +
+			`<span class="ib-pk-gn">${size}</span>` +
+			`<input type="checkbox" class="ib-pk-ch" aria-label="${hint}" data-ch="${esc(channel)}"${full}${half}></label>`
+		);
+	}
 
-  // ---- "Who replies" on a narrow chat column (phones): one chip with the current mode, opening a sheet ------------------
-  // The sheet lists the three modes with a line each on what they do, then "Customer info" (the Info panel has no button
-  // of its own on a phone: the chip is the one place for the chat's settings).
-  var MODES = [["ai", "sparkles"], ["draft", "pen-line"], ["human", "hand"]];
-  function modeChipHtml(c, icon) {
-    var I = icon || noIcon, x = c || {};
-    var mode = x.mode === "human" ? "human" : x.mode === "draft" ? "draft" : "ai";
-    var m = MODES.filter(function (k) { return k[0] === mode; })[0];
-    return '<button type="button" class="ib-mchip m-' + mode + '" aria-haspopup="dialog" aria-label="' +
-      esc(tt("ib.mchip_aria", { mode: tt("ib.m_" + mode + "_s") })) + '">' + I(m[1]) + '<span>' + esc(tt("ib.m_" + mode + "_s")) + '</span>' +
-      I("chevron-down") + '</button>';
-  }
-  function modeSheetHtml(c, icon) {
-    var I = icon || noIcon, x = c || {};
-    var mode = x.mode === "human" ? "human" : x.mode === "draft" ? "draft" : "ai";
-    return '<div class="ib-msheet-bg" data-close="1"></div>' +
-      '<div class="ib-msheet-box" role="dialog" aria-modal="true" aria-labelledby="ibMsheetH"><span class="ib-msheet-grip" aria-hidden="true"></span>' +
-      '<h3 id="ibMsheetH">' + esc(tt("ib.msheet_h")) + '</h3>' +
-      MODES.map(function (m) {
-        var on = m[0] === mode;
-        return '<button type="button" class="ib-mso m-' + m[0] + (on ? " on" : "") + '" role="menuitemradio" aria-checked="' + on + '" data-m="' +
-          m[0] + '"><span class="ib-mso-ic">' + I(m[1]) + '</span><span class="ib-wm-t"><b>' + esc(tt("ib.m_" + m[0] + "_s")) + '</b><small>' +
-          esc(tt("ib.m_" + m[0] + "_d")) + '</small></span><span class="ib-wm-ck">' + (on ? I("check") : "") + '</span></button>';
-      }).join("") +
-      '<button type="button" class="ib-mso-info">' + I("info") + '<span>' + esc(tt("ib.info_t")) + '</span></button></div>';
-  }
+	function pickerAccountRow(account, ticked, waiting, drawLogo) {
+		const note = account.bot_name ? say('ib.pk_ai', { bot: account.bot_name }) : say('ib.pk_no_ai');
+		const count = waiting ? `<span class="ib-cnt">${waiting}</span>` : '';
+		return (
+			`<label class="ib-pk-it${ticked ? ' on' : ''}">` +
+			`<input type="checkbox" class="ib-pk-acc" data-k="${esc(account.account_key)}"${ticked ? ' checked' : ''}>` +
+			`<span class="ib-pk-logo">${drawLogo(account.channel)}</span>` +
+			`<span class="ib-pk-t"><b>${esc(account.label)}</b><small>${esc(note)}</small></span>` +
+			count +
+			'</label>'
+		);
+	}
 
-  // ---- the draft box (a draft the bot wrote in "drafts" mode, or the answer to the owner's "A.I. reply") -------------
-  function draftHtml(d, busy, icon) {
-    var I = icon || noIcon, x = d || {};
-    // The owner's order is not repeated over the draft (owner: on a phone it pushed the draft off screen).
-    // The title only says Naota followed it; the order stays in a hover tooltip.
-    var head = x.instruction ? tt("ib.dr_cmd") : tt("ib.dr_ready");
-    var tip = x.instruction ? ' title="' + esc(x.instruction) + '"' : "";
-    return '<div class="ib-draft"><div class="ib-draft-h">' + I("sparkles") + ' <span' + tip + '>' + esc(head) + '</span></div>' +
-      '<textarea class="ib-draft-t" rows="3">' + esc(x.text || "") + '</textarea>' +
-      // "Bot học câu này" (owner 2026-11-19): ticked by default; shown when the draft carries the owner's order, and
-      // revealed by conversations.js once the owner rewrites the draft. Unticked for something about one customer only.
-      '<div class="ib-draft-a"><label class="ib-dr-learn"' + (x.instruction ? "" : " hidden") + ' title="' + esc(tt("ib.dr_learn_t")) + '">' +
-        '<input type="checkbox" class="ib-dr-learn-c" checked> <span>' + esc(tt("ib.dr_learn")) + '</span></label>' +
-      '<button type="button" class="s-btn-ghost ib-dr-drop"' + (busy ? " disabled" : "") + '>' + I("x") + ' ' + esc(tt("ib.dr_drop")) + '</button>' +
-      '<button type="button" class="s-btn-ghost ib-dr-redo"' + (busy ? " disabled" : "") + '>' + I(busy === "redo" ? "loader" : "rotate-cw") + ' ' +
-        esc(tt(busy === "redo" ? "ib.ai_busy" : "ib.dr_redo")) + '</button>' +
-      '<button type="button" class="s-btn ib-dr-send"' + (busy ? " disabled" : "") + '>' + (busy === "send" ? I("loader", { cls: "ic-spin" }) : I("send")) + ' ' + esc(tt("ib.dr_send")) + '</button></div></div>';
-  }
+	function pickerHtml(accounts, sel, you, q, logo, labelOf, icon) {
+		const draw = icon || noIcon;
+		const drawLogo = logo || noIcon;
+		const ticked = sel || [];
+		const waiting = you || {};
+		const needle = lower(q);
+		const all = accounts || [];
+		const total = sumOf(Object.keys(waiting).map((key) => waiting[key]));
+		const matches = (account) =>
+			!needle || lower(account.label).includes(needle) || lower(account.bot_name).includes(needle);
 
-  // ---- the "A.I. is writing" box, in the draft's place while the A.I. drafts (owner 2026-11-18) ----------------------
-  // `w`: {stage, secs, slow, order} already in words (conversations.js `aiWorkView`). The stage and the seconds are
-  // repainted in place every second; only the stage line is announced to a screen reader.
-  function workingHtml(w, icon) {
-    var I = icon || noIcon, x = w || {};
-    return '<div class="ib-draft ib-aiw"><div class="ib-draft-h"><span class="ib-aiw-ic">' + I("sparkles") + '</span>' +
-      '<span class="ib-aiw-st" role="status" aria-live="polite">' + esc(x.stage || "") + '</span>' +
-      '<span class="ib-aiw-s">' + esc(x.secs || "") + '</span></div>' +
-      (x.order ? '<div class="ib-aiw-o">' + esc(tt("ib.aiw_order", { lenh: x.order })) + '</div>' : "") +
-      '<div class="ib-aiw-lines" aria-hidden="true"><span></span><span></span><span></span></div>' +
-      '<div class="ib-aiw-slow"' + (x.slow ? "" : " hidden") + '>' + esc(tt("ib.aiw_slow")) + '</div></div>';
-  }
+		let html =
+			`<div class="ib-pk-search"><span class="ib-sicon">${draw('search')}</span>` +
+			`<input type="search" class="ib-pk-q" placeholder="${esc(say('ib.pk_search'))}" value="${esc(q || '')}"></div>` +
+			pickerAllRow(ticked.length === 0, total, draw);
 
-  window.NaotaInboxV5 = {
-    WHO: WHO, whoLabel: whoLabel, whoSentence: whoSentence, whoButtonHtml: whoButtonHtml, whoMenuHtml: whoMenuHtml,
-    pickerSummary: pickerSummary, pickerHtml: pickerHtml, filterCats: filterCats, filterMenuHtml: filterMenuHtml, activeChips: activeChips,
-    modeBarHtml: modeBarHtml, modeChipHtml: modeChipHtml, modeSheetHtml: modeSheetHtml, draftHtml: draftHtml, workingHtml: workingHtml,
-  };
+		unique(all.map((account) => account.channel)).forEach((channel) => {
+			const members = all.filter((account) => account.channel === channel && matches(account));
+			if (members.length === 0) return;
+			const tickedCount = members.filter((account) => ticked.includes(account.account_key)).length;
+			const name = labelOf ? labelOf(channel) : channel;
+			html += pickerGroupRow(channel, name, members.length, tickedCount, drawLogo);
+			members.forEach((account) => {
+				const isTicked = ticked.includes(account.account_key);
+				html += pickerAccountRow(account, isTicked, num(waiting[account.account_key]), drawLogo);
+			});
+		});
+
+		const clear = ticked.length
+			? `<button type="button" class="s-btn-ghost ib-pk-clear">${esc(say('ib.pk_clear'))}</button>`
+			: '';
+		const doneCount = ticked.length ? ' (' + ticked.length + ')' : '';
+		return (
+			html +
+			'<div class="ib-pk-foot">' +
+			`<button type="button" class="ib-link ib-pk-manage">${draw('plus')} ${esc(say('ib.pk_manage'))}</button>` +
+			`<span class="ib-pk-acts">${clear}` +
+			`<button type="button" class="s-btn ib-pk-done">${esc(say('ib.pk_done'))}${doneCount}</button></span></div>`
+		);
+	}
+
+	// ---- Filter menu: categories on the left, the open category's options on the right ------
+	// `st` is the sanitised filter state, `tags` the owner's tags; `facets` and `bots` come from
+	// the list endpoint.
+	function filterCats(st) {
+		const state = st || {};
+		const flag = (value) => (value ? 1 : 0);
+		return [
+			{ id: 'time', icon: 'calendar', key: 'ib.f_time', n: flag(state.when) },
+			{ id: 'tagsAny', icon: 'tag', key: 'ib.f_tags_any', n: (state.tagsAny || []).length },
+			{ id: 'tagsNone', icon: 'tag', key: 'ib.f_tags_none', n: (state.tagsNone || []).length },
+			{ id: 'type', icon: 'users', key: 'ib.f_type', n: flag(state.type) },
+			{ id: 'bot', icon: 'headset', key: 'ib.f_bot', n: flag(state.bot) },
+			{ id: 'status', icon: 'mail', key: 'ib.f_status', n: flag(state.status) },
+			{ id: 'last', icon: 'message-circle', key: 'ib.f_last', n: flag(state.lastBy) },
+			{
+				id: 'contact',
+				icon: 'phone',
+				key: 'ib.f_info',
+				n: flag(state.contact) + flag(state.pinned),
+			},
+		];
+	}
+
+	function radio(name, value, cur, text) {
+		const picked = String(value) === String(cur || '');
+		return (
+			`<label class="ib-fm-o"><input type="radio" name="${name}" data-v="${esc(value)}"${picked ? ' checked' : ''}> ` +
+			`<span>${esc(text)}</span></label>`
+		);
+	}
+
+	function tagOptions(state, cat, tags, tagChip) {
+		const list = tags || [];
+		if (list.length === 0) return `<div class="ib-fm-none">${esc(say('ib.f_no_tags'))}</div>`;
+		const chosen = state[cat] || [];
+		return list
+			.map((tag) => {
+				const ticked = chosen.includes(String(tag.id)) ? ' checked' : '';
+				const face = tagChip ? tagChip(tag) : esc(tag.name);
+				return `<label class="ib-fm-o"><input type="checkbox" data-tag="${esc(tag.id)}"${ticked}> ${face}</label>`;
+			})
+			.join('');
+	}
+
+	function botOptions(state, facets, bots) {
+		let html = radio('ib-bot', '', state.bot, say('ht.f_bot_all', { n: num(facets.tong) }));
+		const byName = (bots || [])
+			.slice()
+			.sort((a, b) => String(a.name).localeCompare(String(b.name), 'vi'));
+		byName.forEach((bot) => {
+			html += radio('ib-bot', bot.id, state.bot, bot.name + ' (' + num(bot.tong) + ')');
+		});
+		const unassigned = facets.bots && facets.bots[''];
+		if (unassigned) {
+			html += radio('ib-bot', '-', state.bot, say('ht.f_bot_none', { n: num(unassigned.tong) }));
+		}
+		return html;
+	}
+
+	// The calendar for any range comes first (a long list would hide it), then the quick
+	// ranges from date-range.js.
+	function timeOptions(state, draw) {
+		const ranges = window.NaotaDateRange;
+		const when = state.when;
+		const current = when && when.preset ? when.preset : when ? 'custom' : '';
+		const custom = current === 'custom';
+		const caption = custom && ranges ? ranges.label(when) : say('ib.f_time_pick');
+		const presets = (ranges && ranges.PRESETS) || [];
+		return (
+			`<button type="button" class="s-btn-ghost ib-fm-cal${custom ? ' on' : ''}">${draw('calendar')} ${esc(caption)}</button>` +
+			radio('ib-time', '', current, say('dr.all')) +
+			presets.map((preset) => radio('ib-time', preset, current, ranges.label({ preset }))).join('')
+		);
+	}
+
+	function checkboxOption(className, ticked, text) {
+		return (
+			`<label class="ib-fm-o"><input type="checkbox" class="${className}"${ticked ? ' checked' : ''}> ` +
+			`<span>${esc(text)}</span></label>`
+		);
+	}
+
+	function categoryOptions(cat, state, facets, tags, bots, draw, tagChip) {
+		switch (cat) {
+			case 'tagsAny':
+			case 'tagsNone':
+				return tagOptions(state, cat, tags, tagChip);
+			case 'type': {
+				const kinds = facets.type || {};
+				return (
+					radio('ib-type', '', state.type, say('ht.f_type_all')) +
+					radio('ib-type', 'group', state.type, say('ht.f_type_group', { n: num(kinds.group) })) +
+					radio(
+						'ib-type',
+						'private',
+						state.type,
+						say('ht.f_type_private', { n: num(kinds.private) }),
+					)
+				);
+			}
+			case 'bot':
+				return botOptions(state, facets, bots);
+			case 'status': {
+				const counts = facets.status || {};
+				return (
+					radio('ib-st', '', state.status, say('ht.f_st_all')) +
+					radio('ib-st', 'unread', state.status, say('ht.f_st_unread', { n: num(counts.unread) })) +
+					radio(
+						'ib-st',
+						'waiting',
+						state.status,
+						say('ht.f_st_wait', { n: num(counts.need_reply) }),
+					) +
+					radio('ib-st', 'hidden', state.status, say('ht.f_st_hidden', { n: num(counts.hidden) }))
+				);
+			}
+			case 'time':
+				return timeOptions(state, draw);
+			case 'last':
+				return (
+					radio('ib-last', '', state.lastBy, say('ib.f_last_any')) +
+					radio('ib-last', 'customer', state.lastBy, say('ib.f_last_customer')) +
+					radio('ib-last', 'ai', state.lastBy, say('ib.f_last_ai')) +
+					radio('ib-last', 'human', state.lastBy, say('ib.f_last_you'))
+				);
+			default:
+				return (
+					checkboxOption(
+						'ib-fm-contact',
+						state.contact,
+						say('ht.f_st_contact', { n: num(facets.has_contact) }),
+					) + checkboxOption('ib-fm-pinned', state.pinned, say('ib.f_pinned'))
+				);
+		}
+	}
+
+	function filterMenuHtml(st, cat, tags, facets, bots, icon, tagChip) {
+		const draw = icon || noIcon;
+		const state = st || {};
+		const open = cat || 'time';
+		const categories = filterCats(state)
+			.map((entry) => {
+				const count = entry.n ? `<span class="ib-fm-n">${entry.n}</span>` : '';
+				return (
+					`<button type="button" class="ib-fm-cat${entry.id === open ? ' on' : ''}" data-cat="${entry.id}">` +
+					draw(entry.icon) +
+					`<span>${esc(say(entry.key))}</span>${count}</button>`
+				);
+			})
+			.join('');
+		const options = categoryOptions(open, state, facets || {}, tags, bots, draw, tagChip);
+		return (
+			`<div class="ib-fm-cats"><div class="ib-fm-h">${esc(say('ib.f_title'))}</div>${categories}</div>` +
+			`<div class="ib-fm-opts" data-cat="${open}">${options}</div>` +
+			'<div class="ib-fm-ft">' +
+			`<button type="button" class="ib-link ib-fm-clear">${esc(say('ib.f_clear'))}</button>` +
+			`<button type="button" class="s-btn ib-fm-done">${esc(say('ib.f_done'))}</button></div>`
+		);
+	}
+
+	const LAST_BY_CHIPS = {
+		customer: 'ib.fc_last_customer',
+		ai: 'ib.fc_last_ai',
+		human: 'ib.fc_last_human',
+	};
+
+	// Chips for the active filters, shown under the quick filters, each with its own "x".
+	// Returns [{k, v, text}].
+	function activeChips(st, tags, bots) {
+		const state = st || {};
+		const ranges = window.NaotaDateRange;
+		const chips = [];
+		const add = (k, v, text) => chips.push({ k, v, text });
+		const tagName = (id) => {
+			const found = (tags || []).find((tag) => String(tag.id) === String(id));
+			return found ? found.name : '#' + id;
+		};
+		if (state.when)
+			add('when', '', say('ib.fc_time', { t: ranges ? ranges.label(state.when) : '' }));
+		(state.tagsAny || []).forEach((id) => add('tagsAny', id, say('ib.fc_tag', { t: tagName(id) })));
+		(state.tagsNone || []).forEach((id) =>
+			add('tagsNone', id, say('ib.fc_notag', { t: tagName(id) })),
+		);
+		if (state.type) add('type', '', say(state.type === 'group' ? 'ib.fc_group' : 'ib.fc_private'));
+		if (state.bot) {
+			const bot = (bots || []).find((entry) => entry.id === state.bot);
+			const text =
+				state.bot === '-'
+					? say('ib.fc_nobot')
+					: say('ib.fc_bot', { bot: bot ? bot.name : state.bot });
+			add('bot', '', text);
+		}
+		if (state.status) add('status', '', say('ib.fc_st_' + state.status));
+		if (LAST_BY_CHIPS[state.lastBy]) add('lastBy', '', say(LAST_BY_CHIPS[state.lastBy]));
+		if (state.contact) add('contact', '', say('ib.fc_contact'));
+		if (state.pinned) add('pinned', '', say('ib.fc_pinned'));
+		return chips;
+	}
+
+	// ---- "Who replies" controls of a chat -----------------------------------------------------
+	const MODES = [
+		['ai', 'sparkles'],
+		['draft', 'pen-line'],
+		['human', 'hand'],
+	];
+	const modeOf = (info) => (info.mode === 'human' || info.mode === 'draft' ? info.mode : 'ai');
+
+	// `c` is the conversation with its who fields. Only the controls are returned; the sentence
+	// comes from `whoSentence(c)`.
+	function modeBarHtml(c, icon) {
+		const draw = icon || noIcon;
+		const info = c || {};
+		if (info.ai_pending && !info.ai_allowed && info.bot_id) {
+			return (
+				`<button type="button" class="s-btn ib-allow" data-on="1">${draw('check')} ${esc(say('ib.allow'))}</button>` +
+				`<button type="button" class="s-btn-ghost ib-allow" data-on="0">${esc(say('ib.dismiss'))}</button>`
+			);
+		}
+		if (!info.bot_id) {
+			if (info.who_code === 'no_bot_wanted') return '';
+			return `<button type="button" class="s-btn-ghost ib-make-bot">${draw('plus')} ${esc(say('ib.make_bot'))}</button>`;
+		}
+		if (!info.ai_allowed) {
+			return `<button type="button" class="s-btn ib-allow" data-on="1">${draw('sparkles')} ${esc(say('ib.allow_here'))}</button>`;
+		}
+		const active = modeOf(info);
+		const label = esc(say('ib.ai_lbl'));
+		const buttons = MODES.map(([mode, glyph]) => {
+			const pressed = mode === active;
+			return (
+				`<button type="button" class="ib-m m-${mode}${pressed ? ' on' : ''}" data-m="${mode}" aria-pressed="${pressed}">` +
+				draw(glyph) +
+				`<span class="ib-l-long">${esc(say('ib.m_' + mode))}</span>` +
+				`<span class="ib-l-short">${esc(say('ib.m_' + mode + '_s'))}</span></button>`
+			);
+		}).join('');
+		return (
+			`<span class="ib-mode-l">${label}</span>` +
+			`<span class="ib-mode" role="group" aria-label="${label}">${buttons}</span>`
+		);
+	}
+
+	// ---- "Who replies" on a narrow chat column (phones) -----------------------------------
+	// One chip with the current mode opens a sheet that lists the three modes with a line on
+	// each, then "Customer info": on a phone the Info panel has no button of its own, so the
+	// chip is the single entry to the chat's settings.
+	function modeChipHtml(c, icon) {
+		const draw = icon || noIcon;
+		const active = modeOf(c || {});
+		const glyph = MODES.find((entry) => entry[0] === active)[1];
+		const short = say('ib.m_' + active + '_s');
+		const aria = esc(say('ib.mchip_aria', { mode: short }));
+		return (
+			`<button type="button" class="ib-mchip m-${active}" aria-haspopup="dialog" aria-label="${aria}">` +
+			`${draw(glyph)}<span>${esc(short)}</span>${draw('chevron-down')}</button>`
+		);
+	}
+
+	function modeSheetHtml(c, icon) {
+		const draw = icon || noIcon;
+		const active = modeOf(c || {});
+		const options = MODES.map(([mode, glyph]) => {
+			const picked = mode === active;
+			return (
+				`<button type="button" class="ib-mso m-${mode}${picked ? ' on' : ''}" role="menuitemradio" aria-checked="${picked}" data-m="${mode}">` +
+				`<span class="ib-mso-ic">${draw(glyph)}</span>` +
+				`<span class="ib-wm-t"><b>${esc(say('ib.m_' + mode + '_s'))}</b><small>${esc(say('ib.m_' + mode + '_d'))}</small></span>` +
+				`<span class="ib-wm-ck">${picked ? draw('check') : ''}</span></button>`
+			);
+		}).join('');
+		return (
+			'<div class="ib-msheet-bg" data-close="1"></div>' +
+			'<div class="ib-msheet-box" role="dialog" aria-modal="true" aria-labelledby="ibMsheetH">' +
+			'<span class="ib-msheet-grip" aria-hidden="true"></span>' +
+			`<h3 id="ibMsheetH">${esc(say('ib.msheet_h'))}</h3>` +
+			options +
+			`<button type="button" class="ib-mso-info">${draw('info')}<span>${esc(say('ib.info_t'))}</span></button></div>`
+		);
+	}
+
+	// ---- Draft box: a draft written in "drafts" mode, or the answer to the owner's "A.I. reply" --
+	function draftHtml(d, busy, icon) {
+		const draw = icon || noIcon;
+		const draft = d || {};
+		const ordered = !!draft.instruction;
+		// The owner's order is not repeated above the draft (on a phone it pushed the draft off
+		// screen); the title only says Naota followed it, the order itself is the tooltip.
+		const heading = ordered ? say('ib.dr_cmd') : say('ib.dr_ready');
+		const tooltip = ordered ? ` title="${esc(draft.instruction)}"` : '';
+		const off = busy ? ' disabled' : '';
+		const redoIcon = draw(busy === 'redo' ? 'loader' : 'rotate-cw');
+		const redoText = esc(say(busy === 'redo' ? 'ib.ai_busy' : 'ib.dr_redo'));
+		const sendIcon = busy === 'send' ? draw('loader', { cls: 'ic-spin' }) : draw('send');
+		// "Bot learns this" (owner 2026-11-19) is ticked by default. It shows when the draft
+		// carries an order, and conversations.js reveals it once the owner rewrites the draft;
+		// untick it for something that concerns one customer only.
+		const learn =
+			`<label class="ib-dr-learn"${ordered ? '' : ' hidden'} title="${esc(say('ib.dr_learn_t'))}">` +
+			`<input type="checkbox" class="ib-dr-learn-c" checked> <span>${esc(say('ib.dr_learn'))}</span></label>`;
+		return (
+			'<div class="ib-draft">' +
+			`<div class="ib-draft-h">${draw('sparkles')} <span${tooltip}>${esc(heading)}</span></div>` +
+			`<textarea class="ib-draft-t" rows="3">${esc(draft.text || '')}</textarea>` +
+			'<div class="ib-draft-a">' +
+			learn +
+			`<button type="button" class="s-btn-ghost ib-dr-drop"${off}>${draw('x')} ${esc(say('ib.dr_drop'))}</button>` +
+			`<button type="button" class="s-btn-ghost ib-dr-redo"${off}>${redoIcon} ${redoText}</button>` +
+			`<button type="button" class="s-btn ib-dr-send"${off}>${sendIcon} ${esc(say('ib.dr_send'))}</button>` +
+			'</div></div>'
+		);
+	}
+
+	// ---- "A.I. is writing" box, shown in the draft's place while it drafts (owner 2026-11-18) --
+	// `w` is {stage, secs, slow, order}, already in words (conversations.js `aiWorkView`). The
+	// stage and the seconds are repainted every second; only the stage is announced to screen
+	// readers.
+	function workingHtml(w, icon) {
+		const draw = icon || noIcon;
+		const work = w || {};
+		const order = work.order
+			? `<div class="ib-aiw-o">${esc(say('ib.aiw_order', { lenh: work.order }))}</div>`
+			: '';
+		return (
+			'<div class="ib-draft ib-aiw">' +
+			`<div class="ib-draft-h"><span class="ib-aiw-ic">${draw('sparkles')}</span>` +
+			`<span class="ib-aiw-st" role="status" aria-live="polite">${esc(work.stage || '')}</span>` +
+			`<span class="ib-aiw-s">${esc(work.secs || '')}</span></div>` +
+			order +
+			'<div class="ib-aiw-lines" aria-hidden="true"><span></span><span></span><span></span></div>' +
+			`<div class="ib-aiw-slow"${work.slow ? '' : ' hidden'}>${esc(say('ib.aiw_slow'))}</div></div>`
+		);
+	}
+
+	window.NaotaInboxV5 = {
+		WHO,
+		whoLabel,
+		whoSentence,
+		whoButtonHtml,
+		whoMenuHtml,
+		pickerSummary,
+		pickerHtml,
+		filterCats,
+		filterMenuHtml,
+		activeChips,
+		modeBarHtml,
+		modeChipHtml,
+		modeSheetHtml,
+		draftHtml,
+		workingHtml,
+	};
 })();

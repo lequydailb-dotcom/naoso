@@ -539,7 +539,7 @@ check(
 _pool_src = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
 check(
     'the MCP pool cleans every zalo_send* call, the one path all tool calls share',
-    'startswith("zalo_send")' in _pool_src
+    "startswith('zalo_send')" in _pool_src
     and 'zalo_markup.clean_send_args(tool, args)' in _pool_src,
 )
 

@@ -200,8 +200,8 @@ expect(
 import main  # noqa: E402
 
 main_src = inspect.getsource(main)
-reject_at = main_src.find('_phase8_plan.action == "reject"')
-use_at = main_src.find('_phase8_plan.system_prompt')
+reject_at = main_src.find('await _gateway_refusal(t, plan.rejection_message, "quota.rejected"')
+use_at = main_src.find('system = (plan.system_prompt if plan.action == "use" and not t.persona')
 expect('main có nhánh riêng cho action reject', reject_at != -1)
 expect(
     'nhánh reject đứng TRƯỚC nhánh rơi về legacy',

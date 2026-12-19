@@ -99,12 +99,12 @@ check(
 );
 check(
   'the picker tells the ring which brain and model are in use',
-  picker.indexOf('NaotaPlanLimit.setProvider(eff.provider, eff.model)') !== -1,
+  picker.indexOf('NaotaPlanLimit.setProvider(target.provider, target.model)') !== -1,
 );
 // A report: red at 66% and 58% after a refusal on one model, still red after switching to another.
 check(
   'picking a model re-reads the meters at once',
-  /renderBar\(\);[^\n]*\n[^\n]*\n\s*try \{ if \(window\.NaotaPlanLimit\) window\.NaotaPlanLimit\.refresh\(\)/.test(
+  /await reloadRoute\(\);[^\n]*\n\s*drawChips\(\);\n[^\n]*\n\s*try \{\s*if \(window\.NaotaPlanLimit\) window\.NaotaPlanLimit\.refresh\(\)/.test(
     picker,
   ),
 );

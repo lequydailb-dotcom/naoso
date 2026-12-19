@@ -129,13 +129,13 @@ check(
 js_src = (SERVER / 'job_scorecard.py').read_text(encoding='utf-8')
 check(
     'another link answering blames the model only when the chosen one failed',
-    'outcome, cause = "fail", (r.link_cause or CAUSE_OTHER)' in js_src,
+    "outcome = 'fail'\n        cause = r.link_cause or CAUSE_OTHER" in js_src,
 )
 
 # ---- a customer bot's message carries the time.
 check(
     'a narrow bot turn gets the clock line',
-    '_clock = context_compiler.dong_ho_ngan()' in MAIN_SRC and MAIN_SRC.count('clock=_clock)') == 2,
+    'clock = context_compiler.dong_ho_ngan()' in MAIN_SRC and MAIN_SRC.count('images=photos, clock=clock)') == 2,
 )
 hist = [
     {'role': 'user', 'content': 'Hi'},
@@ -169,7 +169,7 @@ check(
 )
 check(
     "the draft's buttons are scrolled into view",
-    'addEventListener("focusin"' in js_chat and '.ag-sendc, .ag-copy' in js_chat,
+    "addEventListener('focusin'" in js_chat and '.ag-sendc, .ag-copy' in js_chat,
 )
 
 # ---- the memory receipt lists this turn's memories only.
@@ -200,7 +200,7 @@ check(
 )
 check(
     'the turn passes its chat id',
-    'memory_receipt.facts_diff, _mem_snap, _brain_memory_dir(brain), conv_sid' in MAIN_SRC,
+    'memory_receipt.facts_diff, t.mem_before, _brain_memory_dir(t.brain), t.sid' in MAIN_SRC,
 )
 
 tasks_js = (ROOT / 'dashboard/tasks.js').read_text(encoding='utf-8')

@@ -169,36 +169,44 @@ const bp = D('browser-panel.js');
 check(
   'its box is a real input that submits on Go',
   /class="bw-home"[\s\S]*?<form[\s\S]*?enterkeyhint="go"[\s\S]*?type="submit"/.test(bp) &&
-    /on\(S\.home, "submit"/.test(bp),
+    /listen\(ui\.startPage, 'submit'/.test(bp),
 );
 check(
   'a finger or wheel on it never reaches the page',
-  /\.bw-scrim, \.bw-home"\)\) return;/.test(bp) &&
-    /e\.target\.closest\("\.bw-home"\)\) return;/.test(bp),
+  /TOUCH_IGNORED =\s*'[^']*\.bw-scrim, \.bw-home';/.test(bp) &&
+    /e\.target\.closest\(TOUCH_IGNORED\)\) return;/.test(bp) &&
+    /e\.target\.closest\('\.bw-home'\)\) return;/.test(bp),
 );
 check(
   'both boxes send through go(), which hides the start page for that tab only',
-  (bp.match(/!go\(v\)/g) || []).length === 2 &&
-    /S\.homeGo\[S\.active\] = \{ saw: false \};/.test(bp),
+  (bp.match(/!navigateTo\(typed\)/g) || []).length === 2 &&
+    /ui\.pendingNav\[ui\.activeTab\] = \{ saw: false \};/.test(bp),
 );
 check(
   "each tab keeps its own typed text: another tab's address never carries over",
-  /S\.homeIn\.value = S\.homeText\[S\.active\] \|\| "";/.test(bp) &&
-    /S\.homeText\[S\.homeTab\] = S\.homeIn\.value/.test(bp) &&
-    /function pruneHome\(\)/.test(bp),
+  /ui\.startInput\.value = ui\.startText\[ui\.activeTab\] \|\| '';/.test(bp) &&
+    /if \(owner && owner !== PENDING_NEW_TAB\) ui\.startText\[owner\] = ui\.startInput\.value/.test(
+      bp,
+    ) &&
+    /function forgetClosedTabs\(\)/.test(bp),
 );
-check('taking the box selects its text, so typing replaces it', /S\.homeIn\.select\(\);/.test(bp));
+check(
+  'taking the box selects its text, so typing replaces it',
+  /ui\.startInput\.select\(\);/.test(bp),
+);
 check(
   'a refused address brings it back, an error after the load began does not',
-  /if \(pend && !pend\.saw\) \{ delete S\.homeGo\[S\.active\]; drawFx\(\); \}/.test(bp),
+  /if \(pending && !pending\.saw\) \{\s*delete ui\.pendingNav\[ui\.activeTab\];\s*renderOverlay\(\);\s*\}/.test(
+    bp,
+  ),
 );
 check(
   "the key button types into the start page's box while it shows",
-  /if \(!S\.home\.hidden\) \{ focusHome\(\); break; \}/.test(bp),
+  /if \(!ui\.startPage\.hidden\) \{\s*focusStartBox\(\);\s*return;\s*\}/.test(bp),
 );
 check(
   "until the active tab's nav comes, the start page stays as it is",
-  /\(S\.nav \|\| \{\}\)\.tab !== S\.active\) return;/.test(bp),
+  /\(ui\.nav \|\| \{\}\)\.tab !== ui\.activeTab\) return;/.test(bp),
 );
 const NT = B.isNewTab;
 check(
@@ -210,22 +218,24 @@ check(
 );
 check(
   'New tab empties the box and keeps the keys there; they go to the last new tab, never one in between',
-  /S\.homeNew\+\+;\s*S\.homeTab = NEXT; S\.homeIn\.value = ""; S\.homeSubmit = false;\s*focusHome\(\);/.test(
+  /ui\.newTabsAwaited\+\+;\s*ui\.startOwner = PENDING_NEW_TAB;\s*ui\.startInput\.value = '';\s*ui\.startGoQueued = false;\s*focusStartBox\(\);/.test(
     bp,
   ) &&
-    /if \(!--S\.homeNew\) newTabHere\(m\.tab\);/.test(bp) &&
-    /S\.homeTab = id; S\.homeText\[id\] = S\.homeIn\.value;/.test(bp) &&
-    /S\.homeTab !== S\.active && S\.homeTab !== NEXT\)/.test(bp),
+    /ui\.newTabsAwaited -= 1;\s*if \(ui\.newTabsAwaited === 0\) adoptNewTab\(nav\.tab\);/.test(
+      bp,
+    ) &&
+    /ui\.startOwner = tabId;\s*ui\.startText\[tabId\] = ui\.startInput\.value;/.test(bp) &&
+    /ui\.startOwner !== ui\.activeTab && ui\.startOwner !== PENDING_NEW_TAB\)/.test(bp),
 );
 check(
   'a refused New tab gives the text to a new tab that did come, or back to the shown tab',
-  /if \(S\.homeLast && S\.homeLast === S\.active\) newTabHere\(S\.homeLast\); else dropNewTab\(\);/.test(
+  /if \(ui\.lastNewTab && ui\.lastNewTab === ui\.activeTab\) adoptNewTab\(ui\.lastNewTab\);\s*else abandonNewTab\(\);/.test(
     bp,
   ),
 );
 check(
   'a new connection while New tab was on its way: the new tab, if it came, keeps the typing and the Go',
-  /if \(S\.homeNew && at && at\.own && !S\.homeKnown\[S\.active\]\) \{ S\.homeNew = 0; newTabHere\(S\.active\); \} else dropNewTab\(\);/.test(
+  /const arrived = active && active\.own && !ui\.tabsBeforeNew\[ui\.activeTab\];\s*if \(ui\.newTabsAwaited && arrived\) \{\s*ui\.newTabsAwaited = 0;\s*adoptNewTab\(ui\.activeTab\);\s*\} else \{\s*abandonNewTab\(\);\s*\}/.test(
     bp,
   ),
 );
@@ -237,12 +247,13 @@ check(
 );
 check(
   'Go before the new tab is here waits for it, never opens in the old tab',
-  /if \(S\.homeTab === NEXT\) \{ S\.homeSubmit = !!v; return; \}/.test(bp) &&
-    /setTimeout\(submitHome, 0\)/.test(bp),
+  /if \(ui\.startOwner === PENDING_NEW_TAB\) \{\s*ui\.startGoQueued = !!typed;\s*return;\s*\}/.test(
+    bp,
+  ) && /setTimeout\(submitStartBox, 0\)/.test(bp),
 );
 check(
   'a box already being typed in keeps its caret and text',
-  /if \(document\.activeElement === S\.homeIn\) return true;/.test(bp),
+  /if \(document\.activeElement === ui\.startInput\) return true;/.test(bp),
 );
 const sv = R('server/browser_panel.py');
 check(
@@ -258,7 +269,7 @@ check(
 );
 check(
   'a blank tab is called New tab, not about:blank',
-  /t\.title !== "about:blank" && t\.title\) \|\| hostOf\(t\.url\) \|\| tw\("brw\.new_tab"\)/.test(
+  /if \(tab\.title && tab\.title !== 'about:blank'\) return tab\.title;\s*return hostOf\(tab\.url\) \|\| tr\('brw\.new_tab'\);/.test(
     bp,
   ),
 );
@@ -284,7 +295,7 @@ check(
 );
 check(
   'every page list knows it',
-  /"coding", "browser"/.test(D('ui-actions.js')) &&
+  /'coding',\s*'browser'/.test(D('ui-actions.js')) &&
     /"coding", "browser"/.test(R('server/ui_targets.py')),
 );
 check(
@@ -301,9 +312,9 @@ check(
 const lvs = D('login-vault.js');
 check(
   'Cookies page hands a sign-in over',
-  /OPEN_KEY = "naota\.browser\.open"/.test(lvs) &&
-    /OPEN_KEY = "naota\.browser\.open"/.test(D('browser-panel.js')) &&
-    /openInBrowser\(reloginUrl\(lg\), lg\.id, true\)/.test(lvs),
+  /OPEN_KEY = 'naota\.browser\.open'/.test(lvs) &&
+    /HANDOFF_KEY = 'naota\.browser\.open'/.test(D('browser-panel.js')) &&
+    /openInBrowser\(reloginUrl\(login\), login\.id, true\)/.test(lvs),
 );
 global.window = { t: (k) => VI[k] || k, ic: () => '' };
 const LV = require('../../dashboard/login-vault.js');
@@ -322,7 +333,7 @@ check(
 
 // ---- page state
 const freshBody =
-  (D('browser-panel.js').match(/function fresh\(el\) \{\s*return \{([\s\S]*?)\n    \};/) ||
+  (D('browser-panel.js').match(/function newPageState\(host\) \{\s*return \{([\s\S]*?)\n\t\t\};/) ||
     [])[1] || '';
 const stateKeys =
   freshBody
@@ -333,8 +344,8 @@ check(
   'the page state names every field once (the picture offset is not the page-was-left flag)',
   stateKeys.length > 30 &&
     new Set(stateKeys).size === stateKeys.length &&
-    stateKeys.includes('gone') &&
-    stateKeys.includes('left'),
+    stateKeys.includes('disposed') &&
+    stateKeys.includes('panX'),
 );
 
 // ---- strings

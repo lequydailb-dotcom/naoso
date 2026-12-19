@@ -1,170 +1,192 @@
-"""agent_model_pick.py - pick a model for a NEW assistant from the models this machine can run.
+"""Choose a model for a NEW assistant among the models this machine can actually run.
 
-Before, an assistant made from chat, installed from the Store or learned by Naota was left on
-"Default", so it ran whatever the main card ran, whatever its work.
+An assistant created from chat, installed from the Store or learned by NAOTA used to stay on
+"Default" and so ran whatever the main card ran, whatever the job. Now two fixed rules decide, so
+the outcome is repeatable and explainable:
 
-Two steps, both plain rules so the result is the same every time and says why:
+1. `tier_of` rates how heavy the work is from the name, role, group, tags, skills and the opening
+   of the instructions: "deep" for code, security, data, finance, law and research, "light" for
+   translation, notes and reminders, "standard" for the rest (marketing, writing, sales, customer
+   care: what a customer reads decides a sale, so customer care never goes on the lightest line).
+2. `pick` walks the owner's usage order and takes the first card an assistant can run on:
+   - Claude has one line per tier (Opus, Sonnet, Haiku, the CLI's own aliases), chosen by tier.
+   - Every other card (ChatGPT via Codex, Antigravity, Grok Build, API keys) uses the "light" and
+     "mid" picks the main brain made from that account's own model list (`model.auto_background`,
+     see auto_background.py). Heavy work keeps the model set on the card. No model names are
+     hard-coded for those cards: they change faster than NAOTA ships.
+   - A card without picks keeps its own model for every tier; the tier still sets thinking.
+   The usage order itself is never touched.
 
-1. `tier_of`: how heavy the assistant's work is, read from its name, role, group, tags, skills and the start of its
-   instructions. "deep" for code, security, data, finance, law, research; "light" for customer care, translation,
-   notes, reminders; "standard" for everything else (marketing, writing, sales, customer care: what a customer
-   reads decides a sale, so customer care is not put on the lightest line).
-2. `pick`: the first card in the owner's usage order that an assistant can run on, then the model of that tier on it.
-   - Claude has one model line per tier (Opus, Sonnet, Haiku), the CLI's own aliases, so the tier picks the line.
-   - Every other card (ChatGPT through Codex, Antigravity, Grok Build, API keys) uses the two picks the main brain
-     made from that account's OWN model list (`model.auto_background`, auto_background.py): "light" for light work,
-     "mid" for standard work. Heavy work runs the model the owner set on the card. The same for
-     Codex, Antigravity and Grok Build, not only Claude Code. No model name is written here for these cards: their
-     names change faster than Naota ships (the rule auto_background.py already follows).
-   - A card with no picks yet keeps the model set on it for every tier; the tier still sets the thinking level.
-   The usage order is never changed.
-
-This module never imports main; main hands it the cards (`main._agent_model_cards`).
+main is never imported here; it passes the cards in (`main._agent_model_cards`).
 """
+
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional
+from typing import Iterable
 
-TIERS = ("deep", "standard", "light")
+_LEVELS = ('deep', 'standard', 'light')
 
-# Groups the Store and Naota use for assistants. A group says more than a word in the text, so it decides on its own.
-GROUP_TIER = {
-    "lập trình": "deep", "bảo mật": "deep", "kiểm thử": "deep", "làm game": "deep", "bản đồ gis": "deep",
-    "điện toán không gian": "deep", "học thuật": "deep", "tài chính": "deep", "y tế": "deep", "nghiên cứu": "deep",
-    "ai": "deep", "dữ liệu": "deep", "pháp lý": "deep",
-    "chăm sóc khách hàng": "standard", "cskh": "standard",
-    "marketing": "standard", "thiết kế": "standard", "bán hàng": "standard", "quảng cáo trả phí": "standard",
-    "quản lý dự án": "standard", "sản phẩm": "standard", "vận hành": "standard", "nội dung": "standard",
+
+def _phrases(block: str) -> tuple:
+    """Split a comma separated block of phrases (newlines allowed) into a tuple."""
+    return tuple(item.strip() for item in block.replace('\n', ',').split(',') if item.strip())
+
+
+# Store and NAOTA assistant groups. A group is a stronger signal than a word in the text, so a
+# matching group decides the tier by itself.
+_GROUPS = {
+    'deep': _phrases("""
+        lập trình, bảo mật, kiểm thử, làm game, bản đồ gis, điện toán không gian, học thuật,
+        tài chính, y tế, nghiên cứu, ai, dữ liệu, pháp lý
+    """),
+    'standard': _phrases("""
+        chăm sóc khách hàng, cskh, marketing, thiết kế, bán hàng, quảng cáo trả phí,
+        quản lý dự án, sản phẩm, vận hành, nội dung
+    """),
 }
+_TIER_BY_GROUP = {group: level for level, groups in _GROUPS.items() for group in groups}
 
-DEEP_WORDS = (
-    "code", "coding", "coder", "developer", "engineer", "engineering", "programmer", "programming", "software",
-    "backend", "frontend", "full-stack", "devops", "database", "sql", "api", "architect", "architecture",
-    "security", "pentest", "penetration", "vulnerability", "debug", "refactor", "code review", "reviewer",
-    "data", "analyst", "analytics", "machine learning", "statistics", "statistician", "research", "researcher",
-    "finance", "financial", "accounting", "accountant", "tax", "audit", "legal", "lawyer", "contract", "compliance",
-    "strategy", "strategist", "investment", "medical", "clinical", "scientist", "math",
-    "lập trình", "kỹ sư", "kiến trúc", "bảo mật", "lỗ hổng", "dữ liệu", "phân tích", "thống kê", "nghiên cứu",
-    "tài chính", "kế toán", "thuế", "kiểm toán", "pháp lý", "luật sư", "hợp đồng", "tuân thủ", "chiến lược",
-    "đầu tư", "y khoa", "khoa học", "review code", "sửa lỗi code", "viết code",
-)
-LIGHT_WORDS = (
-    "translator", "translate", "translation", "reminder", "note taker", "note-taking", "faq", "scheduling",
-    "appointment", "meeting notes",
-    "phiên dịch", "dịch thuật", "nhắc việc", "nhắc lịch", "ghi chú", "biên bản", "đặt lịch", "hỏi đáp", "tóm tắt tin",
-)
+_HEAVY_TERMS = _phrases("""
+    code, coding, coder, developer, engineer, engineering, programmer, programming, software,
+    backend, frontend, full-stack, devops, database, sql, api, architect, architecture,
+    security, pentest, penetration, vulnerability, debug, refactor, code review, reviewer,
+    data, analyst, analytics, machine learning, statistics, statistician, research, researcher,
+    finance, financial, accounting, accountant, tax, audit, legal, lawyer, contract, compliance,
+    strategy, strategist, investment, medical, clinical, scientist, math,
+    lập trình, kỹ sư, kiến trúc, bảo mật, lỗ hổng, dữ liệu, phân tích, thống kê, nghiên cứu,
+    tài chính, kế toán, thuế, kiểm toán, pháp lý, luật sư, hợp đồng, tuân thủ, chiến lược,
+    đầu tư, y khoa, khoa học, review code, sửa lỗi code, viết code
+""")
+_LIGHT_TERMS = _phrases("""
+    translator, translate, translation, reminder, note taker, note-taking, faq, scheduling,
+    appointment, meeting notes,
+    phiên dịch, dịch thuật, nhắc việc, nhắc lịch, ghi chú, biên bản, đặt lịch, hỏi đáp, tóm tắt tin
+""")
 
-# Claude's model lines per tier: aliases the Claude Code binary understands, always the newest of each line.
-CLAUDE_CLI_TIER = {"deep": "opus", "standard": "sonnet", "light": "haiku"}
-CLAUDE_FAMILY = CLAUDE_CLI_TIER
-# Thinking level per tier, written only when the assistant has none of its own ("standard" keeps the default).
-TIER_REASONING = {"deep": "high", "light": "low"}
+# Claude Code aliases per tier; each alias always points at the newest model of its line. The API
+# card looks for the same word inside its model ids.
+_CLAUDE_LINE = {'deep': 'opus', 'standard': 'sonnet', 'light': 'haiku'}
+# Thinking level per tier, only written when the assistant has none ("standard" keeps default).
+_THINKING = {'deep': 'high', 'light': 'low'}
 
-HEAD_WEIGHT = 3      # a word in the name, role, group, tags or skills counts three times a word in the instructions
-BODY_CHARS = 1500    # only the start of the instructions is read: that is where an assistant says what it is
-MIN_SCORE = 3
-
-
-def _words_re(words: Iterable[str]) -> re.Pattern:
-    alts = sorted({w.strip().lower() for w in words if w.strip()}, key=len, reverse=True)
-    return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in alts) + r")(?!\w)")
+_HEAD_FACTOR = 3  # a hit in name/role/group/tags/skills weighs three hits in the instructions
+_BODY_LIMIT = 1500  # the opening of the instructions is where an assistant says what it is
+_THRESHOLD = 3
 
 
-_DEEP_RE = _words_re(DEEP_WORDS)
-_LIGHT_RE = _words_re(LIGHT_WORDS)
+def _matcher(terms: Iterable[str]) -> re.Pattern:
+    """One regex for whole-word hits of any term, longest terms tried first."""
+    unique = {term.strip().lower() for term in terms if term.strip()}
+    ordered = sorted(unique, key=len, reverse=True)
+    alternation = '|'.join(map(re.escape, ordered))
+    return re.compile(rf'(?<!\w)(?:{alternation})(?!\w)')
 
 
-def _as_list(v) -> list:
-    if isinstance(v, (list, tuple)):
-        return [str(x) for x in v if x is not None]
-    return [str(v)] if v else []
+_HEAVY = _matcher(_HEAVY_TERMS)
+_LIGHT = _matcher(_LIGHT_TERMS)
 
 
-def tier_of(meta: Optional[dict], body: str = "") -> str:
-    """'deep', 'standard' or 'light' for one assistant. Read only, no model call."""
-    meta = meta or {}
-    group = str(meta.get("group") or "").strip().lower()
-    groups = [group] + [t.strip().lower() for t in _as_list(meta.get("tags"))]
-    for g in groups:
-        if g in GROUP_TIER:
-            return GROUP_TIER[g]
-    head = " \n".join([str(meta.get("name") or ""), str(meta.get("role") or ""), str(meta.get("description") or ""),
-                       group] + _as_list(meta.get("tags")) + _as_list(meta.get("skills"))).lower()
-    text = str(body or "")[:BODY_CHARS].lower()
-    deep = HEAD_WEIGHT * len(_DEEP_RE.findall(head)) + len(_DEEP_RE.findall(text))
-    light = HEAD_WEIGHT * len(_LIGHT_RE.findall(head)) + len(_LIGHT_RE.findall(text))
-    if deep >= MIN_SCORE and deep > light:
-        return "deep"
-    if light >= MIN_SCORE and light > deep:
-        return "light"
-    return "standard"
+def _strings(value) -> list:
+    """A frontmatter value as a list of strings (a scalar becomes one item, empty becomes none)."""
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item is not None]
+    if not value:
+        return []
+    return [str(value)]
 
 
-def _family_model(models, family: str) -> str:
-    """First model id of a Claude line in a card's list (newest first in the lists Naota ships)."""
-    for m in models or ():
-        s = str(m or "")
-        if family in s.lower():
-            return s
-    return ""
+def _score(pattern: re.Pattern, head: str, body: str) -> int:
+    return _HEAD_FACTOR * len(pattern.findall(head)) + len(pattern.findall(body))
 
 
-def _from_picks(tier: str, picks, models) -> str:
-    """The pick for `tier` on a card that is not Claude: "light" (or "mid" when there is no light one) for light work,
-    "mid" for standard work, "" for heavy work (the card's own model then). A pick no longer in the card's known list
-    is not used: the list changed since it was made."""
-    picks = picks if isinstance(picks, dict) else {}
-    if tier == "light":
-        want = [picks.get("light"), picks.get("mid")]
-    elif tier == "standard":
-        want = [picks.get("mid")]
+def tier_of(meta: dict | None, body: str = '') -> str:
+    """Rate one assistant 'deep', 'standard' or 'light'. Pure text reading, no model call."""
+    info = meta or {}
+    tags = _strings(info.get('tags'))
+    group = str(info.get('group') or '').strip().lower()
+    for label in (group, *(tag.strip().lower() for tag in tags)):
+        if label in _TIER_BY_GROUP:
+            return _TIER_BY_GROUP[label]
+    head_parts = [str(info.get(key) or '') for key in ('name', 'role', 'description')]
+    head_parts += [group, *tags, *_strings(info.get('skills'))]
+    head = ' \n'.join(head_parts).lower()
+    opening = str(body or '')[:_BODY_LIMIT].lower()
+    heavy = _score(_HEAVY, head, opening)
+    light = _score(_LIGHT, head, opening)
+    if heavy > light and heavy >= _THRESHOLD:
+        return 'deep'
+    if light > heavy and light >= _THRESHOLD:
+        return 'light'
+    return 'standard'
+
+
+def _claude_api_model(models, line: str) -> str:
+    """First id of a Claude line in a card's list (the shipped lists put the newest first)."""
+    return next((str(m or '') for m in models or () if line in str(m or '').lower()), '')
+
+
+def _picked_model(level: str, picks, models) -> str:
+    """The background pick to use on a non-Claude card, '' to fall back to the card's model.
+
+    Light work takes "light" and then "mid", standard work takes "mid", heavy work takes none.
+    A pick that is not in the card's known list any more is skipped: that list changed since.
+    """
+    chosen = picks if isinstance(picks, dict) else {}
+    wanted = {'light': ('light', 'mid'), 'standard': ('mid',)}.get(level, ())
+    known = {str(m) for m in models or ()}
+    for key in wanted:
+        candidate = str(chosen.get(key) or '').strip()
+        if candidate and (candidate in known or not known):
+            return candidate
+    return ''
+
+
+def _card_model(card: dict, provider: str, level: str) -> str:
+    """The model `card` would run an assistant of `level` on."""
+    if provider == 'anthropic-cli':
+        return _CLAUDE_LINE[level]
+    own = str(card.get('model') or '')
+    if provider == 'anthropic-api':
+        found = _claude_api_model(card.get('models'), _CLAUDE_LINE[level])
     else:
-        return ""
-    known = {str(m) for m in (models or ())}
-    for w in want:
-        w = str(w or "").strip()
-        if w and (not known or w in known):
-            return w
-    return ""
+        found = _picked_model(level, card.get('picks'), card.get('models'))
+    return found or own
 
 
 def pick(tier: str, cards) -> dict:
-    """{provider, model, tier} on the first card that has a model for `tier`, or {} when no card can run it.
+    """{provider, model, tier} from the first card with a model for `tier`; {} if none can.
 
-    `cards`: [{"provider", "model", "models", "picks"}] in the owner's usage order, only cards an assistant can run
-    on; `model` is the model the card runs (its own setting, or the name of its default), `models` its known list,
-    `picks` the {"light", "mid"} the main brain chose from that account's list (may be empty)."""
-    tier = tier if tier in TIERS else "standard"
-    for c in cards or ():
-        prov = str((c or {}).get("provider") or "").strip()
-        if not prov:
-            continue
-        if prov == "anthropic-cli":
-            model = CLAUDE_CLI_TIER[tier]
-        elif prov == "anthropic-api":
-            model = _family_model(c.get("models"), CLAUDE_FAMILY[tier]) or str(c.get("model") or "")
-        else:
-            model = _from_picks(tier, c.get("picks"), c.get("models")) or str(c.get("model") or "")
-        model = model.strip()
+    `cards` is a list of {"provider", "model", "models", "picks"} in the owner's usage order,
+    already limited to cards an assistant can run on. `model` is what the card runs, `models` its
+    known list and `picks` the {"light", "mid"} chosen by the main brain (possibly empty).
+    """
+    level = tier if tier in _LEVELS else 'standard'
+    for card in cards or ():
+        entry = card or {}
+        provider = str(entry.get('provider') or '').strip()
+        model = _card_model(entry, provider, level).strip() if provider else ''
         if model:
-            return {"provider": prov, "model": model, "tier": tier}
+            return {'provider': provider, 'model': model, 'tier': level}
     return {}
 
 
-def choose(meta: Optional[dict], body: str, cards) -> dict:
-    """The frontmatter keys to add to a NEW assistant that has no model: {model, model_provider[, reasoning]}.
+def choose(meta: dict | None, body: str, cards) -> dict:
+    """Frontmatter keys for a NEW assistant without a model: model, model_provider, maybe reasoning.
 
-    {} when it already has a model (the owner's or the pack's choice is kept) or no card can run it (it stays on
-    "Default", as before). A thinking level is added only when the assistant has none of its own."""
-    meta = meta or {}
-    if str(meta.get("model") or "").strip():
+    Empty when it already names a model (the owner's or the pack's choice wins) or when no card
+    can run it (then it stays on "Default" as before). A thinking level is only added when the
+    assistant has none of its own.
+    """
+    info = meta or {}
+    if str(info.get('model') or '').strip():
         return {}
-    tier = tier_of(meta, body)
-    got = pick(tier, cards)
-    if not got:
+    level = tier_of(info, body)
+    found = pick(level, cards)
+    if not found:
         return {}
-    out = {"model": got["model"], "model_provider": got["provider"]}
-    if tier in TIER_REASONING and not str(meta.get("reasoning") or "").strip():
-        out["reasoning"] = TIER_REASONING[tier]
-    return out
+    keys = {'model': found['model'], 'model_provider': found['provider']}
+    has_thinking = bool(str(info.get('reasoning') or '').strip())
+    if level in _THINKING and not has_thinking:
+        keys['reasoning'] = _THINKING[level]
+    return keys

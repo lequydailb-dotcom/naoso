@@ -88,7 +88,7 @@ const src = fs.readFileSync(path.join(D, 'i18n', 'index.js'), 'utf8');
 check('index.js có lượt rà mã khoá còn sót', src.includes('function quetMaSot('));
 check(
   'lượt rà chạy sau khi báo naota:i18n',
-  /dispatchEvent\(new CustomEvent\("naota:i18n"[\s\S]{0,200}_quetHenGio\(\)/.test(src),
+  /dispatchEvent\(new CustomEvent\(["']naota:i18n["'][\s\S]{0,200}_quetHenGio\(\)/.test(src),
 );
 
 setImmediate(() =>

@@ -1,1098 +1,2460 @@
-/* Tab Công việc của một trợ lý ở trang Cộng sự, thay tab Thư mục.
+/* Jobs tab ("Công việc") of one assistant on the Partners page; it replaced the old Folder tab.
  *
- * Đọc GET /agents/{slug}/jobs: việc của trợ lý gom theo agent_key từ nhóm, chat riêng và Auto (cùng bản ghi gốc, không
- * sao chép). Lọc theo nguồn (Tất cả, Nhóm, Chat riêng, Auto) và theo bốn trạng thái (Đang làm, Đang chờ, Cần bạn, Đã
- * xong); lọc và phân trang làm ở server, nút "Xem thêm" đọc trang sau.
+ * Data: GET /agents/{slug}/jobs. The server gathers every job carrying this assistant's agent_key,
+ * whatever it came from (a team, its private chat, Auto, a workflow, a reminder or loop), straight
+ * from the original records. Filtering by source and by status (Doing, Waiting, Needs you, Done)
+ * and paging happen on the server; "See more" asks for the next page.
  *
- * Mỗi thẻ: nguồn, vai (Điều phối, Thực hiện, Hỗ trợ, Kiểm chứng), cập nhật lúc nào, bước kế tiếp (server tính), kết quả
- * hay lý do, mục được kiểm (việc kiểm chứng). Thao tác dùng route gốc của từng nguồn: Mở, Huỷ, Tiếp tục (mục tiêu đang
- * dừng, gửi kèm revision), Ưu tiên (việc chờ trong hàng của nhóm), Giao kiểm chứng (mở form với mục này đã gắn).
+ * A card shows the source, the assistant's role, when it last changed, the next step (worked out
+ * by the server), the result or the reason, and for a verify job what it checks. Buttons call the
+ * routes the source itself owns: Open, Cancel, Resume (a paused goal, sent with its revision),
+ * Priority (a job queued in a team), Verify this (opens the form with the job linked).
  *
- * Giao việc: yêu cầu, tiêu chí xong, nơi nhận kết quả (chat riêng hay một nhóm trợ lý đang ở), kiểu việc (thường hay
- * kiểm chứng), rồi một bước xác nhận trước khi tạo. `nonce` giữ nguyên qua các lần gửi lại để server trả đúng việc cũ.
+ * Two cards have their own layout. "Needs you" names the decision first, shows who asks what and
+ * puts the buttons that settle it on the card. "Waiting" stays calm and says what it waits for.
  *
- * Đồng bộ trực tiếp: trong lúc tab đang gắn, nghe gói nhóm (`naota:team-event`), mục tiêu đổi
- * (`naota:resonance-agents-changed`), tin việc nền về (`naota:sessions-changed`) và việc vừa tạo, huỷ ở chính tab
- * (`naota:agent-jobs-changed`), tải lại sau 800ms gộp nhịp. Kanban chưa có gói WS riêng nên thêm một nhịp hỏi thưa lúc
- * trang đang hiện. `destroy` gỡ hết.
+ * Assigning: request, done criteria, where the answer goes (private chat or one of the
+ * assistant's teams), plain job or verification, then a confirm step. The `nonce` survives resends
+ * so a retry after a network drop returns the job already created instead of a second one.
  *
- * Lượt trợ lý tự làm (owner, 16/11/2026): mỗi lượt Auto tự nhìn quanh, tự xem lại là một thẻ ở nguồn Auto. Server gửi mã
- * (`title_code`, `outcome`), ở đây đọc bằng lời: tiêu đề nói lượt đó là gì, dòng kết quả nói nó kết thúc ra sao.
+ * Live updates: while mounted, team packets, goal changes, background results and changes made in
+ * this tab all trigger one reload, coalesced over a short delay. Kanban has no socket of its own,
+ * so a slow poll runs while the page is visible. `destroy` removes every listener.
  *
- * Việc định kỳ: nhắc hẹn và vòng lặp chạy dưới tên trợ lý có nguồn riêng, thẻ nói khi nào chạy tới, lặp ra
- * sao, và nút Mở dẫn sang trang Nhiệm vụ, nơi bật tắt và sửa chúng. Ngăn Đã xong gấp lại như Lưu trữ, nhớ lần mở gần
- * nhất (`naota.ajobs.done_open`), để tab mở ra là thấy việc còn đang chạy.
+ * Self-started Auto runs arrive as codes (`title_code`, `outcome`) and are put into words here.
+ * Reminders and loops running as the assistant have their own source; their Open button leads to
+ * the Tasks page. The Done section folds like the archive and remembers its last state
+ * (`naota.ajobs.done_open`), so the tab opens on what is still going.
  *
- * Hàm vẽ là hàm THUẦN (test dưới node); `mount` gắn sự kiện và gọi API.
+ * Every *Html function is pure (tested under node); `mount` wires events and calls the API.
  */
 (function () {
-  "use strict";
+	'use strict';
 
-  var STR = {};
-  function tw(khoa, bien) {
-    var s = (typeof window !== "undefined" && window.t) ? window.t(khoa, bien) : (STR[khoa] || khoa);
-    if (bien) {
-      s = String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return Object.prototype.hasOwnProperty.call(bien, ten) ? String(bien[ten]) : m;
-      });
-    }
-    return s;
-  }
-  function esc(t) {
-    return String(t == null ? "" : t).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  var ic = function (n) { return (typeof window !== "undefined" && window.ic) ? window.ic(n) : ""; };
+	var strings = {};
 
-  var PAGE = 30;
-  var RELOAD_MS = 800;
-  var POLL_MS = 20000;
-  var BUCKETS = ["needs_you", "running", "waiting", "done"];
-  var SOURCES = ["team", "chat", "auto", "workflow", "schedule"];
-  var BUCKET_KEY = { needs_you: "ajobs.b.needs_you", running: "ajobs.b.running", waiting: "ajobs.b.waiting",
-    done: "ajobs.b.done" };
-  // Bốn vai hiển thị. Mã cũ (assignee, owner, reviewer) vẫn đọc được để dữ liệu cũ không hiện mã thô.
-  var ROLE_KEY = { coordinator: "ajobs.role.coordinator", worker: "ajobs.role.worker", helper: "ajobs.role.helper",
-    verifier: "ajobs.role.verifier", verifier_legacy: "ajobs.role.verifier_legacy",
-    assignee: "ajobs.role.worker", owner: "ajobs.role.worker", reviewer: "ajobs.role.verifier_legacy" };
-  var SOURCE_KEY = { team: "ajobs.src.team", chat: "ajobs.src.chat", auto: "ajobs.src.auto", workflow: "ajobs.src.workflow",
-    schedule: "ajobs.src.schedule" };
-  var SOURCE_CHIP = { team: "ajobs.srcf.team", chat: "ajobs.srcf.chat", auto: "ajobs.srcf.auto",
-    workflow: "ajobs.srcf.workflow", schedule: "ajobs.srcf.schedule" };
-  var REASON_KEY = { review_removed: "ajobs.reason.review_removed", paused: "ajobs.reason.paused",
-    stuck_closed: "ajobs.reason.stuck_closed" };
-  var SOURCE_ICON = { team: "users", chat: "message-circle", auto: "zap", workflow: "workflow", schedule: "repeat" };
-  var DONE_OPEN_KEY = "naota.ajobs.done_open";
+	// Translate `key`; `{name}` placeholders take values from `vars`, unknown ones stay as written.
+	function say(key, vars) {
+		var translate = typeof window !== 'undefined' && window.t;
+		var text = translate ? window.t(key, vars) : strings[key] || key;
+		if (!vars) return text;
+		return String(text).replace(/\{(\w+)\}/g, function (whole, field) {
+			return Object.prototype.hasOwnProperty.call(vars, field) ? String(vars[field]) : whole;
+		});
+	}
 
-  // Tên nhóm đã mở đầu bằng chữ "Nhóm" thì không ghép thêm chữ đó lần nữa ("Nhóm Nhóm kiểm thử"): `teamLabel` cho nhãn
-  // "Nhóm {name}", `bareTeam` bỏ chữ đầu khi câu đã có sẵn "nhóm {team}".
-  function teamHead() { return tw("ajobs.src.team", { name: "" }).trim().toLowerCase(); }
-  function teamLabel(name) {
-    name = String(name || "");
-    var head = teamHead();
-    return head && name.toLowerCase().indexOf(head + " ") === 0 ? name : tw("ajobs.src.team", { name: name });
-  }
-  function bareTeam(name) {
-    name = String(name || "");
-    var head = teamHead();
-    return head && name.toLowerCase().indexOf(head + " ") === 0 ? name.slice(head.length + 1) : name;
-  }
+	var ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function escapeHtml(value) {
+		var text = value == null ? '' : String(value);
+		return text.replace(/[&<>"']/g, function (ch) {
+			return ENTITIES[ch];
+		});
+	}
 
-  function sourceText(j) {
-    if (j.source === "team") {
-      // Tên nhóm đã mở đầu bằng chữ "Nhóm" thì không ghép thêm ("Nhóm Nhóm kiểm thử").
-      var name = String(j.source_label || ""), head = tw("ajobs.src.team", { name: "" }).trim().toLowerCase();
-      return head && name.toLowerCase().indexOf(head) === 0 ? name : tw("ajobs.src.team", { name: name });
-    }
-    return tw(SOURCE_KEY[j.source] || "ajobs.src.chat");
-  }
+	function icon(name) {
+		return typeof window !== 'undefined' && window.ic ? window.ic(name) : '';
+	}
 
-  // "5 phút trước": dùng chung khoá thời gian tương đối của chuông thông báo.
-  function relTime(ts, nowSec) {
-    if (!ts) return "";
-    var now = nowSec != null ? nowSec : Date.now() / 1000;
-    var s = Math.max(0, Math.floor(now - Number(ts)));
-    if (s < 60) return tw("noti.ago_now");
-    if (s < 3600) return tw("noti.ago_min", { count: Math.floor(s / 60) });
-    if (s < 86400) return tw("noti.ago_hour", { count: Math.floor(s / 3600) });
-    return tw("noti.ago_day", { count: Math.floor(s / 86400) });
-  }
+	// Small markup builders: `<tag class="cls">inner</tag>` and a plain type="button".
+	function wrap(tag, cls, inner) {
+		return '<' + tag + ' class="' + cls + '">' + inner + '</' + tag + '>';
+	}
+	function button(cls, attrs, inner) {
+		return '<button type="button" class="' + cls + '"' + attrs + '>' + inner + '</button>';
+	}
+	function dataAttr(name, value) {
+		return ' ' + name + '="' + value + '"';
+	}
 
-  // Lý do "Chờ bạn": mục tiêu Auto gửi MÃ (engine_blocked, budget, guard...), người dùng thấy nguyên văn
-  // "Chờ bạn: engine_blocked". Mã đọc bằng lời qua bảng trạng thái của thẻ mục tiêu (chat-resonance.js); mã lạ thì một câu
-  // chung, không lộ mã thô. Lý do là câu chữ (việc nhóm, việc chat) thì giữ nguyên.
-  function reasonText(r) {
-    r = String(r || "");
-    if (!/^[a-z][a-z0-9_]*$/.test(r)) return r;
-    var RS = typeof window !== "undefined" ? window.NaotaResonance : null;
-    var k = RS && RS.stateKey ? RS.stateKey({ status: "active", block_reason: r }) : "";
-    if (k && k !== "resonance.st_working" && k !== "resonance.st_blocked" && k !== "resonance.st_running") return tw(k);
-    return tw("ajobs.reason.code_generic");
-  }
+	var PAGE_SIZE = 30;
+	var RELOAD_DELAY_MS = 800;
+	var POLL_EVERY_MS = 20000;
+	var BUCKET_ORDER = ['needs_you', 'running', 'waiting', 'done'];
+	var SOURCE_ORDER = ['team', 'chat', 'auto', 'workflow', 'schedule'];
+	var BUCKET_LABEL = {
+		needs_you: 'ajobs.b.needs_you',
+		running: 'ajobs.b.running',
+		waiting: 'ajobs.b.waiting',
+		done: 'ajobs.b.done',
+	};
+	// Four roles are shown. Older role codes still map to a label so stored jobs never show a raw code.
+	var ROLE_LABEL = {
+		coordinator: 'ajobs.role.coordinator',
+		worker: 'ajobs.role.worker',
+		helper: 'ajobs.role.helper',
+		verifier: 'ajobs.role.verifier',
+		verifier_legacy: 'ajobs.role.verifier_legacy',
+		assignee: 'ajobs.role.worker',
+		owner: 'ajobs.role.worker',
+		reviewer: 'ajobs.role.verifier_legacy',
+	};
+	var SOURCE_LABEL = {
+		team: 'ajobs.src.team',
+		chat: 'ajobs.src.chat',
+		auto: 'ajobs.src.auto',
+		workflow: 'ajobs.src.workflow',
+		schedule: 'ajobs.src.schedule',
+	};
+	var SOURCE_FILTER_LABEL = {
+		team: 'ajobs.srcf.team',
+		chat: 'ajobs.srcf.chat',
+		auto: 'ajobs.srcf.auto',
+		workflow: 'ajobs.srcf.workflow',
+		schedule: 'ajobs.srcf.schedule',
+	};
+	var REASON_LABEL = {
+		review_removed: 'ajobs.reason.review_removed',
+		paused: 'ajobs.reason.paused',
+		stuck_closed: 'ajobs.reason.stuck_closed',
+	};
+	var SOURCE_ICON = {
+		team: 'users',
+		chat: 'message-circle',
+		auto: 'zap',
+		workflow: 'workflow',
+		schedule: 'repeat',
+	};
+	var DONE_OPEN_STORAGE = 'naota.ajobs.done_open';
 
-  // Bước kế tiếp do server tính (mã + tham số), đọc bằng lời.
-  function nextText(j) {
-    var n = j && j.next;
-    if (!n || !n.code) return "";
-    if (n.code === "queue") return n.n ? tw("ajobs.next.queue", { n: n.n, team: bareTeam(n.team) }) : "";
-    if (n.code === "busy") return tw("ajobs.next.busy", { team: bareTeam(n.team) });
-    // Stuck on the background engine: name the fix, the card carries the buttons for it.
-    if (n.code === "engine") return tw("ajobs.next.engine");
-    if (n.code === "needs_you") return n.reason ? tw("ajobs.next.needs_you", { reason: reasonText(n.reason) }) : tw("ajobs.next.needs_you_plain");
-    if (n.code === "board_off") return tw("ajobs.next.board_off");
-    if (n.code === "agent_busy") return tw("ajobs.next.agent_busy");
-    if (n.code === "queued") return tw("ajobs.next.queued");
-    if (n.code === "resume") return tw("ajobs.next.resume");
-    // A workflow run the assistant takes part in: which step runs now, and whose.
-    if (n.code === "wf_mine") return tw("ajobs.next.wf_mine", { n: n.n });
-    if (n.code === "wf_other") return n.agent ? tw("ajobs.next.wf_other", { n: n.n, agent: n.agent }) : tw("ajobs.next.wf_other_plain", { n: n.n });
-    if (n.code === "wf_review") return tw("ajobs.next.wf_review");
-    if (n.code === "wf_stale") return tw("ajobs.next.wf_stale");
-    // A reminder or loop running as the assistant: when it runs next, or why it does not.
-    if (n.code === "sched_next") return n.at ? tw("ajobs.next.sched_next", { when: whenText(n.at, n.now) }) : "";
-    if (n.code === "sched_paused") return tw("ajobs.next.sched_paused");
-    if (n.code === "loop_off") return tw("ajobs.next.loop_off");
-    if (n.code === "loop_paused") return tw("ajobs.next.loop_paused");
-    return "";
-  }
+	// ---------------------------------------------------------------------------------------
+	// Words
+	// ---------------------------------------------------------------------------------------
 
-  // A coming time, short: "15:00" today, "15:00 ngày mai" tomorrow, "15:00 03/12" later.
-  function whenText(ts, nowSec) {
-    var d = new Date(Number(ts) * 1000), now = new Date((nowSec != null ? nowSec : Date.now() / 1000) * 1000);
-    if (isNaN(d.getTime())) return "";
-    var hm = (d.getHours() < 10 ? "0" : "") + d.getHours() + ":" + (d.getMinutes() < 10 ? "0" : "") + d.getMinutes();
-    var day = function (x) { return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
-    var diff = Math.round((day(d) - day(now)) / 86400000);
-    if (diff <= 0) return hm;
-    if (diff === 1) return tw("ajobs.when_tomorrow", { time: hm });
-    return hm + " " + (d.getDate() < 10 ? "0" : "") + d.getDate() + "/" + (d.getMonth() < 9 ? "0" : "") + (d.getMonth() + 1);
-  }
-  function repeatText(j) {
-    var r = j && j.repeat;
-    if (!r) return "";
-    if (r.text) return r.text;
-    if (r.every_min) return r.every_min % 60 === 0 && r.every_min >= 60
-      ? tw("ajobs.repeat_hours", { n: r.every_min / 60 }) : tw("ajobs.repeat_min", { n: r.every_min });
-    return "";
-  }
+	// A team whose name already starts with the word "Team" must not read "Team Team QA".
+	function teamWord() {
+		return say('ajobs.src.team', { name: '' }).trim().toLowerCase();
+	}
+	function namedWithTeamWord(name, word) {
+		return !!word && name.toLowerCase().indexOf(word + ' ') === 0;
+	}
+	// "Team {name}" label.
+	function teamLabel(raw) {
+		var name = String(raw || '');
+		if (namedWithTeamWord(name, teamWord())) return name;
+		return say('ajobs.src.team', { name: name });
+	}
+	// The name without its leading "Team", for sentences that already say "team {team}".
+	function bareTeam(raw) {
+		var name = String(raw || '');
+		var word = teamWord();
+		return namedWithTeamWord(name, word) ? name.slice(word.length + 1) : name;
+	}
 
-  // A run the assistant started by itself: the server sends codes, read here in words.
-  var RUN_TITLE = { scan: "ajobs.run.scan", review: "ajobs.run.review", reaction_review: "ajobs.run.reaction_review",
-    judge: "ajobs.run.judge" };
-  var RUN_OUT = { none: "ajobs.run.out.none", did: "ajobs.run.out.did", said: "ajobs.run.out.said",
-    held: "ajobs.run.out.held", proposed: "ajobs.run.out.proposed", enqueued: "ajobs.run.out.enqueued" };
-  function titleText(j) {
-    if (j && j.title_code) return tw(RUN_TITLE[j.title_code] || RUN_TITLE.scan);
-    return String((j && j.title) || "");
-  }
-  function outcomeText(j) {
-    var o = j && j.outcome;
-    if (!o || !o.code) return "";
-    if (o.code === "reviewed") return o.n ? tw("ajobs.run.out.reviewed", { n: o.n }) : tw("ajobs.run.out.reviewed_none");
-    return RUN_OUT[o.code] ? tw(RUN_OUT[o.code]) : "";
-  }
-  // What a job ended in: for a self-run, how it ended, then the work itself ("Đã tự làm: gửi báo giá").
-  function resultText(j) {
-    var o = outcomeText(j), r = String((j && j.result) || "");
-    return o && r ? o + ": " + r : (o || r);
-  }
+	function sourceText(job) {
+		if (job.source !== 'team') return say(SOURCE_LABEL[job.source] || 'ajobs.src.chat');
+		var name = String(job.source_label || '');
+		var word = teamWord();
+		if (word && name.toLowerCase().indexOf(word) === 0) return name;
+		return say('ajobs.src.team', { name: name });
+	}
 
-  // ───────────── the Needs you card ─────────────
-  // The old card read "Waiting for you: <a sentence>" with Open and Cancel: it did not say what to do, a failed check
-  // looked like a question, and the buttons that resolve each case lived on the Tasks page only. Now the first line
-  // names the decision, the body says who says what (the assistant's question, the checker's points), "Done so far"
-  // shows the work, and the buttons do the job right on the card. Open and Cancel sit in a quiet footer, Cancel last.
-  var ASK_LABEL = { question: "ajobs.ask.k.question", check: "ajobs.ask.k.check", review: "ajobs.ask.k.review",
-    permission: "ajobs.ask.k.permission", stuck: "ajobs.ask.k.stuck", engine: "ajobs.ask.k.engine", other: "ajobs.ask.k.other" };
-  var ASK_ICON = { question: "circle-help", check: "list-checks", review: "eye", permission: "key-round", stuck: "circle-alert",
-    engine: "cpu", other: "hand" };
-  // Box on the card: what the text goes with. "answer" is always open on a question.
-  var BOX_SEND = { answer: "ajobs.ask.send_answer", fix: "ajobs.ask.fix_send", change: "ajobs.ask.change_send" };
-  var BOX_PH = { answer: "ajobs.ask.answer_ph", fix: "ajobs.ask.fix_ph", change: "ajobs.ask.change_ph" };
+	function secondsSince(ts, nowSec) {
+		var now = nowSec != null ? nowSec : Date.now() / 1000;
+		return Math.max(0, Math.floor(now - Number(ts)));
+	}
 
-  function askKind(j) {
-    if (j && j.ask && ASK_LABEL[j.ask.kind]) return j.ask.kind;
-    var c = j && j.next && j.next.code;
-    if (c === "engine") return "engine";
-    if (c === "wf_review") return "review";
-    return "other";
-  }
-  // How long it has waited: "5 phút", "10 giờ", "3 ngày"; under a minute says nothing.
-  function waitText(ts, nowSec) {
-    if (!ts) return "";
-    var s = Math.max(0, Math.floor((nowSec != null ? nowSec : Date.now() / 1000) - Number(ts)));
-    if (s < 60) return "";
-    if (s < 3600) return tw("ajobs.dur.min", { n: Math.floor(s / 60) });
-    if (s < 86400) return tw("ajobs.dur.hour", { n: Math.floor(s / 3600) });
-    return tw("ajobs.dur.day", { n: Math.floor(s / 86400) });
-  }
-  // A file path in a sentence reads as its file name: "trading/nhat-ky.md" -> "nhat-ky.md". Links stay whole.
-  function shortPaths(s) {
-    return String(s == null ? "" : s).split(/(\s+)/).map(function (w) {
-      if (w.indexOf("://") >= 0) return w;
-      return w.replace(/^([`"'(]*)(?:[\w.\-]+\/)+([\w.\-]+\.[A-Za-z0-9]{1,6})([`"'),.;:!?]*)$/, "$1$2$3");
-    }).join("");
-  }
-  // The tab is the assistant's own: its name in the title is noise ("Miêu Miêu review lệnh" -> "Review lệnh",
-  // "Viết bài · Miêu Miêu" -> "Viết bài").
-  function cleanTitle(title, name) {
-    var t = String(title || ""), n = String(name || "").trim();
-    if (!n) return t;
-    var low = t.toLowerCase(), nl = n.toLowerCase();
-    if (low.indexOf(nl + " ") === 0 && t.length > n.length + 1) {
-      t = t.slice(n.length + 1).replace(/^[\s:,\-]+/, "");
-      t = t.charAt(0).toUpperCase() + t.slice(1);
-    }
-    var tail = " · " + n;
-    if (t.length > tail.length && t.slice(-tail.length).toLowerCase() === tail.toLowerCase()) t = t.slice(0, -tail.length);
-    return t;
-  }
-  function boxOf(j, ui) {
-    var k = askKind(j);
-    if (k === "question") return "answer";
-    var open = ui.askBox && ui.askBox[j.id];
-    return (k === "check" && open === "fix") || (k === "review" && open === "change") ? open : "";
-  }
-  function boxId(j) { return "ajAsk-" + String(j.id).replace(/[^A-Za-z0-9_-]/g, "_"); }
+	// "5 minutes ago", reusing the notification bell's relative time keys.
+	function relTime(ts, nowSec) {
+		if (!ts) return '';
+		var age = secondsSince(ts, nowSec);
+		if (age >= 86400) return say('noti.ago_day', { count: Math.floor(age / 86400) });
+		if (age >= 3600) return say('noti.ago_hour', { count: Math.floor(age / 3600) });
+		if (age >= 60) return say('noti.ago_min', { count: Math.floor(age / 60) });
+		return say('noti.ago_now');
+	}
 
-  function askBodyHtml(j, ui, k, parts) {
-    var a = j.ask || {}, name = ui.name || "";
-    if (k === "question") {
-      return '<div class="aj-ask-body"><div class="aj-ask-who">' + esc(name ? tw("ajobs.ask.asks", { name: name }) : tw("ajobs.ask.asks_plain")) +
-        '</div><div class="aj-ask-q">' + esc(shortPaths(a.text || reasonText(j.reason))) + "</div></div>";
-    }
-    if (k === "check") {
-      var pts = (a.points || []).map(function (p) { return "<li>" + esc(shortPaths(p)) + "</li>"; }).join("");
-      return '<div class="aj-ask-body"><div class="aj-ask-who">' + esc(tw("ajobs.ask.check_head")) + "</div>" +
-        (pts ? '<ul class="aj-ask-pts">' + pts + "</ul>" : '<div class="aj-ask-q">' + esc(tw("ajobs.ask.check_none")) + "</div>") +
-        (a.retried ? '<div class="aj-ask-hint">' + esc(tw("ajobs.ask.check_retried")) + "</div>" : "") + "</div>";
-    }
-    var text = k === "review" ? (j.ask ? tw("ajobs.ask.review_body") : tw("ajobs.next.wf_review"))
-      : k === "permission" ? tw("ajobs.ask.permission_body")
-      : k === "stuck" ? (a.text || tw("ajobs.ask.stuck_body"))
-      : k === "engine" ? tw("ajobs.next.engine")
-      : (parts.why || (j.next && j.next.code !== "needs_you" ? nextText(j) : "") || reasonText((j.next && j.next.reason) || j.reason) ||
-        tw("ajobs.next.needs_you_plain"));
-    return '<div class="aj-ask-body"><div class="aj-ask-q">' + esc(shortPaths(text)) + "</div></div>";
-  }
+	// How long a card has waited ("5 min", "10 h", "3 days"); nothing under a minute.
+	function waitText(ts, nowSec) {
+		if (!ts) return '';
+		var age = secondsSince(ts, nowSec);
+		if (age >= 86400) return say('ajobs.dur.day', { n: Math.floor(age / 86400) });
+		if (age >= 3600) return say('ajobs.dur.hour', { n: Math.floor(age / 3600) });
+		if (age >= 60) return say('ajobs.dur.min', { n: Math.floor(age / 60) });
+		return '';
+	}
 
-  function askHtml(j, ui, parts) {
-    ui = ui || {};
-    var k = askKind(j), a = j.ask || {}, id = esc(j.id);
-    var working = !!(ui.busy && ui.busy[j.id]);
-    var dis = working ? " disabled" : "";
-    function btn(cls, attr, icon, key) {
-      return '<button type="button" class="ws-btn ' + cls + '" ' + attr + '="' + id + '"' + dis + ">" + (icon ? ic(icon) : "") +
-        esc(tw(key)) + "</button>";
-    }
-    var box = boxOf(j, ui), acts = "", rowExtra = "";
-    // The decision buttons, main one first. A question answers in its box; a job from Auto, a team or a workflow keeps
-    // the buttons its source offers (change engine, resume, priority).
-    if (j.ask && k === "check" && box !== "fix") {
-      acts = btn("primary aj-ask-fix", "data-aj-ask-box", "rotate-cw", "ajobs.ask.fix") +
-        btn("aj-ask-accept", "data-aj-ask-accept", "check", "ajobs.ask.accept");
-    } else if (j.ask && k === "review" && box !== "change") {
-      acts = btn("primary aj-ask-approve", "data-aj-ask-approve", "check", "ajobs.ask.approve") +
-        btn("aj-ask-change", "data-aj-ask-box", "", "ajobs.ask.change");
-    } else if (j.ask && k === "permission") {
-      acts = btn("primary aj-ask-grant", "data-aj-ask-grant", "key-round", "ajobs.ask.grant");
-    } else if (j.ask && k === "stuck") {
-      acts = btn("primary aj-ask-retry", "data-aj-ask-retry", "rotate-cw", "ajobs.retry");
-    } else if (!j.ask) {
-      // Only a button that clears the block is the main one; priority never is. With none (a blocked team job), Open
-      // is the way forward and keeps the row, priority beside it.
-      var main = parts.fix + parts.resume;
-      if (main) acts = main.replace('class="ws-btn ', 'class="ws-btn primary ') + parts.prio;
-      else rowExtra = parts.prio;
-    }
-    var boxHtml = "";
-    if (box) {
-      var bid = boxId(j), draft = (ui.askDraft && ui.askDraft[j.id]) || "";
-      boxHtml = '<div class="aj-ask-box"><label class="aj-sr" for="' + bid + '">' + esc(tw(BOX_PH[box])) + "</label>" +
-        '<textarea id="' + bid + '" class="aj-ask-ta" data-aj-ask-ta="' + id + '" rows="2" maxlength="2000" placeholder="' +
-        esc(tw(BOX_PH[box])) + '">' + esc(draft) + "</textarea>" +
-        '<div class="aj-acts">' + btn("primary aj-ask-send", "data-aj-ask-send", "send", BOX_SEND[box]) +
-        (box === "answer" ? "" : '<button type="button" class="ws-btn aj-ask-close" data-aj-ask-close="' + id + '">' +
-          esc(tw("ajobs.ask.close")) + "</button>") + "</div></div>";
-    }
-    var err = ui.askErr && ui.askErr[j.id] ? '<div class="aj-err" role="alert">' + esc(ui.askErr[j.id]) + "</div>" : "";
-    // A workflow run waiting for review has no ask; its last step's output is what the owner approves.
-    var didText = a.did || (!j.ask && k === "review" ? String(j.result || "").slice(0, 400) : "");
-    var did = didText ? '<div class="aj-ask-did"><span class="aj-ask-did-l">' + esc(tw("ajobs.ask.did")) + "</span> " +
-      esc(shortPaths(didText)) + "</div>" : "";
-    var wait = waitText(j.updated_at, ui.now);
-    // With no decision button of its own, Open is the way forward, so it stays in the action row.
-    var inFoot = !!(acts || box), open = inFoot ? parts.open : "", row = acts || (inFoot ? "" : parts.open + rowExtra);
-    var foot = '<div class="aj-ask-foot"><span class="aj-src">' + ic(SOURCE_ICON[j.source] || "circle") + esc(sourceText(j)) + "</span>" +
-      (parts.roles || "") +
-      (parts.lines.length ? '<span class="aj-ask-line">' + esc(parts.lines.join(" · ")) + "</span>" : "") +
-      (open || parts.verify || parts.cancel ? '<span class="aj-ask-more">' + open + parts.verify + parts.cancel + "</span>" : "") + "</div>";
-    return '<li class="aj-job aj-needs_you aj-ask aj-ask-' + k + '" data-aj-id="' + id + '">' +
-      '<div class="aj-ask-top"><span class="aj-ask-kind">' + ic(ASK_ICON[k]) + esc(tw(ASK_LABEL[k])) + "</span>" +
-        (wait ? '<span class="aj-ask-wait">' + esc(tw("ajobs.ask.waited", { when: wait })) + "</span>" : "") + "</div>" +
-      '<div class="aj-title" title="' + esc(parts.title) + '">' + esc(cleanTitle(parts.title, ui.name)) + "</div>" +
-      askBodyHtml(j, ui, k, parts) + did + parts.link + boxHtml + err +
-      (row ? '<div class="aj-acts aj-ask-acts">' + row + "</div>" : "") + foot + "</li>";
-  }
+	// Auto goals send a reason CODE (engine_blocked, budget, guard...). The goal card's state table
+	// (chat-resonance.js) puts it into words; an unknown code gets one generic sentence so no raw
+	// code reaches the owner. A reason that is already a sentence (team or chat jobs) is kept.
+	var GENERIC_GOAL_STATES = [
+		'resonance.st_working',
+		'resonance.st_blocked',
+		'resonance.st_running',
+	];
+	function reasonText(raw) {
+		var reason = String(raw || '');
+		if (!/^[a-z][a-z0-9_]*$/.test(reason)) return reason;
+		var goals = typeof window !== 'undefined' ? window.NaotaResonance : null;
+		var stateKey = '';
+		if (goals && goals.stateKey)
+			stateKey = goals.stateKey({ status: 'active', block_reason: reason });
+		if (stateKey && GENERIC_GOAL_STATES.indexOf(stateKey) < 0) return say(stateKey);
+		return say('ajobs.reason.code_generic');
+	}
 
-  // ───────────── the Waiting card ─────────────
-  // It wore an amber "Waiting" badge under a "Waiting" heading, a bold "Waiting for a turn in the background queue" and
-  // two big buttons, Open and Cancel, though nothing was asked of the owner. It now stays calm (grey edge, no badge):
-  // the title, one plain line on what it waits for (the job it waits behind, by name), and a quiet footer with when
-  // it joined the queue, Open and Cancel. The one wait the owner must clear, AI self-running switched off, turns
-  // amber and offers to turn it on or run this job alone.
-  function waitWhy(j) {
-    var n = (j && j.next) || {};
-    if (n.code === "agent_busy" && n.title) return { icon: "hourglass", text: tw("ajobs.wait.after", { title: n.title }) };
-    if (n.code === "agent_busy") return { icon: "hourglass", text: tw("ajobs.next.agent_busy") };
-    if (n.code === "queued") return { icon: "clock", text: tw("ajobs.wait.queued") };
-    var t = nextText(j);
-    return t ? { icon: n.code === "queue" ? "list-ordered" : "clock", text: t } : null;
-  }
+	// The next step as the server coded it (code plus fields), read out in words.
+	var NEXT_STEP = {
+		queue: function (step) {
+			return step.n ? say('ajobs.next.queue', { n: step.n, team: bareTeam(step.team) }) : '';
+		},
+		busy: function (step) {
+			return say('ajobs.next.busy', { team: bareTeam(step.team) });
+		},
+		// Stuck on the background engine: say how to fix it; the card holds the buttons.
+		engine: function () {
+			return say('ajobs.next.engine');
+		},
+		needs_you: function (step) {
+			if (!step.reason) return say('ajobs.next.needs_you_plain');
+			return say('ajobs.next.needs_you', { reason: reasonText(step.reason) });
+		},
+		board_off: function () {
+			return say('ajobs.next.board_off');
+		},
+		agent_busy: function () {
+			return say('ajobs.next.agent_busy');
+		},
+		queued: function () {
+			return say('ajobs.next.queued');
+		},
+		resume: function () {
+			return say('ajobs.next.resume');
+		},
+		// A workflow run the assistant is part of: which step runs now and whose it is.
+		wf_mine: function (step) {
+			return say('ajobs.next.wf_mine', { n: step.n });
+		},
+		wf_other: function (step) {
+			if (!step.agent) return say('ajobs.next.wf_other_plain', { n: step.n });
+			return say('ajobs.next.wf_other', { n: step.n, agent: step.agent });
+		},
+		wf_review: function () {
+			return say('ajobs.next.wf_review');
+		},
+		wf_stale: function () {
+			return say('ajobs.next.wf_stale');
+		},
+		// A reminder or loop running as the assistant: when it runs next, or why it will not.
+		sched_next: function (step) {
+			return step.at ? say('ajobs.next.sched_next', { when: whenText(step.at, step.now) }) : '';
+		},
+		sched_paused: function () {
+			return say('ajobs.next.sched_paused');
+		},
+		loop_off: function () {
+			return say('ajobs.next.loop_off');
+		},
+		loop_paused: function () {
+			return say('ajobs.next.loop_paused');
+		},
+	};
+	function nextText(job) {
+		var step = job && job.next;
+		if (!step || !step.code) return '';
+		if (!Object.prototype.hasOwnProperty.call(NEXT_STEP, step.code)) return '';
+		return NEXT_STEP[step.code](step);
+	}
 
-  function waitHtml(j, ui, parts) {
-    ui = ui || {};
-    var id = esc(j.id), off = !!(j.board_off || (j.next && j.next.code === "board_off"));
-    var dis = ui.busy && (ui.busy[j.id] || ui.busy.orch) ? " disabled" : "";
-    var why = off ? null : waitWhy(j);
-    var body = off ? '<div class="aj-wait-off">' + ic("power") + "<span>" + esc(tw("ajobs.board_off")) + "</span></div>"
-      : why ? '<div class="aj-wait-why">' + ic(why.icon) + "<span>" + esc(why.text) + "</span></div>" : "";
-    var acts = (off ? '<button type="button" class="ws-btn primary aj-orch-on" data-aj-orch-on="' + id + '"' + dis + ">" + ic("power") +
-        esc(tw("ajobs.wait.turn_on")) + "</button>" : "") +
-      (off && j.start ? '<button type="button" class="ws-btn aj-start" data-aj-start="' + id + '"' + dis + ">" + ic("play") +
-        esc(tw("ajobs.wait.run_one")) + "</button>" : "");
-    // A paused Auto goal keeps its Resume (main button) and Change engine; a team queue keeps Priority.
-    var own = parts.fix + parts.resume + parts.prio;
-    if (own && !acts) own = own.replace('class="ws-btn ', 'class="ws-btn primary ');
-    acts += own;
-    // A Kanban or team job sits in a queue: "queued 5 min ago". Anything else says when it last changed.
-    var queued = j.source === "chat" || j.source === "team";
-    var ago = relTime(j.updated_at, ui.now);
-    var since = !ago ? "" : !queued ? tw("ajobs.updated", { when: ago })
-      : ago === tw("noti.ago_now") ? tw("ajobs.wait.since_now") : tw("ajobs.wait.since", { when: ago });
-    var info = parts.lines.concat(since ? [since] : []);
-    var foot = '<div class="aj-ask-foot"><span class="aj-src">' + ic(SOURCE_ICON[j.source] || "circle") + esc(sourceText(j)) + "</span>" +
-      (parts.roles || "") + (info.length ? '<span class="aj-ask-line">' + esc(info.join(" · ")) + "</span>" : "") +
-      (parts.open || parts.verify || parts.cancel ? '<span class="aj-ask-more">' + parts.open + parts.verify + parts.cancel + "</span>" :
-        "") + "</div>";
-    return '<li class="aj-job aj-waiting aj-wait' + (off ? " aj-wait-stuck" : "") + '" data-aj-id="' + id + '">' +
-      '<div class="aj-title" title="' + esc(parts.title) + '">' + esc(cleanTitle(parts.title, ui.name)) + "</div>" +
-      body + parts.link + (acts ? '<div class="aj-acts aj-ask-acts">' + acts + "</div>" : "") + foot + "</li>";
-  }
+	function twoDigits(n) {
+		return (n < 10 ? '0' : '') + n;
+	}
 
-  function jobHtml(j, ui) {
-    ui = ui || {};
-    var roles = (j.roles || []).filter(function (r, i, a) { return a.indexOf(r) === i; }).map(function (r) {
-      return '<span class="aj-role aj-role-' + esc(r) + '">' + esc(tw(ROLE_KEY[r] || "ajobs.role.worker")) + "</span>";
-    }).join("");
-    var lines = [];
-    if (j.progress && j.progress.total) lines.push(tw("ajobs.progress", { done: j.progress.done, total: j.progress.total }));
-    if (j.queue_pos && !j.next) lines.push(tw("ajobs.queue_pos", { n: j.queue_pos }));
-    if (j.board_off && !(j.next && j.next.code === "board_off")) lines.push(tw("ajobs.board_off"));
-    if (j.cancelled) lines.push(tw("ajobs.cancelled"));
-    if (j.failed) lines.push(tw("ajobs.failed"));
-    if (j.auto_close_days) lines.push(tw("ajobs.auto_close", { n: j.auto_close_days }));
-    var sched = j.source === "schedule";
-    var rep = repeatText(j);
-    if (rep) lines.push(rep);
-    if (sched && j.bucket === "running") lines.push(tw("ajobs.sched_running"));
-    var askLines = lines.slice();     // a Needs you card says how long it has waited instead of "Updated ..."
-    var when = relTime(j.updated_at, ui.now);
-    if (when) lines.push(tw(sched ? "ajobs.sched_last" : "ajobs.updated", { when: when }));
-    var nxt = nextText(j);
-    // Mã lý do của mục tiêu Auto (đang dừng, đã gỡ người review cố định) đọc bằng lời thường; lý do khác hiện nguyên văn.
-    // Bước kế "Chờ bạn: <lý do>" đã mang lý do thì không lặp lại dòng lý do.
-    // A self-run that broke says so in plain words; its raw cause (an error class name) stays out of the card.
-    var why = sched ? (j.last_error ? tw("ajobs.sched_err", { why: j.last_error }) : "")
-      : j.kind === "auto_run" ? (j.failed ? tw("ajobs.run.failed") : "")
-      : REASON_KEY[j.reason_code] ? tw(REASON_KEY[j.reason_code])
-      : (j.next && (j.next.code === "engine" || (j.next.code === "needs_you" && j.next.reason)) ? "" : reasonText(j.reason));
-    var reason = why ? '<div class="aj-reason">' + esc(why) + "</div>" : "";
-    var res = resultText(j), title = titleText(j);
-    var result = res ? '<div class="aj-result">' + esc(res) + "</div>" : "";
-    var link = "";
-    if (j.link) {
-      var lt = j.link.title || (j.link.missing ? tw("ajobs.link_missing") : j.link.id);
-      link = '<div class="aj-link">' + ic("circle-check") + '<span>' + esc(tw("ajobs.link_label", { title: lt })) + "</span>" +
-        (j.link.open ? '<button type="button" class="ws-btn aj-link-open" data-aj-link="' + esc(j.id) + '">' + esc(tw("ajobs.open")) +
-          "</button>" : "") + "</div>";
-    }
-    var openable = j.open && (j.open.team_id || j.open.session_id || j.open.task_id || (j.open.kind === "workflow" && j.open.slug) ||
-      j.open.kind === "tasks");
-    var busy = ui.cancelling && ui.cancelling[j.id];
-    var working = ui.busy && ui.busy[j.id];
-    var retry = j.resume && j.resume.label === "retry";
-    var fixBtn = j.fix === "models" ? '<button type="button" class="ws-btn aj-fix" data-aj-fix="models">' + ic("cpu") +
-      esc(tw("ajobs.fix_models")) + "</button>" : "";
-    var resumeBtn = j.resume ? '<button type="button" class="ws-btn aj-resume" data-aj-resume="' + esc(j.id) + '"' + (working ? " disabled" : "") + ">" +
-      esc(tw(retry ? "ajobs.retry" : "ajobs.resume")) + "</button>" : "";
-    var openBtn = openable ? '<button type="button" class="ws-btn aj-open" data-aj-open="' + esc(j.id) + '">' + ic("external-link") +
-      esc(tw("ajobs.open")) + "</button>" : "";
-    var prioBtn = j.priority ? '<button type="button" class="ws-btn aj-prio" data-aj-prio="' + esc(j.id) + '"' + (working ? " disabled" : "") + ">" +
-      esc(tw(j.priority.on ? "ajobs.prio_on" : "ajobs.prio_off")) + "</button>" : "";
-    var cancelBtn = j.cancel ? '<button type="button" class="ws-btn aj-cancel" data-aj-cancel="' + esc(j.id) + '"' + (busy ? " disabled" : "") + ">" +
-      esc(tw(busy ? "ajobs.cancelling" : "ajobs.cancel")) + "</button>" : "";
-    // NAOTA keeps "Verify this" on every job, the Needs you and Waiting cards included (in their footer).
-    var verifyBtn = ui.canVerify && j.kind !== "verify" && j.kind !== "auto_run" && j.source !== "workflow" && !sched ?
-      '<button type="button" class="ws-btn aj-verify" data-aj-verify="' + esc(j.id) + '">' + esc(tw("ajobs.verify_this")) + "</button>" : "";
-    // The plain "Doing" role says nothing on a card of the assistant's own tab; a team role (lead, helper) still does.
-    var askRoles = (j.roles || []).some(function (r) { return r !== "worker" && r !== "assignee" && r !== "owner"; }) ? roles : "";
-    if (j.bucket === "waiting" && j.source !== "schedule" && j.source !== "workflow") {
-      return waitHtml(j, ui, { title: title, lines: askLines.filter(function (x) { return x !== tw("ajobs.board_off"); }), link: link,
-        roles: askRoles, fix: fixBtn, resume: resumeBtn, open: openBtn, prio: prioBtn, verify: verifyBtn, cancel: cancelBtn });
-    }
-    if (j.bucket === "needs_you") {
-      return askHtml(j, ui, { title: title, lines: askLines, why: why, link: link, roles: askRoles, fix: fixBtn, resume: resumeBtn,
-        open: openBtn, prio: prioBtn, verify: verifyBtn, cancel: cancelBtn });
-    }
-    var acts = fixBtn + resumeBtn + openBtn + prioBtn +
-      // A workflow run or a self-run cannot be the subject of a verify job (resolve_link knows goals, team and Kanban
-      // jobs only). NAOTA keeps this button on every job, stuck or running ones included.
-      verifyBtn + cancelBtn +
-      // a finished job stays until the owner checks it and presses Done; Done moves it to the Archive.
-      (j.bucket === "done" && !j.archived_at ? '<button type="button" class="ws-btn aj-done-btn" data-aj-archive="' + esc(j.id) + '">' +
-        ic("check") + esc(tw("ajobs.mark_done")) + "</button>" : "");
-    return '<li class="aj-job aj-' + esc(j.bucket) + '" data-aj-id="' + esc(j.id) + '">' +
-      '<div class="aj-top"><span class="aj-title" title="' + esc(title) + '">' + esc(title) + "</span>" +
-        '<span class="aj-state aj-state-' + esc(j.bucket) + '">' + esc(tw(BUCKET_KEY[j.bucket] || "ajobs.b.waiting")) + "</span></div>" +
-      '<div class="aj-meta"><span class="aj-src">' + ic(SOURCE_ICON[j.source] || "circle") + esc(sourceText(j)) + "</span>" + roles + "</div>" +
-      (nxt ? '<div class="aj-next">' + esc(nxt) + "</div>" : "") +
-      (lines.length ? '<div class="aj-line">' + esc(lines.join(" · ")) + "</div>" : "") + link + reason + result +
-      (acts ? '<div class="aj-acts">' + acts + "</div>" : "") + "</li>";
-  }
+	// An upcoming time, short: "15:00" today, "15:00 tomorrow", "15:00 03/12" further out.
+	function whenText(ts, nowSec) {
+		var at = new Date(Number(ts) * 1000);
+		var now = new Date((nowSec != null ? nowSec : Date.now() / 1000) * 1000);
+		if (isNaN(at.getTime())) return '';
+		var clock = twoDigits(at.getHours()) + ':' + twoDigits(at.getMinutes());
+		function midnight(d) {
+			return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+		}
+		var daysAhead = Math.round((midnight(at) - midnight(now)) / 86400000);
+		if (daysAhead <= 0) return clock;
+		if (daysAhead === 1) return say('ajobs.when_tomorrow', { time: clock });
+		return clock + ' ' + twoDigits(at.getDate()) + '/' + twoDigits(at.getMonth() + 1);
+	}
 
-  // jobs the owner pressed Done on, folded at the bottom. Only here can a job be deleted (one, or all).
-  function archiveHtml(list, ui) {
-    if (!list.length) return "";
-    var open = !!ui.archOpen;
-    return '<section class="aj-sec aj-arch"><div class="aj-arch-head"><button type="button" class="aj-arch-toggle" aria-expanded="' +
-      (open ? "true" : "false") + '">' + ic(open ? "chevron-down" : "chevron-right") + esc(tw("ajobs.archive")) +
-      ' <span class="aj-n">' + list.length + "</span></button>" +
-      (open ? '<button type="button" class="ws-btn aj-arch-clear">' + ic("trash-2") + esc(tw("ajobs.archive_clear")) + "</button>" : "") +
-      "</div>" + (open ? '<ul class="aj-list">' + list.map(function (j) {
-        return '<li class="aj-job aj-archived" data-aj-id="' + esc(j.id) + '"><div class="aj-top"><span class="aj-title" title="' +
-          esc(titleText(j)) + '">' + esc(titleText(j)) + "</span></div>" +
-          (resultText(j) ? '<div class="aj-result">' + esc(resultText(j)) + "</div>" : "") +
-          '<div class="aj-acts"><button type="button" class="ws-btn" data-aj-unarchive="' + esc(j.id) + '">' + esc(tw("ajobs.archive_back")) +
-          '</button><button type="button" class="ws-btn aj-cancel" data-aj-delete="' + esc(j.id) + '">' + ic("trash-2") +
-          esc(tw("ajobs.archive_delete")) + "</button></div></li>";
-      }).join("") + "</ul>" : "") + "</section>";
-  }
+	function repeatText(job) {
+		var rule = job && job.repeat;
+		if (!rule) return '';
+		if (rule.text) return rule.text;
+		var minutes = rule.every_min;
+		if (!minutes) return '';
+		if (minutes >= 60 && minutes % 60 === 0) return say('ajobs.repeat_hours', { n: minutes / 60 });
+		return say('ajobs.repeat_min', { n: minutes });
+	}
 
-  // Finished jobs fold away like the archive, so the tab opens on what is still going. Choosing the
-  // Done status lists them as before.
-  function doneHtml(part, n, ui) {
-    var open = !!ui.doneOpen;
-    return '<section class="aj-sec aj-done-sec"><div class="aj-arch-head"><button type="button" class="aj-arch-toggle aj-done-toggle" aria-expanded="' +
-      (open ? "true" : "false") + '">' + ic(open ? "chevron-down" : "chevron-right") + esc(tw(BUCKET_KEY.done)) +
-      ' <span class="aj-n">' + esc(n) + "</span></button></div>" +
-      (open ? '<ul class="aj-list">' + part.map(function (j) { return jobHtml(j, ui); }).join("") + "</ul>" : "") + "</section>";
-  }
+	// Runs the assistant started on its own come as codes; these tables word them.
+	var RUN_TITLE = {
+		scan: 'ajobs.run.scan',
+		review: 'ajobs.run.review',
+		reaction_review: 'ajobs.run.reaction_review',
+		judge: 'ajobs.run.judge',
+	};
+	var RUN_OUTCOME = {
+		none: 'ajobs.run.out.none',
+		did: 'ajobs.run.out.did',
+		said: 'ajobs.run.out.said',
+		held: 'ajobs.run.out.held',
+		proposed: 'ajobs.run.out.proposed',
+		enqueued: 'ajobs.run.out.enqueued',
+	};
+	function titleText(job) {
+		if (!job || !job.title_code) return String((job && job.title) || '');
+		return say(RUN_TITLE[job.title_code] || RUN_TITLE.scan);
+	}
+	function outcomeText(job) {
+		var outcome = job && job.outcome;
+		if (!outcome || !outcome.code) return '';
+		if (outcome.code === 'reviewed') {
+			if (!outcome.n) return say('ajobs.run.out.reviewed_none');
+			return say('ajobs.run.out.reviewed', { n: outcome.n });
+		}
+		var key = RUN_OUTCOME[outcome.code];
+		return key ? say(key) : '';
+	}
+	// How a job ended: for a self-run its ending, then the work itself ("Did it itself: sent the quote").
+	function resultText(job) {
+		var ending = outcomeText(job);
+		var work = String((job && job.result) || '');
+		if (ending && work) return ending + ': ' + work;
+		return ending || work;
+	}
 
-  function chipHtml(attr, key, label, n, on, extra) {
-    return '<button type="button" class="aj-chip' + (on ? " is-on" : "") + (extra || "") + '" ' + attr + '="' + esc(key) +
-      '" aria-pressed="' + (on ? "true" : "false") + '">' + esc(label) + (n != null ? ' <span class="aj-n">' + esc(n) + "</span>" : "") +
-      "</button>";
-  }
+	// ---------------------------------------------------------------------------------------
+	// The "Needs you" card
+	// ---------------------------------------------------------------------------------------
+	// The first line names the decision, the body says who asks what (the assistant's question,
+	// the checker's points), "Done so far" shows the work, and the buttons that settle it are on
+	// the card itself. Open and Cancel go to a quiet footer, Cancel last.
+	var ASK_LABEL = {
+		question: 'ajobs.ask.k.question',
+		check: 'ajobs.ask.k.check',
+		review: 'ajobs.ask.k.review',
+		permission: 'ajobs.ask.k.permission',
+		stuck: 'ajobs.ask.k.stuck',
+		engine: 'ajobs.ask.k.engine',
+		other: 'ajobs.ask.k.other',
+	};
+	var ASK_ICON = {
+		question: 'circle-help',
+		check: 'list-checks',
+		review: 'eye',
+		permission: 'key-round',
+		stuck: 'circle-alert',
+		engine: 'cpu',
+		other: 'hand',
+	};
+	// The text box on the card and what its content is sent as. A question always has it open.
+	var BOX_SEND = {
+		answer: 'ajobs.ask.send_answer',
+		fix: 'ajobs.ask.fix_send',
+		change: 'ajobs.ask.change_send',
+	};
+	var BOX_PLACEHOLDER = {
+		answer: 'ajobs.ask.answer_ph',
+		fix: 'ajobs.ask.fix_ph',
+		change: 'ajobs.ask.change_ph',
+	};
 
-  // One compact row of two native selects. They work with the keyboard and screen readers,
-  // phones open their own picker, and nothing scrolls sideways in the narrow column.
-  function toolbarHtml(data, ui) {
-    ui = ui || {};
-    var sc = (data && data.source_counts) || {}, counts = (data && data.counts) || {};
-    var partial = data && data.counts_partial && data.counts_partial.done;
-    var srcTotal = SOURCES.reduce(function (a, s) { return a + (sc[s] || 0); }, 0);
-    var stTotal = BUCKETS.reduce(function (a, b) { return a + (counts[b] || 0); }, 0);
-    var src = ui.source || "", st = ui.filter || "";
-    function opt(value, label, n, cur) {
-      return '<option value="' + esc(value) + '"' + (cur === value ? " selected" : "") + ">" + esc(label) + " (" + esc(n) + ")</option>";
-    }
-    var dot = (counts.needs_you || 0) > 0 && st !== "needs_you"
-      ? '<span class="aj-dot" title="' + esc(tw("ajobs.b.needs_you")) + '" aria-hidden="true"></span>' : "";
-    return '<div class="aj-toolbar">' +
-      '<label class="aj-tb-field"><span class="aj-tb-lbl">' + esc(tw("ajobs.tb_source")) + "</span>" +
-      '<select class="aj-sel aj-tb-sel aj-src-sel" id="ajSrcSel" aria-label="' + esc(tw("ajobs.srcf.label")) + '">' +
-      opt("", tw("ajobs.srcf.all"), srcTotal, src) +
-      SOURCES.map(function (s) { return opt(s, tw(SOURCE_CHIP[s]), sc[s] || 0, src); }).join("") + "</select></label>" +
-      '<label class="aj-tb-field"><span class="aj-tb-lbl">' + esc(tw("ajobs.tb_status")) + dot + "</span>" +
-      '<select class="aj-sel aj-tb-sel aj-status-sel" id="ajStatusSel" aria-label="' + esc(tw("ajobs.filter")) + '">' +
-      opt("", tw("ajobs.all"), stTotal + (partial ? "+" : ""), st) +
-      ["running", "waiting", "needs_you", "done"].map(function (b) {
-        return opt(b, tw(BUCKET_KEY[b]), (counts[b] || 0) + (b === "done" && partial ? "+" : ""), st);
-      }).join("") + "</select></label></div>";
-  }
+	function askKind(job) {
+		if (job && job.ask && ASK_LABEL[job.ask.kind]) return job.ask.kind;
+		var code = job && job.next && job.next.code;
+		if (code === 'engine') return 'engine';
+		return code === 'wf_review' ? 'review' : 'other';
+	}
 
-  // Tên nơi nhận kết quả cho ô chọn và cho bước xác nhận.
-  function destLabel(ui, data, target) {
-    var name = ui.verifyFor ? verifierName(ui) : (ui.name || "");
-    if (!target || target === "chat") return tw("ajobs.dest_chat", { name: name });
-    var id = target.slice(5);
-    var tm = ((data && data.teams) || []).filter(function (x) { return x.team_id === id; })[0];
-    return teamLabel(tm ? tm.name : id);
-  }
-  function verifierName(ui) {
-    var a = (ui.agents || []).filter(function (x) { return x.slug === ui.verifier; })[0];
-    return a ? (a.name || a.slug) : "";
-  }
-  function linkTitle(ui) {
-    if (ui.verifyFor) return ui.verifyFor.title || ui.verifyFor.id;
-    var it = (ui.targets || []).filter(function (x) { return x.id === ui.link; })[0];
-    return it ? it.title : "";
-  }
+	// Inside a sentence a file path reads as its file name ("trading/log.md" -> "log.md"); links stay whole.
+	var PATH_WORD = /^([`"'(]*)(?:[\w.\-]+\/)+([\w.\-]+\.[A-Za-z0-9]{1,6})([`"'),.;:!?]*)$/;
+	function shortPaths(text) {
+		var pieces = String(text == null ? '' : text).split(/(\s+)/);
+		for (var i = 0; i < pieces.length; i++) {
+			if (pieces[i].indexOf('://') < 0) pieces[i] = pieces[i].replace(PATH_WORD, '$1$2$3');
+		}
+		return pieces.join('');
+	}
 
-  function assignHtml(ui, data) {
-    ui = ui || {};
-    // Naota Core takes no jobs of its own (no agent file, no team seat), so it gets no Assign button.
-    if (ui.noAssign) return "";
-    if (!ui.assignOpen) {
-      return '<button type="button" class="ws-btn primary aj-assign-open">' + ic("plus") + esc(tw("ajobs.assign")) + "</button>";
-    }
-    if (ui.step === "confirm") return confirmHtml(ui, data);
-    var verify = ui.kind === "verify";
-    var kindRow = ui.verifyFor ? "" : '<div class="aj-kind" role="group" aria-label="' + esc(tw("ajobs.kind_label")) + '">' +
-      chipHtml("data-aj-kind", "task", tw("ajobs.kind_task"), null, !verify) +
-      chipHtml("data-aj-kind", "verify", tw("ajobs.kind_verify"), null, verify) + "</div>";
-    var head = ui.verifyFor
-      ? '<div class="aj-assign-label">' + esc(tw("ajobs.verify_for", { title: ui.verifyFor.title || ui.verifyFor.id })) + "</div>"
-      : '<div class="aj-assign-label">' + esc(tw(verify ? "ajobs.verify_label" : "ajobs.assign_label", { name: ui.name || "" })) +
-        "</div>";
-    var verifier = "";
-    if (ui.verifyFor) {
-      var others = ui.agents || [];
-      verifier = '<label class="aj-field-label" for="ajVerifier">' + esc(tw("ajobs.verifier_label")) + "</label>" +
-        (others.length ? '<select id="ajVerifier" class="aj-sel aj-verifier">' + others.map(function (a) {
-          return '<option value="' + esc(a.slug) + '"' + (a.slug === ui.verifier ? " selected" : "") + ">" + esc(a.name || a.slug) + "</option>";
-        }).join("") + "</select>" : '<div class="aj-help">' + esc(tw("ajobs.verifier_none")) + "</div>");
-    }
-    var linkSel = "";
-    if (verify && !ui.verifyFor) {
-      var opts = ui.targets || [];
-      linkSel = '<label class="aj-field-label" for="ajLink">' + esc(tw("ajobs.link_pick")) + "</label>" +
-        (ui.targetsLoading ? '<div class="aj-help pg-loading">' + esc(tw("ajobs.loading")) + "</div>"
-          : '<select id="ajLink" class="aj-sel aj-link-sel"><option value="">' + esc(tw("ajobs.link_none")) + "</option>" +
-            opts.map(function (x) {
-              return '<option value="' + esc(x.id) + '"' + (x.id === ui.link ? " selected" : "") + ">" +
-                esc(tw("ajobs.link_option", { title: x.title, name: x.name || x.slug })) + "</option>";
-            }).join("") + "</select>");
-    }
-    var dest = "";
-    if (!ui.verifyFor) {
-      var teams = (data && data.teams) || [];
-      dest = '<label class="aj-field-label" for="ajTarget">' + esc(tw("ajobs.dest_label")) + "</label>" +
-        '<select id="ajTarget" class="aj-sel aj-target"><option value="chat"' + (!ui.target || ui.target === "chat" ? " selected" : "") + ">" +
-        esc(destLabel(ui, data, "chat")) + "</option>" + teams.map(function (tm) {
-          var v = "team:" + tm.team_id;
-          return '<option value="' + esc(v) + '"' + (ui.target === v ? " selected" : "") + ">" + esc(teamLabel(tm.name)) +
-            "</option>";
-        }).join("") + "</select>";
-    }
-    return '<div class="aj-assign">' + head + kindRow + verifier +
-      '<label class="aj-field-label" for="ajText">' + esc(tw("ajobs.req_label")) + "</label>" +
-      '<textarea id="ajText" class="aj-text" rows="3" maxlength="4000" placeholder="' + esc(tw(verify ? "ajobs.verify_ph" : "ajobs.assign_ph")) + '">' +
-      esc(ui.draft || "") + "</textarea>" +
-      '<label class="aj-field-label" for="ajCrit">' + esc(tw(verify ? "ajobs.crit_label_req" : "ajobs.crit_label")) + "</label>" +
-      '<textarea id="ajCrit" class="aj-text aj-crit" rows="2" maxlength="2000" placeholder="' + esc(tw("ajobs.crit_ph")) + '">' +
-      esc(ui.criteria || "") + "</textarea>" +
-      linkSel + dest +
-      '<div class="aj-help">' + esc(tw("ajobs.assign_help")) + "</div>" +
-      (ui.assignError ? '<div class="aj-err" role="alert">' + esc(ui.assignError) + "</div>" : "") +
-      '<div class="aj-acts"><button type="button" class="ws-btn aj-assign-cancel">' + esc(tw("ajobs.cancel_form")) + "</button>" +
-      '<button type="button" class="ws-btn primary aj-assign-next">' + esc(tw("ajobs.next_step")) + "</button></div></div>";
-  }
+	// On the assistant's own tab its name in a title is noise: "Mia review the order" -> "Review the
+	// order", "Write a post · Mia" -> "Write a post".
+	function cleanTitle(title, name) {
+		var text = String(title || '');
+		var who = String(name || '').trim();
+		if (!who) return text;
+		if (text.toLowerCase().indexOf(who.toLowerCase() + ' ') === 0 && text.length > who.length + 1) {
+			text = text.slice(who.length + 1).replace(/^[\s:,\-]+/, '');
+			text = text.charAt(0).toUpperCase() + text.slice(1);
+		}
+		var suffix = ' · ' + who;
+		var endsWithName = text.slice(-suffix.length).toLowerCase() === suffix.toLowerCase();
+		if (text.length > suffix.length && endsWithName) text = text.slice(0, -suffix.length);
+		return text;
+	}
 
-  // Bước xác nhận: tóm tắt đúng cái sẽ tạo, Xác nhận hay Sửa.
-  function confirmHtml(ui, data) {
-    var verify = ui.kind === "verify";
-    var who = ui.verifyFor ? verifierName(ui) : (ui.name || "");
-    var rows = [tw(verify ? "ajobs.sum_verify_to" : "ajobs.sum_to", { name: who, text: ui.draft || "" }),
-      ui.criteria ? tw("ajobs.sum_crit", { crit: ui.criteria }) : tw("ajobs.sum_crit_none")];
-    var lt = verify ? linkTitle(ui) : "";
-    if (lt) rows.push(tw("ajobs.sum_link", { title: lt }));
-    rows.push(tw("ajobs.sum_dest", { dest: destLabel(ui, data, ui.verifyFor ? "chat" : ui.target) }));
-    return '<div class="aj-assign aj-confirm" role="group" aria-label="' + esc(tw("ajobs.confirm_label")) + '">' +
-      '<div class="aj-assign-label">' + esc(tw("ajobs.confirm_label")) + "</div>" +
-      '<ul class="aj-sum">' + rows.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>" +
-      (ui.assignError ? '<div class="aj-err" role="alert">' + esc(ui.assignError) + "</div>" : "") +
-      '<div class="aj-acts"><button type="button" class="ws-btn aj-assign-edit"' + (ui.sending ? " disabled" : "") + ">" +
-      esc(tw("ajobs.edit")) + "</button>" +
-      '<button type="button" class="ws-btn primary aj-assign-send"' + (ui.sending ? " disabled" : "") + ">" +
-      esc(tw(ui.sending ? "ajobs.sending" : "ajobs.confirm")) + "</button></div></div>";
-  }
+	// Which text box the card shows: "answer" for a question, otherwise only the one the owner opened.
+	function boxOf(job, ui) {
+		var kind = askKind(job);
+		if (kind === 'question') return 'answer';
+		var opened = ui.askBox && ui.askBox[job.id];
+		if (kind === 'check' && opened === 'fix') return opened;
+		if (kind === 'review' && opened === 'change') return opened;
+		return '';
+	}
+	function boxId(job) {
+		return 'ajAsk-' + String(job.id).replace(/[^A-Za-z0-9_-]/g, '_');
+	}
 
-  // The assistant's chat turn running right now: a chat turn is not a queued job, so the tab used to
-  // look empty while the assistant was plainly working in the chat beside it. `live`: { running, steps, buoc } from
-  // app.js (NaotaChatLive). Shows the step count and the engine's plan when it made one (chat-steps.js planHtml).
-  function liveHtml(live) {
-    if (!live || !live.running) return "";
-    var S = typeof window !== "undefined" ? window.NaotaSteps : null;
-    var plan = live.buoc && Array.isArray(live.buoc.plan) && live.buoc.plan.length ? live.buoc.plan : null;
-    var line = live.steps ? tw("ajobs.live_steps", { n: live.steps }) : tw("ajobs.live_thinking");
-    return '<section class="aj-sec aj-live"><h4 class="aj-sec-h">' + esc(tw("ajobs.live_title")) + "</h4>" +
-      '<div class="aj-live-card"><div class="aj-live-line">' + ic("message-circle") + "<span>" + esc(line) + "</span></div>" +
-      (plan && S && S.planHtml ? '<div class="steps-plan aj-live-plan">' + S.planHtml(plan, true) + "</div>" : "") +
-      "</div></section>";
-  }
+	function askBodyHtml(job, ui, kind, parts) {
+		var ask = job.ask || {};
+		var name = ui.name || '';
+		if (kind === 'question') {
+			var asker = name ? say('ajobs.ask.asks', { name: name }) : say('ajobs.ask.asks_plain');
+			var question = shortPaths(ask.text || reasonText(job.reason));
+			return wrap(
+				'div',
+				'aj-ask-body',
+				wrap('div', 'aj-ask-who', escapeHtml(asker)) +
+					wrap('div', 'aj-ask-q', escapeHtml(question)),
+			);
+		}
+		if (kind === 'check') {
+			var points = (ask.points || [])
+				.map(function (point) {
+					return '<li>' + escapeHtml(shortPaths(point)) + '</li>';
+				})
+				.join('');
+			var list = points
+				? wrap('ul', 'aj-ask-pts', points)
+				: wrap('div', 'aj-ask-q', escapeHtml(say('ajobs.ask.check_none')));
+			var hint = ask.retried
+				? wrap('div', 'aj-ask-hint', escapeHtml(say('ajobs.ask.check_retried')))
+				: '';
+			return wrap(
+				'div',
+				'aj-ask-body',
+				wrap('div', 'aj-ask-who', escapeHtml(say('ajobs.ask.check_head'))) + list + hint,
+			);
+		}
+		var text;
+		if (kind === 'review')
+			text = job.ask ? say('ajobs.ask.review_body') : say('ajobs.next.wf_review');
+		else if (kind === 'permission') text = say('ajobs.ask.permission_body');
+		else if (kind === 'stuck') text = ask.text || say('ajobs.ask.stuck_body');
+		else if (kind === 'engine') text = say('ajobs.next.engine');
+		else {
+			var nextWords = job.next && job.next.code !== 'needs_you' ? nextText(job) : '';
+			var blockReason = reasonText((job.next && job.next.reason) || job.reason);
+			text = parts.why || nextWords || blockReason || say('ajobs.next.needs_you_plain');
+		}
+		return wrap('div', 'aj-ask-body', wrap('div', 'aj-ask-q', escapeHtml(shortPaths(text))));
+	}
 
-  function html(data, ui) {
-    ui = ui || {};
-    var head = '<div class="aj-head">' + assignHtml(ui, data) + "</div>" + liveHtml(ui.live);
-    if (ui.note) head += '<div class="aj-note" role="status">' + esc(ui.note) + "</div>";
-    if (!data) return '<div class="aj">' + head + '<div class="aj-empty">' + esc(tw(ui.error ? "ajobs.load_err" : "ajobs.loading")) +
-      (ui.error ? ' <button type="button" class="ws-btn aj-reload">' + esc(tw("ajobs.reload")) + "</button>" : "") + "</div></div>";
-    var jobs = (data.jobs || []).filter(function (j) {
-      return (!ui.filter || j.bucket === ui.filter) && (!ui.source || j.source === ui.source);
-    });
-    var errs = (data.errors || []).map(function (e) {
-      return '<div class="aj-err">' + esc(tw("ajobs.source_err", { src: tw(SOURCE_KEY[e.source] || "ajobs.src.chat", { name: "" }) })) + "</div>";
-    }).join("");
-    var body;
-    var anyAtAll = SOURCES.some(function (s) { return ((data.source_counts || {})[s] || 0) > 0; }) || (data.jobs || []).length;
-    if (!jobs.length) {
-      // The running chat turn above already says the assistant is working: no "no jobs yet" under it.
-      body = (ui.live && ui.live.running && !anyAtAll) ? "" :
-        '<div class="aj-empty">' + esc(tw(anyAtAll ? "ajobs.empty_filter" : ui.noAssign ? "ajobs.empty_core" : "ajobs.empty")) + "</div>";
-    } else if (ui.filter) {
-      body = '<ul class="aj-list">' + jobs.map(function (j) { return jobHtml(j, ui); }).join("") + "</ul>";
-    } else {
-      body = BUCKETS.map(function (b) {
-        var part = jobs.filter(function (j) { return j.bucket === b; });
-        if (!part.length) return "";
-        var n = (data.counts && data.counts[b] != null) ? data.counts[b] : part.length;
-        if (b === "done") return doneHtml(part, n, ui);
-        return '<section class="aj-sec"><h4 class="aj-sec-h">' + esc(tw(BUCKET_KEY[b])) + ' <span class="aj-n">' + esc(n) +
-          '</span></h4><ul class="aj-list">' + part.map(function (j) { return jobHtml(j, ui); }).join("") + "</ul></section>";
-      }).join("");
-    }
-    body += archiveHtml(data.archived || [], ui);
-    // Later pages hold finished jobs (they sort last): no "See more" under a folded Done.
-    var folded = !ui.filter && !ui.doneOpen && jobs.some(function (j) { return j.bucket === "done"; });
-    var more = data.next && !folded ? '<button type="button" class="ws-btn aj-more"' + (ui.loadingMore ? " disabled" : "") + ">" +
-      esc(tw(ui.loadingMore ? "ajobs.loading" : "ajobs.more")) + "</button>" : "";
-    var foot = '<div class="aj-foot">' + esc(tw(data.board === "off" ? "ajobs.foot_off" : "ajobs.foot", { n: data.max_workers || 2 })) +
-      "</div>";
-    return '<div class="aj">' + head + toolbarHtml(data, ui) + errs + body + more + foot + "</div>";
-  }
+	function cardFooter(job, parts, info, more) {
+		var line = info.length ? wrap('span', 'aj-ask-line', escapeHtml(info.join(' · '))) : '';
+		var extra = more ? wrap('span', 'aj-ask-more', more) : '';
+		var source = wrap(
+			'span',
+			'aj-src',
+			icon(SOURCE_ICON[job.source] || 'circle') + escapeHtml(sourceText(job)),
+		);
+		return wrap('div', 'aj-ask-foot', source + (parts.roles || '') + line + extra);
+	}
 
-  // Huy hiệu việc trên thẻ trợ lý (trang Cộng sự): Đang làm và Cần bạn, tách khỏi công tắc Auto.
-  function badgeHtml(c) {
-    if (!c || (!c.running && !c.needs_you)) return "";
-    var label = tw("ajobs.badge_aria", { running: c.running || 0, needs: c.needs_you || 0 });
-    // nói bằng CHỮ ("Cần bạn 1", "Đang làm 2"). Biểu tượng bàn tay cũ đứng cạnh dấu ghim nên người dùng đọc thành
-    // "ghim bàn tay" và không biết nó nghĩa là gì.
-    return '<span class="ws-jb" role="img" aria-label="' + esc(label) + '" title="' + esc(label) + '">' +
-      (c.needs_you ? '<span class="ws-jb-need">' + esc(tw("ajobs.chip_needs", { n: c.needs_you })) + "</span>" : "") +
-      (c.running ? '<span class="ws-jb-run">' + esc(tw("ajobs.chip_running", { n: c.running })) + "</span>" : "") + "</span>";
-  }
+	function cardTitle(title, ui) {
+		return (
+			'<div class="aj-title" title="' +
+			escapeHtml(title) +
+			'">' +
+			escapeHtml(cleanTitle(title, ui.name)) +
+			'</div>'
+		);
+	}
 
-  // Four states (blue, amber, green, red, like Claude): the dot on
-  // an assistant's avatar. One state, the most urgent first: red needs you (blocked, to review, or failed in the last day),
-  // blue working, orange waiting in line, green finished in the last day. Nothing at all: no dot.
-  function statusOf(c) {
-    if (!c) return "";
-    if (c.needs_you || c.failed) return "need";
-    if (c.running) return "run";
-    if (c.waiting) return "wait";
-    if (c.done) return "done";
-    return "";
-  }
-  function statusText(c) {
-    var st = statusOf(c);
-    if (!st) return "";
-    var n = st === "need" ? (c.needs_you || 0) + (c.failed || 0) : st === "run" ? c.running : st === "wait" ? c.waiting : c.done;
-    var key = { need: "ajobs.dot_need", run: "ajobs.dot_run", wait: "ajobs.dot_wait", done: "ajobs.dot_done" }[st];
-    return tw(key, { n: n || 0 });
-  }
+	function askHtml(job, ui, parts) {
+		ui = ui || {};
+		var kind = askKind(job);
+		var ask = job.ask || {};
+		var safeId = escapeHtml(job.id);
+		var disabled = ui.busy && ui.busy[job.id] ? ' disabled' : '';
+		function decision(cls, attr, iconName, key) {
+			return button(
+				'ws-btn ' + cls,
+				dataAttr(attr, safeId) + disabled,
+				(iconName ? icon(iconName) : '') + escapeHtml(say(key)),
+			);
+		}
+		var box = boxOf(job, ui);
+		var actions = '';
+		var besideOpen = '';
+		// The buttons that settle it, main one first. A question is answered in its box; a job from
+		// Auto, a team or a workflow keeps what its source offers (change engine, resume, priority).
+		if (!job.ask) {
+			// Only a button that clears the block is the main one; Priority never is. With none (a
+			// blocked team job) Open is the way forward and stays in the row, Priority beside it.
+			var clears = parts.fix + parts.resume;
+			if (clears) actions = clears.replace('class="ws-btn ', 'class="ws-btn primary ') + parts.prio;
+			else besideOpen = parts.prio;
+		} else if (kind === 'check' && box !== 'fix') {
+			actions =
+				decision('primary aj-ask-fix', 'data-aj-ask-box', 'rotate-cw', 'ajobs.ask.fix') +
+				decision('aj-ask-accept', 'data-aj-ask-accept', 'check', 'ajobs.ask.accept');
+		} else if (kind === 'review' && box !== 'change') {
+			actions =
+				decision('primary aj-ask-approve', 'data-aj-ask-approve', 'check', 'ajobs.ask.approve') +
+				decision('aj-ask-change', 'data-aj-ask-box', '', 'ajobs.ask.change');
+		} else if (kind === 'permission') {
+			actions = decision(
+				'primary aj-ask-grant',
+				'data-aj-ask-grant',
+				'key-round',
+				'ajobs.ask.grant',
+			);
+		} else if (kind === 'stuck') {
+			actions = decision('primary aj-ask-retry', 'data-aj-ask-retry', 'rotate-cw', 'ajobs.retry');
+		}
+		var boxHtml = box ? askBoxHtml(job, ui, box, safeId, decision) : '';
+		var problem = ui.askErr && ui.askErr[job.id];
+		var errorHtml = problem
+			? '<div class="aj-err" role="alert">' + escapeHtml(problem) + '</div>'
+			: '';
+		// A workflow run waiting for review has no ask: its last step's output is what gets approved.
+		var doneSoFar =
+			ask.did || (!job.ask && kind === 'review' ? String(job.result || '').slice(0, 400) : '');
+		var didHtml = '';
+		if (doneSoFar) {
+			didHtml = wrap(
+				'div',
+				'aj-ask-did',
+				wrap('span', 'aj-ask-did-l', escapeHtml(say('ajobs.ask.did'))) +
+					' ' +
+					escapeHtml(shortPaths(doneSoFar)),
+			);
+		}
+		var waited = waitText(job.updated_at, ui.now);
+		// Without a decision button of its own, Open is the way forward and stays in the action row.
+		var hasOwnDecision = !!(actions || box);
+		var footOpen = hasOwnDecision ? parts.open : '';
+		var row = actions || (hasOwnDecision ? '' : parts.open + besideOpen);
+		var top =
+			wrap('span', 'aj-ask-kind', icon(ASK_ICON[kind]) + escapeHtml(say(ASK_LABEL[kind]))) +
+			(waited
+				? wrap('span', 'aj-ask-wait', escapeHtml(say('ajobs.ask.waited', { when: waited })))
+				: '');
+		return (
+			'<li class="aj-job aj-needs_you aj-ask aj-ask-' +
+			kind +
+			'" data-aj-id="' +
+			safeId +
+			'">' +
+			wrap('div', 'aj-ask-top', top) +
+			cardTitle(parts.title, ui) +
+			askBodyHtml(job, ui, kind, parts) +
+			didHtml +
+			parts.link +
+			boxHtml +
+			errorHtml +
+			(row ? wrap('div', 'aj-acts aj-ask-acts', row) : '') +
+			cardFooter(job, parts, parts.lines, footOpen + parts.verify + parts.cancel) +
+			'</li>'
+		);
+	}
 
-  function readDoneOpen() {
-    try { return typeof localStorage !== "undefined" && localStorage.getItem(DONE_OPEN_KEY) === "1"; } catch (e) { return false; }
-  }
+	function askBoxHtml(job, ui, box, safeId, decision) {
+		var fieldId = boxId(job);
+		var draft = (ui.askDraft && ui.askDraft[job.id]) || '';
+		var placeholder = escapeHtml(say(BOX_PLACEHOLDER[box]));
+		var closer =
+			box === 'answer'
+				? ''
+				: button(
+						'ws-btn aj-ask-close',
+						dataAttr('data-aj-ask-close', safeId),
+						escapeHtml(say('ajobs.ask.close')),
+					);
+		return wrap(
+			'div',
+			'aj-ask-box',
+			'<label class="aj-sr" for="' +
+				fieldId +
+				'">' +
+				placeholder +
+				'</label>' +
+				'<textarea id="' +
+				fieldId +
+				'" class="aj-ask-ta" data-aj-ask-ta="' +
+				safeId +
+				'" rows="2" maxlength="2000" placeholder="' +
+				placeholder +
+				'">' +
+				escapeHtml(draft) +
+				'</textarea>' +
+				wrap(
+					'div',
+					'aj-acts',
+					decision('primary aj-ask-send', 'data-aj-ask-send', 'send', BOX_SEND[box]) + closer,
+				),
+		);
+	}
 
-  function newNonce() {
-    try { if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID(); } catch (e) { /* cũ */ }
-    return "n" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-  }
+	// ---------------------------------------------------------------------------------------
+	// The "Waiting" card
+	// ---------------------------------------------------------------------------------------
+	// Nothing is asked of the owner, so it stays quiet (grey edge, no badge): the title, one plain
+	// line on what it waits for (the job it waits behind, by name), and a footer with when it
+	// joined the queue, Open and Cancel. The one wait the owner must clear, AI self-running being
+	// off, turns amber and offers to switch it on or to run this job alone.
+	function waitWhy(job) {
+		var step = (job && job.next) || {};
+		if (step.code === 'agent_busy') {
+			var text = step.title
+				? say('ajobs.wait.after', { title: step.title })
+				: say('ajobs.next.agent_busy');
+			return { icon: 'hourglass', text: text };
+		}
+		if (step.code === 'queued') return { icon: 'clock', text: say('ajobs.wait.queued') };
+		var words = nextText(job);
+		if (!words) return null;
+		return { icon: step.code === 'queue' ? 'list-ordered' : 'clock', text: words };
+	}
 
-  function changed() {
-    try { window.dispatchEvent(new CustomEvent("naota:agent-jobs-changed")); } catch (e) { /* node */ }
-  }
+	function waitHtml(job, ui, parts) {
+		ui = ui || {};
+		var safeId = escapeHtml(job.id);
+		var boardOff = !!(job.board_off || (job.next && job.next.code === 'board_off'));
+		var disabled = ui.busy && (ui.busy[job.id] || ui.busy.orch) ? ' disabled' : '';
+		var body = '';
+		if (boardOff) {
+			body = wrap(
+				'div',
+				'aj-wait-off',
+				icon('power') + '<span>' + escapeHtml(say('ajobs.board_off')) + '</span>',
+			);
+		} else {
+			var why = waitWhy(job);
+			if (why)
+				body = wrap(
+					'div',
+					'aj-wait-why',
+					icon(why.icon) + '<span>' + escapeHtml(why.text) + '</span>',
+				);
+		}
+		var actions = '';
+		if (boardOff) {
+			actions += button(
+				'ws-btn primary aj-orch-on',
+				dataAttr('data-aj-orch-on', safeId) + disabled,
+				icon('power') + escapeHtml(say('ajobs.wait.turn_on')),
+			);
+			if (job.start) {
+				actions += button(
+					'ws-btn aj-start',
+					dataAttr('data-aj-start', safeId) + disabled,
+					icon('play') + escapeHtml(say('ajobs.wait.run_one')),
+				);
+			}
+		}
+		// A paused Auto goal keeps Resume (as the main button) and Change engine; a team queue keeps Priority.
+		var sourceButtons = parts.fix + parts.resume + parts.prio;
+		if (sourceButtons && !actions)
+			sourceButtons = sourceButtons.replace('class="ws-btn ', 'class="ws-btn primary ');
+		actions += sourceButtons;
+		// A Kanban or team job sits in a queue ("queued 5 min ago"); anything else says when it last changed.
+		var inQueue = job.source === 'chat' || job.source === 'team';
+		var ago = relTime(job.updated_at, ui.now);
+		var since = '';
+		if (ago && !inQueue) since = say('ajobs.updated', { when: ago });
+		else if (ago)
+			since =
+				ago === say('noti.ago_now')
+					? say('ajobs.wait.since_now')
+					: say('ajobs.wait.since', { when: ago });
+		var info = since ? parts.lines.concat([since]) : parts.lines.concat([]);
+		var more =
+			parts.open || parts.verify || parts.cancel ? parts.open + parts.verify + parts.cancel : '';
+		return (
+			'<li class="aj-job aj-waiting aj-wait' +
+			(boardOff ? ' aj-wait-stuck' : '') +
+			'" data-aj-id="' +
+			safeId +
+			'">' +
+			cardTitle(parts.title, ui) +
+			body +
+			parts.link +
+			(actions ? wrap('div', 'aj-acts aj-ask-acts', actions) : '') +
+			cardFooter(job, parts, info, more) +
+			'</li>'
+		);
+	}
 
-  // ───────────── gắn vào trang ─────────────
-  // opts: { slug, name, brain: () => string, agents: () => [{slug, name}] (trợ lý KHÁC, để chọn người kiểm chứng),
-  //         openChat(sessionId), openTeam(teamId, taskId), openWork(taskId) }
-  function mount(host, opts) {
-    if (!host) return null;
-    var st = { data: null, nonce: "",
-      ui: { filter: "", source: "", assignOpen: false, step: "edit", kind: "task", draft: "", criteria: "", target: "chat",
-        link: "", verifier: "", verifyFor: null, targets: null, name: opts.name, cancelling: {}, busy: {}, canVerify: true,
-        agents: [], noAssign: !!opts.noAssign, doneOpen: readDoneOpen(), askBox: {}, askDraft: {}, askErr: {} } };
-    var alive = true, seq = 0, timer = null, poll = null;
-    function q(s) { return encodeURIComponent(s); }
-    function others() {
-      try { return (opts.agents ? opts.agents() : []) || []; } catch (e) { return []; }
-    }
-    function liveTurn() {
-      try { return opts.liveTurn ? opts.liveTurn() : null; } catch (e) { return null; }
-    }
-    function draw() {
-      if (!alive || !host.isConnected) return;
-      st.ui.agents = others();
-      st.ui.live = liveTurn();
-      st.ui.canVerify = st.ui.agents.length > 0;
-      var act = typeof document !== "undefined" ? document.activeElement : null;
-      var keepId = act && host.contains && host.contains(act) && act.id ? act.id : "";
-      var keep = keepId && act.selectionStart != null ? { s: act.selectionStart, e: act.selectionEnd } : null;
-      host.innerHTML = html(st.data, st.ui);
-      if (keepId && host.querySelector) {
-        var nt = host.querySelector("#" + keepId);
-        if (nt) { nt.focus(); if (keep) { try { nt.setSelectionRange(keep.s, keep.e); } catch (e) {} } }
-      }
-    }
-    function listUrl(cursor, limit) {
-      return "/agents/" + q(opts.slug) + "/jobs?brain=" + q(opts.brain()) + "&source=" + q(st.ui.source || "all") +
-        "&bucket=" + q(st.ui.filter || "") + "&limit=" + limit + (cursor ? "&cursor=" + q(cursor) : "");
-    }
-    // keep: tải lại tại chỗ (đồng bộ trực tiếp) giữ số việc đang xem, không thu về trang đầu.
-    function load(keep) {
-      var forSlug = opts.slug, my = ++seq;
-      var shown = keep && st.data ? (st.data.jobs || []).length : 0;
-      var limit = Math.min(100, Math.max(PAGE, shown));
-      return fetch(listUrl("", limit)).then(function (r) { return r.json(); }).then(function (j) {
-        if (!alive || forSlug !== opts.slug || my !== seq) return;
-        if (!j || !j.ok) { st.ui.error = true; draw(); return; }
-        st.data = j; st.ui.error = false; draw();
-      }, function () { if (alive && my === seq) { st.ui.error = true; draw(); } });
-    }
-    function loadMore() {
-      if (!st.data || !st.data.next || st.ui.loadingMore) return;
-      var my = seq, forSlug = opts.slug;
-      st.ui.loadingMore = true; draw();
-      fetch(listUrl(st.data.next, PAGE)).then(function (r) { return r.json(); }).then(function (j) {
-        st.ui.loadingMore = false;
-        if (!alive || forSlug !== opts.slug || my !== seq) return;
-        if (!j || !j.ok) { st.ui.note = tw("ajobs.load_err"); draw(); return; }
-        var have = {};
-        (st.data.jobs || []).forEach(function (x) { have[x.id] = true; });
-        st.data.jobs = (st.data.jobs || []).concat((j.jobs || []).filter(function (x) { return !have[x.id]; }));
-        st.data.next = j.next; st.data.counts = j.counts; st.data.source_counts = j.source_counts;
-        draw();
-      }, function () { st.ui.loadingMore = false; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    // Đang gõ trong form Giao việc (hay đang dùng bộ gõ IME): không vẽ lại cả khung, kẻo mất chữ hay nhảy con trỏ.
-    // Hẹn lại tới khi rời form; đóng form thì tải lại như thường.
-    function typing() {
-      var act = typeof document !== "undefined" ? document.activeElement : null;
-      return st.ui.assignOpen || !!host._ajComposing || !!(act && host.contains && host.contains(act) &&
-        (act.tagName === "TEXTAREA" || act.tagName === "INPUT" || act.tagName === "SELECT"));
-    }
-    function schedule() {
-      if (!alive) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(function () {
-        timer = null;
-        if (!alive || !host.isConnected) return;
-        if (typing()) { schedule(); return; }
-        load(true);
-      }, RELOAD_MS);
-    }
-    function loadTargets() {
-      st.ui.targetsLoading = true; draw();
-      fetch("/agents/" + q(opts.slug) + "/jobs/verify-targets?brain=" + q(opts.brain())).then(function (r) { return r.json(); })
-        .then(function (j) { st.ui.targetsLoading = false; st.ui.targets = (j && j.ok && j.items) || []; draw(); },
-          function () { st.ui.targetsLoading = false; st.ui.targets = []; draw(); });
-    }
-    function markJobs(ids, state) {
-      return jsonPost("/jobs/marks", { brain: opts.brain(), ids: ids, state: state }).then(function (r) {
-        if (!r.ok) { st.ui.note = tw("ajobs.mark_err"); draw(); return; }
-        changed(); load(true);
-      });
-    }
-    function byId(id) { return ((st.data && st.data.jobs) || []).filter(function (x) { return x.id === id; })[0]; }
-    function jsonPost(url, body) {
-      return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })
-        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j2) { return { ok: r.ok && j2.ok !== false, j: j2, status: r.status }; }); });
-    }
-    function cancelJob(j) {
-      var c = j.cancel || {};
-      if (typeof confirm === "function" && !confirm(tw("ajobs.cancel_confirm", { title: titleText(j) }))) return;
-      st.ui.cancelling[j.id] = true; draw();
-      var b = q(opts.brain()), req;
-      if (c.kind === "team") req = jsonPost("/teams/" + q(c.team_id) + "/tasks/" + q(c.task_id) + "/cancel?brain=" + b);
-      else if (c.kind === "kanban") {
-        var fd = new FormData(); fd.append("id", c.task_id); fd.append("brain", opts.brain());
-        req = fetch("/kanban/task/cancel", { method: "POST", body: fd })
-          .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j2) { return { ok: r.ok && j2.ok !== false, j: j2 }; }); });
-      } else if (c.kind === "goal") {
-        req = jsonPost("/goals/" + q(c.goal_id) + "/commands?brain=" + b, { command: "cancel", expected_revision: c.revision });
-      } else return;
-      req.then(function (res) {
-        delete st.ui.cancelling[j.id];
-        st.ui.note = res.ok ? tw("ajobs.cancelled_note", { title: titleText(j) }) : tw("ajobs.cancel_err", { e: (res.j && res.j.error) || "" });
-        changed(); load(true);
-      }, function () { delete st.ui.cancelling[j.id]; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    function postForm(url, fields) {
-      var fd = new FormData();
-      Object.keys(fields).forEach(function (k) { fd.append(k, fields[k]); });
-      return fetch(url, { method: "POST", body: fd })
-        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j2) { return { ok: r.ok && j2.ok !== false, j: j2 }; }); });
-    }
-    // One decision on a Needs you card, through the same routes the Tasks page uses. `what`: send (the text in the
-    // card's box: an answer, a fix note or a change request), accept, approve, grant, retry.
-    var ASK_OK = { answer: "ajobs.ask.ok.answer", fix: "ajobs.ask.ok.fix", change: "ajobs.ask.ok.change", accept: "ajobs.ask.ok.accept",
-      approve: "ajobs.ask.ok.approve", grant: "ajobs.ask.ok.grant", retry: "ajobs.ask.ok.retry" };
-    function askDo(j, what) {
-      var a = j.ask || {}, b = opts.brain(), id = a.task_id, req;
-      if (!id || st.ui.busy[j.id]) return;
-      var text = String(st.ui.askDraft[j.id] || "").trim();
-      if (what === "send") what = boxOf(j, st.ui);
-      if ((what === "answer" || what === "change") && !text) {
-        st.ui.askErr[j.id] = tw("ajobs.ask.need_text"); draw();
-        var ta = host.querySelector && host.querySelector("#" + boxId(j)); if (ta && ta.focus) ta.focus();
-        return;
-      }
-      if (what === "grant" && typeof confirm === "function" && !confirm(tw("kanban.confirm_grant"))) return;
-      if (what === "answer" && a.via === "answer") req = postForm("/kanban/task/answer", { id: id, answer: text, brain: b });
-      else if (what === "answer" || what === "change") req = postForm("/kanban/task/followup", { id: id, text: text, brain: b });
-      else if (what === "fix") req = postForm("/kanban/task/acceptance", { id: id, decision: "fix", note: text, brain: b });
-      else if (what === "accept") req = postForm("/kanban/task/acceptance", { id: id, decision: "accept", brain: b });
-      else if (what === "approve") req = postForm("/kanban/task/move", { id: id, status: "done", brain: b });
-      else if (what === "grant") req = postForm("/kanban/task/grant", { id: id, brain: b });
-      else if (what === "retry") req = postForm("/kanban/task/retry", { id: id, brain: b });
-      else return;
-      st.ui.busy[j.id] = true; delete st.ui.askErr[j.id]; draw();
-      req.then(function (res) {
-        delete st.ui.busy[j.id];
-        if (!res.ok) { st.ui.askErr[j.id] = tw("ajobs.action_err", { e: (res.j && res.j.error) || "" }); draw(); return; }
-        delete st.ui.askDraft[j.id]; delete st.ui.askBox[j.id];
-        // Queued is not running: with AI self-running off the job only waits in the queue, so say so.
-        st.ui.note = tw(ASK_OK[what], { title: cleanTitle(titleText(j), opts.name) }) +
-          (res.j && res.j.orchestration === "off" && what !== "accept" && what !== "approve" ? " " + tw("ajobs.ask.ok_board_off") : "");
-        changed(); load(true);
-      }, function () { delete st.ui.busy[j.id]; st.ui.askErr[j.id] = tw("ajobs.net_err"); draw(); });
-    }
-    // AI self-running off: turn it on for the brain (the Tasks page's own switch), or run this one job now.
-    function turnOn() {
-      st.ui.busy.orch = true; draw();
-      postForm("/kanban/orchestration", { mode: "auto", brain: opts.brain() }).then(function (res) {
-        delete st.ui.busy.orch;
-        st.ui.note = res.ok ? tw("ajobs.wait.ok_on") : tw("ajobs.action_err", { e: (res.j && res.j.error) || "" });
-        changed(); load(true);
-      }, function () { delete st.ui.busy.orch; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    function startJob(j) {
-      var id = j.start && j.start.task_id;
-      if (!id || st.ui.busy[j.id]) return;
-      st.ui.busy[j.id] = true; draw();
-      postForm("/kanban/run", { id: id, brain: opts.brain() }).then(function (res) {
-        delete st.ui.busy[j.id];
-        st.ui.note = res.ok ? tw("ajobs.wait.ok_run", { title: cleanTitle(titleText(j), opts.name) })
-          : tw("ajobs.action_err", { e: (res.j && res.j.error) || "" });
-        changed(); load(true);
-      }, function () { delete st.ui.busy[j.id]; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    function onKey(e) {
-      var t = e.target;
-      if (!t || !t.classList || !t.classList.contains("aj-ask-ta")) return;
-      var j = byId(t.dataset.ajAskTa);
-      if (!j) return;
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); askDo(j, "send"); return; }
-      if (e.key === "Escape" && boxOf(j, st.ui) !== "answer") { delete st.ui.askBox[j.id]; draw(); }
-    }
-    function resumeJob(j) {
-      var r0 = j.resume || {};
-      st.ui.busy[j.id] = true; draw();
-      jsonPost("/goals/" + q(r0.goal_id) + "/commands?brain=" + q(opts.brain()), { command: "resume", expected_revision: r0.revision })
-        .then(function (res) {
-          delete st.ui.busy[j.id];
-          var ok = r0.label === "retry" ? "ajobs.retried_note" : "ajobs.resumed_note";
-          st.ui.note = res.ok ? tw(ok, { title: titleText(j) }) : tw("ajobs.action_err", { e: (res.j && res.j.error) || "" });
-          changed(); load(true);
-        }, function () { delete st.ui.busy[j.id]; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    function prioJob(j) {
-      var p = j.priority || {};
-      st.ui.busy[j.id] = true; draw();
-      jsonPost("/teams/" + q(p.team_id) + "/queue/" + q(p.task_id) + "/priority?brain=" + q(opts.brain()),
-        { on: !!p.on, expected_queue_version: p.version })
-        .then(function (res) {
-          delete st.ui.busy[j.id];
-          st.ui.note = res.ok ? "" : (res.j && res.j.code === "queue_changed" ? tw("ajobs.queue_changed")
-            : tw("ajobs.action_err", { e: (res.j && res.j.error) || "" }));
-          load(true);
-        }, function () { delete st.ui.busy[j.id]; st.ui.note = tw("ajobs.net_err"); draw(); });
-    }
-    function resetForm() {
-      st.nonce = "";
-      st.ui.assignOpen = false; st.ui.step = "edit"; st.ui.kind = "task"; st.ui.draft = ""; st.ui.criteria = "";
-      st.ui.target = "chat"; st.ui.link = ""; st.ui.verifyFor = null; st.ui.verifier = ""; st.ui.assignError = "";
-    }
-    function openForm(verifyJob) {
-      resetForm();
-      st.ui.assignOpen = true; st.ui.note = "";
-      if (verifyJob) {
-        st.ui.kind = "verify"; st.ui.verifyFor = { id: verifyJob.id, title: titleText(verifyJob) };
-        st.ui.link = verifyJob.id;
-        var o = others(); st.ui.verifier = o.length ? o[0].slug : "";
-      }
-      draw();
-      var ta = host.querySelector && host.querySelector(".aj-text"); if (ta && ta.focus) ta.focus();
-    }
-    function validate() {
-      if (!String(st.ui.draft || "").trim()) return tw("ajobs.need_text");
-      if (st.ui.kind === "verify" && !String(st.ui.criteria || "").trim()) return tw("ajobs.need_crit");
-      if (st.ui.verifyFor && !st.ui.verifier) return tw("ajobs.need_verifier");
-      return "";
-    }
-    function send() {
-      var bad = validate();
-      if (bad) { st.ui.step = "edit"; st.ui.assignError = bad; draw(); return; }
-      if (!st.nonce) st.nonce = newNonce();   // gửi lại sau rớt mạng: cùng mã, server trả đúng việc cũ
-      st.ui.sending = true; st.ui.assignError = ""; draw();
-      var slug = st.ui.verifyFor ? st.ui.verifier : opts.slug;
-      var body = { text: String(st.ui.draft).trim(), criteria: String(st.ui.criteria || "").trim(), nonce: st.nonce,
-        kind: st.ui.kind, target: st.ui.verifyFor ? "chat" : (st.ui.target || "chat") };
-      if (st.ui.kind === "verify" && st.ui.link) body.link = st.ui.link;
-      var forOther = !!st.ui.verifyFor, who = forOther ? verifierName(st.ui) : opts.name;
-      jsonPost("/agents/" + q(slug) + "/jobs?brain=" + q(opts.brain()), body).then(function (res) {
-        st.ui.sending = false;
-        var j = res.j || {};
-        if (!res.ok) { st.ui.assignError = j.error || tw("ajobs.net_err"); draw(); return; }
-        var team = String(body.target).indexOf("team:") === 0;
-        resetForm();
-        st.ui.note = team ? tw("ajobs.assigned_team") : forOther ? tw("ajobs.assigned_other", { name: who })
-          : tw(j.board === "off" ? "ajobs.assigned_off" : "ajobs.assigned");
-        changed(); load(true);
-      }, function () { st.ui.sending = false; st.ui.assignError = tw("ajobs.net_err"); draw(); });
-    }
-    function openTarget(open) {
-      if (!open) return;
-      if (open.kind === "team" && opts.openTeam) opts.openTeam(open.team_id, open.task_id);
-      else if (open.kind === "workflow") { if (opts.openWorkflow) opts.openWorkflow(open.slug, open.session_id || ""); }
-      else if (open.kind === "chat" && open.session_id && opts.openChat) opts.openChat(open.session_id);
-      // A reminder or loop lives on the Tasks page, where it is switched on, off, edited or run now.
-      else if (open.kind === "tasks") {
-        if (typeof window !== "undefined" && window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("tasks");
-      }
-      else if (opts.openWork) opts.openWork(open.task_id);
-    }
-    function onInput(e) {
-      var t = e.target, cl = t && t.classList;
-      if (!cl) return;
-      if (cl.contains("aj-src-sel") || cl.contains("aj-status-sel")) {
-        if (e.type === "input") return;            // a select fires input AND change: act once, on change
-        if (cl.contains("aj-src-sel")) st.ui.source = t.value; else st.ui.filter = t.value;
-        draw(); load(false); return;
-      }
-      if (cl.contains("aj-ask-ta")) { st.ui.askDraft[t.dataset.ajAskTa] = t.value; return; }
-      if (cl.contains("aj-crit")) { st.ui.criteria = t.value; st.nonce = ""; return; }
-      if (cl.contains("aj-text")) { st.ui.draft = t.value; st.nonce = ""; return; }
-      if (cl.contains("aj-target")) { st.ui.target = t.value; st.nonce = ""; return; }
-      if (cl.contains("aj-link-sel")) { st.ui.link = t.value; st.nonce = ""; return; }
-      if (cl.contains("aj-verifier")) { st.ui.verifier = t.value; st.nonce = ""; return; }
-    }
-    function onClick(e) {
-      var t = e.target.closest ? e.target.closest("button") : null;
-      if (!t || !host.contains(t)) return;
-      var d = t.dataset || {};
-      if (d.ajKind !== undefined) {
-        st.ui.kind = d.ajKind === "verify" ? "verify" : "task"; st.nonce = ""; st.ui.assignError = "";
-        if (st.ui.kind === "verify" && st.ui.targets == null && !st.ui.targetsLoading) loadTargets(); else draw();
-        return;
-      }
-      if (t.classList.contains("aj-assign-open")) { openForm(null); return; }
-      if (t.classList.contains("aj-assign-cancel")) { resetForm(); draw(); return; }
-      if (t.classList.contains("aj-assign-next")) {
-        var bad = validate();
-        st.ui.assignError = bad; if (!bad) st.ui.step = "confirm";
-        draw(); return;
-      }
-      if (t.classList.contains("aj-assign-edit")) { st.ui.step = "edit"; draw(); return; }
-      if (t.classList.contains("aj-assign-send")) { send(); return; }
-      if (t.classList.contains("aj-reload")) { st.ui.error = false; draw(); load(false); return; }
-      if (t.classList.contains("aj-more")) { loadMore(); return; }
-      if (d.ajArchive) { markJobs([d.ajArchive], "archived"); return; }
-      if (d.ajUnarchive) { markJobs([d.ajUnarchive], ""); return; }
-      if (d.ajDelete) { markJobs([d.ajDelete], "deleted"); return; }
-      if (t.classList.contains("aj-done-toggle")) {
-        st.ui.doneOpen = !st.ui.doneOpen;
-        try { localStorage.setItem(DONE_OPEN_KEY, st.ui.doneOpen ? "1" : "0"); } catch (e) { /* private window */ }
-        draw(); return;
-      }
-      if (t.classList.contains("aj-arch-toggle")) { st.ui.archOpen = !st.ui.archOpen; draw(); return; }
-      if (t.classList.contains("aj-arch-clear")) {
-        var all = ((st.data && st.data.archived) || []).map(function (x) { return x.id; });
-        if (all.length && (typeof window === "undefined" || window.confirm(tw("ajobs.archive_clear_confirm", { n: all.length })))) {
-          markJobs(all, "deleted");
-        }
-        return;
-      }
-      if (d.ajOrchOn) { if (!st.ui.busy.orch) turnOn(); return; }
-      if (d.ajStart) { var js = byId(d.ajStart); if (js) startJob(js); return; }
-      var ja = byId(d.ajAskSend || d.ajAskAccept || d.ajAskApprove || d.ajAskGrant || d.ajAskRetry || d.ajAskBox || d.ajAskClose || "");
-      if (ja) {
-        if (d.ajAskBox) {
-          st.ui.askBox[ja.id] = askKind(ja) === "check" ? "fix" : "change"; delete st.ui.askErr[ja.id]; draw();
-          var box = host.querySelector && host.querySelector("#" + boxId(ja)); if (box && box.focus) box.focus();
-          return;
-        }
-        if (d.ajAskClose) { delete st.ui.askBox[ja.id]; delete st.ui.askErr[ja.id]; draw(); return; }
-        askDo(ja, d.ajAskSend ? "send" : d.ajAskAccept ? "accept" : d.ajAskApprove ? "approve" : d.ajAskGrant ? "grant" : "retry");
-        return;
-      }
-      if (d.ajCancel) { var jc = byId(d.ajCancel); if (jc) cancelJob(jc); return; }
-      if (d.ajResume) { var jr = byId(d.ajResume); if (jr) resumeJob(jr); return; }
-      if (d.ajFix === "models") {
-        if (typeof window !== "undefined" && window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("models");
-        return;
-      }
-      if (d.ajPrio) { var jp = byId(d.ajPrio); if (jp) prioJob(jp); return; }
-      if (d.ajVerify) { var jobVerify = byId(d.ajVerify); if (jobVerify) openForm(jobVerify); return; }
-      if (d.ajLink) { var jl = byId(d.ajLink); if (jl && jl.link) openTarget(jl.link.open); return; }
-      if (d.ajOpen) { var j = byId(d.ajOpen); if (j) openTarget(j.open); }
-    }
-    // Khung `host` sống qua nhiều lần gắn (đổi trợ lý, đổi tab). Trình nghe gắn MỘT lần cho khung và chuyển cho lần gắn
-    // đang sống; gắn chồng là một lần bấm Giao gửi nhiều việc, một lần Huỷ hỏi nhiều lần.
-    host._ajActive = { input: onInput, click: onClick, key: onKey };
-    if (!host._ajWired) {
-      host._ajWired = true;
-      host.addEventListener("input", function (e) { if (host._ajActive) host._ajActive.input(e); });
-      host.addEventListener("change", function (e) { if (host._ajActive) host._ajActive.input(e); });
-      host.addEventListener("click", function (e) { if (host._ajActive) host._ajActive.click(e); });
-      host.addEventListener("keydown", function (e) { if (host._ajActive && host._ajActive.key) host._ajActive.key(e); });
-      host.addEventListener("compositionstart", function () { host._ajComposing = true; });
-      host.addEventListener("compositionend", function () { host._ajComposing = false; });
-    }
-    var mine = host._ajActive;
-    // Đồng bộ trực tiếp: các sự kiện của app gộp nhịp rồi tải lại tại chỗ. Gỡ ở destroy.
-    var EVENTS = ["naota:team-event", "naota:resonance-agents-changed", "naota:sessions-changed", "naota:agent-jobs-changed"];
-    var hasWin = typeof window !== "undefined" && window.addEventListener;
-    // Performance: switching to another chat (reason "open") adds no job: no reload for it.
-    var onEvent = function (e) { if (e && e.detail && e.detail.reason === "open") return; schedule(); };
-    if (hasWin) EVENTS.forEach(function (ev) { window.addEventListener(ev, onEvent); });
-    // A step of the chat turn beside: redraw only (no server call). Not while the owner types in the Assign form.
-    // When the turn ends the card goes and the list reloads, since the turn may have queued a job.
-    var wasLive = false;
-    var onTurn = function () {
-      if (!alive || typing()) return;
-      var lv = liveTurn(), now = !!(lv && lv.running);
-      if (now || wasLive) draw();
-      if (wasLive && !now) schedule();
-      wasLive = now;
-    };
-    if (hasWin) window.addEventListener("naota:chat-turn", onTurn);
-    if (typeof setInterval === "function") {
-      poll = setInterval(function () {
-        if (typeof document !== "undefined" && document.hidden) return;
-        schedule();
-      }, POLL_MS);
-      if (poll && poll.unref) poll.unref();   // node (test): nhịp hỏi không giữ tiến trình sống
-    }
-    draw();
-    load(false);
-    return { reload: function () { return load(true); }, state: function () { return st; }, schedule: schedule,
-      destroy: function () {
-        alive = false;
-        if (host._ajActive === mine) host._ajActive = null;
-        if (timer) { clearTimeout(timer); timer = null; }
-        if (poll) { clearInterval(poll); poll = null; }
-        if (hasWin && window.removeEventListener) {
-          EVENTS.forEach(function (ev) { window.removeEventListener(ev, onEvent); });
-          window.removeEventListener("naota:chat-turn", onTurn);
-        }
-      } };
-  }
+	// ---------------------------------------------------------------------------------------
+	// Any other card
+	// ---------------------------------------------------------------------------------------
 
-  // Huy hiệu cho cả brain: GET /agents/jobs/counts -> { slug: {running, needs_you} }. Lỗi thì null (giữ bản cũ).
-  function loadCounts(brain) {
-    return fetch("/agents/jobs/counts?brain=" + encodeURIComponent(brain)).then(function (r) { return r.json(); })
-      .then(function (j) { return j && j.ok ? (j.counts || {}) : null; }, function () { return null; });
-  }
+	function infoLines(job) {
+		var lines = [];
+		if (job.progress && job.progress.total) {
+			lines.push(say('ajobs.progress', { done: job.progress.done, total: job.progress.total }));
+		}
+		if (job.queue_pos && !job.next) lines.push(say('ajobs.queue_pos', { n: job.queue_pos }));
+		if (job.board_off && !(job.next && job.next.code === 'board_off'))
+			lines.push(say('ajobs.board_off'));
+		if (job.cancelled) lines.push(say('ajobs.cancelled'));
+		if (job.failed) lines.push(say('ajobs.failed'));
+		if (job.auto_close_days) lines.push(say('ajobs.auto_close', { n: job.auto_close_days }));
+		var repeat = repeatText(job);
+		if (repeat) lines.push(repeat);
+		if (job.source === 'schedule' && job.bucket === 'running')
+			lines.push(say('ajobs.sched_running'));
+		return lines;
+	}
 
-  var api = { html: html, liveHtml: liveHtml, jobHtml: jobHtml, askHtml: askHtml, askKind: askKind, waitHtml: waitHtml, cleanTitle: cleanTitle,
-    shortPaths: shortPaths, waitText: waitText, toolbarHtml: toolbarHtml, assignHtml: assignHtml,
-    confirmHtml: confirmHtml, titleText: titleText, outcomeText: outcomeText, resultText: resultText, badgeHtml: badgeHtml, archiveHtml: archiveHtml, doneHtml: doneHtml, whenText: whenText, repeatText: repeatText, statusOf: statusOf, statusText: statusText, nextText: nextText, reasonText: reasonText, relTime: relTime, mount: mount, loadCounts: loadCounts,
-    RELOAD_MS: RELOAD_MS, setStrings: function (o) { STR = o || {}; } };
-  if (typeof window !== "undefined") window.NaotaAgentJobs = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	// The reason line. Auto goal reason codes (paused, fixed reviewer removed) are put into words;
+	// other reasons show as written. A next step "Needs you: <reason>" already carries it, and a
+	// broken self-run says so plainly without its raw cause (an error class name).
+	function whyLine(job) {
+		if (job.source === 'schedule')
+			return job.last_error ? say('ajobs.sched_err', { why: job.last_error }) : '';
+		if (job.kind === 'auto_run') return job.failed ? say('ajobs.run.failed') : '';
+		if (REASON_LABEL[job.reason_code]) return say(REASON_LABEL[job.reason_code]);
+		var step = job.next;
+		if (step && (step.code === 'engine' || (step.code === 'needs_you' && step.reason))) return '';
+		return reasonText(job.reason);
+	}
+
+	function linkHtml(job) {
+		if (!job.link) return '';
+		var linked = job.link.title || (job.link.missing ? say('ajobs.link_missing') : job.link.id);
+		var opener = job.link.open
+			? button(
+					'ws-btn aj-link-open',
+					dataAttr('data-aj-link', escapeHtml(job.id)),
+					escapeHtml(say('ajobs.open')),
+				)
+			: '';
+		return wrap(
+			'div',
+			'aj-link',
+			icon('circle-check') +
+				'<span>' +
+				escapeHtml(say('ajobs.link_label', { title: linked })) +
+				'</span>' +
+				opener,
+		);
+	}
+
+	function canOpen(job) {
+		var target = job.open;
+		if (!target) return target;
+		return (
+			target.team_id ||
+			target.session_id ||
+			target.task_id ||
+			(target.kind === 'workflow' && target.slug) ||
+			target.kind === 'tasks'
+		);
+	}
+
+	// Every button a card can carry, as markup; '' when the job does not offer it.
+	function cardButtons(job, ui) {
+		var safeId = escapeHtml(job.id);
+		var working = ui.busy && ui.busy[job.id];
+		var cancelling = ui.cancelling && ui.cancelling[job.id];
+		var off = function (flag) {
+			return flag ? ' disabled' : '';
+		};
+		var found = { fix: '', resume: '', open: '', prio: '', cancel: '', verify: '' };
+		if (job.fix === 'models') {
+			found.fix = button(
+				'ws-btn aj-fix',
+				dataAttr('data-aj-fix', 'models'),
+				icon('cpu') + escapeHtml(say('ajobs.fix_models')),
+			);
+		}
+		if (job.resume) {
+			var again = job.resume.label === 'retry';
+			found.resume = button(
+				'ws-btn aj-resume',
+				dataAttr('data-aj-resume', safeId) + off(working),
+				escapeHtml(say(again ? 'ajobs.retry' : 'ajobs.resume')),
+			);
+		}
+		if (canOpen(job)) {
+			found.open = button(
+				'ws-btn aj-open',
+				dataAttr('data-aj-open', safeId),
+				icon('external-link') + escapeHtml(say('ajobs.open')),
+			);
+		}
+		if (job.priority) {
+			found.prio = button(
+				'ws-btn aj-prio',
+				dataAttr('data-aj-prio', safeId) + off(working),
+				escapeHtml(say(job.priority.on ? 'ajobs.prio_on' : 'ajobs.prio_off')),
+			);
+		}
+		if (job.cancel) {
+			found.cancel = button(
+				'ws-btn aj-cancel',
+				dataAttr('data-aj-cancel', safeId) + off(cancelling),
+				escapeHtml(say(cancelling ? 'ajobs.cancelling' : 'ajobs.cancel')),
+			);
+		}
+		// NAOTA keeps "Verify this" on every job, the Needs you and Waiting cards included (in their
+		// footer). A workflow run or a self-run cannot be verified: resolve_link knows only goals,
+		// team jobs and Kanban jobs.
+		var verifiable =
+			job.kind !== 'verify' &&
+			job.kind !== 'auto_run' &&
+			job.source !== 'workflow' &&
+			job.source !== 'schedule';
+		if (ui.canVerify && verifiable) {
+			found.verify = button(
+				'ws-btn aj-verify',
+				dataAttr('data-aj-verify', safeId),
+				escapeHtml(say('ajobs.verify_this')),
+			);
+		}
+		return found;
+	}
+
+	function jobHtml(job, ui) {
+		ui = ui || {};
+		var seenRoles = [];
+		(job.roles || []).forEach(function (role) {
+			if (seenRoles.indexOf(role) < 0) seenRoles.push(role);
+		});
+		var roles = seenRoles
+			.map(function (role) {
+				return wrap(
+					'span',
+					'aj-role aj-role-' + escapeHtml(role),
+					escapeHtml(say(ROLE_LABEL[role] || 'ajobs.role.worker')),
+				);
+			})
+			.join('');
+		var lines = infoLines(job);
+		// The two special cards say how long they waited instead of "Updated ...".
+		var specialLines = lines.slice();
+		var changedAgo = relTime(job.updated_at, ui.now);
+		if (changedAgo) {
+			lines.push(
+				say(job.source === 'schedule' ? 'ajobs.sched_last' : 'ajobs.updated', { when: changedAgo }),
+			);
+		}
+		var why = whyLine(job);
+		var title = titleText(job);
+		var link = linkHtml(job);
+		var btn = cardButtons(job, ui);
+		// "Doing" says nothing on the assistant's own tab; a team role (lead, helper) still does.
+		var meaningfulRoles = (job.roles || []).some(function (role) {
+			return role !== 'worker' && role !== 'assignee' && role !== 'owner';
+		});
+		var parts = {
+			title: title,
+			lines: specialLines,
+			link: link,
+			roles: meaningfulRoles ? roles : '',
+			fix: btn.fix,
+			resume: btn.resume,
+			open: btn.open,
+			prio: btn.prio,
+			verify: btn.verify,
+			cancel: btn.cancel,
+		};
+		if (job.bucket === 'waiting' && job.source !== 'schedule' && job.source !== 'workflow') {
+			var boardOffLine = say('ajobs.board_off');
+			parts.lines = specialLines.filter(function (line) {
+				return line !== boardOffLine;
+			});
+			return waitHtml(job, ui, parts);
+		}
+		if (job.bucket === 'needs_you') {
+			parts.why = why;
+			return askHtml(job, ui, parts);
+		}
+		var safeId = escapeHtml(job.id);
+		var bucket = escapeHtml(job.bucket);
+		// A finished job stays until the owner looks at it and presses Done, which archives it.
+		var doneButton = '';
+		if (job.bucket === 'done' && !job.archived_at) {
+			doneButton = button(
+				'ws-btn aj-done-btn',
+				dataAttr('data-aj-archive', safeId),
+				icon('check') + escapeHtml(say('ajobs.mark_done')),
+			);
+		}
+		var actions = btn.fix + btn.resume + btn.open + btn.prio + btn.verify + btn.cancel + doneButton;
+		var next = nextText(job);
+		var result = resultText(job);
+		var head =
+			'<span class="aj-title" title="' +
+			escapeHtml(title) +
+			'">' +
+			escapeHtml(title) +
+			'</span>' +
+			wrap(
+				'span',
+				'aj-state aj-state-' + bucket,
+				escapeHtml(say(BUCKET_LABEL[job.bucket] || 'ajobs.b.waiting')),
+			);
+		var meta =
+			wrap(
+				'span',
+				'aj-src',
+				icon(SOURCE_ICON[job.source] || 'circle') + escapeHtml(sourceText(job)),
+			) + roles;
+		return (
+			'<li class="aj-job aj-' +
+			bucket +
+			'" data-aj-id="' +
+			safeId +
+			'">' +
+			wrap('div', 'aj-top', head) +
+			wrap('div', 'aj-meta', meta) +
+			(next ? wrap('div', 'aj-next', escapeHtml(next)) : '') +
+			(lines.length ? wrap('div', 'aj-line', escapeHtml(lines.join(' · '))) : '') +
+			link +
+			(why ? wrap('div', 'aj-reason', escapeHtml(why)) : '') +
+			(result ? wrap('div', 'aj-result', escapeHtml(result)) : '') +
+			(actions ? wrap('div', 'aj-acts', actions) : '') +
+			'</li>'
+		);
+	}
+
+	function foldToggle(cls, open, label, count) {
+		return (
+			'<button type="button" class="' +
+			cls +
+			'" aria-expanded="' +
+			(open ? 'true' : 'false') +
+			'">' +
+			icon(open ? 'chevron-down' : 'chevron-right') +
+			label +
+			' <span class="aj-n">' +
+			count +
+			'</span></button>'
+		);
+	}
+
+	// Jobs the owner pressed Done on, folded at the bottom. Only here can jobs be deleted (one or all).
+	function archiveHtml(list, ui) {
+		if (!list.length) return '';
+		var open = !!ui.archOpen;
+		var clear = open
+			? button('ws-btn aj-arch-clear', '', icon('trash-2') + escapeHtml(say('ajobs.archive_clear')))
+			: '';
+		var head = wrap(
+			'div',
+			'aj-arch-head',
+			foldToggle('aj-arch-toggle', open, escapeHtml(say('ajobs.archive')), list.length) + clear,
+		);
+		if (!open) return wrap('section', 'aj-sec aj-arch', head);
+		var items = list
+			.map(function (job) {
+				var safeId = escapeHtml(job.id);
+				var title = escapeHtml(titleText(job));
+				var result = resultText(job);
+				var buttons =
+					button(
+						'ws-btn',
+						dataAttr('data-aj-unarchive', safeId),
+						escapeHtml(say('ajobs.archive_back')),
+					) +
+					button(
+						'ws-btn aj-cancel',
+						dataAttr('data-aj-delete', safeId),
+						icon('trash-2') + escapeHtml(say('ajobs.archive_delete')),
+					);
+				return (
+					'<li class="aj-job aj-archived" data-aj-id="' +
+					safeId +
+					'">' +
+					wrap(
+						'div',
+						'aj-top',
+						'<span class="aj-title" title="' + title + '">' + title + '</span>',
+					) +
+					(result ? wrap('div', 'aj-result', escapeHtml(result)) : '') +
+					wrap('div', 'aj-acts', buttons) +
+					'</li>'
+				);
+			})
+			.join('');
+		return wrap('section', 'aj-sec aj-arch', head + wrap('ul', 'aj-list', items));
+	}
+
+	function jobList(jobs, ui) {
+		return wrap(
+			'ul',
+			'aj-list',
+			jobs
+				.map(function (job) {
+					return jobHtml(job, ui);
+				})
+				.join(''),
+		);
+	}
+
+	// Finished jobs fold away like the archive so the tab opens on what is still going; choosing
+	// the Done status lists them as before.
+	function doneHtml(part, n, ui) {
+		var open = !!ui.doneOpen;
+		var toggle = foldToggle(
+			'aj-arch-toggle aj-done-toggle',
+			open,
+			escapeHtml(say(BUCKET_LABEL.done)),
+			escapeHtml(n),
+		);
+		return wrap(
+			'section',
+			'aj-sec aj-done-sec',
+			wrap('div', 'aj-arch-head', toggle) + (open ? jobList(part, ui) : ''),
+		);
+	}
+
+	function chipHtml(attr, key, label, n, on, extra) {
+		var count = n != null ? ' <span class="aj-n">' + escapeHtml(n) + '</span>' : '';
+		return (
+			'<button type="button" class="aj-chip' +
+			(on ? ' is-on' : '') +
+			(extra || '') +
+			'"' +
+			dataAttr(attr, escapeHtml(key)) +
+			' aria-pressed="' +
+			(on ? 'true' : 'false') +
+			'">' +
+			escapeHtml(label) +
+			count +
+			'</button>'
+		);
+	}
+
+	function option(value, label, n, current) {
+		var selected = current === value ? ' selected' : '';
+		return (
+			'<option value="' +
+			escapeHtml(value) +
+			'"' +
+			selected +
+			'>' +
+			escapeHtml(label) +
+			' (' +
+			escapeHtml(n) +
+			')</option>'
+		);
+	}
+
+	// One compact row with two native selects: keyboard and screen reader friendly, phones open
+	// their own picker, and nothing scrolls sideways in the narrow column.
+	function toolbarHtml(data, ui) {
+		ui = ui || {};
+		var perSource = (data && data.source_counts) || {};
+		var perBucket = (data && data.counts) || {};
+		var doneIsPartial = data && data.counts_partial && data.counts_partial.done;
+		var sourceTotal = 0;
+		SOURCE_ORDER.forEach(function (source) {
+			sourceTotal += perSource[source] || 0;
+		});
+		var bucketTotal = 0;
+		BUCKET_ORDER.forEach(function (bucket) {
+			bucketTotal += perBucket[bucket] || 0;
+		});
+		var source = ui.source || '';
+		var status = ui.filter || '';
+		var sourceOptions =
+			option('', say('ajobs.srcf.all'), sourceTotal, source) +
+			SOURCE_ORDER.map(function (each) {
+				return option(each, say(SOURCE_FILTER_LABEL[each]), perSource[each] || 0, source);
+			}).join('');
+		var statusOptions =
+			option('', say('ajobs.all'), bucketTotal + (doneIsPartial ? '+' : ''), status) +
+			['running', 'waiting', 'needs_you', 'done']
+				.map(function (bucket) {
+					var count = (perBucket[bucket] || 0) + (bucket === 'done' && doneIsPartial ? '+' : '');
+					return option(bucket, say(BUCKET_LABEL[bucket]), count, status);
+				})
+				.join('');
+		var needsDot =
+			(perBucket.needs_you || 0) > 0 && status !== 'needs_you'
+				? '<span class="aj-dot" title="' +
+					escapeHtml(say('ajobs.b.needs_you')) +
+					'" aria-hidden="true"></span>'
+				: '';
+		return wrap(
+			'div',
+			'aj-toolbar',
+			wrap(
+				'label',
+				'aj-tb-field',
+				wrap('span', 'aj-tb-lbl', escapeHtml(say('ajobs.tb_source'))) +
+					'<select class="aj-sel aj-tb-sel aj-src-sel" id="ajSrcSel" aria-label="' +
+					escapeHtml(say('ajobs.srcf.label')) +
+					'">' +
+					sourceOptions +
+					'</select>',
+			) +
+				wrap(
+					'label',
+					'aj-tb-field',
+					wrap('span', 'aj-tb-lbl', escapeHtml(say('ajobs.tb_status')) + needsDot) +
+						'<select class="aj-sel aj-tb-sel aj-status-sel" id="ajStatusSel" aria-label="' +
+						escapeHtml(say('ajobs.filter')) +
+						'">' +
+						statusOptions +
+						'</select>',
+				),
+		);
+	}
+
+	// ---------------------------------------------------------------------------------------
+	// The Assign form
+	// ---------------------------------------------------------------------------------------
+
+	function firstWhere(list, test) {
+		for (var i = 0; i < (list || []).length; i++) if (test(list[i])) return list[i];
+		return undefined;
+	}
+
+	// Name of where the result goes, for the select and for the confirm step.
+	function destLabel(ui, data, target) {
+		var who = ui.verifyFor ? verifierName(ui) : ui.name || '';
+		if (!target || target === 'chat') return say('ajobs.dest_chat', { name: who });
+		var teamId = target.slice(5);
+		var team = firstWhere(data && data.teams, function (each) {
+			return each.team_id === teamId;
+		});
+		return teamLabel(team ? team.name : teamId);
+	}
+	function verifierName(ui) {
+		var agent = firstWhere(ui.agents, function (each) {
+			return each.slug === ui.verifier;
+		});
+		return agent ? agent.name || agent.slug : '';
+	}
+	function linkTitle(ui) {
+		if (ui.verifyFor) return ui.verifyFor.title || ui.verifyFor.id;
+		var target = firstWhere(ui.targets, function (each) {
+			return each.id === ui.link;
+		});
+		return target ? target.title : '';
+	}
+
+	function fieldLabel(forId, text) {
+		return '<label class="aj-field-label" for="' + forId + '">' + escapeHtml(text) + '</label>';
+	}
+	function errorLine(ui) {
+		return ui.assignError
+			? '<div class="aj-err" role="alert">' + escapeHtml(ui.assignError) + '</div>'
+			: '';
+	}
+	function helpLine(text, extraClass) {
+		return wrap('div', 'aj-help' + (extraClass || ''), escapeHtml(text));
+	}
+
+	function verifierPicker(ui) {
+		var candidates = ui.agents || [];
+		var control = helpLine(say('ajobs.verifier_none'));
+		if (candidates.length) {
+			control =
+				'<select id="ajVerifier" class="aj-sel aj-verifier">' +
+				candidates
+					.map(function (agent) {
+						var selected = agent.slug === ui.verifier ? ' selected' : '';
+						return (
+							'<option value="' +
+							escapeHtml(agent.slug) +
+							'"' +
+							selected +
+							'>' +
+							escapeHtml(agent.name || agent.slug) +
+							'</option>'
+						);
+					})
+					.join('') +
+				'</select>';
+		}
+		return fieldLabel('ajVerifier', say('ajobs.verifier_label')) + control;
+	}
+
+	function linkPicker(ui) {
+		var control;
+		if (ui.targetsLoading) control = helpLine(say('ajobs.loading'), ' pg-loading');
+		else {
+			control =
+				'<select id="ajLink" class="aj-sel aj-link-sel"><option value="">' +
+				escapeHtml(say('ajobs.link_none')) +
+				'</option>' +
+				(ui.targets || [])
+					.map(function (target) {
+						var selected = target.id === ui.link ? ' selected' : '';
+						var label = say('ajobs.link_option', {
+							title: target.title,
+							name: target.name || target.slug,
+						});
+						return (
+							'<option value="' +
+							escapeHtml(target.id) +
+							'"' +
+							selected +
+							'>' +
+							escapeHtml(label) +
+							'</option>'
+						);
+					})
+					.join('') +
+				'</select>';
+		}
+		return fieldLabel('ajLink', say('ajobs.link_pick')) + control;
+	}
+
+	function destinationPicker(ui, data) {
+		var chatSelected = !ui.target || ui.target === 'chat' ? ' selected' : '';
+		var teamOptions = ((data && data.teams) || [])
+			.map(function (team) {
+				var value = 'team:' + team.team_id;
+				var selected = ui.target === value ? ' selected' : '';
+				return (
+					'<option value="' +
+					escapeHtml(value) +
+					'"' +
+					selected +
+					'>' +
+					escapeHtml(teamLabel(team.name)) +
+					'</option>'
+				);
+			})
+			.join('');
+		return (
+			fieldLabel('ajTarget', say('ajobs.dest_label')) +
+			'<select id="ajTarget" class="aj-sel aj-target"><option value="chat"' +
+			chatSelected +
+			'>' +
+			escapeHtml(destLabel(ui, data, 'chat')) +
+			'</option>' +
+			teamOptions +
+			'</select>'
+		);
+	}
+
+	function assignHtml(ui, data) {
+		ui = ui || {};
+		// Naota Core takes no jobs of its own (no agent file, no team seat), so it gets no Assign button.
+		if (ui.noAssign) return '';
+		if (!ui.assignOpen) {
+			return button(
+				'ws-btn primary aj-assign-open',
+				'',
+				icon('plus') + escapeHtml(say('ajobs.assign')),
+			);
+		}
+		if (ui.step === 'confirm') return confirmHtml(ui, data);
+		var verify = ui.kind === 'verify';
+		var forJob = ui.verifyFor;
+		var label = forJob
+			? say('ajobs.verify_for', { title: forJob.title || forJob.id })
+			: say(verify ? 'ajobs.verify_label' : 'ajobs.assign_label', { name: ui.name || '' });
+		var kindChoice = '';
+		if (!forJob) {
+			kindChoice =
+				'<div class="aj-kind" role="group" aria-label="' +
+				escapeHtml(say('ajobs.kind_label')) +
+				'">' +
+				chipHtml('data-aj-kind', 'task', say('ajobs.kind_task'), null, !verify) +
+				chipHtml('data-aj-kind', 'verify', say('ajobs.kind_verify'), null, verify) +
+				'</div>';
+		}
+		var request =
+			fieldLabel('ajText', say('ajobs.req_label')) +
+			'<textarea id="ajText" class="aj-text" rows="3" maxlength="4000" placeholder="' +
+			escapeHtml(say(verify ? 'ajobs.verify_ph' : 'ajobs.assign_ph')) +
+			'">' +
+			escapeHtml(ui.draft || '') +
+			'</textarea>';
+		var criteria =
+			fieldLabel('ajCrit', say(verify ? 'ajobs.crit_label_req' : 'ajobs.crit_label')) +
+			'<textarea id="ajCrit" class="aj-text aj-crit" rows="2" maxlength="2000" placeholder="' +
+			escapeHtml(say('ajobs.crit_ph')) +
+			'">' +
+			escapeHtml(ui.criteria || '') +
+			'</textarea>';
+		var buttons =
+			button('ws-btn aj-assign-cancel', '', escapeHtml(say('ajobs.cancel_form'))) +
+			button('ws-btn primary aj-assign-next', '', escapeHtml(say('ajobs.next_step')));
+		return wrap(
+			'div',
+			'aj-assign',
+			wrap('div', 'aj-assign-label', escapeHtml(label)) +
+				kindChoice +
+				(forJob ? verifierPicker(ui) : '') +
+				request +
+				criteria +
+				(verify && !forJob ? linkPicker(ui) : '') +
+				(forJob ? '' : destinationPicker(ui, data)) +
+				helpLine(say('ajobs.assign_help')) +
+				errorLine(ui) +
+				wrap('div', 'aj-acts', buttons),
+		);
+	}
+
+	// Confirm step: a summary of exactly what will be created, then Confirm or Edit.
+	function confirmHtml(ui, data) {
+		var verify = ui.kind === 'verify';
+		var who = ui.verifyFor ? verifierName(ui) : ui.name || '';
+		var summary = [
+			say(verify ? 'ajobs.sum_verify_to' : 'ajobs.sum_to', { name: who, text: ui.draft || '' }),
+		];
+		summary.push(
+			ui.criteria ? say('ajobs.sum_crit', { crit: ui.criteria }) : say('ajobs.sum_crit_none'),
+		);
+		var linked = verify ? linkTitle(ui) : '';
+		if (linked) summary.push(say('ajobs.sum_link', { title: linked }));
+		summary.push(
+			say('ajobs.sum_dest', { dest: destLabel(ui, data, ui.verifyFor ? 'chat' : ui.target) }),
+		);
+		var heading = escapeHtml(say('ajobs.confirm_label'));
+		var lock = ui.sending ? ' disabled' : '';
+		var items = summary
+			.map(function (line) {
+				return '<li>' + escapeHtml(line) + '</li>';
+			})
+			.join('');
+		var buttons =
+			button('ws-btn aj-assign-edit', lock, escapeHtml(say('ajobs.edit'))) +
+			button(
+				'ws-btn primary aj-assign-send',
+				lock,
+				escapeHtml(say(ui.sending ? 'ajobs.sending' : 'ajobs.confirm')),
+			);
+		return (
+			'<div class="aj-assign aj-confirm" role="group" aria-label="' +
+			heading +
+			'">' +
+			wrap('div', 'aj-assign-label', heading) +
+			wrap('ul', 'aj-sum', items) +
+			errorLine(ui) +
+			wrap('div', 'aj-acts', buttons) +
+			'</div>'
+		);
+	}
+
+	// The chat turn the assistant is running right now. A chat turn is not a queued job, so without
+	// this the tab looked empty while the assistant was busy in the chat beside it. `live` is
+	// { running, steps, buoc } from app.js (NaotaChatLive); the engine's plan is shown when it made
+	// one (chat-steps.js planHtml).
+	function liveHtml(live) {
+		if (!live || !live.running) return '';
+		var steps = typeof window !== 'undefined' ? window.NaotaSteps : null;
+		var plan =
+			live.buoc && Array.isArray(live.buoc.plan) && live.buoc.plan.length ? live.buoc.plan : null;
+		var status = live.steps
+			? say('ajobs.live_steps', { n: live.steps })
+			: say('ajobs.live_thinking');
+		var planHtml =
+			plan && steps && steps.planHtml
+				? wrap('div', 'steps-plan aj-live-plan', steps.planHtml(plan, true))
+				: '';
+		var card =
+			wrap(
+				'div',
+				'aj-live-line',
+				icon('message-circle') + '<span>' + escapeHtml(status) + '</span>',
+			) + planHtml;
+		return wrap(
+			'section',
+			'aj-sec aj-live',
+			wrap('h4', 'aj-sec-h', escapeHtml(say('ajobs.live_title'))) +
+				wrap('div', 'aj-live-card', card),
+		);
+	}
+
+	function emptyBody(data, ui, anything) {
+		// A running chat turn above already shows the assistant at work: no "no jobs yet" under it.
+		if (ui.live && ui.live.running && !anything) return '';
+		var key = anything ? 'ajobs.empty_filter' : ui.noAssign ? 'ajobs.empty_core' : 'ajobs.empty';
+		return wrap('div', 'aj-empty', escapeHtml(say(key)));
+	}
+
+	function groupedBody(jobs, data, ui) {
+		return BUCKET_ORDER.map(function (bucket) {
+			var part = jobs.filter(function (job) {
+				return job.bucket === bucket;
+			});
+			if (!part.length) return '';
+			var n = data.counts && data.counts[bucket] != null ? data.counts[bucket] : part.length;
+			if (bucket === 'done') return doneHtml(part, n, ui);
+			var heading = wrap(
+				'h4',
+				'aj-sec-h',
+				escapeHtml(say(BUCKET_LABEL[bucket])) + ' <span class="aj-n">' + escapeHtml(n) + '</span>',
+			);
+			return wrap('section', 'aj-sec', heading + jobList(part, ui));
+		}).join('');
+	}
+
+	function html(data, ui) {
+		ui = ui || {};
+		var head = wrap('div', 'aj-head', assignHtml(ui, data)) + liveHtml(ui.live);
+		if (ui.note) head += '<div class="aj-note" role="status">' + escapeHtml(ui.note) + '</div>';
+		if (!data) {
+			var reload = ui.error
+				? ' ' + button('ws-btn aj-reload', '', escapeHtml(say('ajobs.reload')))
+				: '';
+			var waiting = wrap(
+				'div',
+				'aj-empty',
+				escapeHtml(say(ui.error ? 'ajobs.load_err' : 'ajobs.loading')) + reload,
+			);
+			return wrap('div', 'aj', head + waiting);
+		}
+		var visible = (data.jobs || []).filter(function (job) {
+			if (ui.filter && job.bucket !== ui.filter) return false;
+			return !ui.source || job.source === ui.source;
+		});
+		var sourceErrors = (data.errors || [])
+			.map(function (problem) {
+				var where = say(SOURCE_LABEL[problem.source] || 'ajobs.src.chat', { name: '' });
+				return wrap('div', 'aj-err', escapeHtml(say('ajobs.source_err', { src: where })));
+			})
+			.join('');
+		var counts = data.source_counts || {};
+		var anything =
+			SOURCE_ORDER.some(function (source) {
+				return (counts[source] || 0) > 0;
+			}) || (data.jobs || []).length;
+		var body;
+		if (!visible.length) body = emptyBody(data, ui, anything);
+		else if (ui.filter) body = jobList(visible, ui);
+		else body = groupedBody(visible, data, ui);
+		body += archiveHtml(data.archived || [], ui);
+		// Later pages hold finished jobs (they sort last), so no "See more" under a folded Done.
+		var doneFolded =
+			!ui.filter &&
+			!ui.doneOpen &&
+			visible.some(function (job) {
+				return job.bucket === 'done';
+			});
+		var more = '';
+		if (data.next && !doneFolded) {
+			more = button(
+				'ws-btn aj-more',
+				ui.loadingMore ? ' disabled' : '',
+				escapeHtml(say(ui.loadingMore ? 'ajobs.loading' : 'ajobs.more')),
+			);
+		}
+		var footKey = data.board === 'off' ? 'ajobs.foot_off' : 'ajobs.foot';
+		var foot = wrap('div', 'aj-foot', escapeHtml(say(footKey, { n: data.max_workers || 2 })));
+		return wrap('div', 'aj', head + toolbarHtml(data, ui) + sourceErrors + body + more + foot);
+	}
+
+	// Job badge on an assistant's card (Partners page): Doing and Needs you, apart from the Auto switch.
+	function badgeHtml(counts) {
+		if (!counts || (!counts.running && !counts.needs_you)) return '';
+		var label = escapeHtml(
+			say('ajobs.badge_aria', { running: counts.running || 0, needs: counts.needs_you || 0 }),
+		);
+		// Said in WORDS ("Needs you 1", "Doing 2"). The old hand icon sat next to the pin and was read
+		// as "pinned hand", which meant nothing to anyone.
+		var needs = counts.needs_you
+			? wrap('span', 'ws-jb-need', escapeHtml(say('ajobs.chip_needs', { n: counts.needs_you })))
+			: '';
+		var running = counts.running
+			? wrap('span', 'ws-jb-run', escapeHtml(say('ajobs.chip_running', { n: counts.running })))
+			: '';
+		return (
+			'<span class="ws-jb" role="img" aria-label="' +
+			label +
+			'" title="' +
+			label +
+			'">' +
+			needs +
+			running +
+			'</span>'
+		);
+	}
+
+	// The dot on an assistant's avatar, one state, most urgent first: red needs you (blocked, to
+	// review, or failed in the last day), blue working, orange queued, green finished in the last
+	// day. Nothing at all: no dot.
+	function statusOf(counts) {
+		if (!counts) return '';
+		if (counts.needs_you || counts.failed) return 'need';
+		if (counts.running) return 'run';
+		if (counts.waiting) return 'wait';
+		return counts.done ? 'done' : '';
+	}
+	var DOT_LABEL = {
+		need: 'ajobs.dot_need',
+		run: 'ajobs.dot_run',
+		wait: 'ajobs.dot_wait',
+		done: 'ajobs.dot_done',
+	};
+	function statusText(counts) {
+		var state = statusOf(counts);
+		if (!state) return '';
+		var n;
+		if (state === 'need') n = (counts.needs_you || 0) + (counts.failed || 0);
+		else if (state === 'run') n = counts.running;
+		else if (state === 'wait') n = counts.waiting;
+		else n = counts.done;
+		return say(DOT_LABEL[state], { n: n || 0 });
+	}
+
+	function readDoneOpen() {
+		try {
+			return typeof localStorage !== 'undefined' && localStorage.getItem(DONE_OPEN_STORAGE) === '1';
+		} catch (e) {
+			return false;
+		}
+	}
+
+	function newNonce() {
+		try {
+			if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+		} catch (e) {
+			// older browsers: fall through to the hand made id
+		}
+		return 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+	}
+
+	function changed() {
+		try {
+			window.dispatchEvent(new CustomEvent('naota:agent-jobs-changed'));
+		} catch (e) {
+			// no window under node
+		}
+	}
+
+	// Response of a POST as { ok, j, status }; a body that is not JSON counts as {}.
+	function settle(response) {
+		return response
+			.json()
+			.catch(function () {
+				return {};
+			})
+			.then(function (body) {
+				return { ok: response.ok && body.ok !== false, j: body, status: response.status };
+			});
+	}
+
+	function errorOf(res) {
+		return say('ajobs.action_err', { e: (res.j && res.j.error) || '' });
+	}
+
+	// ---------------------------------------------------------------------------------------
+	// Mounting on the page
+	// ---------------------------------------------------------------------------------------
+	// opts: { slug, name, brain: () => string, agents: () => [{slug, name}] (the OTHER assistants,
+	//         to pick a verifier), liveTurn, noAssign, openChat(sessionId), openTeam(teamId, taskId),
+	//         openWorkflow(slug, sessionId), openWork(taskId) }
+	function mount(host, opts) {
+		if (!host) return null;
+		var st = {
+			data: null,
+			nonce: '',
+			ui: {
+				filter: '',
+				source: '',
+				assignOpen: false,
+				step: 'edit',
+				kind: 'task',
+				draft: '',
+				criteria: '',
+				target: 'chat',
+				link: '',
+				verifier: '',
+				verifyFor: null,
+				targets: null,
+				name: opts.name,
+				cancelling: {},
+				busy: {},
+				canVerify: true,
+				agents: [],
+				noAssign: !!opts.noAssign,
+				doneOpen: readDoneOpen(),
+				askBox: {},
+				askDraft: {},
+				askErr: {},
+			},
+		};
+		var ui = st.ui;
+		var alive = true;
+		var generation = 0;
+		var reloadTimer = null;
+		var pollTimer = null;
+		var enc = encodeURIComponent;
+
+		function otherAgents() {
+			try {
+				return (opts.agents ? opts.agents() : []) || [];
+			} catch (e) {
+				return [];
+			}
+		}
+		function liveTurn() {
+			try {
+				return opts.liveTurn ? opts.liveTurn() : null;
+			} catch (e) {
+				return null;
+			}
+		}
+		function focusedInside() {
+			var focused = typeof document !== 'undefined' ? document.activeElement : null;
+			return focused && host.contains && host.contains(focused) ? focused : null;
+		}
+
+		// Redraw everything, then give focus (and the caret) back to the field that had it.
+		function draw() {
+			if (!alive || !host.isConnected) return;
+			ui.agents = otherAgents();
+			ui.live = liveTurn();
+			ui.canVerify = ui.agents.length > 0;
+			var focused = focusedInside();
+			var focusId = focused && focused.id ? focused.id : '';
+			var caret =
+				focusId && focused.selectionStart != null
+					? [focused.selectionStart, focused.selectionEnd]
+					: null;
+			host.innerHTML = html(st.data, ui);
+			if (!focusId || !host.querySelector) return;
+			var again = host.querySelector('#' + focusId);
+			if (!again) return;
+			again.focus();
+			if (caret) {
+				try {
+					again.setSelectionRange(caret[0], caret[1]);
+				} catch (e) {
+					// not a text field
+				}
+			}
+		}
+
+		function listUrl(cursor, limit) {
+			var url =
+				'/agents/' +
+				enc(opts.slug) +
+				'/jobs?brain=' +
+				enc(opts.brain()) +
+				'&source=' +
+				enc(ui.source || 'all') +
+				'&bucket=' +
+				enc(ui.filter || '') +
+				'&limit=' +
+				limit;
+			return cursor ? url + '&cursor=' + enc(cursor) : url;
+		}
+
+		// keepCount: a live reload keeps as many jobs as are on screen instead of falling back to page one.
+		function load(keepCount) {
+			var slugAtStart = opts.slug;
+			var ticket = ++generation;
+			var onScreen = keepCount && st.data ? (st.data.jobs || []).length : 0;
+			var limit = Math.min(100, Math.max(PAGE_SIZE, onScreen));
+			return fetch(listUrl('', limit))
+				.then(function (response) {
+					return response.json();
+				})
+				.then(
+					function (body) {
+						if (!alive || slugAtStart !== opts.slug || ticket !== generation) return;
+						if (body && body.ok) {
+							st.data = body;
+							ui.error = false;
+						} else ui.error = true;
+						draw();
+					},
+					function () {
+						if (!alive || ticket !== generation) return;
+						ui.error = true;
+						draw();
+					},
+				);
+		}
+
+		function loadMore() {
+			if (!st.data || !st.data.next || ui.loadingMore) return;
+			var ticket = generation;
+			var slugAtStart = opts.slug;
+			ui.loadingMore = true;
+			draw();
+			fetch(listUrl(st.data.next, PAGE_SIZE))
+				.then(function (response) {
+					return response.json();
+				})
+				.then(
+					function (body) {
+						ui.loadingMore = false;
+						if (!alive || slugAtStart !== opts.slug || ticket !== generation) return;
+						if (!body || !body.ok) {
+							ui.note = say('ajobs.load_err');
+							draw();
+							return;
+						}
+						var known = {};
+						var current = st.data.jobs || [];
+						current.forEach(function (job) {
+							known[job.id] = true;
+						});
+						var fresh = (body.jobs || []).filter(function (job) {
+							return !known[job.id];
+						});
+						st.data.jobs = current.concat(fresh);
+						st.data.next = body.next;
+						st.data.counts = body.counts;
+						st.data.source_counts = body.source_counts;
+						draw();
+					},
+					function () {
+						ui.loadingMore = false;
+						ui.note = say('ajobs.net_err');
+						draw();
+					},
+				);
+		}
+
+		// While the owner types in the Assign form (or composes with an IME), a full redraw would eat
+		// characters or move the caret: put the reload off until they leave it. Closing the form reloads.
+		function typing() {
+			var focused = focusedInside();
+			return (
+				ui.assignOpen ||
+				!!host._ajComposing ||
+				!!(focused && /^(TEXTAREA|INPUT|SELECT)$/.test(focused.tagName))
+			);
+		}
+
+		function schedule() {
+			if (!alive) return;
+			if (reloadTimer) clearTimeout(reloadTimer);
+			reloadTimer = setTimeout(reloadWhenFree, RELOAD_DELAY_MS);
+		}
+		function reloadWhenFree() {
+			reloadTimer = null;
+			if (!alive || !host.isConnected) return;
+			if (typing()) return schedule();
+			load(true);
+		}
+
+		function loadTargets() {
+			ui.targetsLoading = true;
+			draw();
+			var url = '/agents/' + enc(opts.slug) + '/jobs/verify-targets?brain=' + enc(opts.brain());
+			fetch(url)
+				.then(function (response) {
+					return response.json();
+				})
+				.then(
+					function (body) {
+						ui.targetsLoading = false;
+						ui.targets = (body && body.ok && body.items) || [];
+						draw();
+					},
+					function () {
+						ui.targetsLoading = false;
+						ui.targets = [];
+						draw();
+					},
+				);
+		}
+
+		function jsonPost(url, payload) {
+			return fetch(url, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload || {}),
+			}).then(settle);
+		}
+		function postForm(url, fields) {
+			var form = new FormData();
+			Object.keys(fields).forEach(function (name) {
+				form.append(name, fields[name]);
+			});
+			return fetch(url, { method: 'POST', body: form }).then(function (response) {
+				return settle(response).then(function (res) {
+					return { ok: res.ok, j: res.j };
+				});
+			});
+		}
+
+		// Archive, restore or delete jobs (state '' restores).
+		function markJobs(ids, state) {
+			var payload = { brain: opts.brain(), ids: ids, state: state };
+			return jsonPost('/jobs/marks', payload).then(function (res) {
+				if (!res.ok) {
+					ui.note = say('ajobs.mark_err');
+					draw();
+					return;
+				}
+				changed();
+				load(true);
+			});
+		}
+
+		function byId(id) {
+			return firstWhere(st.data && st.data.jobs, function (job) {
+				return job.id === id;
+			});
+		}
+
+		// After an action: show `note`, tell the other views, reload in place.
+		function finish(note) {
+			ui.note = note;
+			changed();
+			load(true);
+		}
+		function networkDown(clear) {
+			return function () {
+				clear();
+				ui.note = say('ajobs.net_err');
+				draw();
+			};
+		}
+
+		function cancelJob(job) {
+			var how = job.cancel || {};
+			if (
+				typeof confirm === 'function' &&
+				!confirm(say('ajobs.cancel_confirm', { title: titleText(job) }))
+			)
+				return;
+			ui.cancelling[job.id] = true;
+			draw();
+			var brainQuery = enc(opts.brain());
+			var request;
+			if (how.kind === 'team') {
+				request = jsonPost(
+					'/teams/' +
+						enc(how.team_id) +
+						'/tasks/' +
+						enc(how.task_id) +
+						'/cancel?brain=' +
+						brainQuery,
+				);
+			} else if (how.kind === 'kanban') {
+				request = postForm('/kanban/task/cancel', { id: how.task_id, brain: opts.brain() });
+			} else if (how.kind === 'goal') {
+				request = jsonPost('/goals/' + enc(how.goal_id) + '/commands?brain=' + brainQuery, {
+					command: 'cancel',
+					expected_revision: how.revision,
+				});
+			} else return;
+			var clear = function () {
+				delete ui.cancelling[job.id];
+			};
+			request.then(function (res) {
+				clear();
+				var error = (res.j && res.j.error) || '';
+				finish(
+					res.ok
+						? say('ajobs.cancelled_note', { title: titleText(job) })
+						: say('ajobs.cancel_err', { e: error }),
+				);
+			}, networkDown(clear));
+		}
+
+		// One decision on a Needs you card, through the routes the Tasks page uses. `what`: send (the
+		// card's text box: an answer, a fix note or a change request), accept, approve, grant, retry.
+		var ASK_DONE = {
+			answer: 'ajobs.ask.ok.answer',
+			fix: 'ajobs.ask.ok.fix',
+			change: 'ajobs.ask.ok.change',
+			accept: 'ajobs.ask.ok.accept',
+			approve: 'ajobs.ask.ok.approve',
+			grant: 'ajobs.ask.ok.grant',
+			retry: 'ajobs.ask.ok.retry',
+		};
+		function askRequest(what, ask, text, brain) {
+			var id = ask.task_id;
+			switch (what) {
+				case 'answer':
+					if (ask.via === 'answer')
+						return postForm('/kanban/task/answer', { id: id, answer: text, brain: brain });
+					return postForm('/kanban/task/followup', { id: id, text: text, brain: brain });
+				case 'change':
+					return postForm('/kanban/task/followup', { id: id, text: text, brain: brain });
+				case 'fix':
+					return postForm('/kanban/task/acceptance', {
+						id: id,
+						decision: 'fix',
+						note: text,
+						brain: brain,
+					});
+				case 'accept':
+					return postForm('/kanban/task/acceptance', { id: id, decision: 'accept', brain: brain });
+				case 'approve':
+					return postForm('/kanban/task/move', { id: id, status: 'done', brain: brain });
+				case 'grant':
+					return postForm('/kanban/task/grant', { id: id, brain: brain });
+				case 'retry':
+					return postForm('/kanban/task/retry', { id: id, brain: brain });
+				default:
+					return null;
+			}
+		}
+		function askDo(job, what) {
+			var ask = job.ask || {};
+			var brain = opts.brain();
+			if (!ask.task_id || ui.busy[job.id]) return;
+			var text = String(ui.askDraft[job.id] || '').trim();
+			if (what === 'send') what = boxOf(job, ui);
+			if ((what === 'answer' || what === 'change') && !text) {
+				ui.askErr[job.id] = say('ajobs.ask.need_text');
+				draw();
+				var field = host.querySelector && host.querySelector('#' + boxId(job));
+				if (field && field.focus) field.focus();
+				return;
+			}
+			if (
+				what === 'grant' &&
+				typeof confirm === 'function' &&
+				!confirm(say('kanban.confirm_grant'))
+			)
+				return;
+			var request = askRequest(what, ask, text, brain);
+			if (!request) return;
+			ui.busy[job.id] = true;
+			delete ui.askErr[job.id];
+			draw();
+			request.then(
+				function (res) {
+					delete ui.busy[job.id];
+					if (!res.ok) {
+						ui.askErr[job.id] = errorOf(res);
+						draw();
+						return;
+					}
+					delete ui.askDraft[job.id];
+					delete ui.askBox[job.id];
+					// Queued is not running: with AI self-running off the job only waits, so say so.
+					var queuedOnly =
+						res.j && res.j.orchestration === 'off' && what !== 'accept' && what !== 'approve';
+					var note = say(ASK_DONE[what], { title: cleanTitle(titleText(job), opts.name) });
+					finish(queuedOnly ? note + ' ' + say('ajobs.ask.ok_board_off') : note);
+				},
+				function () {
+					delete ui.busy[job.id];
+					ui.askErr[job.id] = say('ajobs.net_err');
+					draw();
+				},
+			);
+		}
+
+		// AI self-running is off: switch it on for the brain (the Tasks page switch), or run one job now.
+		function turnOn() {
+			ui.busy.orch = true;
+			draw();
+			var clear = function () {
+				delete ui.busy.orch;
+			};
+			postForm('/kanban/orchestration', { mode: 'auto', brain: opts.brain() }).then(function (res) {
+				clear();
+				finish(res.ok ? say('ajobs.wait.ok_on') : errorOf(res));
+			}, networkDown(clear));
+		}
+		function startJob(job) {
+			var taskId = job.start && job.start.task_id;
+			if (!taskId || ui.busy[job.id]) return;
+			ui.busy[job.id] = true;
+			draw();
+			var clear = function () {
+				delete ui.busy[job.id];
+			};
+			postForm('/kanban/run', { id: taskId, brain: opts.brain() }).then(function (res) {
+				clear();
+				finish(
+					res.ok
+						? say('ajobs.wait.ok_run', { title: cleanTitle(titleText(job), opts.name) })
+						: errorOf(res),
+				);
+			}, networkDown(clear));
+		}
+
+		function resumeJob(job) {
+			var resume = job.resume || {};
+			ui.busy[job.id] = true;
+			draw();
+			var clear = function () {
+				delete ui.busy[job.id];
+			};
+			var url = '/goals/' + enc(resume.goal_id) + '/commands?brain=' + enc(opts.brain());
+			jsonPost(url, { command: 'resume', expected_revision: resume.revision }).then(function (res) {
+				clear();
+				var key = resume.label === 'retry' ? 'ajobs.retried_note' : 'ajobs.resumed_note';
+				finish(res.ok ? say(key, { title: titleText(job) }) : errorOf(res));
+			}, networkDown(clear));
+		}
+
+		function prioJob(job) {
+			var priority = job.priority || {};
+			ui.busy[job.id] = true;
+			draw();
+			var clear = function () {
+				delete ui.busy[job.id];
+			};
+			var url =
+				'/teams/' +
+				enc(priority.team_id) +
+				'/queue/' +
+				enc(priority.task_id) +
+				'/priority?brain=' +
+				enc(opts.brain());
+			jsonPost(url, { on: !!priority.on, expected_queue_version: priority.version }).then(function (
+				res,
+			) {
+				clear();
+				if (res.ok) ui.note = '';
+				else if (res.j && res.j.code === 'queue_changed') ui.note = say('ajobs.queue_changed');
+				else ui.note = errorOf(res);
+				load(true);
+			}, networkDown(clear));
+		}
+
+		function onKey(event) {
+			var field = event.target;
+			if (!field || !field.classList || !field.classList.contains('aj-ask-ta')) return;
+			var job = byId(field.dataset.ajAskTa);
+			if (!job) return;
+			if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+				event.preventDefault();
+				askDo(job, 'send');
+				return;
+			}
+			if (event.key === 'Escape' && boxOf(job, ui) !== 'answer') {
+				delete ui.askBox[job.id];
+				draw();
+			}
+		}
+
+		function resetForm() {
+			st.nonce = '';
+			Object.assign(ui, {
+				assignOpen: false,
+				step: 'edit',
+				kind: 'task',
+				draft: '',
+				criteria: '',
+				target: 'chat',
+				link: '',
+				verifyFor: null,
+				verifier: '',
+				assignError: '',
+			});
+		}
+		function openForm(jobToVerify) {
+			resetForm();
+			ui.assignOpen = true;
+			ui.note = '';
+			if (jobToVerify) {
+				ui.kind = 'verify';
+				ui.verifyFor = { id: jobToVerify.id, title: titleText(jobToVerify) };
+				ui.link = jobToVerify.id;
+				var candidates = otherAgents();
+				ui.verifier = candidates.length ? candidates[0].slug : '';
+			}
+			draw();
+			var field = host.querySelector && host.querySelector('.aj-text');
+			if (field && field.focus) field.focus();
+		}
+		function validate() {
+			if (!String(ui.draft || '').trim()) return say('ajobs.need_text');
+			if (ui.kind === 'verify' && !String(ui.criteria || '').trim()) return say('ajobs.need_crit');
+			if (ui.verifyFor && !ui.verifier) return say('ajobs.need_verifier');
+			return '';
+		}
+		function send() {
+			var problem = validate();
+			if (problem) {
+				ui.step = 'edit';
+				ui.assignError = problem;
+				draw();
+				return;
+			}
+			// A resend after a dropped connection reuses the code, so the server returns the same job.
+			if (!st.nonce) st.nonce = newNonce();
+			ui.sending = true;
+			ui.assignError = '';
+			draw();
+			var forOther = !!ui.verifyFor;
+			var slug = forOther ? ui.verifier : opts.slug;
+			var payload = {
+				text: String(ui.draft).trim(),
+				criteria: String(ui.criteria || '').trim(),
+				nonce: st.nonce,
+				kind: ui.kind,
+				target: forOther ? 'chat' : ui.target || 'chat',
+			};
+			if (ui.kind === 'verify' && ui.link) payload.link = ui.link;
+			var who = forOther ? verifierName(ui) : opts.name;
+			jsonPost('/agents/' + enc(slug) + '/jobs?brain=' + enc(opts.brain()), payload).then(
+				function (res) {
+					ui.sending = false;
+					var body = res.j || {};
+					if (!res.ok) {
+						ui.assignError = body.error || say('ajobs.net_err');
+						draw();
+						return;
+					}
+					var toTeam = String(payload.target).indexOf('team:') === 0;
+					resetForm();
+					var note;
+					if (toTeam) note = say('ajobs.assigned_team');
+					else if (forOther) note = say('ajobs.assigned_other', { name: who });
+					else note = say(body.board === 'off' ? 'ajobs.assigned_off' : 'ajobs.assigned');
+					finish(note);
+				},
+				function () {
+					ui.sending = false;
+					ui.assignError = say('ajobs.net_err');
+					draw();
+				},
+			);
+		}
+
+		function goTo(page) {
+			if (typeof window !== 'undefined' && window.NaotaNav && window.NaotaNav.go)
+				window.NaotaNav.go(page);
+		}
+		function openTarget(target) {
+			if (!target) return;
+			if (target.kind === 'team' && opts.openTeam) opts.openTeam(target.team_id, target.task_id);
+			else if (target.kind === 'workflow') {
+				if (opts.openWorkflow) opts.openWorkflow(target.slug, target.session_id || '');
+			} else if (target.kind === 'chat' && target.session_id && opts.openChat)
+				opts.openChat(target.session_id);
+			// Reminders and loops live on the Tasks page, where they are switched, edited or run now.
+			else if (target.kind === 'tasks') goTo('tasks');
+			else if (opts.openWork) opts.openWork(target.task_id);
+		}
+
+		// Form fields that only store their value; editing any of them (but the ask box) drops the nonce.
+		var FORM_FIELDS = [
+			['aj-crit', 'criteria'],
+			['aj-text', 'draft'],
+			['aj-target', 'target'],
+			['aj-link-sel', 'link'],
+			['aj-verifier', 'verifier'],
+		];
+		function onInput(event) {
+			var field = event.target;
+			var classes = field && field.classList;
+			if (!classes) return;
+			var isSource = classes.contains('aj-src-sel');
+			if (isSource || classes.contains('aj-status-sel')) {
+				// A select fires both input and change: act once, on change.
+				if (event.type === 'input') return;
+				if (isSource) ui.source = field.value;
+				else ui.filter = field.value;
+				draw();
+				load(false);
+				return;
+			}
+			if (classes.contains('aj-ask-ta')) {
+				ui.askDraft[field.dataset.ajAskTa] = field.value;
+				return;
+			}
+			for (var i = 0; i < FORM_FIELDS.length; i++) {
+				if (classes.contains(FORM_FIELDS[i][0])) {
+					ui[FORM_FIELDS[i][1]] = field.value;
+					st.nonce = '';
+					return;
+				}
+			}
+		}
+
+		function withJob(id, action) {
+			var job = byId(id);
+			if (job) action(job);
+		}
+
+		function onAskButton(job, data) {
+			if (data.ajAskBox) {
+				ui.askBox[job.id] = askKind(job) === 'check' ? 'fix' : 'change';
+				delete ui.askErr[job.id];
+				draw();
+				var field = host.querySelector && host.querySelector('#' + boxId(job));
+				if (field && field.focus) field.focus();
+				return;
+			}
+			if (data.ajAskClose) {
+				delete ui.askBox[job.id];
+				delete ui.askErr[job.id];
+				draw();
+				return;
+			}
+			var what = 'retry';
+			if (data.ajAskSend) what = 'send';
+			else if (data.ajAskAccept) what = 'accept';
+			else if (data.ajAskApprove) what = 'approve';
+			else if (data.ajAskGrant) what = 'grant';
+			askDo(job, what);
+		}
+
+		// Buttons recognised by a class name, in the order they are tested.
+		var CLASS_ACTIONS = [
+			[
+				'aj-assign-open',
+				function () {
+					openForm(null);
+				},
+			],
+			[
+				'aj-assign-cancel',
+				function () {
+					resetForm();
+					draw();
+				},
+			],
+			[
+				'aj-assign-next',
+				function () {
+					var problem = validate();
+					ui.assignError = problem;
+					if (!problem) ui.step = 'confirm';
+					draw();
+				},
+			],
+			[
+				'aj-assign-edit',
+				function () {
+					ui.step = 'edit';
+					draw();
+				},
+			],
+			['aj-assign-send', send],
+			[
+				'aj-reload',
+				function () {
+					ui.error = false;
+					draw();
+					load(false);
+				},
+			],
+			['aj-more', loadMore],
+		];
+
+		function onClick(event) {
+			var target = event.target.closest ? event.target.closest('button') : null;
+			if (!target || !host.contains(target)) return;
+			var data = target.dataset || {};
+			if (data.ajKind !== undefined) {
+				ui.kind = data.ajKind === 'verify' ? 'verify' : 'task';
+				st.nonce = '';
+				ui.assignError = '';
+				if (ui.kind === 'verify' && ui.targets == null && !ui.targetsLoading) loadTargets();
+				else draw();
+				return;
+			}
+			for (var i = 0; i < CLASS_ACTIONS.length; i++) {
+				if (target.classList.contains(CLASS_ACTIONS[i][0])) {
+					CLASS_ACTIONS[i][1]();
+					return;
+				}
+			}
+			if (data.ajArchive) return void markJobs([data.ajArchive], 'archived');
+			if (data.ajUnarchive) return void markJobs([data.ajUnarchive], '');
+			if (data.ajDelete) return void markJobs([data.ajDelete], 'deleted');
+			if (target.classList.contains('aj-done-toggle')) {
+				ui.doneOpen = !ui.doneOpen;
+				try {
+					localStorage.setItem(DONE_OPEN_STORAGE, ui.doneOpen ? '1' : '0');
+				} catch (e) {
+					// private window: the choice just is not remembered
+				}
+				draw();
+				return;
+			}
+			if (target.classList.contains('aj-arch-toggle')) {
+				ui.archOpen = !ui.archOpen;
+				draw();
+				return;
+			}
+			if (target.classList.contains('aj-arch-clear')) {
+				var everyId = ((st.data && st.data.archived) || []).map(function (job) {
+					return job.id;
+				});
+				if (!everyId.length) return;
+				var question = say('ajobs.archive_clear_confirm', { n: everyId.length });
+				if (typeof window === 'undefined' || window.confirm(question)) markJobs(everyId, 'deleted');
+				return;
+			}
+			if (data.ajOrchOn) {
+				if (!ui.busy.orch) turnOn();
+				return;
+			}
+			if (data.ajStart) return void withJob(data.ajStart, startJob);
+			var askJob = byId(
+				data.ajAskSend ||
+					data.ajAskAccept ||
+					data.ajAskApprove ||
+					data.ajAskGrant ||
+					data.ajAskRetry ||
+					data.ajAskBox ||
+					data.ajAskClose ||
+					'',
+			);
+			if (askJob) return void onAskButton(askJob, data);
+			if (data.ajCancel) return void withJob(data.ajCancel, cancelJob);
+			if (data.ajResume) return void withJob(data.ajResume, resumeJob);
+			if (data.ajFix === 'models') return void goTo('models');
+			if (data.ajPrio) return void withJob(data.ajPrio, prioJob);
+			if (data.ajVerify) return void withJob(data.ajVerify, openForm);
+			if (data.ajLink) {
+				return void withJob(data.ajLink, function (job) {
+					if (job.link) openTarget(job.link.open);
+				});
+			}
+			if (data.ajOpen) {
+				withJob(data.ajOpen, function (job) {
+					openTarget(job.open);
+				});
+			}
+		}
+
+		// `host` outlives many mounts (switching assistant or tab). Its listeners are attached ONCE
+		// and forward to the live mount; stacking them would send one Assign several times and ask
+		// one Cancel question several times.
+		host._ajActive = { input: onInput, click: onClick, key: onKey };
+		if (!host._ajWired) {
+			host._ajWired = true;
+			var forward = function (handler) {
+				return function (event) {
+					var active = host._ajActive;
+					if (active && active[handler]) active[handler](event);
+				};
+			};
+			host.addEventListener('input', forward('input'));
+			host.addEventListener('change', forward('input'));
+			host.addEventListener('click', forward('click'));
+			host.addEventListener('keydown', forward('key'));
+			host.addEventListener('compositionstart', function () {
+				host._ajComposing = true;
+			});
+			host.addEventListener('compositionend', function () {
+				host._ajComposing = false;
+			});
+		}
+		var thisMount = host._ajActive;
+
+		// Live updates: app events are coalesced, then the list reloads in place. Removed in destroy.
+		var APP_EVENTS = [
+			'naota:team-event',
+			'naota:resonance-agents-changed',
+			'naota:sessions-changed',
+			'naota:agent-jobs-changed',
+		];
+		var canListen = typeof window !== 'undefined' && window.addEventListener;
+		// Switching to another chat (reason "open") adds no job, so it causes no reload.
+		var onAppEvent = function (event) {
+			var justOpened = event && event.detail && event.detail.reason === 'open';
+			if (!justOpened) schedule();
+		};
+		if (canListen) {
+			APP_EVENTS.forEach(function (name) {
+				window.addEventListener(name, onAppEvent);
+			});
+		}
+		// A step of the chat turn beside: redraw only, no server call, and not while the owner types.
+		// When the turn ends its card goes and the list reloads, since the turn may have queued a job.
+		var turnWasLive = false;
+		var onTurn = function () {
+			if (!alive || typing()) return;
+			var turn = liveTurn();
+			var liveNow = !!(turn && turn.running);
+			if (liveNow || turnWasLive) draw();
+			if (turnWasLive && !liveNow) schedule();
+			turnWasLive = liveNow;
+		};
+		if (canListen) window.addEventListener('naota:chat-turn', onTurn);
+		if (typeof setInterval === 'function') {
+			pollTimer = setInterval(function () {
+				var hidden = typeof document !== 'undefined' && document.hidden;
+				if (!hidden) schedule();
+			}, POLL_EVERY_MS);
+			// Under node (tests) the poll must not keep the process alive.
+			if (pollTimer && pollTimer.unref) pollTimer.unref();
+		}
+		draw();
+		load(false);
+
+		function destroy() {
+			alive = false;
+			if (host._ajActive === thisMount) host._ajActive = null;
+			if (reloadTimer) {
+				clearTimeout(reloadTimer);
+				reloadTimer = null;
+			}
+			if (pollTimer) {
+				clearInterval(pollTimer);
+				pollTimer = null;
+			}
+			if (canListen && window.removeEventListener) {
+				APP_EVENTS.forEach(function (name) {
+					window.removeEventListener(name, onAppEvent);
+				});
+				window.removeEventListener('naota:chat-turn', onTurn);
+			}
+		}
+
+		return {
+			reload: function () {
+				return load(true);
+			},
+			state: function () {
+				return st;
+			},
+			schedule: schedule,
+			destroy: destroy,
+		};
+	}
+
+	// Badges for the whole brain: GET /agents/jobs/counts -> { slug: {running, needs_you} }; null on
+	// any error so the caller keeps what it had.
+	function loadCounts(brain) {
+		return fetch('/agents/jobs/counts?brain=' + encodeURIComponent(brain))
+			.then(function (response) {
+				return response.json();
+			})
+			.then(
+				function (body) {
+					return body && body.ok ? body.counts || {} : null;
+				},
+				function () {
+					return null;
+				},
+			);
+	}
+
+	var api = {
+		html: html,
+		liveHtml: liveHtml,
+		jobHtml: jobHtml,
+		askHtml: askHtml,
+		askKind: askKind,
+		waitHtml: waitHtml,
+		cleanTitle: cleanTitle,
+		shortPaths: shortPaths,
+		waitText: waitText,
+		toolbarHtml: toolbarHtml,
+		assignHtml: assignHtml,
+		confirmHtml: confirmHtml,
+		titleText: titleText,
+		outcomeText: outcomeText,
+		resultText: resultText,
+		badgeHtml: badgeHtml,
+		archiveHtml: archiveHtml,
+		doneHtml: doneHtml,
+		whenText: whenText,
+		repeatText: repeatText,
+		statusOf: statusOf,
+		statusText: statusText,
+		nextText: nextText,
+		reasonText: reasonText,
+		relTime: relTime,
+		mount: mount,
+		loadCounts: loadCounts,
+		RELOAD_MS: RELOAD_DELAY_MS,
+		setStrings: function (table) {
+			strings = table || {};
+		},
+	};
+	if (typeof window !== 'undefined') window.NaotaAgentJobs = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

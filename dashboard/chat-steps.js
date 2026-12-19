@@ -1,392 +1,551 @@
-/* chat-steps.js - khoi "tien trinh tung buoc" trong khung chat Naota.
+/* chat-steps.js: the step-by-step progress block above a Naota chat reply.
 
-   Van de: server DA ban ra su kien tool_call cho moi engine (main.py), nhung dashboard chi co
-   MOT dong trang thai (showActivity): buoc moi ghi de buoc cu, het luot thi xoa sach. Luot
-   chay lau thi nguoi dung ngoi nhin mot dong nhay loan, khong biet da lam nhung gi.
+   Why it exists: the server already emits a tool_call event for every engine (main.py), yet the
+   page used to have a single status line (showActivity) that each new step overwrote and the end
+   of the turn wiped. On a long turn the user watched one flickering line and never learned what
+   had been done.
 
-   File nay gom cac buoc do lai thanh mot khoi nam ngay tren bong bong tra loi:
-     - MAC DINH GAP ca luc dang chay lan luc xong (hai chuc dong
-       "Dang goi: Bash" bung san day kin khung chat). Dong tom tat van noi dang chay, bao nhieu
-       buoc va buoc moi nhat; bam vao moi bung ra. Nguoi dung da bam bung thi giu bung.
-     - moi buoc ghi RO viec: "Chay lenh: git status", "Doc file: wiki/a.md" (server gui kem
-       truong `detail` rut tu tham so lenh goi, xem server/tool_label.py)
+   This file collects those steps into one block sitting on top of the answer bubble:
+     - The block starts FOLDED, both while the turn runs and after it ends, because twenty
+       "Calling: Bash" rows would flood the chat. The summary line still says it is running, how
+       many steps ran and which one is current; a click unfolds it, and a block the user opened
+       stays open.
+     - Each step names the actual work, e.g. "Run command: git status" or "Read file: wiki/a.md".
+       The server sends a `detail` field pulled from the call arguments (server/tool_label.py).
 
-   Chia lam hai tang de test duoc bang node: `nhan`/`tomTat` la ham THUAN (khong dung DOM),
-   con `taoKhoi`/`ve` chi ve. Khong goi MCP, khong phu thuoc engine.
+   Two layers so node can test it: the reducers (`nhan`, `tomTat`, the plan helpers) are pure and
+   touch no DOM, while `taoKhoi` and `ve` only draw. No MCP calls, no engine dependency.
 
-   An toan: nhan buoc la chu do SERVER gui xuong (ten cong cu, nhan do model dat) nen phai
-   escape het truoc khi nhet vao innerHTML.
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau. */
+   Safety: step labels are text from the server (tool names, labels chosen by the model), so all
+   of it is escaped before it goes into innerHTML. No em dash anywhere in this file. */
 (function () {
-  "use strict";
+	'use strict';
 
-  // Tran so buoc GIU LAI de ve. Mot loop goi hang tram cong cu thi ve het la dung khung chat
-  // lam bai log. Tong so buoc van dem du (truong `so`) nen dong tom tat khong noi doi.
-  var TRAN = 50;
+	// How many steps are kept for drawing. A loop calling hundreds of tools would otherwise turn the
+	// chat into a log. The total (`so`) still counts every step, so the summary stays truthful.
+	var MAX_KEPT_STEPS = 50;
 
-  // Chu hien ra lay tu tu dien. Trong trinh duyet la window.t; duoi node - noi test require()
-  // thang file nay - `window` CHUA KHAI BAO nen phai hoi bang typeof, roi doc thang vi.json.
-  // Cung khuon voi chat-ask.js.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// Text comes from the dictionary: window.t in the browser. Under node, where a test requires this
+	// file directly, `window` is not even declared, so check with typeof and read vi.json instead.
+	// Same pattern as chat-ask.js.
+	function translate(key, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		var template;
+		try {
+			template = require('./i18n/vi.json')[key] || key;
+		} catch (err) {
+			return key;
+		}
+		return String(template).replace(/\{(\w+)\}/g, (whole, name) =>
+			vars && vars[name] != null ? String(vars[name]) : whole,
+		);
+	}
 
-  function esc(t) {
-    return String(t == null ? "" : t)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
+	var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	var escapeHtml = (value) =>
+		(value == null ? '' : String(value)).replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 
-  // Loai cong cu -> KHOA i18n cua dong tu nguoi doc duoc (viet du khoa de test_i18n soi duoc).
-  // Ten lay theo cac engine that (Claude Code, Codex,
-  // Grok, Antigravity, API); ten la thi giu nguyen ten cong cu, khong doan.
-  // Antigravity names measured on agy 1.5.15 (init.tools): replace_file_content, sed_file, invoke_subagent...
-  var LOAI = [
-    [/^(bash|shell|run_shell_command|command_execution|local_shell_call|run_terminal_command|run_command|exec)$/, "app.step_v_run"],
-    [/^(read|read_file|view|view_file|view_file_outline|notebookread|read_many_files|cat)$/, "app.step_v_read"],
-    [/^(write|write_file|create_file|write_to_file)$/, "app.step_v_write"],
-    [/^(edit|multiedit|notebookedit|str_replace|str_replace_editor|apply_patch|edit_file|replace|patch|replace_file_content|multi_replace_file_content|sed_file|notebook_edit)$/, "app.step_v_edit"],
-    [/^(grep|search_file_content|grep_search|codebase_search)$/, "app.step_v_grep"],
-    [/^(glob|ls|list_directory|list_dir|find|find_by_name)$/, "app.step_v_find"],
-    [/^(webfetch|web_fetch|fetch|read_url_content|fetch_url)$/, "app.step_v_web"],
-    [/^(websearch|web_search|web_search_call|google_search|search_web)$/, "app.step_v_search"],
-    [/^(task|agent|invoke_subagent|browser_subagent)$/, "app.step_v_agent"],
-    [/^(todowrite|todo_write|update_plan|todo_list|naota_plan|taskcreate|taskupdate)$/, "app.step_v_todo"],
-    [/^(skill|naota_use_skill)$/, "app.step_v_skill"]
-  ];
-  function loaiCongCu(ten) {
-    var t = String(ten || "").toLowerCase().trim();
-    for (var i = 0; i < LOAI.length; i++) if (LOAI[i][0].test(t)) return LOAI[i][1];
-    return "";
-  }
-  // "mcp__zalo__zalo_send_message" -> "zalo_send_message": phan dau chi la ten may chu.
-  function tenGon(ten) {
-    var t = String(ten || "").trim();
-    var m = t.match(/^mcp__[^_]+(?:_[^_]+)*?__(.+)$/);
-    return m ? m[1] : t;
-  }
+	// Tool name to the i18n key of a readable verb (keys written out in full so test_i18n can find
+	// them). Names follow the real engines (Claude Code, Codex, Grok, Antigravity, API brains); an
+	// unknown name is shown as it is rather than guessed. The Antigravity names were read from
+	// agy 1.5.15 (init.tools): replace_file_content, sed_file, invoke_subagent and so on.
+	var VERB_BY_TOOL = [
+		{
+			key: 'app.step_v_run',
+			names:
+				'bash shell run_shell_command command_execution local_shell_call run_terminal_command run_command exec',
+		},
+		{
+			key: 'app.step_v_read',
+			names: 'read read_file view view_file view_file_outline notebookread read_many_files cat',
+		},
+		{ key: 'app.step_v_write', names: 'write write_file create_file write_to_file' },
+		{
+			key: 'app.step_v_edit',
+			names:
+				'edit multiedit notebookedit str_replace str_replace_editor apply_patch edit_file replace patch ' +
+				'replace_file_content multi_replace_file_content sed_file notebook_edit',
+		},
+		{ key: 'app.step_v_grep', names: 'grep search_file_content grep_search codebase_search' },
+		{ key: 'app.step_v_find', names: 'glob ls list_directory list_dir find find_by_name' },
+		{ key: 'app.step_v_web', names: 'webfetch web_fetch fetch read_url_content fetch_url' },
+		{
+			key: 'app.step_v_search',
+			names: 'websearch web_search web_search_call google_search search_web',
+		},
+		{ key: 'app.step_v_agent', names: 'task agent invoke_subagent browser_subagent' },
+		{
+			key: 'app.step_v_todo',
+			names: 'todowrite todo_write update_plan todo_list naota_plan taskcreate taskupdate',
+		},
+		{ key: 'app.step_v_skill', names: 'skill naota_use_skill' },
+	];
+	var VERB_LOOKUP = {};
+	VERB_BY_TOOL.forEach(function (group) {
+		group.names.split(' ').forEach((name) => (VERB_LOOKUP[name] = group.key));
+	});
 
-  // Nhan mot dong buoc. Co `detail` (server rut tu tham so lenh goi) thi ghi ro viec:
-  // "Chay lenh: git status". Khong co thi giu cau server dat san ("Dang goi: pos_order"),
-  // bo ky tu banh rang U+2699 dan dau vi khoi nay tu ve icon rieng.
-  // Cat bang lop "moi ky tu dau khong phai chu/so" chu KHONG viet thang ky tu banh rang vao
-  // day: test_icons.py cam emoji trong file dashboard. Luat rong nay cung ben hon khi server
-  // doi sang dau khac.
-  function nhanBuoc(ev) {
-    if (ev && ev.type === "thinking") return tw("app.step_v_think") + ": " + gist(ev.content);
-    var ten = String((ev && ev.tool) || "").trim();
-    var ct = String((ev && ev.detail) || "").replace(/\s+/g, " ").trim();
-    var loai = loaiCongCu(tenGon(ten));
-    if (ct) return (loai ? tw(loai) : tenGon(ten) || tw("app.step_unknown")) + ": " + ct;
-    if (loai) return tw(loai);
-    var noi = String((ev && ev.content) || "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-    if (noi) return noi;
-    return ten || tw("app.step_unknown");
-  }
+	function verbKey(toolName) {
+		var name = String(toolName || '')
+			.toLowerCase()
+			.trim();
+		return Object.prototype.hasOwnProperty.call(VERB_LOOKUP, name) ? VERB_LOOKUP[name] : '';
+	}
 
-  /* ---------- The model's thinking (Antigravity over agy acp, server/agy_acp.py) ----------
-     agy sends a summary of what the model is weighing every few seconds while the answer is not written yet: 12 to 18
-     seconds on Gemini Flash High, which the chat used to show as an empty wait. Each summary is one step of the block,
-     read in full when the block is opened; the chip and the folded line show its first sentence. Thinking is not a
-     tool call: it does not count in "Ran N steps". */
-  var THINK_MAX = 1500;
-  var GIST_MAX = 120;
-  function oneLine(t) {
-    return String(t == null ? "" : t).replace(/\s+/g, " ").trim();
-  }
-  // The chip's short line: a summary that opens with a bold title ("**Weighing the options**") gives the title,
-  // else the first sentence.
-  function gist(t) {
-    var title = oneLine(t).match(/^\*\*([^*]{3,100})\*\*/);
-    if (title) return title[1].trim();
-    var s = oneLine(t).replace(/\*\*/g, "");
-    var m = s.match(/^(.+?[.!?])(\s|$)/);
-    if (m && m[1].length >= 20) s = m[1];
-    return s.length > GIST_MAX ? s.slice(0, GIST_MAX - 1).replace(/\s+\S*$/, "") + "…" : s;
-  }
-  function hasThought(ds) {
-    for (var i = 0; i < ds.length; i++) if (ds[i] && ds[i].thought) return true;
-    return false;
-  }
+	// "mcp__zalo__zalo_send_message" becomes "zalo_send_message": the prefix is only the server name.
+	var MCP_PREFIX = /^mcp__[^_]+(?:_[^_]+)*?__(.+)$/;
+	function shortToolName(toolName) {
+		var name = String(toolName || '').trim();
+		var match = MCP_PREFIX.exec(name);
+		return match ? match[1] : name;
+	}
 
-  function chuanHoa(st) {
-    var ds = (st && Array.isArray(st.ds)) ? st.ds : [];
-    var so = (st && typeof st.so === "number" && isFinite(st.so)) ? st.so : ds.length;
-    var out = { ds: ds, so: so };
-    if (st && Array.isArray(st.plan) && st.plan.length) out.plan = st.plan;
-    return out;
-  }
+	var squash = (value) =>
+		String(value == null ? '' : value)
+			.replace(/\s+/g, ' ')
+			.trim();
 
-  /* ---------- The turn's plan ----------
-     The engine's own checklist for a long task: Claude Code TodoWrite / TaskCreate / TaskUpdate, Codex update_plan,
-     Grok todo_write. The server reads it from the tool call (server/turn_plan.py) and sends one op per frame under
-     `plan`: "set" (the whole list), "add" (one item, its id comes in the tool result), "update" (one item by id).
-     Item: { id, text, st } with st "pending" | "active" | "done". Pure, tested under node. */
-  var PLAN_MAX = 30;
-  var PLAN_ST = { pending: "pending", active: "active", done: "done",
-                  in_progress: "active", inprogress: "active", completed: "done", complete: "done" };
-  function planSt(v, dflt) {
-    return PLAN_ST[String(v || "").toLowerCase()] || dflt;
-  }
+	// The label of one step row. With a `detail` (taken by the server from the call arguments) it
+	// names the work: "Run command: git status". Without one it keeps the server's own sentence
+	// ("Calling: pos_order") minus the leading gear sign U+2699, since this block draws its own icon.
+	// Everything before the first letter or digit is cut, instead of writing the gear itself here:
+	// test_icons.py forbids emoji in dashboard files, and the broad rule survives a different sign.
+	function stepLabel(event) {
+		var ev = event || {};
+		if (ev.type === 'thinking') return translate('app.step_v_think') + ': ' + gist(ev.content);
+		var rawName = String(ev.tool || '').trim();
+		var shortName = shortToolName(rawName);
+		var verb = verbKey(shortName);
+		var detail = squash(ev.detail);
+		if (detail) {
+			var head = verb ? translate(verb) : shortName || translate('app.step_unknown');
+			return head + ': ' + detail;
+		}
+		if (verb) return translate(verb);
+		var spoken = String(ev.content || '')
+			.replace(/^[^\p{L}\p{N}]+/u, '')
+			.trim();
+		return spoken || rawName || translate('app.step_unknown');
+	}
 
-  function applyPlan(plan, op) {
-    var cur = Array.isArray(plan) ? plan : [];
-    if (!op || typeof op !== "object") return cur;
-    if (op.op === "set" && Array.isArray(op.items)) {
-      return op.items.slice(0, PLAN_MAX).map(function (x, i) {
-        return { id: String(i + 1), text: String((x && x.text) || ""), st: planSt(x && x.status, "pending") };
-      }).filter(function (x) { return x.text; });
-    }
-    if (op.op === "add" && op.text) {
-      if (cur.length >= PLAN_MAX) return cur;
-      // No id yet: Claude Code names it in the tool result ("Task #3 created"), see planResult.
-      return cur.concat([{ id: "", text: String(op.text), st: "pending", waiting: true }]);
-    }
-    if (op.op === "update" && op.id != null) {
-      var id = String(op.id), hit = false;
-      var next = [];
-      cur.forEach(function (x) {
-        if (x.id !== id) { next.push(x); return; }
-        hit = true;
-        if (op.status === "deleted") return;
-        next.push({ id: x.id, text: op.text ? String(op.text) : x.text,
-                    st: planSt(op.status, x.st) });
-      });
-      // An id this turn never saw (made in an earlier turn) is left alone: there is no text to show for it.
-      return hit ? next : cur;
-    }
-    return cur;
-  }
+	/* ---------- What the model is thinking (Antigravity through agy acp, server/agy_acp.py) ----------
+	   While no answer is written yet, agy sends a summary of what the model weighs every few seconds.
+	   On Gemini Flash High that gap lasts 12 to 18 seconds and used to look like an empty wait. Every
+	   summary becomes one step, readable whole once the block is opened; the chip and the folded line
+	   show its first sentence. A thought is not a tool call and is not counted in "Ran N steps". */
+	var THOUGHT_LIMIT = 1500;
+	var GIST_LIMIT = 120;
 
-  // A tool result naming the id of a task created this turn ("Task #3 created successfully: ...").
-  function planResult(plan, content) {
-    var cur = Array.isArray(plan) ? plan : [];
-    var m = String(content || "").match(/task\s*#\s*(\w+)/i);
-    if (!m) return cur;
-    for (var i = 0; i < cur.length; i++) {
-      if (cur[i].waiting) {
-        var next = cur.slice();
-        next[i] = { id: m[1], text: cur[i].text, st: cur[i].st };
-        return next;
-      }
-    }
-    return cur;
-  }
+	// The chip's short form: a leading bold title ("**Weighing the options**") wins, otherwise the
+	// first sentence when it is long enough, cut at a word boundary.
+	function gist(text) {
+		var flat = squash(text);
+		var bold = /^\*\*([^*]{3,100})\*\*/.exec(flat);
+		if (bold) return bold[1].trim();
+		var plain = flat.replace(/\*\*/g, '');
+		var sentence = /^(.+?[.!?])(\s|$)/.exec(plain);
+		if (sentence && sentence[1].length >= 20) plain = sentence[1];
+		if (plain.length <= GIST_LIMIT) return plain;
+		return plain.slice(0, GIST_LIMIT - 1).replace(/\s+\S*$/, '') + '…';
+	}
 
-  // { n, done, now }: how many items, how many done, the text of the one running (else the first not done).
-  function planSummary(plan) {
-    var ds = Array.isArray(plan) ? plan : [];
-    var done = 0, now = "", next = "";
-    ds.forEach(function (x) {
-      if (x.st === "done") done++;
-      else if (x.st === "active" && !now) now = x.text;
-      else if (!next) next = x.text;
-    });
-    return { n: ds.length, done: done, now: now || next };
-  }
+	var containsThought = (steps) => steps.some((step) => !!(step && step.thought));
 
-  // One line for the activity chip under the chat: "Plan 2/5: Write the tests". "" without a plan.
-  function planLine(st) {
-    var p = chuanHoa(st).plan;
-    if (!p) return "";
-    var s = planSummary(p);
-    var head = tw("app.plan_progress", { done: s.done, n: s.n });
-    return s.now && s.done < s.n ? head + ": " + s.now : head;
-  }
+	function normalize(state) {
+		var s = state || {};
+		var steps = Array.isArray(s.ds) ? s.ds : [];
+		var count = typeof s.so === 'number' && isFinite(s.so) ? s.so : steps.length;
+		var result = { ds: steps, so: count };
+		if (Array.isArray(s.plan) && s.plan.length) result.plan = s.plan;
+		return result;
+	}
 
-  /* Gop mot su kien WS vao mach buoc. Ham THUAN: tra ve state MOI, khong sua state cu.
-     Chi tool_call moi sinh buoc - `status` ("dang suy nghi") va `stream` la trang thai cua ca
-     luot, khong phai viec da lam. */
-  function nhan(st, ev) {
-    var cu = chuanHoa(st);
-    var loai = ev && ev.type;
-    var plan = cu.plan;
-    if (loai === "tool_call") {
-      var ds = cu.ds.concat([{ tool: String((ev && ev.tool) || ""), label: nhanBuoc(ev), xong: false }]);
-      if (ds.length > TRAN) ds = ds.slice(ds.length - TRAN);   // giu cac buoc MOI NHAT
-      if (ev && ev.plan) plan = applyPlan(plan, ev.plan);
-      return withPlan({ ds: ds, so: cu.so + 1 }, plan);
-    }
-    if (loai === "thinking") {
-      var thought = oneLine(ev && ev.content).replace(/\*\*/g, "");
-      if (!thought) return cu;
-      if (thought.length > THINK_MAX) thought = thought.slice(0, THINK_MAX - 1) + "…";
-      var steps = cu.ds.concat([{ tool: "", label: tw("app.step_v_think") + ": " + thought, xong: true,
-                                  thought: true, gist: gist(ev.content) }]);
-      if (steps.length > TRAN) steps = steps.slice(steps.length - TRAN);
-      return withPlan({ ds: steps, so: cu.so }, plan);
-    }
-    if (loai === "tool_result") {
-      if (plan) plan = planResult(plan, ev && ev.content);
-      // Danh dau buoc dang chay la xong. Khung tool_result lac long (chua co buoc nao) thi bo
-      // qua - khong phai loi, chi la engine ban ket qua cua thu khong di qua day.
-      for (var i = cu.ds.length - 1; i >= 0; i--) {
-        if (!cu.ds[i].xong) {
-          var ds2 = cu.ds.slice();
-          ds2[i] = { tool: cu.ds[i].tool, label: cu.ds[i].label, xong: true };
-          return withPlan({ ds: ds2, so: cu.so }, plan);
-        }
-      }
-      return withPlan({ ds: cu.ds, so: cu.so }, plan);
-    }
-    return cu;
-  }
+	function attachPlan(state, plan) {
+		if (Array.isArray(plan) && plan.length) state.plan = plan;
+		return state;
+	}
 
-  function withPlan(st, plan) {
-    if (Array.isArray(plan) && plan.length) st.plan = plan;
-    return st;
-  }
+	var keepNewest = (steps) =>
+		steps.length > MAX_KEPT_STEPS ? steps.slice(-MAX_KEPT_STEPS) : steps;
 
-  /* Luot KHONG goi cong cu nao thi `hien` = false: app.js khong dung khoi nao ca. Mot dong
-     xam "Da chay 0 buoc" duoi moi cau chao hoi la rac. */
-  function tomTat(st) {
-    var cu = chuanHoa(st);
-    var onlyThought = cu.so === 0 && hasThought(cu.ds);     // the model only thought, no tool ran
-    return { hien: cu.ds.length > 0, so: cu.so,
-             nhan: onlyThought ? tw("app.steps_thought") : tw("app.steps_done", { n: cu.so }) };
-  }
+	/* ---------- The plan of the turn ----------
+	   The engine's own checklist for a long job: Claude Code TodoWrite / TaskCreate / TaskUpdate, Codex
+	   update_plan, Grok todo_write. The server parses it out of the tool call (server/turn_plan.py)
+	   and sends one op per frame under `plan`: "set" replaces the list, "add" appends one item whose
+	   id arrives later in the tool result, "update" changes one item by id.
+	   An item is { id, text, st } where st is "pending", "active" or "done". Pure, tested under node. */
+	var PLAN_LIMIT = 30;
+	var STATUS_ALIASES = {
+		pending: 'pending',
+		active: 'active',
+		in_progress: 'active',
+		inprogress: 'active',
+		done: 'done',
+		completed: 'done',
+		complete: 'done',
+	};
+	var planStatus = (value, fallback) =>
+		STATUS_ALIASES[String(value || '').toLowerCase()] || fallback;
 
-  function icon(name) {
-    return (typeof ic === "function") ? ic(name) : "";
-  }
+	function replacePlan(items) {
+		var rows = [];
+		items.slice(0, PLAN_LIMIT).forEach(function (item, index) {
+			var text = String((item && item.text) || '');
+			if (!text) return;
+			rows.push({
+				id: String(index + 1),
+				text: text,
+				st: planStatus(item && item.status, 'pending'),
+			});
+		});
+		return rows;
+	}
 
-  // The plan card: always open, even while the step list is folded, because it is the part worth reading.
-  function planHtml(plan, running) {
-    var s = planSummary(plan);
-    var rows = plan.map(function (x) {
-      var cls = "plan-item plan-" + x.st + (running && x.st === "active" ? " plan-live" : "");
-      var ico = x.st === "done" ? "circle-check" : x.st === "active" ? "circle-dot" : "circle";
-      return '<li class="' + cls + '">' + icon(ico) + '<span class="plan-text">' + esc(x.text) + "</span></li>";
-    }).join("");
-    return '<div class="plan-head">' + icon("list-checks") + "<span>" +
-           esc(tw("app.plan_progress", { done: s.done, n: s.n })) + "</span></div>" +
-           '<ul class="plan-list">' + rows + "</ul>";
-  }
+	function updatePlanItem(plan, op) {
+		var targetId = String(op.id);
+		var found = false;
+		var rows = [];
+		plan.forEach(function (item) {
+			if (item.id !== targetId) {
+				rows.push(item);
+				return;
+			}
+			found = true;
+			if (op.status === 'deleted') return;
+			rows.push({
+				id: item.id,
+				text: op.text ? String(op.text) : item.text,
+				st: planStatus(op.status, item.st),
+			});
+		});
+		// An id from an earlier turn is ignored: this turn has no text to show for it.
+		return found ? rows : plan;
+	}
 
-  function chevron() {
-    return (typeof ic === "function") ? ic("chevron-down") : "›";
-  }
+	function applyPlanChange(plan, op) {
+		var current = Array.isArray(plan) ? plan : [];
+		if (!op || typeof op !== 'object') return current;
+		switch (op.op) {
+			case 'set':
+				return Array.isArray(op.items) ? replacePlan(op.items) : current;
+			case 'add':
+				if (!op.text || current.length >= PLAN_LIMIT) return current;
+				// The id is still unknown; Claude Code reports it in the tool result ("Task #3 created").
+				return current.concat([{ id: '', text: String(op.text), st: 'pending', waiting: true }]);
+			case 'update':
+				return op.id == null ? current : updatePlanItem(current, op);
+			default:
+				return current;
+		}
+	}
 
-  function taoKhoi() {
-    var el = document.createElement("div");
-    el.className = "msg msg-steps steps-fold";
-    el.innerHTML =
-      '<button class="steps-sum" type="button">' + chevron() +
-      '<span class="steps-sum-text"></span><span class="steps-sum-now"></span></button>' +
-      '<div class="steps-plan" hidden></div>' +
-      '<div class="steps-list"></div>';
-    var nut = el.querySelector(".steps-sum");
-    if (nut) {
-      nut.setAttribute("aria-label", tw("app.steps_toggle"));
-      nut.addEventListener("click", function () {
-        el.classList.toggle("steps-fold");
-        // Nho lua chon cua nguoi dung: lan ve lai sau (moi buoc moi) khong duoc gap nguoc.
-        el._moTay = !el.classList.contains("steps-fold");
-        if (nut.setAttribute) nut.setAttribute("aria-expanded", el._moTay ? "true" : "false");
-      });
-      nut.setAttribute("aria-expanded", "false");
-    }
-    return el;
-  }
+	// A tool result that names the id of a task made this turn ("Task #3 created successfully: ...")
+	// gives that id to the first item still waiting for one.
+	function assignTaskId(plan, content) {
+		var current = Array.isArray(plan) ? plan : [];
+		var named = /task\s*#\s*(\w+)/i.exec(String(content || ''));
+		if (!named) return current;
+		var slot = -1;
+		for (var i = 0; i < current.length && slot < 0; i++) {
+			if (current[i].waiting) slot = i;
+		}
+		if (slot < 0) return current;
+		var updated = current.slice();
+		updated[slot] = { id: named[1], text: current[slot].text, st: current[slot].st };
+		return updated;
+	}
 
-  /* Ve lai khoi theo mach buoc. MAC DINH GAP, ca luc dang chay: dong tom tat da noi dang
-     chay, bao nhieu buoc, buoc moi nhat la gi. Chi bung khi nguoi dung bam (`_moTay`). */
-  function ve(el, st, dangChay) {
-    if (!el) el = taoKhoi();
-    // Nhớ mạch để vẽ lại khi từ điển về (xem bộ nghe "naota:i18n" cuối file).
-    el._st = st; el._dangChay = !!dangChay;
-    var cu = chuanHoa(st);
-    var txt = el.querySelector(".steps-sum-text");
-    var cuoi = cu.ds.length ? cu.ds[cu.ds.length - 1] : null;
-    if (txt) {
-      txt.textContent = !dangChay ? tomTat(cu).nhan
-        : (cu.so === 0 && cuoi && cuoi.thought) ? tw("app.steps_thinking")
-        : tw("app.steps_running_n", { n: cu.so });
-    }
-    var now = el.querySelector(".steps-sum-now");
-    if (now) {
-      // A thought shows its first sentence here (the whole of it is in the list), without the "Thinking:" in front
-      // when the line already says the model is thinking.
-      var line = "";
-      if (dangChay && cuoi && cuoi.thought) {
-        var short = cuoi.gist || gist(cuoi.label.replace(/^[^:]*:\s*/, ""));
-        line = cu.so === 0 ? short : tw("app.step_v_think") + ": " + short;
-      } else if (dangChay && cuoi) {
-        line = cuoi.label;
-      }
-      now.textContent = line;
-    }
-    var pl = el.querySelector(".steps-plan");
-    if (pl) {
-      if (cu.plan) { pl.innerHTML = planHtml(cu.plan, !!dangChay); pl.hidden = false; }
-      else { pl.innerHTML = ""; pl.hidden = true; }
-    }
-    var ds = el.querySelector(".steps-list");
-    if (ds) {
-      ds.innerHTML = cu.ds.map(function (b, i) {
-        var song = dangChay && i === cu.ds.length - 1 && !b.xong;
-        return '<div class="step' + (song ? " step-live" : "") + (b.xong ? " step-done" : "") +
-               (b.thought ? " step-think" : "") + '" title="' + esc(b.label) + '">' + esc(b.label) + "</div>";
-      }).join("");
-    }
-    el.classList.toggle("steps-fold", el._moTay !== true);
-    return el;
-  }
+	// { n, done, now }: item count, items done, and the running item's text (or the first open one).
+	function summarizePlan(plan) {
+		var items = Array.isArray(plan) ? plan : [];
+		var doneCount = 0;
+		var activeText = '';
+		var firstOpen = '';
+		items.forEach(function (item) {
+			if (item.st === 'done') {
+				doneCount += 1;
+			} else if (item.st === 'active' && !activeText) {
+				activeText = item.text;
+			} else if (!firstOpen) {
+				firstOpen = item.text;
+			}
+		});
+		return { n: items.length, done: doneCount, now: activeText || firstOpen };
+	}
 
-  var API = { nhan: nhan, tomTat: tomTat, taoKhoi: taoKhoi, ve: ve, nhanDong: nhanBuoc, TRAN: TRAN,
-              applyPlan: applyPlan, planResult: planResult, planSummary: planSummary, planLine: planLine,
-              planHtml: planHtml };
-  if (typeof window !== "undefined") window.NaotaSteps = API;
-  // Mở lại hội thoại (restoreSession) vẽ khối bước TRƯỚC khi từ điển tải xong, lúc đó t() trả
-  // về chính cái khoá, nên người dùng thấy chữ thô "app.steps_done". Từ
-  // điển về thì vẽ lại mọi khối đang có.
-  if (typeof window !== "undefined" && window.addEventListener) {
-    window.addEventListener("naota:i18n", function () {
-      var ds = document.querySelectorAll(".msg-steps");
-      for (var i = 0; i < ds.length; i++) {
-        if (ds[i]._st) { try { ve(ds[i], ds[i]._st, ds[i]._dangChay); } catch (e) {} }
-      }
-    });
-  }
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	// The activity chip line under the chat, like "Plan 2/5: Write the tests". Empty with no plan.
+	function planLine(state) {
+		var plan = normalize(state).plan;
+		if (!plan) return '';
+		var summary = summarizePlan(plan);
+		var progress = translate('app.plan_progress', { done: summary.done, n: summary.n });
+		if (summary.now && summary.done < summary.n) return progress + ': ' + summary.now;
+		return progress;
+	}
 
-  /* The switch for naota_plan, the plan tool of the API brains (server/plan_tool.py), in the composer "+" menu.
-     Claude Code, Codex and Grok plan with their own tools and are not affected. Stored on the server
-     (settings.chat.plan_tool), read once. */
-  if (typeof document === "undefined" || typeof window === "undefined" || typeof fetch !== "function" ||
-      typeof document.addEventListener !== "function") return;
-  var planTool = { enabled: true, loaded: false };
-  function loadPlanTool() {
-    if (planTool.loaded) return;
-    planTool.loaded = true;
-    fetch("/chat/plan", { credentials: "same-origin" }).then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (d) { if (d && d.enabled === false) planTool.enabled = false; }).catch(function () {});
-  }
-  function setPlanTool(on) {
-    var fd = new FormData();
-    fd.append("section", "chat");
-    fd.append("data", JSON.stringify({ plan_tool: !!on }));
-    return fetch("/settings", { method: "POST", body: fd, credentials: "same-origin" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) { if (d && d.ok !== false) planTool.enabled = !!on; })
-      .catch(function () {});
-  }
-  function registerPlanMenu() {
-    if (!window.NaotaComposerMenu || !window.NaotaComposerMenu.register) return false;
-    loadPlanTool();
-    window.NaotaComposerMenu.register({
-      id: "plan-tool", order: 91, label: "app.plan_menu",
-      icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M3 7l2 2 4-4"/></svg>',
-      hint: function () { return tw(planTool.enabled ? "app.plan_menu_on" : "app.plan_menu_off"); },
-      run: function () { setPlanTool(!planTool.enabled); },
-    });
-    return true;
-  }
-  if (!registerPlanMenu()) document.addEventListener("DOMContentLoaded", registerPlanMenu);
+	/* Fold one WebSocket event into the step state. Pure: returns a NEW state, never edits the old.
+	   Only tool_call adds a step; `status` ("thinking...") and `stream` describe the whole turn,
+	   not work that was done. */
+	function onToolCall(current, event) {
+		var step = { tool: String(event.tool || ''), label: stepLabel(event), xong: false };
+		var plan = event.plan ? applyPlanChange(current.plan, event.plan) : current.plan;
+		return attachPlan({ ds: keepNewest(current.ds.concat([step])), so: current.so + 1 }, plan);
+	}
+
+	function onThinking(current, event) {
+		var thought = squash(event.content).replace(/\*\*/g, '');
+		if (!thought) return current;
+		if (thought.length > THOUGHT_LIMIT) thought = thought.slice(0, THOUGHT_LIMIT - 1) + '…';
+		var step = {
+			tool: '',
+			label: translate('app.step_v_think') + ': ' + thought,
+			xong: true,
+			thought: true,
+			gist: gist(event.content),
+		};
+		return attachPlan({ ds: keepNewest(current.ds.concat([step])), so: current.so }, current.plan);
+	}
+
+	function onToolResult(current, event) {
+		var plan = current.plan ? assignTaskId(current.plan, event.content) : current.plan;
+		// Close the newest open step. A stray result with no open step is not an error: the engine
+		// reported something that never passed through here.
+		var steps = current.ds;
+		for (var i = steps.length - 1; i >= 0; i--) {
+			if (steps[i].xong) continue;
+			var closed = steps.slice();
+			closed[i] = { tool: steps[i].tool, label: steps[i].label, xong: true };
+			return attachPlan({ ds: closed, so: current.so }, plan);
+		}
+		return attachPlan({ ds: steps, so: current.so }, plan);
+	}
+
+	var REDUCERS = { tool_call: onToolCall, thinking: onThinking, tool_result: onToolResult };
+
+	function reduce(state, event) {
+		var current = normalize(state);
+		var type = event && event.type;
+		if (!Object.prototype.hasOwnProperty.call(REDUCERS, type)) return current;
+		return REDUCERS[type](current, event);
+	}
+
+	/* A turn that called no tool reports `hien` = false, so app.js builds no block at all: a grey
+	   "Ran 0 steps" line under every greeting would be clutter. */
+	function summarize(state) {
+		var current = normalize(state);
+		// The model only thought and ran no tool.
+		var thoughtOnly = current.so === 0 && containsThought(current.ds);
+		var text = thoughtOnly
+			? translate('app.steps_thought')
+			: translate('app.steps_done', { n: current.so });
+		return { hien: current.ds.length > 0, so: current.so, nhan: text };
+	}
+
+	var iconHtml = (name) => (typeof ic === 'function' ? ic(name) : '');
+
+	var PLAN_ICONS = { done: 'circle-check', active: 'circle-dot' };
+
+	// The plan card stays open even when the step list is folded: it is the part worth reading.
+	function renderPlanCard(plan, running) {
+		var summary = summarizePlan(plan);
+		var items = plan
+			.map(function (item) {
+				var classes = 'plan-item plan-' + item.st;
+				if (running && item.st === 'active') classes += ' plan-live';
+				return (
+					'<li class="' +
+					classes +
+					'">' +
+					iconHtml(PLAN_ICONS[item.st] || 'circle') +
+					'<span class="plan-text">' +
+					escapeHtml(item.text) +
+					'</span></li>'
+				);
+			})
+			.join('');
+		var progress = translate('app.plan_progress', { done: summary.done, n: summary.n });
+		return (
+			'<div class="plan-head">' +
+			iconHtml('list-checks') +
+			'<span>' +
+			escapeHtml(progress) +
+			'</span></div>' +
+			'<ul class="plan-list">' +
+			items +
+			'</ul>'
+		);
+	}
+
+	var toggleArrow = () => (typeof ic === 'function' ? ic('chevron-down') : '›');
+
+	var BLOCK_HTML_TAIL = [
+		'<span class="steps-sum-text"></span>',
+		'<span class="steps-sum-now"></span>',
+		'</button>',
+		'<div class="steps-plan" hidden></div>',
+		'<div class="steps-list"></div>',
+	].join('');
+
+	function createBlock() {
+		var block = document.createElement('div');
+		block.className = 'msg msg-steps steps-fold';
+		block.innerHTML = '<button class="steps-sum" type="button">' + toggleArrow() + BLOCK_HTML_TAIL;
+		var toggle = block.querySelector('.steps-sum');
+		if (!toggle) return block;
+		toggle.setAttribute('aria-label', translate('app.steps_toggle'));
+		toggle.addEventListener('click', function () {
+			block.classList.toggle('steps-fold');
+			// Remember the user's choice so the next redraw (a new step) does not fold it back.
+			block._userOpened = !block.classList.contains('steps-fold');
+			if (toggle.setAttribute) {
+				toggle.setAttribute('aria-expanded', block._userOpened ? 'true' : 'false');
+			}
+		});
+		toggle.setAttribute('aria-expanded', 'false');
+		return block;
+	}
+
+	function headlineText(current, running, last) {
+		if (!running) return summarize(current).nhan;
+		if (current.so === 0 && last && last.thought) return translate('app.steps_thinking');
+		return translate('app.steps_running_n', { n: current.so });
+	}
+
+	// The "now" line: the newest step while running. A thought shows only its gist (the whole text
+	// is in the list) and drops the "Thinking:" prefix when the headline already says so.
+	function currentLine(current, running, last) {
+		if (!running || !last) return '';
+		if (!last.thought) return last.label;
+		var brief = last.gist || gist(last.label.replace(/^[^:]*:\s*/, ''));
+		return current.so === 0 ? brief : translate('app.step_v_think') + ': ' + brief;
+	}
+
+	function stepRowHtml(step, isLive) {
+		var classes = 'step';
+		if (isLive) classes += ' step-live';
+		if (step.xong) classes += ' step-done';
+		if (step.thought) classes += ' step-think';
+		var label = escapeHtml(step.label);
+		return '<div class="' + classes + '" title="' + label + '">' + label + '</div>';
+	}
+
+	/* Redraw a block from the step state. FOLDED by default, also while running: the summary line
+	   already tells that it runs, how many steps and the newest one. It opens only after the user
+	   clicked it (`_userOpened`). */
+	function render(block, state, running) {
+		var node = block || createBlock();
+		// Keep the state so the block can be redrawn when the dictionary arrives (listener below).
+		node._st = state;
+		node._running = !!running;
+		var current = normalize(state);
+		var steps = current.ds;
+		var last = steps.length ? steps[steps.length - 1] : null;
+		var headline = node.querySelector('.steps-sum-text');
+		if (headline) headline.textContent = headlineText(current, running, last);
+		var nowLine = node.querySelector('.steps-sum-now');
+		if (nowLine) nowLine.textContent = currentLine(current, running, last);
+		var planBox = node.querySelector('.steps-plan');
+		if (planBox) {
+			planBox.innerHTML = current.plan ? renderPlanCard(current.plan, !!running) : '';
+			planBox.hidden = !current.plan;
+		}
+		var list = node.querySelector('.steps-list');
+		if (list) {
+			list.innerHTML = steps
+				.map(function (step, index) {
+					var isLive = running && index === steps.length - 1 && !step.xong;
+					return stepRowHtml(step, isLive);
+				})
+				.join('');
+		}
+		node.classList.toggle('steps-fold', node._userOpened !== true);
+		return node;
+	}
+
+	var API = {
+		nhan: reduce,
+		tomTat: summarize,
+		taoKhoi: createBlock,
+		ve: render,
+		nhanDong: stepLabel,
+		TRAN: MAX_KEPT_STEPS,
+		applyPlan: applyPlanChange,
+		planResult: assignTaskId,
+		planSummary: summarizePlan,
+		planLine: planLine,
+		planHtml: renderPlanCard,
+	};
+	var hasWindow = typeof window !== 'undefined';
+	if (hasWindow) window.NaotaSteps = API;
+	// Reopening a conversation (restoreSession) draws step blocks BEFORE the dictionary has loaded,
+	// when t() still returns the bare key and the user would read "app.steps_done". Once the
+	// dictionary arrives, every block on the page is drawn again.
+	if (hasWindow && window.addEventListener) {
+		window.addEventListener('naota:i18n', function () {
+			var blocks = document.querySelectorAll('.msg-steps');
+			for (var i = 0; i < blocks.length; i++) {
+				var block = blocks[i];
+				if (!block._st) continue;
+				try {
+					render(block, block._st, block._running);
+				} catch (err) {}
+			}
+		});
+	}
+	if (typeof module !== 'undefined' && module.exports) module.exports = API;
+
+	/* The naota_plan switch in the composer "+" menu: the plan tool of the API brains
+	   (server/plan_tool.py). Claude Code, Codex and Grok plan with their own tools and do not care.
+	   The value lives on the server (settings.chat.plan_tool) and is read once. */
+	var browserReady =
+		typeof document !== 'undefined' &&
+		hasWindow &&
+		typeof fetch === 'function' &&
+		typeof document.addEventListener === 'function';
+	if (!browserReady) return;
+
+	var planSwitch = { enabled: true, loaded: false };
+	var PLAN_MENU_ICON =
+		'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
+		'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+		'<path d="M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M3 7l2 2 4-4"/></svg>';
+
+	function fetchPlanSwitch() {
+		if (planSwitch.loaded) return;
+		planSwitch.loaded = true;
+		fetch('/chat/plan', { credentials: 'same-origin' })
+			.then((res) => (res.ok ? res.json() : null))
+			.then((data) => {
+				if (data && data.enabled === false) planSwitch.enabled = false;
+			})
+			.catch(() => {});
+	}
+
+	function savePlanSwitch(on) {
+		var form = new FormData();
+		form.append('section', 'chat');
+		form.append('data', JSON.stringify({ plan_tool: !!on }));
+		return fetch('/settings', { method: 'POST', body: form, credentials: 'same-origin' })
+			.then((res) => res.json())
+			.then((data) => {
+				if (data && data.ok !== false) planSwitch.enabled = !!on;
+			})
+			.catch(() => {});
+	}
+
+	function addPlanMenuItem() {
+		var menu = window.NaotaComposerMenu;
+		if (!menu || !menu.register) return false;
+		fetchPlanSwitch();
+		menu.register({
+			id: 'plan-tool',
+			order: 91,
+			label: 'app.plan_menu',
+			icon: PLAN_MENU_ICON,
+			hint: () => translate(planSwitch.enabled ? 'app.plan_menu_on' : 'app.plan_menu_off'),
+			run: () => savePlanSwitch(!planSwitch.enabled),
+		});
+		return true;
+	}
+	if (!addPlanMenuItem()) document.addEventListener('DOMContentLoaded', addPlanMenuItem);
 })();

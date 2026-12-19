@@ -1,20 +1,27 @@
-"""What earns a buzz on the owner's phone.
+"""Which notices are allowed to make the owner's phone buzz.
 
-The bell's commander (notify_policy.py) decides whether a notice is loud. This module adds what it could not see:
+notify_policy.py already decides whether a notice is loud at all. This module adds the parts that
+need memory across pushes:
 
-- A. Learning from behaviour. Every push carries an id; dashboard/sw.js reports a tap ("open") or a swipe ("close").
-  A push untouched for a day counts as ignored. A kind of notice the owner ignored `STREAK` times in a row, or opened
-  less than `LOW_RATE` of the time over `MIN_RESOLVED` pushes, is handed back as a mute candidate; main.py turns it
-  into a notify_policy rule set by Naota Core, which the owner can undo in the bell's filter. Urgent kinds never are.
-- C. A daily budget (`push.daily_budget`, default 8, 0 = no limit): past it, a notice that is not urgent stops ringing
-  and waits for the next digest.
-- D. A digest at `DIGEST_TIMES`: the important notices that did not ring are counted in one push ("5 notices worth a
-  look: Job results 3, Assistant suggestions 2"). `push.digest` = "off" turns it off.
-- E. An "urgent" claim with no valid reason, or from a job that claims it on most runs, is lowered to important.
-- Chat answers: one buzz per chat per `CHAT_GAP_S`, so talking and chatting does not ring at every turn.
+* Learning (A). Each push gets an id. dashboard/sw.js reports back a tap ("open") or a swipe
+  ("close"); a push left alone for a day is treated as ignored. A kind that was ignored `STREAK`
+  times running, or opened under `LOW_RATE` of the time across `MIN_RESOLVED` settled pushes,
+  becomes a mute candidate. main.py turns a candidate into a notify_policy rule owned by Naota
+  Core, which the owner can revert from the bell filter. Urgent pushes are never candidates.
+* Daily budget (C). `push.daily_budget` (default 8, 0 means unlimited). Once spent, anything not
+  urgent stays silent and waits for the digest.
+* Digest (D). At each of `DIGEST_TIMES` the important notices that stayed silent are summed up in
+  one push, e.g. "5 notices worth a look: Job results 3, Assistant suggestions 2". Setting
+  `push.digest` to "off" disables it.
+* Urgent check (E). An urgent claim without an accepted reason, or from a job that claims urgent
+  on most of its runs, is downgraded to important.
+* Chat answers buzz at most once per chat every `CHAT_GAP_S` seconds, so a conversation does not
+  ring on every turn.
 
-State in STATE_DIR/push_policy.json, under one lock. main.py does the sending; this module never sends anything.
+Everything is kept in STATE_DIR/push_policy.json behind a single lock. Sending is main.py's job;
+nothing here sends.
 """
+
 from __future__ import annotations
 
 import json
@@ -22,321 +29,449 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Callable, List, Optional
 
 from config import STATE_DIR
 
-STORE = STATE_DIR / "push_policy.json"
+STORE = STATE_DIR / 'push_policy.json'
 _LOCK = threading.RLock()
+
+_DAY_S = 86400
 
 DEFAULT_BUDGET = 8
 BUDGET_MAX = 50
-CHAT_GAP_S = 600               # one buzz per chat per 10 minutes
-IGNORE_AFTER_S = 24 * 3600     # a push nobody touched for a day counts as ignored
-STREAK = 5                     # ignored this many times in a row -> mute candidate
-MIN_RESOLVED = 10              # ... or this many resolved pushes ...
-LOW_RATE = 0.2                 # ... opened less than this share of the time
+CHAT_GAP_S = 600  # ten minutes between two buzzes of the same chat
+IGNORE_AFTER_S = _DAY_S  # untouched for this long means ignored
+STREAK = 5  # consecutive ignores that make a kind a mute candidate
+MIN_RESOLVED = 10  # settled pushes needed before the open rate is judged
+LOW_RATE = 0.2  # open rate below this makes a kind a mute candidate
 SENT_KEEP = 800
-DIGEST_TIMES = ("11:30", "17:30")
-DIGEST_KEEP_S = 24 * 3600
+DIGEST_TIMES = ('11:30', '17:30')
+DIGEST_KEEP_S = _DAY_S
 DIGEST_MAX = 200
-URGENT_WHY = ("error", "money", "customer", "question", "deadline")
-ACT_WINDOW = 8                 # the last runs looked at for a job's urgent claims
-ACT_MIN = 6                    # runs needed before the share counts
-ACT_SHARE = 0.5                # claiming urgent on more than half of them is crying wolf
+URGENT_WHY = ('error', 'money', 'customer', 'question', 'deadline')
+ACT_WINDOW = 8  # how many recent runs of a job are weighed
+ACT_MIN = 6  # fewer runs than this and the share is not judged yet
+ACT_SHARE = 0.5  # claiming urgent on a bigger share than this is crying wolf
 
-ANSWER_KEY = "answer|chat answer"   # notify_policy key of the chat-answer kind (group "answer")
-DIGEST_KEY = "digest"
-NO_LEARN = ("digest", "test")
+ANSWER_KEY = 'answer|chat answer'  # notify_policy key for chat answers (group "answer")
+DIGEST_KEY = 'digest'
+NO_LEARN = ('digest', 'test')
 
-
-def _now() -> float:
-    return time.time()
-
-
-def _blank() -> dict:
-    return {"version": 1, "day": {"date": "", "count": 0}, "sent": [], "chat_last": {},
-            "digest": {"queue": [], "last_slot": ""}, "act": {}, "learned": {}}
+_CHAT_LAST_MAX = 300  # remembered chats before the oldest are dropped
+_CHAT_LAST_DROP = 100
+_ACT_JOBS_MAX = 500  # remembered jobs before the earliest are dropped
+_ACT_JOBS_DROP = 100
+_DECISIVE = ('open', 'close', 'ignore')
 
 
-def _load() -> dict:
+_now = time.time
+
+
+def _when(now: float | None) -> float:
+    return _now() if now is None else now
+
+
+@contextmanager
+def _editing():
+    """Hold the lock around a read-modify-write; the state is saved when the block ends cleanly."""
+    with _LOCK:
+        state = _read_state()
+        yield state
+        _write_state(state)
+
+
+def _snapshot() -> dict:
+    with _LOCK:
+        return _read_state()
+
+
+def _empty_state() -> dict:
+    """A fresh state document; also the type template that `_load` repairs against."""
+    return {
+        'version': 1,
+        'day': {'date': '', 'count': 0},
+        'sent': [],
+        'chat_last': {},
+        'digest': {'queue': [], 'last_slot': ''},
+        'act': {},
+        'learned': {},
+    }
+
+
+def _read_state() -> dict:
     try:
-        d = json.loads(STORE.read_text(encoding="utf-8"))
+        state = json.loads(STORE.read_text(encoding='utf-8'))
     except OSError:
-        return _blank()
-    except ValueError as e:
-        print(f"[push policy] broken {STORE.name}: {e}", file=sys.stderr)
-        return _blank()
-    if not isinstance(d, dict):
-        return _blank()
-    for k, v in _blank().items():
-        if not isinstance(d.get(k), type(v)):
-            d[k] = v
-    return d
+        return _empty_state()
+    except ValueError as exc:  # bad JSON, or bytes that are not UTF-8
+        print(f'[push policy] broken {STORE.name}: {exc}', file=sys.stderr)
+        return _empty_state()
+    if not isinstance(state, dict):
+        return _empty_state()
+    # Any section with the wrong shape is replaced by its empty default.
+    for section, default in _empty_state().items():
+        if not isinstance(state.get(section), type(default)):
+            state[section] = default
+    return state
 
 
-def _save(d: dict) -> None:
+def _write_state(state: dict) -> None:
+    staging = STORE.with_suffix('.json.tmp')
     try:
-        STORE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STORE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(STORE)
-    except OSError as e:
-        print(f"[push policy] cannot save: {e}", file=sys.stderr)
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        staging.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+        staging.replace(STORE)
+    except OSError as exc:
+        print(f'[push policy] cannot save: {exc}', file=sys.stderr)
 
 
-def _local(ts: float) -> datetime:
-    """`ts` on the owner's clock (Settings timezone): the day a budget counts and the digest's 11:30 are theirs."""
+def _owner_time(ts: float) -> datetime:
+    """Timestamp in the owner's timezone from Settings, so "today" and 11:30 mean their clock."""
     import localefmt
-    return datetime.fromtimestamp(ts, localefmt.tz())
+
+    return datetime.fromtimestamp(ts, tz=localefmt.tz())
 
 
-def _date(ts: float) -> str:
-    return _local(ts).strftime("%Y-%m-%d")
+def _owner_date(ts: float) -> str:
+    return _owner_time(ts).strftime('%Y-%m-%d')
 
 
-def _vi() -> bool:
+def _speaks_vi() -> bool:
     try:
         import localefmt
-        return localefmt.chu("vi", "en") == "vi"
+
+        return localefmt.chu('vi', 'en') == 'vi'
     except Exception:
-        return True
+        return True  # unknown setting: default to Vietnamese
 
 
-# ── settings ────────────────────────────────────────────────────────────────────────────────────────────────────────
-def budget(settings: Optional[dict]) -> int:
-    """Pushes a day before notices that are not urgent stop ringing. 0 = no limit."""
-    raw = ((settings or {}).get("push") or {}).get("daily_budget")
-    if raw is None or raw == "":
-        return DEFAULT_BUDGET
-    try:
-        return max(0, min(BUDGET_MAX, int(raw)))
-    except (TypeError, ValueError):
-        return DEFAULT_BUDGET
+def _clip(value, limit: int) -> str:
+    return str(value or '')[:limit]
 
 
-def digest_on(settings: Optional[dict]) -> bool:
-    return str(((settings or {}).get("push") or {}).get("digest") or "on") != "off"
+def _ts(entry: dict) -> float:
+    return float(entry.get('ts') or 0)
 
 
-# ── C. the daily budget ─────────────────────────────────────────────────────────────────────────────────────────────
-def _today(d: dict, now: float) -> int:
-    if d["day"].get("date") != _date(now):
-        d["day"] = {"date": _date(now), "count": 0}
-    return int(d["day"].get("count") or 0)
+# Settings ------------------------------------------------------------------------------------------
 
 
-def count_today(now: Optional[float] = None) -> int:
-    now = _now() if now is None else now
-    with _LOCK:
-        return _today(_load(), now)
+def _push_settings(settings: dict | None) -> dict:
+    return (settings or {}).get('push') or {}
 
 
-def over_budget(level: str, settings: Optional[dict], now: Optional[float] = None) -> bool:
-    """True when a notice of this level must not ring any more today. Urgent never is."""
-    if level == "urgent":
+def budget(settings: dict | None) -> int:
+    """How many pushes a day may ring before non-urgent notices go quiet; 0 means no cap."""
+    configured = _push_settings(settings).get('daily_budget')
+    wanted = DEFAULT_BUDGET
+    if configured not in (None, ''):
+        try:
+            wanted = min(BUDGET_MAX, max(0, int(configured)))
+        except (TypeError, ValueError):
+            wanted = DEFAULT_BUDGET
+    return wanted
+
+
+def digest_on(settings: dict | None) -> bool:
+    mode = _push_settings(settings).get('digest') or 'on'
+    return str(mode) != 'off'
+
+
+# C: daily budget -----------------------------------------------------------------------------------
+
+
+def _today(state: dict, now: float) -> int:
+    """Today's push count, rolling the counter over when the owner's date changed."""
+    today = _owner_date(now)
+    if state['day'].get('date') != today:
+        state['day'] = {'date': today, 'count': 0}
+    return int(state['day'].get('count') or 0)
+
+
+def count_today(now: float | None = None) -> int:
+    moment = _when(now)
+    return _today(_snapshot(), moment)
+
+
+def over_budget(level: str, settings: dict | None, now: float | None = None) -> bool:
+    """Whether a notice at `level` has to stay silent for the rest of today (urgent never does)."""
+    if level == 'urgent':
         return False
-    b = budget(settings)
-    return bool(b) and count_today(now) >= b
+    cap = budget(settings)
+    if not cap:
+        return False
+    return count_today(now) >= cap
 
 
-# ── chat answers: one buzz per chat per CHAT_GAP_S ──────────────────────────────────────────────────────────────────
-def chat_throttled(sid: str, now: Optional[float] = None) -> bool:
-    now = _now() if now is None else now
-    with _LOCK:
-        last = float(_load()["chat_last"].get(str(sid or "")) or 0)
-    return now - last < CHAT_GAP_S
+# Chat answers --------------------------------------------------------------------------------------
 
 
-# ── A. every push, and what the owner did with it ───────────────────────────────────────────────────────────────────
-def record_push(key: str, kind: str, label: str = "", sid: str = "", level: str = "",
-                now: Optional[float] = None) -> str:
-    """Count one push against today's budget and remember it for learning. Returns its id (carried to sw.js)."""
-    now = _now() if now is None else now
-    nid = uuid.uuid4().hex[:12]
-    with _LOCK:
-        d = _load()
-        d["day"]["count"] = _today(d, now) + 1
-        d["sent"].append({"id": nid, "ts": now, "key": str(key or "")[:140], "kind": str(kind or "")[:12],
-                          "label": str(label or "")[:120], "sid": str(sid or "")[:64], "level": str(level or "")[:12],
-                          "ev": ""})
-        d["sent"] = d["sent"][-SENT_KEEP:]
-        if kind == "answer" and sid:
-            d["chat_last"][str(sid)] = now
-            if len(d["chat_last"]) > 300:
-                for k in sorted(d["chat_last"], key=lambda k: d["chat_last"][k])[:100]:
-                    d["chat_last"].pop(k, None)
-        _save(d)
-    return nid
+def chat_throttled(sid: str, now: float | None = None) -> bool:
+    moment = _when(now)
+    previous = _snapshot()['chat_last'].get(str(sid or ''))
+    return moment - float(previous or 0) < CHAT_GAP_S
 
 
-def engage(nid: str, ev: str) -> Optional[dict]:
-    """The owner tapped ("open") or swiped away ("close") one push. A tap is never overwritten by a later swipe."""
-    if ev not in ("open", "close") or not nid:
+# A: sent pushes and the owner's reaction ------------------------------------------------------------
+
+
+def _forget_oldest_chats(chat_last: dict) -> None:
+    if len(chat_last) <= _CHAT_LAST_MAX:
+        return
+    by_age = sorted(chat_last, key=chat_last.get)
+    for sid in by_age[:_CHAT_LAST_DROP]:
+        chat_last.pop(sid, None)
+
+
+def record_push(
+    key: str,
+    kind: str,
+    label: str = '',
+    sid: str = '',
+    level: str = '',
+    now: float | None = None,
+) -> str:
+    """Charge one push to today's budget and keep it for learning. The id goes along to sw.js."""
+    moment = _when(now)
+    push_id = uuid.uuid4().hex[:12]
+    entry = {
+        'id': push_id,
+        'ts': moment,
+        'key': _clip(key, 140),
+        'kind': _clip(kind, 12),
+        'label': _clip(label, 120),
+        'sid': _clip(sid, 64),
+        'level': _clip(level, 12),
+        'ev': '',
+    }
+    with _editing() as state:
+        state['day']['count'] = _today(state, moment) + 1
+        sent = state['sent']
+        sent.append(entry)
+        state['sent'] = sent[-SENT_KEEP:]
+        if kind == 'answer' and sid:
+            state['chat_last'][str(sid)] = moment
+            _forget_oldest_chats(state['chat_last'])
+    return push_id
+
+
+def engage(nid: str, ev: str) -> dict | None:
+    """Record a tap ("open") or swipe ("close") on one push; a later swipe never replaces a tap."""
+    if not nid or ev not in ('open', 'close'):
         return None
+    found = None
     with _LOCK:
-        d = _load()
-        for s in reversed(d["sent"]):
-            if s.get("id") == nid:
-                if s.get("ev") != "open":
-                    s["ev"] = ev
-                    s["ev_ts"] = _now()
-                    _save(d)
-                return dict(s)
-    return None
+        state = _read_state()
+        match = next((p for p in reversed(state['sent']) if p.get('id') == nid), None)
+        if match is not None:
+            if match.get('ev') != 'open':
+                match.update(ev=ev, ev_ts=_now())
+                _write_state(state)
+            found = dict(match)
+    return found
 
 
-def _outcome(s: dict, now: float, seen: Optional[Callable[[dict], bool]]) -> str:
-    """"open" | "close" | "ignore" | "neutral" (read elsewhere: neither good nor bad) | "" (too early to say)."""
-    ev = s.get("ev") or ""
-    if ev in ("open", "close"):
-        return ev
-    if now - float(s.get("ts") or 0) < IGNORE_AFTER_S:
-        return ""
+def _outcome(push: dict, now: float, seen: Callable[[dict], bool] | None) -> str:
+    """Classify one push.
+
+    "open" or "close" when the owner reacted, "" while it is under a day old, "neutral" when the
+    `seen` callback says it was read somewhere else, otherwise "ignore".
+    """
+    reaction = push.get('ev') or ''
+    if reaction in ('open', 'close'):
+        return reaction
+    if now - _ts(push) < IGNORE_AFTER_S:
+        return ''
     try:
-        if seen and seen(s):
-            return "neutral"
+        read_elsewhere = bool(seen and seen(push))
     except Exception:  # noqa: BLE001
-        pass
-    return "ignore"
+        read_elsewhere = False
+    return 'neutral' if read_elsewhere else 'ignore'
 
 
-def learn(now: Optional[float] = None, seen: Optional[Callable[[dict], bool]] = None) -> List[dict]:
-    """Kinds the owner keeps ignoring: [{"key", "label", "reason"}]. Only pushes after the last decision on a kind
-    count, so an undone mute needs a fresh streak before it comes back. Urgent pushes never count."""
-    now = _now() if now is None else now
-    with _LOCK:
-        d = _load()
-    by: dict = {}
-    for s in d["sent"]:
-        k = s.get("key") or ""
-        if not k or k in NO_LEARN or s.get("level") == "urgent":
+def _mute_reason(outcomes: list, vi: bool) -> str:
+    """Why a kind should be muted, or '' when its history does not justify it."""
+    total = len(outcomes)
+    if total >= STREAK and 'open' not in outcomes[-STREAK:]:
+        if vi:
+            return f'{STREAK} lần gần nhất tin này báo lên điện thoại, bạn đều không mở.'
+        return f'You did not open the last {STREAK} of these on your phone.'
+    taps = outcomes.count('open')
+    if total >= MIN_RESOLVED and taps / total < LOW_RATE:
+        if vi:
+            return f'Bạn chỉ mở {taps}/{total} lần tin này báo lên điện thoại.'
+        return f'You opened only {taps} of {total} of these on your phone.'
+    return ''
+
+
+def learn(now: float | None = None, seen: Callable[[dict], bool] | None = None) -> list[dict]:
+    """Kinds the owner keeps ignoring, as [{"key", "label", "reason"}].
+
+    Only pushes newer than the last decision on a kind are weighed, so after an undone mute the
+    kind must earn a new streak. Urgent pushes are left out.
+    """
+    moment = _when(now)
+    state = _snapshot()
+    decided_at = state['learned']
+    history: dict = {}
+    for push in state['sent']:
+        key = push.get('key') or ''
+        if not key or key in NO_LEARN or push.get('level') == 'urgent':
             continue
-        if float(s.get("ts") or 0) <= float(d["learned"].get(k) or 0):
+        if _ts(push) <= float(decided_at.get(key) or 0):
             continue
-        o = _outcome(s, now, seen)
-        if o in ("open", "close", "ignore"):
-            by.setdefault(k, []).append((o, s.get("label") or ""))
-    vi = _vi()
-    out = []
-    for k, rows in by.items():
-        outs = [o for o, _ in rows]
-        label = rows[-1][1]
-        opened = outs.count("open")
-        if len(outs) >= STREAK and all(o != "open" for o in outs[-STREAK:]):
-            reason = (f"{STREAK} lần gần nhất tin này báo lên điện thoại, bạn đều không mở." if vi else
-                      f"You did not open the last {STREAK} of these on your phone.")
-        elif len(outs) >= MIN_RESOLVED and opened / len(outs) < LOW_RATE:
-            reason = (f"Bạn chỉ mở {opened}/{len(outs)} lần tin này báo lên điện thoại." if vi else
-                      f"You opened only {opened} of {len(outs)} of these on your phone.")
-        else:
-            continue
-        out.append({"key": k, "label": label, "reason": reason})
-    return out
+        result = _outcome(push, moment, seen)
+        if result in _DECISIVE:
+            history.setdefault(key, []).append((result, push.get('label') or ''))
+
+    vi = _speaks_vi()
+    candidates = []
+    for key, rows in history.items():
+        reason = _mute_reason([result for result, _ in rows], vi)
+        if reason:
+            candidates.append({'key': key, 'label': rows[-1][1], 'reason': reason})
+    return candidates
 
 
-def mark_learned(key: str, now: Optional[float] = None) -> None:
-    now = _now() if now is None else now
-    with _LOCK:
-        d = _load()
-        d["learned"][str(key)] = now
-        _save(d)
+def mark_learned(key: str, now: float | None = None) -> None:
+    moment = _when(now)
+    with _editing() as state:
+        state['learned'][str(key)] = moment
 
 
-def stats(days: int = 7, now: Optional[float] = None, settings: Optional[dict] = None) -> dict:
-    """The week in numbers for the bell's filter: pushes, opened, and the kinds opened least."""
-    now = _now() if now is None else now
-    with _LOCK:
-        d = _load()
-        today = _today(d, now)
-    since = now - days * 86400
-    rows = [s for s in d["sent"] if float(s.get("ts") or 0) >= since and s.get("key") != "test"]
-    opened = sum(1 for s in rows if s.get("ev") == "open")
-    kinds: dict = {}
-    for s in rows:
-        k = s.get("key") or ""
-        e = kinds.setdefault(k, {"key": k, "label": s.get("label") or k, "sent": 0, "opened": 0})
-        e["sent"] += 1
-        e["opened"] += 1 if s.get("ev") == "open" else 0
-        e["label"] = s.get("label") or e["label"]
-    worst = sorted((v for v in kinds.values() if v["sent"] >= 3 and v["key"] != DIGEST_KEY),
-                   key=lambda v: (v["opened"] / v["sent"], -v["sent"]))[:3]
-    return {"days": days, "sent": len(rows), "opened": opened,
-            "open_rate": round(opened / len(rows), 2) if rows else 0.0,
-            "today": today, "budget": budget(settings), "digest": digest_on(settings),
-            "digest_times": list(DIGEST_TIMES), "least_opened": worst}
+def stats(days: int = 7, now: float | None = None, settings: dict | None = None) -> dict:
+    """Numbers for the bell filter over the last `days`: pushes, taps and the least opened kinds."""
+    moment = _when(now)
+    state = _snapshot()
+    pushed_today = _today(state, moment)
+    cutoff = moment - days * _DAY_S
+    window = [p for p in state['sent'] if _ts(p) >= cutoff and p.get('key') != 'test']
+    taps = len([p for p in window if p.get('ev') == 'open'])
+
+    per_kind: dict = {}
+    for push in window:
+        key = push.get('key') or ''
+        tally = per_kind.get(key)
+        if tally is None:
+            tally = per_kind[key] = {
+                'key': key,
+                'label': push.get('label') or key,
+                'sent': 0,
+                'opened': 0,
+            }
+        tally['sent'] += 1
+        if push.get('ev') == 'open':
+            tally['opened'] += 1
+        tally['label'] = push.get('label') or tally['label']
+
+    eligible = [t for t in per_kind.values() if t['sent'] >= 3 and t['key'] != DIGEST_KEY]
+    eligible.sort(key=lambda t: (t['opened'] / t['sent'], -t['sent']))
+
+    return {
+        'days': days,
+        'sent': len(window),
+        'opened': taps,
+        'open_rate': round(taps / len(window), 2) if window else 0.0,
+        'today': pushed_today,
+        'budget': budget(settings),
+        'digest': digest_on(settings),
+        'digest_times': list(DIGEST_TIMES),
+        'least_opened': eligible[:3],
+    }
 
 
-# ── D. the digest ───────────────────────────────────────────────────────────────────────────────────────────────────
-def queue_digest(item_id: str, group: str, title: str, now: Optional[float] = None) -> None:
-    now = _now() if now is None else now
-    with _LOCK:
-        d = _load()
-        q = [x for x in d["digest"]["queue"] if now - float(x.get("ts") or 0) < DIGEST_KEEP_S]
-        if not any(x.get("id") == item_id for x in q):
-            q.append({"id": str(item_id or ""), "group": str(group or "other"), "title": str(title or "")[:90], "ts": now})
-        d["digest"]["queue"] = q[-DIGEST_MAX:]
-        _save(d)
+# D: digest -----------------------------------------------------------------------------------------
 
 
-def digest_due(now: Optional[float] = None) -> str:
-    """The digest slot ("YYYY-MM-DD HH:MM") due now and not sent yet, or ""."""
-    now = _now() if now is None else now
-    dt = _local(now)
-    hhmm = dt.strftime("%H:%M")
-    past = [t for t in DIGEST_TIMES if t <= hhmm]
-    if not past:
-        return ""
-    slot = f"{dt.strftime('%Y-%m-%d')} {past[-1]}"
-    with _LOCK:
-        return "" if _load()["digest"].get("last_slot") == slot else slot
+def _fresh(queue: list, now: float) -> list:
+    return [item for item in queue if now - _ts(item) < DIGEST_KEEP_S]
 
 
-def take_digest(slot: str, now: Optional[float] = None) -> List[dict]:
-    """Close the slot and hand back what waited in it (fresher than a day)."""
-    now = _now() if now is None else now
-    with _LOCK:
-        d = _load()
-        items = [x for x in d["digest"]["queue"] if now - float(x.get("ts") or 0) < DIGEST_KEEP_S]
-        d["digest"] = {"queue": [], "last_slot": slot}
-        _save(d)
-    return items
+def queue_digest(item_id: str, group: str, title: str, now: float | None = None) -> None:
+    moment = _when(now)
+    with _editing() as state:
+        pending = _fresh(state['digest']['queue'], moment)
+        known = {item.get('id') for item in pending}
+        if item_id not in known:
+            pending.append(
+                {
+                    'id': str(item_id or ''),
+                    'group': str(group or 'other'),
+                    'title': _clip(title, 90),
+                    'ts': moment,
+                }
+            )
+        state['digest']['queue'] = pending[-DIGEST_MAX:]
 
 
-def digest_text(items: List[dict]) -> tuple:
-    """(title, body) of one digest push, two short lines: how many, then how many of each group."""
+def digest_due(now: float | None = None) -> str:
+    """The digest slot ("YYYY-MM-DD HH:MM") that is due and unsent, or an empty string."""
+    local = _owner_time(_when(now))
+    clock = local.strftime('%H:%M')
+    reached = [slot_time for slot_time in DIGEST_TIMES if slot_time <= clock]
+    if not reached:
+        return ''
+    slot = local.strftime('%Y-%m-%d') + ' ' + reached[-1]
+    already_sent = _snapshot()['digest'].get('last_slot') == slot
+    return '' if already_sent else slot
+
+
+def take_digest(slot: str, now: float | None = None) -> list[dict]:
+    """Mark `slot` as sent and return the queued items younger than a day."""
+    moment = _when(now)
+    with _editing() as state:
+        waiting = _fresh(state['digest']['queue'], moment)
+        state['digest'] = {'queue': [], 'last_slot': slot}
+    return waiting
+
+
+def digest_text(items: list[dict]) -> tuple:
+    """Title and body of the digest push: the total, then a count per group, biggest first."""
     import notify_policy
-    n = len(items)
-    counts: dict = {}
-    for x in items:
-        counts[x.get("group") or "other"] = counts.get(x.get("group") or "other", 0) + 1
-    parts = [f"{notify_policy.group_name(g)} {c}" for g, c in sorted(counts.items(), key=lambda kv: -kv[1])]
-    if _vi():
-        return f"{n} tin đáng xem trong chuông", ", ".join(parts)
-    return f"{n} notice{'s' if n != 1 else ''} worth a look in the bell", ", ".join(parts)
+
+    per_group: dict = {}
+    for item in items:
+        group = item.get('group') or 'other'
+        per_group[group] = per_group.get(group, 0) + 1
+    ranked = sorted(per_group.items(), key=lambda pair: -pair[1])
+    body = ', '.join(f'{notify_policy.group_name(group)} {n}' for group, n in ranked)
+    total = len(items)
+    if _speaks_vi():
+        return f'{total} tin đáng xem trong chuông', body
+    plural = '' if total == 1 else 's'
+    return f'{total} notice{plural} worth a look in the bell', body
 
 
-# ── E. urgent needs a reason, and a job that always claims it loses it ──────────────────────────────────────────────
-def act_check(key: str, claimed: bool, why: str = "") -> bool:
-    """Record one run's urgent claim. True when the claim stands: a reason from URGENT_WHY, and the job does not claim
-    urgent on more than ACT_SHARE of its last ACT_WINDOW runs (once it has ACT_MIN of them)."""
-    k = str(key or "")[:140]
-    with _LOCK:
-        d = _load()
-        runs = (d["act"].get(k) or []) + [1 if claimed else 0]
-        d["act"][k] = runs[-ACT_WINDOW:]
-        if len(d["act"]) > 500:
-            for old in list(d["act"])[:100]:
-                d["act"].pop(old, None)
-        _save(d)
-    if not claimed or str(why or "") not in URGENT_WHY:
+# E: urgent claims ----------------------------------------------------------------------------------
+
+
+def act_check(key: str, claimed: bool, why: str = '') -> bool:
+    """Log one run's urgent claim and say whether it stands.
+
+    It stands when `why` is one of URGENT_WHY and the job has not claimed urgent on more than
+    ACT_SHARE of its last ACT_WINDOW runs (judged only once ACT_MIN runs exist).
+    """
+    job = _clip(key, 140)
+    with _editing() as state:
+        jobs = state['act']
+        history = list(jobs.get(job) or [])
+        history.append(1 if claimed else 0)
+        recent = history[-ACT_WINDOW:]
+        jobs[job] = recent
+        if len(jobs) > _ACT_JOBS_MAX:
+            for stale in list(jobs)[:_ACT_JOBS_DROP]:
+                jobs.pop(stale, None)
+    if not claimed or str(why or '') not in URGENT_WHY:
         return False
-    recent = runs[-ACT_WINDOW:]
-    return len(recent) < ACT_MIN or sum(recent) / len(recent) <= ACT_SHARE
+    if len(recent) < ACT_MIN:
+        return True
+    return sum(recent) / len(recent) <= ACT_SHARE
 
 
 def reset() -> None:
-    """Forget everything (tests)."""
+    """Wipe all state (used by tests)."""
     with _LOCK:
-        _save(_blank())
+        _write_state(_empty_state())

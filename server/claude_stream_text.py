@@ -1,187 +1,248 @@
-"""Claude Code answers stream piece by piece, like ChatGPT.
+"""Stream Claude Code answers to the chat word by word instead of a paragraph at a time.
 
-Why: `claude_sdk_engine.map_message` only turns a COMPLETE AssistantMessage into a `text` event, so the dashboard got
-a whole paragraph at once, while Codex sends every `item/agentMessage/delta` as its own small `text` event. The
-engine already asks Claude Code for partial messages (`include_partial_messages`, turned on together with
-`include_hook_events` for the completion watch), so the deltas arrive as StreamEvent and were simply dropped.
+Background: `claude_sdk_engine.map_message` emits a `text` event only for a COMPLETE
+AssistantMessage, so the dashboard received whole paragraphs, while Codex forwards every
+`item/agentMessage/delta` as a small `text` event. The engine already requests partial messages
+from Claude Code (`include_partial_messages`, enabled along with `include_hook_events` for the
+completion watch); the deltas came in as StreamEvent and were thrown away.
 
-How: claude_sdk_engine.py is pinned by the native qualification evidence (see plan_limits.cai_vao_claude_sdk), so
-it is not edited. This wraps its module-level `map_message` the same way the cache counter and the plan meter do:
-- a root `text_delta` StreamEvent becomes a `text` event with just that piece;
-- the complete AssistantMessage that follows drops the text it would repeat (exact match with what was streamed),
-  or keeps only the part that never streamed (prefix match). Anything that does not match passes through as before,
-  so a lost delta never loses words. Tool calls, results and the final event are untouched.
-- sub-agent stream events (parent_tool_use_id set) are left alone: their AssistantMessage text passes as before.
+claude_sdk_engine.py itself is frozen by the native qualification evidence (see
+plan_limits.cai_vao_claude_sdk), so instead its module-level `map_message` is wrapped, like the
+cache counter and the plan meter already do:
+- a root StreamEvent carrying a `text_delta` turns into a `text` event holding only that piece;
+- the complete AssistantMessage arriving afterwards drops text that already streamed (exact
+  match) or keeps just the unstreamed remainder (prefix match). Text that matches nothing is
+  passed on unchanged, so a lost delta never costs words. Tool calls, tool results and the final
+  event are not touched;
+- stream events of sub-agents (parent_tool_use_id set) are ignored, so their AssistantMessage
+  text goes through as before.
 
-Nothing changes when the binary sends no StreamEvent (old CLI, the bundled one): there is nothing to drop.
-`NAOTA_CLAUDE_STREAM_TEXT=0` turns it off.
+A CLI that sends no StreamEvent (older or bundled builds) sees no change: nothing gets dropped.
+Set `NAOTA_CLAUDE_STREAM_TEXT=0` to switch the streaming off.
 
-2026-11-16: a new text block after earlier text of the same turn starts a new paragraph (`text_breaks.lead`). The
-text written before a tool call and the text written after it used to reach the chat glued together ("... cần đăng
-nhập.Xong mục 3"). A block is new at its `content_block_start`, at its first delta when no start came, and when a
-complete AssistantMessage brings text that never streamed. The rest of a block that streamed only in part is not.
-"""
+Since 2026-11-16 a fresh text block that follows earlier text in the same turn begins a new
+paragraph (`text_breaks.lead`); text from before and after a tool call used to arrive glued
+together ("... cần đăng nhập.Xong mục 3"). A block counts as fresh at its `content_block_start`,
+at its first delta when no start was seen, and when a complete AssistantMessage carries text that
+never streamed. The remainder of a partly streamed block is not fresh."""
 
 from __future__ import annotations
 
+import functools
 import os
-import threading
+from threading import Lock
 
 import text_breaks
 
-_LOCK = threading.Lock()
-# session_id -> {"msg": message id of the root message streaming now, "blocks": {index: text so far},
-#                 "tail": how this turn's text ends so far, "fresh": indexes started but with no text yet}
-_STATE: dict = {}
-_MAX_SESSIONS = 256
+_LOCK = Lock()
+# Per session id: "msg" is the id of the root message now streaming, "blocks" maps block index
+# to its text so far, "tail" holds the last characters shown this turn, and "fresh" the indexes
+# that started without any text yet.
+_STATE: dict[str, dict] = {}
+_SESSION_LIMIT = 256
+_TAIL_CHARS = 4
+_OFF_VALUES = frozenset(('0', 'false', 'off', 'no'))
 
 
-def bat() -> bool:
-    return (os.environ.get('NAOTA_CLAUDE_STREAM_TEXT') or '1').strip().lower() not in (
-        '0',
-        'false',
-        'off',
-        'no',
-    )
+def _enabled() -> bool:
+    setting = os.environ.get('NAOTA_CLAUDE_STREAM_TEXT') or '1'
+    return setting.strip().lower() not in _OFF_VALUES
 
 
-def _state(sid: str) -> dict:
-    st = _STATE.get(sid)
-    if st is None:
-        if len(_STATE) >= _MAX_SESSIONS:
-            _STATE.pop(next(iter(_STATE)))
-        st = _STATE[sid] = {'msg': None, 'blocks': {}, 'tail': '', 'fresh': set()}
-    return st
+def _session_of(msg) -> str:
+    return str(getattr(msg, 'session_id', '') or '')
 
 
-def _piece(st: dict, piece: str, new: bool) -> dict:
-    """The text event for `piece`. A new block after earlier text of this turn starts on a new paragraph."""
-    before = text_breaks.lead(st['tail'], piece) if new else ''
-    st['tail'] = (st['tail'] + before + piece)[-4:]
-    return {'type': 'text', 'content': before + piece}
+def _session_state(sid: str) -> dict:
+    """The stream state of a session, created on first use (oldest session evicted when full)."""
+    found = _STATE.get(sid)
+    if found is not None:
+        return found
+    if len(_STATE) >= _SESSION_LIMIT:
+        del _STATE[next(iter(_STATE))]
+    created = {'msg': None, 'blocks': {}, 'tail': '', 'fresh': set()}
+    _STATE[sid] = created
+    return created
 
 
-def _on_stream(msg) -> list:
-    if getattr(msg, 'parent_tool_use_id', None):
+def _emit(state: dict, text: str, starts_block: bool) -> dict:
+    """A `text` event for `text`; a block starting after earlier text gets a paragraph break."""
+    prefix = text_breaks.lead(state['tail'], text) if starts_block else ''
+    shown = prefix + text
+    state['tail'] = (state['tail'] + shown)[-_TAIL_CHARS:]
+    return {'type': 'text', 'content': shown}
+
+
+def _message_start(sid: str, event: dict) -> list:
+    state = _session_state(sid)
+    state['msg'] = (event.get('message') or {}).get('id')
+    state['blocks'] = {}
+    state['fresh'] = set()
+    return []
+
+
+def _block_start(sid: str, event: dict) -> list:
+    block = event.get('content_block') or {}
+    if block.get('type') != 'text':
         return []
-    ev = getattr(msg, 'event', None) or {}
-    if not isinstance(ev, dict):
+    state = _session_state(sid)
+    index = event.get('index', 0)
+    opening = str(block.get('text') or '')
+    state['blocks'][index] = opening
+    if not opening:
+        state['fresh'].add(index)
         return []
-    kind = ev.get('type')
-    sid = str(getattr(msg, 'session_id', '') or '')
-    out = []
+    return [_emit(state, opening, True)]
+
+
+def _block_delta(sid: str, event: dict) -> list:
+    delta = event.get('delta') or {}
+    if delta.get('type') != 'text_delta':
+        return []
+    addition = str(delta.get('text') or '')
+    if not addition:
+        return []
+    state = _session_state(sid)
+    index = event.get('index', 0)
+    blocks = state['blocks']
+    # A delta opens a block when its start carried no text, or when no start was seen at all.
+    opens = index in state['fresh'] or index not in blocks
+    state['fresh'].discard(index)
+    blocks[index] = blocks.get(index, '') + addition
+    return [_emit(state, addition, opens)]
+
+
+_STREAM_HANDLERS = {
+    'message_start': _message_start,
+    'content_block_start': _block_start,
+    'content_block_delta': _block_delta,
+}
+
+
+def _stream_pieces(msg) -> list:
+    """Text events for one root StreamEvent (sub-agent events yield nothing)."""
+    event = getattr(msg, 'event', None) or {}
+    if getattr(msg, 'parent_tool_use_id', None) or not isinstance(event, dict):
+        return []
+    handler = _STREAM_HANDLERS.get(event.get('type'))
+    if handler is None:
+        return []
+    sid = _session_of(msg)
     with _LOCK:
-        if kind == 'message_start':
-            st = _state(sid)
-            st['msg'] = (ev.get('message') or {}).get('id')
-            st['blocks'] = {}
-            st['fresh'] = set()
-        elif kind == 'content_block_start':
-            block = ev.get('content_block') or {}
-            if block.get('type') == 'text':
-                st = _state(sid)
-                i = ev.get('index', 0)
-                piece = str(block.get('text') or '')
-                st['blocks'][i] = piece
-                if piece:
-                    out.append(_piece(st, piece, True))
-                else:
-                    st['fresh'].add(i)
-        elif kind == 'content_block_delta':
-            delta = ev.get('delta') or {}
-            if delta.get('type') == 'text_delta':
-                piece = str(delta.get('text') or '')
-                if piece:
-                    st = _state(sid)
-                    blocks = st['blocks']
-                    i = ev.get('index', 0)
-                    new = i in st['fresh'] or i not in blocks
-                    st['fresh'].discard(i)
-                    blocks[i] = blocks.get(i, '') + piece
-                    out.append(_piece(st, piece, new))
-    return out
+        return handler(sid, event)
 
 
-def _on_assistant(msg, events: list) -> list:
+def _belongs_to(state, message_id) -> bool:
+    """Whether the streamed blocks in `state` are pieces of this message."""
+    if not state or not state['blocks']:
+        return False
+    streaming_id = state['msg']
+    # Another message is streaming when both ids are known and differ.
+    return not (message_id and streaming_id and message_id != streaming_id)
+
+
+def _unshown_part(state: dict, pending: list, content: str):
+    """The text event still to show for `content`, or None when the stream already showed it all.
+
+    A matched streamed piece is taken out of `pending` so it is not matched twice."""
+    prior = next((text for text in pending if content.startswith(text)), None)
+    if prior is None:
+        # Nothing streamed for this text: it is a block of its own.
+        return _emit(state, content, True)
+    pending.remove(prior)
+    remainder = content[len(prior) :]
+    # Only the start of this block streamed; show the rest.
+    return _emit(state, remainder, False) if remainder else None
+
+
+def _without_streamed_text(msg, events: list) -> list:
+    """Remove from a complete AssistantMessage the text the stream has already shown."""
     if getattr(msg, 'parent_tool_use_id', None):
         return events
-    sid = str(getattr(msg, 'session_id', '') or '')
+    sid = _session_of(msg)
     with _LOCK:
-        st = _STATE.get(sid)
-        streamed = bool(st and st['blocks'])
-        mid = getattr(msg, 'message_id', None)
-        if streamed and mid and st['msg'] and mid != st['msg']:
-            streamed = False  # a different message: what streamed belongs elsewhere
-        st = st or _state(sid)
-        pending = [st['blocks'][k] for k in sorted(st['blocks'])] if streamed else []
-        pending = [p for p in pending if p]
-        out = []
-        for ev in events:
-            if not (isinstance(ev, dict) and ev.get('type') == 'text'):
-                out.append(ev)
-                continue
-            content = str(ev.get('content') or '')
-            hit = next((p for p in pending if content == p or content.startswith(p)), None)
-            if hit is None:
-                out.append(
-                    {**ev, **_piece(st, content, True)}
-                )  # text that never streamed: a block of its own
-                continue
-            pending.remove(hit)
-            rest = content[len(hit) :]
-            if rest:
-                out.append(
-                    {**ev, **_piece(st, rest, False)}
-                )  # the end of a block that streamed in part
+        known = _STATE.get(sid)
+        streamed = _belongs_to(known, getattr(msg, 'message_id', None))
+        state = known or _session_state(sid)
+        pending = []
         if streamed:
-            # What was matched is consumed: Claude Code may send one AssistantMessage per block with the same id.
-            st['blocks'] = {i: t for i, t in st['blocks'].items() if t in pending}
-    return out
+            pending = [text for _, text in sorted(state['blocks'].items()) if text]
+        kept = []
+        for event in events:
+            if not isinstance(event, dict) or event.get('type') != 'text':
+                kept.append(event)
+            else:
+                shown = _unshown_part(state, pending, str(event.get('content') or ''))
+                if shown is not None:
+                    kept.append({**event, **shown})
+        if streamed:
+            # Claude Code may send one AssistantMessage per block under the same id, so each
+            # streamed block is used up once it has been matched.
+            state['blocks'] = {i: t for i, t in state['blocks'].items() if t in pending}
+    return kept
 
 
-def _on_result(msg) -> None:
-    sid = str(getattr(msg, 'session_id', '') or '')
-    with _LOCK:
-        _STATE.pop(sid, None)
+def _locked(fn):
+    @functools.wraps(fn)
+    def guarded(*args):
+        with _LOCK:
+            return fn(*args)
+
+    return guarded
 
 
-def _on_turn_start(msg) -> None:
-    """A new turn begins (the `init` system message): nothing shown yet, so its first text needs no break."""
+@_locked
+def _forget_session(msg) -> None:
+    _STATE.pop(_session_of(msg), None)
+
+
+@_locked
+def _turn_started(msg) -> None:
+    """The `init` system message opens a turn; nothing is shown yet, so no break is needed."""
     data = getattr(msg, 'data', None) or {}
     if getattr(msg, 'subtype', '') == 'init' and isinstance(data, dict):
-        with _LOCK:
-            _STATE.pop(str(data.get('session_id') or ''), None)
+        _STATE.pop(str(data.get('session_id') or ''), None)
+
+
+def _wrapper_chain(fn):
+    """fn, then each function it wraps (followed through `__wrapped__`)."""
+    while fn is not None:
+        yield fn
+        fn = getattr(fn, '__wrapped__', None)
+
+
+def _already_wrapped(fn) -> bool:
+    return any(getattr(layer, '_stream_text', False) for layer in _wrapper_chain(fn))
 
 
 def cai_vao_claude_sdk() -> bool:
-    """Install the wrapper on claude_sdk_engine.map_message. Idempotent across the whole wrapper chain."""
-    import claude_sdk_engine as eng
+    """Wrap claude_sdk_engine.map_message; calling again (or under other wrappers) adds nothing."""
+    import claude_sdk_engine as engine
 
-    f = eng.map_message
-    while f is not None:
-        if getattr(f, '_stream_text', False):
-            return True
-        f = getattr(f, '__wrapped__', None)
-    goc = eng.map_message
+    if _already_wrapped(engine.map_message):
+        return True
+    inner = engine.map_message
 
     def map_message(msg):
-        out = goc(msg)
+        result = inner(msg)
+        kind = type(msg).__name__
         try:
-            name = type(msg).__name__
-            if name == 'SystemMessage':
-                _on_turn_start(msg)
-            elif name == 'StreamEvent':
-                # NAOTA_CLAUDE_STREAM_TEXT=0 stops the pieces; the paragraph breaks below still apply.
-                return (out[0] + _on_stream(msg), out[1]) if bat() else out
-            elif name == 'AssistantMessage':
-                return _on_assistant(msg, out[0]), out[1]
-            elif name == 'ResultMessage':
-                _on_result(msg)
-        except Exception:  # noqa: BLE001 - streaming is a nicety, never break a turn
+            if kind == 'StreamEvent':
+                # With streaming off no pieces are added, but paragraph breaks still work.
+                if not _enabled():
+                    return result
+                return result[0] + _stream_pieces(msg), result[1]
+            if kind == 'AssistantMessage':
+                return _without_streamed_text(msg, result[0]), result[1]
+            if kind == 'SystemMessage':
+                _turn_started(msg)
+            elif kind == 'ResultMessage':
+                _forget_session(msg)
+        except Exception:  # noqa: BLE001 - live text is a bonus; a turn must never fail over it
             pass
-        return out
+        return result
 
     map_message._stream_text = True
-    map_message.__wrapped__ = goc
-    eng.map_message = map_message
+    map_message.__wrapped__ = inner
+    engine.map_message = map_message
     return True

@@ -1,170 +1,225 @@
-"""The task plan an engine keeps while it works through a turn, for the plan card in the chat.
+"""The checklist an engine keeps during a turn, read out for the plan card in the chat.
 
-Claude's own app shows a "Plan" checklist beside a long task (what is done, what runs now, what is
-left) and Naota showed nothing. The engines already make that list: Claude Code calls `TodoWrite` (or `TaskCreate` /
-`TaskUpdate` in newer builds), Codex sends `turn/plan/updated` (app-server) or a `todo_list` item (`codex exec`), Grok
-Build calls `todo_write`. main.py used to keep only one line of the call for the step block ("Update task list"), so
-the list itself was thrown away.
+Claude's own app puts a "Plan" list next to a long task (done, running now, still to do); Naota had
+nothing like it. Yet the engines already produce that list: Claude Code calls `TodoWrite` (newer builds
+use `TaskCreate` / `TaskUpdate`), Codex emits `turn/plan/updated` (app-server) or a `todo_list` item
+(`codex exec`), and Grok Build calls `todo_write`. main.py only kept a one-line label of the call for the
+step block ("Update task list"), so the list itself was lost.
 
-`plan_op(ev)` reads a `tool_call` event and returns what changed in the plan, or None for any other tool:
+`plan_op(ev)` looks at a `tool_call` event and returns the change to the plan, or None for other tools:
 
-  {"op": "set", "items": [{"text", "status"}]}      the whole list (TodoWrite, update_plan, todo_list...)
-  {"op": "add", "text"}                             one new item (TaskCreate; its id comes in the tool result)
-  {"op": "update", "id", "status"?, "text"?}        one item changed (TaskUpdate); status "deleted" removes it
+  {"op": "set", "items": [{"text", "status"}]}      the full list (TodoWrite, update_plan, todo_list...)
+  {"op": "add", "text"}                             a single new item (TaskCreate; the id arrives in the result)
+  {"op": "update", "id", "status"?, "text"?}        a single item changed (TaskUpdate); "deleted" removes it
 
-`status` is always one of "pending", "active", "done". `fields(ev)` puts the op in a WebSocket frame under
-`plan`. The dashboard (chat-steps.js) merges the ops into the turn's step state and draws the checklist.
+`status` is always "pending", "active" or "done". `fields(ev)` wraps the op for a WebSocket frame under
+`plan`, and the dashboard (chat-steps.js) folds the ops into the turn's step state and draws the list.
 
-No model call, no extra tokens: this only reads what the engine already sent. Read-only and never raises.
+It only reads what the engine already sent: no model call, no extra tokens, nothing written, no raise.
 """
+
+import contextlib
 import json
 import re
 
-MAX_ITEMS = 30     # a plan longer than this is a log, not a checklist
-MAX_TEXT = 200     # one line in the chat
+MAX_ITEMS = 30  # past this many entries it is a log, not a checklist
+MAX_TEXT = 200  # a single line in the chat
 
-# Tools that send the WHOLE list each time. Names as the engines spell them; the short name after "mcp__x__" counts.
-_SET_TOOLS = re.compile(r"^(todowrite|todo_write|write_todos|update_todos|todo_update|update_plan|todo_list|naota_plan)$")
-_ADD_TOOLS = re.compile(r"^(taskcreate|task_create)$")
-_UPDATE_TOOLS = re.compile(r"^(taskupdate|task_update)$")
+# Tool names (as each engine spells them, lower-cased; for "mcp__x__name" only "name" counts).
+_SENDS_WHOLE_LIST = frozenset(
+    (
+        'todowrite',
+        'todo_write',
+        'write_todos',
+        'update_todos',
+        'todo_update',
+        'update_plan',
+        'todo_list',
+        'naota_plan',
+    )
+)
+_ADDS_ONE = frozenset(('taskcreate', 'task_create'))
+_UPDATES_ONE = frozenset(('taskupdate', 'task_update'))
 
-# Keys that may hold the list, then keys that may hold one item's words.
-_LIST_KEYS = ("todos", "plan", "items", "tasks", "steps")
-_TEXT_KEYS = ("content", "step", "text", "title", "subject", "description", "task", "name")
+# Where the list may sit, then where one entry's wording may sit, in order of preference.
+_LIST_KEYS = ('todos', 'plan', 'items', 'tasks', 'steps')
+_TEXT_KEYS = ('content', 'step', 'text', 'title', 'subject', 'description', 'task', 'name')
+_ARG_KEYS = ('input', 'arguments', 'parameters', 'args')
 
-_ACTIVE = {"in_progress", "inprogress", "in-progress", "active", "running", "doing", "started", "current"}
-_DONE = {"completed", "complete", "done", "finished", "success", "succeeded", "cancelled", "canceled", "skipped"}
-
-
-def _short_name(name) -> str:
-    n = str(name or "").strip()
-    m = re.match(r"^mcp__.+?__(.+)$", n)
-    return (m.group(1) if m else n).lower()
-
-
-def _as_dict(v):
-    if isinstance(v, str) and v.strip()[:1] == "{":
-        try:
-            v = json.loads(v)
-        except Exception:
-            return None
-    return v if isinstance(v, dict) else None
-
-
-def _status(item: dict) -> str:
-    if item.get("completed") is True or item.get("done") is True:
-        return "done"
-    s = str(item.get("status") or item.get("state") or "").strip().lower().replace(" ", "_")
-    if s in _ACTIVE:
-        return "active"
-    if s in _DONE:
-        return "done"
-    return "pending"
-
-
-def _one_line(s) -> str:
-    s = " ".join(str(s or "").split())
-    return s if len(s) <= MAX_TEXT else s[:MAX_TEXT - 1].rstrip() + "…"
+_ACTIVE_WORDS = frozenset(
+    ('in_progress', 'inprogress', 'in-progress', 'active', 'running', 'doing', 'started', 'current')
+)
+_DONE_WORDS = frozenset(
+    (
+        'completed',
+        'complete',
+        'done',
+        'finished',
+        'success',
+        'succeeded',
+        'cancelled',
+        'canceled',
+        'skipped',
+    )
+)
+_MCP_PREFIXED = re.compile(r'^mcp__.+?__(.+)$')
 
 
-def _text(item: dict) -> str:
-    for k in _TEXT_KEYS:
-        v = item.get(k)
-        if isinstance(v, str) and v.strip():
-            return _one_line(v)
-    return ""
+def _short_name(raw) -> str:
+    name = str(raw or '').strip()
+    prefixed = _MCP_PREFIXED.match(name)
+    if prefixed:
+        name = prefixed.group(1)
+    return name.lower()
 
 
-def _payloads(ev: dict):
-    """Every dict that may carry the tool's arguments, nearest first."""
-    out = []
-    for k in ("input", "arguments", "parameters", "args"):
-        d = _as_dict(ev.get(k))
-        if d is not None:
-            out.append(d)
-    it = ev.get("item")
-    if isinstance(it, dict):
-        out.append(it)    # Codex exec todo_list: {"type": "todo_list", "items": [...]}
-        for k in ("input", "arguments", "parameters", "args"):
-            d = _as_dict(it.get(k))
-            if d is not None:
-                out.append(d)
-    return out
+def _parse_object(text: str):
+    with contextlib.suppress(Exception):
+        return json.loads(text)
+    return None
 
 
-def _items(ev: dict):
-    for d in _payloads(ev):
-        for k in _LIST_KEYS:
-            v = d.get(k)
-            if not isinstance(v, list):
+def _as_dict(value):
+    if isinstance(value, str) and value.strip().startswith('{'):
+        value = _parse_object(value)
+    return value if isinstance(value, dict) else None
+
+
+def _status(entry: dict) -> str:
+    if entry.get('completed') is True or entry.get('done') is True:
+        return 'done'
+    word = str(entry.get('status') or entry.get('state') or '')
+    word = word.strip().lower().replace(' ', '_')
+    if word in _ACTIVE_WORDS:
+        return 'active'
+    return 'done' if word in _DONE_WORDS else 'pending'
+
+
+def _one_line(value) -> str:
+    flat = ' '.join(str(value or '').split())
+    if len(flat) <= MAX_TEXT:
+        return flat
+    return flat[: MAX_TEXT - 1].rstrip() + '…'
+
+
+def _text(entry: dict) -> str:
+    for key in _TEXT_KEYS:
+        candidate = entry.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            return _one_line(candidate)
+    return ''
+
+
+def _argument_dicts(holder: dict) -> list:
+    found = (_as_dict(holder.get(key)) for key in _ARG_KEYS)
+    return [d for d in found if d is not None]
+
+
+def _payloads(ev: dict) -> list:
+    """Every dict that may hold the tool's arguments, closest first."""
+    candidates = _argument_dicts(ev)
+    nested = ev.get('item')
+    if isinstance(nested, dict):
+        # Codex exec sends the list itself as an item: {"type": "todo_list", "items": [...]}.
+        candidates.append(nested)
+        candidates.extend(_argument_dicts(nested))
+    return candidates
+
+
+def _entry(raw):
+    if isinstance(raw, str):
+        return {'text': _one_line(raw), 'status': 'pending'} if raw.strip() else None
+    if isinstance(raw, dict):
+        wording = _text(raw)
+        return {'text': wording, 'status': _status(raw)} if wording else None
+    return None
+
+
+def _items(event: dict):
+    for payload in _payloads(event):
+        for key in _LIST_KEYS:
+            listed = payload.get(key)
+            if not isinstance(listed, list):
                 continue
-            items = []
-            for x in v:
-                if isinstance(x, str) and x.strip():
-                    items.append({"text": _one_line(x), "status": "pending"})
-                elif isinstance(x, dict):
-                    t = _text(x)
-                    if t:
-                        items.append({"text": t, "status": _status(x)})
-            if items:
-                return items[:MAX_ITEMS]
+            entries = [e for e in map(_entry, listed) if e is not None]
+            if entries:
+                return entries[:MAX_ITEMS]
     return None
 
 
-def _first(ev: dict, keys):
-    for d in _payloads(ev):
-        for k in keys:
-            v = d.get(k)
-            if isinstance(v, (str, int)) and str(v).strip():
-                return str(v).strip()
-    return ""
+def _first(ev: dict, keys) -> str:
+    for payload in _payloads(ev):
+        for key in keys:
+            value = payload.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                return str(value).strip()
+    return ''
 
 
-def plan_op(ev):
-    """The plan change carried by one `tool_call` event, or None when the tool is not a plan tool."""
-    try:
-        if not isinstance(ev, dict):
-            return None
-        name = _short_name(ev.get("name") or ev.get("tool") or (ev.get("item") or {}).get("type"))
-        if _SET_TOOLS.match(name):
-            items = _items(ev)
-            return {"op": "set", "items": items} if items else None
-        if _ADD_TOOLS.match(name):
-            t = _one_line(_first(ev, ("subject", "title", "content", "description")))
-            return {"op": "add", "text": t} if t else None
-        if _UPDATE_TOOLS.match(name):
-            tid = _first(ev, ("taskId", "task_id", "id"))
-            if not tid:
-                return None
-            op = {"op": "update", "id": tid}
-            raw = _first(ev, ("status",)).lower()
-            if raw == "deleted":
-                op["status"] = "deleted"
-            elif raw:
-                op["status"] = _status({"status": raw})
-            t = _one_line(_first(ev, ("subject", "title")))
-            if t:
-                op["text"] = t
-            return op
-    except Exception:
-        pass
-    return None
+def _tool_name(ev: dict) -> str:
+    nested = ev.get('item') or {}
+    return _short_name(ev.get('name') or ev.get('tool') or nested.get('type'))
 
 
-def fields(ev) -> dict:
-    """{"plan": op} for a plan tool, else {}: spread into a `tool_call` frame with `**turn_plan.fields(ev)`."""
-    op = plan_op(ev)
-    return {"plan": op} if op else {}
+def _set_op(ev: dict):
+    entries = _items(ev)
+    return {'op': 'set', 'items': entries} if entries else None
 
 
-def from_codex_notification(params: dict):
-    """A Codex app-server `turn/plan/updated` notification as a `tool_call` event named update_plan, or None.
+def _add_op(ev: dict):
+    wording = _one_line(_first(ev, ('subject', 'title', 'content', 'description')))
+    return {'op': 'add', 'text': wording} if wording else None
 
-    Params: {"explanation": str|None, "plan": [{"step": str, "status": "pending"|"inProgress"|"completed"}]}."""
-    try:
-        plan = (params or {}).get("plan")
-        if not isinstance(plan, list) or not plan:
-            return None
-        return {"type": "tool_call", "name": "update_plan", "input": {"plan": plan}}
-    except Exception:
+
+def _update_op(ev: dict):
+    task_id = _first(ev, ('taskId', 'task_id', 'id'))
+    if not task_id:
         return None
+    change = {'op': 'update', 'id': task_id}
+    requested = _first(ev, ('status',)).lower()
+    if requested == 'deleted':
+        change['status'] = 'deleted'
+    elif requested:
+        change['status'] = _status({'status': requested})
+    wording = _one_line(_first(ev, ('subject', 'title')))
+    if wording:
+        change['text'] = wording
+    return change
+
+
+_BUILDERS = (
+    (_SENDS_WHOLE_LIST, _set_op),
+    (_ADDS_ONE, _add_op),
+    (_UPDATES_ONE, _update_op),
+)
+
+
+def plan_op(event):
+    """What one `tool_call` event changes in the plan, or None when it is not a plan tool."""
+    if isinstance(event, dict):
+        # Never raises: a malformed event simply carries no plan change.
+        with contextlib.suppress(Exception):
+            name = _tool_name(event)
+            for names, build in _BUILDERS:
+                if name in names:
+                    return build(event)
+    return None
+
+
+def fields(event) -> dict:
+    """{"plan": op} for a plan tool, otherwise {}; spread into a `tool_call` frame as `**turn_plan.fields(ev)`."""
+    change = plan_op(event)
+    if not change:
+        return {}
+    return {'plan': change}
+
+
+def from_codex_notification(notification: dict):
+    """A Codex app-server `turn/plan/updated` notification turned into a `tool_call` event named
+    update_plan, or None.
+
+    Params look like {"explanation": str|None, "plan": [{"step": str, "status": "pending"|"inProgress"|"completed"}]}."""
+    steps = notification.get('plan') if isinstance(notification, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return None
+    return {'type': 'tool_call', 'name': 'update_plan', 'input': {'plan': steps}}

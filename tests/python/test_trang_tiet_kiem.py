@@ -68,9 +68,15 @@ check("CANARY: không còn tên cũ 'Tối đa'", 'Tối đa' not in _nhan.value
 # Đây chính là yêu cầu: trong mức dùng, chế độ tiết kiệm nằm ngay trên đầu
 # tiên. Soi THỨ TỰ GHÉP CHUỖI thật, không soi định nghĩa hàm - hàm có thể tồn tại mà
 # không bao giờ được ghép vào trang.
-check('có khối chọn mức trong trang Mức dùng', 'function mucHtml(' in _USAGE)
-_i_ghep = _USAGE.find('mucHtml(state.muc) + bar1')
-check('CANARY: khối chọn mức ghép TRƯỚC thanh lọc kỳ và mọi con số', _i_ghep != -1)
+check('có khối chọn mức trong trang Mức dùng', 'function levelStripHtml(' in _USAGE)
+_i_ghep = _USAGE.find('const parts = [')
+check(
+    'CANARY: khối chọn mức ghép TRƯỚC thanh lọc kỳ và mọi con số',
+    _i_ghep != -1
+    and _USAGE.find('levelStripHtml(view.levels),', _i_ghep)
+    < _USAGE.find('filterBarHtml(),', _i_ghep)
+    < _USAGE.find('statCardsHtml(', _i_ghep),
+)
 check(
     'và có tiêu đề người đọc hiểu',
     'usage.muc.strip' in _USAGE and 'Chế độ tiết kiệm token' in _VI.get('usage.muc.strip', ''),
@@ -222,8 +228,13 @@ check(
 
 # Giao diện phải THẬT SỰ vẽ con số đó ra, không chỉ định nghĩa biến rồi bỏ đó.
 _nut = _USAGE[_USAGE.find('data-muc="') :][:900]
-check('CANARY: nút mức có ghép phần trăm vào', 'pct' in _nut and 'm.phan_tram' in _USAGE)
-check('CANARY: và ghép token mỗi lượt vào', 'tok' in _nut and 'm.token_moi_request' in _USAGE)
+check(
+    'CANARY: nút mức có ghép phần trăm vào', 'saving +' in _nut and 'estimate.phan_tram' in _USAGE
+)
+check(
+    'CANARY: và ghép token mỗi lượt vào',
+    'perTurn +' in _nut and 'estimate.token_moi_request' in _USAGE,
+)
 check('có CSS cho hai thứ đó', '.tk-muc-pct{' in _USAGE and '.tk-muc-tok{' in _USAGE)
 check('giao diện đọc đúng trường API trả về', 'd.uoc_tinh' in _USAGE)
 
@@ -266,7 +277,7 @@ for _f in ('d.muc', 'd.danh_sach', 'd.tu_chon', 'd.uoc_tinh', 'd.do_duoc'):
     check(f"giao diện đọc '{_f}'", _f in _USAGE)
 check(
     'giao diện gọi đúng endpoint gọn',
-    '"/runtime/muc"' in _USAGE and '/runtime/diagnostics' not in _USAGE,
+    "'/runtime/muc'" in _USAGE and '/runtime/diagnostics' not in _USAGE,
 )
 
 
@@ -361,7 +372,10 @@ check(
 )
 
 # Giao diện phải VẼ RA, và phải nói đúng mức tin cậy của từng con số.
-check('giao diện vẽ khối quy đổi tiền', 'tk-tien' in _USAGE and 'function tienHtml(' in _USAGE)
+check(
+    'giao diện vẽ khối quy đổi tiền',
+    'tk-tien' in _USAGE and 'function savingsMoneyBlock(' in _USAGE,
+)
 check(
     'giao diện đọc đủ ba trường mới',
     'token_tiet_kiem' in _USAGE and 'token_thang' in _USAGE and 'usd_thang' in _USAGE,
@@ -415,11 +429,11 @@ check(
 _src_acr = (ROOT / 'server' / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
 check(
     'CANARY: Phase 8 thật sự GHIM tên đường đó',
-    'pin_execution_path(\n                    trace, "sources"' in _src_acr,
+    "pin_execution_path(\n                trace, 'sources'" in _src_acr,
 )
 check(
     'ghim hỏng thì nuốt, không phá lượt chat',
-    'except Exception:  # noqa: BLE001 - ghim hỏng không được phá lượt chat' in _src_acr,
+    'except Exception:  # noqa: BLE001 - a failed pin must not break the chat turn' in _src_acr,
 )
 
 # ============================================================
@@ -458,9 +472,9 @@ check(
 # phải mang nhãn - nằm ở test_duong_tat_bi_chan.
 check(
     'CANARY: các nhánh engine đều gắn thông tin đường chạy',
-    _MAIN.count('**_ctx_frame(runtime_trace, _ctx_in, _ctx_cache)') >= 3,
+    '**self.usage_fields()' in _MAIN and _MAIN.count('t.respond(') >= 3,
 )
-check('có cộng dồn token vào của lượt', _MAIN.count('_ctx_in +=') >= 3)
+check('có cộng dồn token vào của lượt', _MAIN.count('t.tokens_in +=') >= 3)
 check('giao diện có hàm vẽ dòng đó', 'function drawContextLine(' in _APP and 'msg-ctx' in _APP)
 # Định nghĩa hàm cũng chứa "drawContextLine(msgNode, pkt" nên phải soi lời GỌI có dấu chấm phẩy,
 # không thì gỡ lời gọi đi mà test vẫn xanh (đã kiểm ngược, mutation này từng lọt).

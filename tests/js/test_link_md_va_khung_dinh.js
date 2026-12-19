@@ -1,163 +1,159 @@
-/* Link trong file .md phải bấm được, và mở ra thì dùng khung sửa DÍNH chứ không bật popup.
+/* Bấm link trong một file .md đang mở phải đi tới đích, và đích mở trong khung sửa dính bên cạnh.
 
        node tests/js/test_link_md_va_khung_dinh.js
 
-   Lỗi thật đã gặp: "các link trong nội dung .md hiện không hover/click để
-   mở và nhảy tới file được".
+   Chuyện đã xảy ra: người dùng báo link trong nội dung .md không rê chuột, không bấm được, không
+   nhảy sang file kia. Mã xử lý link vẫn còn đó, chỉ có điều nó đứng SAU dòng chặn "đang gõ trong
+   trình sửa thì bỏ qua". Bản xem trước của trình sửa lại là một vùng contenteditable, thế là mọi
+   link markdown đều bị chặn, còn [[wikilink]] thì vẫn chạy vì nhánh của nó đứng trước dòng chặn.
 
-   Nguyên nhân không nằm ở chỗ thiếu xử lý - xử lý CÓ, nhưng nằm SAU hàng rào
-   "đang soạn trong editor thì đừng mở gì cả". Mà bản render của trình sửa CHÍNH LÀ
-   contenteditable, nên mọi link markdown trong một file .md đều rơi vào hàng rào đó. Trong
-   khi [[wikilink]] ngay cạnh nó thì đi được, vì nhánh wikilink nằm TRƯỚC hàng rào. Hai thứ
-   nhìn y hệt nhau mà hành xử khác nhau - đúng loại lỗi đọc code không thấy.
-
-   Nên thứ file này canh là THỨ TỰ trong handler, không phải sự tồn tại của mã. */
+   Vì vậy phần cốt lõi ở đây là so VỊ TRÍ các nhánh trong cùng một handler, không chỉ hỏi mã có
+   tồn tại hay không. */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CR = D('chat-render.js');
-const CONSOLE = D('console.js');
-const CSS = D('style.css');
+const REPO = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(REPO, 'dashboard', name), 'utf8');
+const renderSrc = readDashboard('chat-render.js');
+const consoleSrc = readDashboard('console.js');
+const styleSrc = readDashboard('style.css');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
 
-// ---- Khối handler click chính (khối có cả wikilink lẫn link file) ----
-// Các nhánh của handler click nằm trong mảng CLICK_ROUTES và chạy theo đúng thứ tự viết.
-const iTuyen = CR.indexOf('var CLICK_ROUTES = [');
-const tuyen = iTuyen < 0 ? '' : CR.slice(iTuyen, CR.indexOf('];', iTuyen));
-const iWiki =
-  tuyen.indexOf('openWikiTarget,') > 0 && /closestTo\(event, 'a\.nt-wikilink'\)/.test(CR)
-    ? tuyen.indexOf('openWikiTarget,')
-    : -1;
-const iFloc =
-  tuyen.indexOf('openBrainLink,') > 0 && /closestTo\(event, 'a\.nt-floc'\)/.test(CR)
-    ? tuyen.indexOf('openBrainLink,')
-    : -1;
-const iRao =
-  tuyen.indexOf('stopInsideEditor,') > 0 &&
-  /const stopInsideEditor = \(event\) => insideEditor\(event\.target\)/.test(CR)
-    ? tuyen.indexOf('stopInsideEditor,')
-    : -1;
-
-check('tìm được nhánh wikilink', iWiki > 0);
-check('tìm được nhánh link file vault', iFloc > 0);
-check('tìm được hàng rào contenteditable', iRao > 0);
-
-// ============================================================
-// 1. ĐÂY LÀ LỖI THẬT: thứ tự
-// ============================================================
-check('CANARY: nhánh link file nằm TRƯỚC hàng rào contenteditable', iFloc < iRao);
-check('nhánh wikilink cũng vẫn trước hàng rào (không được đổi ngược lại)', iWiki < iRao);
-
-// Hàng rào cũ dò bằng chuỗi selector lặp lại ở nhiều chỗ; gom về một hàm để sửa một nơi.
-check('hàng rào gom thành hàm dùng chung', /const insideEditor = \(node\) =>/.test(CR));
+// Handler click lớn của chat-render nay là một dãy tuyến CLICK_ROUTES chạy lần lượt (tuyến nào
+// nhận cú bấm thì dừng). Thứ tự các tuyến trong dãy chính là thứ tự các nhánh trước kia.
+const routesAt = renderSrc.indexOf('var CLICK_ROUTES = [');
+const routesList = routesAt >= 0 ? renderSrc.slice(routesAt, renderSrc.indexOf('];', routesAt)) : '';
 check(
-  'hàm đó dò đúng ba loại khung sửa',
-  /insideEditor = [\s\S]{0,260}contenteditable="true"[\s\S]{0,80}\.jvfe-modal[\s\S]{0,40}\.note-editor/.test(
-    CR,
+  'dãy tuyến được gắn vào đúng một handler click của document',
+  /document\.addEventListener\(\s*'click'[\s\S]{0,400}CLICK_ROUTES\.some\(\(route\) => route\(event\)\)/.test(
+    renderSrc,
+  ),
+);
+const wikiAt = routesList.indexOf('openWikiTarget');
+const fileLinkAt = routesList.indexOf('openBrainLink');
+const guardAt = routesList.indexOf('stopInsideEditor');
+
+check(
+  'thấy nhánh xử lý wikilink',
+  wikiAt > 0 && /const openWikiTarget = [\s\S]{0,120}closestTo\(event, 'a\.nt-wikilink'\)/.test(renderSrc),
+);
+check(
+  'thấy nhánh xử lý link tới file trong vault',
+  fileLinkAt > 0 && /const openBrainLink = [\s\S]{0,120}closestTo\(event, 'a\.nt-floc'\)/.test(renderSrc),
+);
+check(
+  'thấy dòng chặn khi đang ở trong vùng soạn',
+  guardAt > 0 && /const stopInsideEditor = \(event\) => insideEditor\(event\.target\);/.test(renderSrc),
+);
+
+// ---- 1. Thứ tự nhánh: đây chính là chỗ đã hỏng ----
+check('CANARY: link file được xử lý TRƯỚC dòng chặn vùng soạn', fileLinkAt < guardAt);
+check('wikilink cũng vẫn đứng trước dòng chặn, không bị đảo lại', wikiAt < guardAt);
+
+// Selector dò vùng soạn từng bị chép ở nhiều nơi; nay chỉ còn một hàm để sửa một lần.
+check('dòng chặn đã gom về một hàm dùng chung', /const insideEditor = \(node\) =>/.test(renderSrc));
+check(
+  'hàm đó nhận ra đủ ba kiểu khung soạn',
+  /const insideEditor = [\s\S]{0,260}contenteditable="true"[\s\S]{0,80}\.jvfe-modal[\s\S]{0,40}\.note-editor/.test(
+    renderSrc,
   ),
 );
 
-// ============================================================
-// 2. Ảnh trong bản render KHÔNG được cướp cú bấm
-// ============================================================
-// Ảnh phải kéo thả và xoá được như một ký tự khi đang soạn; cướp click là không sửa được nữa.
+// ---- 2. Ảnh trong bản xem trước không bị giành mất cú bấm ----
+// Khi soạn, ảnh cần kéo đi và xoá được như một ký tự; giành click là hết sửa.
 check(
-  'CANARY: ảnh trong bản render giữ nguyên hành vi cũ',
-  /if \(hasImage && insideEditor\(event\.target\)\) return false;/.test(CR),
+  'CANARY: ảnh trong vùng soạn giữ cách xử lý như trước',
+  /if \(hasImage && insideEditor\(event\.target\)\) return false;/.test(renderSrc),
 );
 
-// ============================================================
-// 3. Link ngoài trong bản render cũng phải mở được
-// ============================================================
-// Trong contenteditable, thẻ <a target="_blank"> KHÔNG tự mở tab - trình duyệt chỉ đặt con trỏ.
+// ---- 3. Link ra ngoài trong vùng soạn ----
+// Trong contenteditable, <a target="_blank"> chỉ đặt con trỏ chứ không mở tab, nên phải mở hộ.
+const outsideAt = routesList.indexOf('openOutsideLinkInEditor');
 check(
-  'link http trong bản render được mở hộ',
+  'link http/mailto trong vùng soạn được mở thay',
   /if \(!outside \|\| !insideEditor\(event\.target\)\) return false;\s*if \(!\/\^\(https\?:\|mailto:\)\/i\.test/.test(
-    CR,
-  ),
+    renderSrc,
+  ) &&
+    outsideAt > 0 &&
+    outsideAt < guardAt,
 );
 check(
-  'mở tab mới kèm noopener',
-  /window\.open\(outside\.getAttribute\('href'\), '_blank', 'noopener'\)/.test(CR),
+  'tab mới mở kèm noopener',
+  /window\.open\(outside\.getAttribute\('href'\), '_blank', 'noopener'\)/.test(renderSrc),
 );
 
-// ============================================================
-// 4. Hover phải nói được là bấm được
-// ============================================================
+// ---- 4. Rê chuột phải cho thấy link bấm được ----
 check(
-  'CSS cho con trỏ link trong bản render',
-  /\.ne-prev a:not\(:has\(img\)\)[\s\S]{0,120}cursor: pointer/.test(CSS),
+  'style.css đặt con trỏ bàn tay cho link trong bản xem trước',
+  /\.ne-prev a:not\(:has\(img\)\)[\s\S]{0,120}cursor: pointer/.test(styleSrc),
 );
-check('CSS đó chừa ảnh ra (ảnh vẫn để sửa)', /:not\(:has\(img\)\)/.test(CSS));
+check('quy tắc đó bỏ qua link bọc ảnh (ảnh vẫn để sửa)', /:not\(:has\(img\)\)/.test(styleSrc));
 
-// ============================================================
-// 5. Mở file = khung sửa DÍNH, popup chỉ là đường lui
-// ============================================================
-check('có hàm mở file dùng chung', /const openBrainFile = \(relPath\) =>/.test(CR));
-// Cắt rộng tay: Thân hàm dài thêm vì có nhánh chính mới + khối chú thích giải thích
-// vì sao. Cắt 700 ký tự như trước là hai indexOf dưới đây cùng ra -1 rồi "-1 < -1" thành sai -
-// test đỏ trong khi hợp đồng không hề đổi.
-const mo = CR.slice(
-  CR.indexOf('const openBrainFile = (relPath)'),
-  CR.indexOf('const openBrainFile = (relPath)') + 1600,
-);
-// dời QUYẾT ĐỊNH sang console.js (openVaultPath) để deep-link `#open=` và cú bấm thường
-// dùng chung một luật - trước đó hai đường xử khác nhau nên cùng một file .html lúc mở ra sửa
-// được lúc thì bị quăng về thư mục. Chuỗi rơi cũ giữ nguyên bên dưới làm đường lui cho bản
-// console.js cũ, nên hai check kế tiếp vẫn còn nguyên giá trị.
+// ---- 5. Mở file: khung sửa dính là đường chính, popup chỉ là đường lui ----
+const OPEN_FN = 'const openBrainFile = (relPath) =>';
+check('có một hàm mở file dùng chung', renderSrc.indexOf(OPEN_FN) >= 0);
+
+// Lấy rộng 1600 ký tự: thân hàm có thêm nhánh chính và một khối chú thích dài. Lấy hẹp quá thì
+// các indexOf phía dưới cùng ra -1, phép so -1 < -1 thành sai và test đỏ dù hành vi không đổi.
+const openFnStart = renderSrc.indexOf(OPEN_FN);
+const openFnBody = openFnStart >= 0 ? renderSrc.slice(openFnStart, openFnStart + 1600) : '';
+const posIn = (needle) => openFnBody.indexOf(needle);
+
+// Việc chọn chỗ mở do console.js (openVaultPath) quyết, để link `#open=` và cú bấm thường theo
+// cùng một luật. Trước kia hai đường tự xử riêng, cùng một file .html lúc mở được để sửa, lúc lại
+// bị đẩy về thư mục. Các lời gọi cũ vẫn nằm dưới làm đường lui khi console.js còn là bản cũ.
 check(
-  'CANARY: quyết định mở ở đâu nằm ở MỘT chỗ dùng chung, không phải bản sao trong chat-render',
-  mo.indexOf('window.NaotaOpenVaultPath(relPath)') >= 0 &&
-    mo.indexOf('window.NaotaOpenVaultPath(relPath)') < mo.indexOf('window.NaotaOpenNote(relPath)'),
+  'CANARY: quyết định mở ở đâu nằm ở một chỗ chung, chat-render không tự giữ bản sao',
+  posIn('window.NaotaOpenVaultPath(relPath)') >= 0 &&
+    posIn('window.NaotaOpenVaultPath(relPath)') < posIn('window.NaotaOpenNote(relPath)'),
 );
 check(
-  'CANARY: đường lui vẫn ưu tiên NaotaOpenNote (khung dính) chứ không phải popup',
-  mo.indexOf('window.NaotaOpenNote(relPath)') >= 0 &&
-    mo.indexOf('window.NaotaOpenNote(relPath)') < mo.indexOf('window.NaotaEditFile(relPath)'),
+  'CANARY: ở đường lui, khung dính NaotaOpenNote vẫn được thử trước popup',
+  posIn('window.NaotaOpenNote(relPath)') >= 0 &&
+    posIn('window.NaotaOpenNote(relPath)') < posIn('window.NaotaEditFile(relPath)'),
 );
 check(
-  'màn hẹp thì vẫn dùng popup (không đủ chỗ cho khung dính)',
-  /matchMedia\('\(max-width: 860px\)'\)/.test(mo),
+  'màn hình hẹp vẫn dùng popup vì không đủ chỗ cho khung dính',
+  /matchMedia\('\(max-width: 860px\)'\)/.test(openFnBody),
 );
-check('popup vẫn còn làm đường lui khi console.js chưa nạp', mo.indexOf('NaotaEditFile') !== -1);
-check('wikilink cũng đi qua đúng hàm đó', /openBrainFile\(match\.rel\)/.test(CR));
-check('link file cũng đi qua đúng hàm đó', /openBrainFile\(cleanPath\)/.test(CR));
-// Không được quay lại gọi thẳng popup từ nhánh link - đó chính là hành vi cũ.
+check('popup còn đó làm đường lui khi console.js chưa nạp', posIn('NaotaEditFile') !== -1);
+check('wikilink mở qua đúng hàm chung', /if \(match\) openBrainFile\(match\.rel\)/.test(renderSrc));
+check('link file mở qua đúng hàm chung', /openBrainFile\(cleanPath\)/.test(renderSrc));
+// Gọi thẳng popup từ nhánh link file là quay về đúng hành vi cũ.
 check(
-  'CANARY: nhánh link file không còn gọi thẳng NaotaEditFile',
-  CR.indexOf('window.NaotaEditFile(cleanPath)') === -1 &&
-    CR.indexOf('window.NaotaEditFile(trimmed)') === -1,
+  'CANARY: nhánh link file không gọi thẳng NaotaEditFile nữa',
+  renderSrc.indexOf('window.NaotaEditFile(cleanPath)') === -1 &&
+    renderSrc.indexOf('window.NaotaEditFile(trimmed)') === -1,
 );
 
-// ============================================================
-// 6. Cây thư mục tự sổ tới file vừa mở
-// ============================================================
-check('console.js phơi hàm xổ cây ra ngoài', /window\.NaotaRevealInTree = /.test(CONSOLE));
+// ---- 6. Cây thư mục tự mở ra tới file vừa được mở ----
+check('console.js đưa hàm mở cây ra window', /window\.NaotaRevealInTree = /.test(consoleSrc));
 check(
-  'CANARY: đi tới file bằng link thì cây sổ theo',
+  'CANARY: đi tới file bằng link thì cây cũng mở theo',
   /window\.NaotaOpenNote = function \(relInBrain\)[\s\S]{0,1600}_vtRevealInTree\(ceilingRel\)/.test(
-    CONSOLE,
+    consoleSrc,
   ),
 );
-// Đặt trong openNote thì chính cây gọi openNote khi bấm node cũng dựng lại cây - thừa và chớp.
+// openNote cũng là hàm cây gọi khi bấm một node; đặt lệnh mở cây ở đó thì cây bị dựng lại thừa.
 check(
-  'KHÔNG nhét lệnh xổ cây vào trong openNote',
-  !/async function openNote\(rel\b[^)]*\)[\s\S]{0,1200}_vtRevealInTree/.test(CONSOLE),
+  'lệnh mở cây không nằm trong openNote',
+  /async function openNote\(rel, entry/.test(consoleSrc) &&
+    !/async function openNote\(rel[^)]*\)[\s\S]{0,1200}_vtRevealInTree/.test(consoleSrc),
 );
 check(
-  'xổ cây bọc try/catch (cây chưa dựng thì không được làm hỏng việc mở file)',
-  /try \{\s*_vtRevealInTree\(ceilingRel\);\s*\} catch (\(\w+\) )?\{\}/.test(CONSOLE),
+  'lệnh mở cây có try/catch, cây chưa dựng xong cũng không làm hỏng việc mở file',
+  /try \{\s*_vtRevealInTree\(ceilingRel\);\s*\} catch( \(e\))? \{\}/.test(consoleSrc),
 );
 
-if (fails.length) {
-  console.log('\nFAIL - test_link_md_va_khung_dinh: ' + fails.length + ' lỗi: ' + fails.join(', '));
+if (failed.length) {
+  console.log(
+    '\nFAIL - test_link_md_va_khung_dinh: ' + failed.length + ' lỗi: ' + failed.join(', '),
+  );
   process.exit(1);
 }
 console.log('\nOK - test_link_md_va_khung_dinh: tất cả pass');

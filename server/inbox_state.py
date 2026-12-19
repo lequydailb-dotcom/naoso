@@ -1,21 +1,21 @@
-"""Who is handling a customer conversation (Chatbot v5, chatbot-v5-spec section 3).
+"""Ai đang lo một cuộc trò chuyện với khách (Chatbot v5, chatbot-v5-spec mục 3).
 
-One state per conversation that every part of the Chatbot page reads: the coloured edge of an inbox row, the bar
-above the chat, the switch on the Channels tab and the counts on the tabs. The browser never works it out on its own,
-so two places on the screen can never disagree about the same chat.
+Mỗi cuộc trò chuyện có đúng một trạng thái, và mọi chỗ trên trang Chatbot đọc chung nó: viền màu
+của dòng trong hộp thư, thanh phía trên khung chat, công tắc ở tab Kênh, con số trên các tab. Trình
+duyệt không tự suy ra, nên hai chỗ trên màn hình không bao giờ nói khác nhau về cùng một chat.
 
-    who     colour   meaning
-    you     yellow   "Needs you": a customer waits with nobody on it, someone called the A.I. in a chat the owner has
-                     not allowed yet, or the A.I. wrote a draft that waits for approval
-    ai      violet   "A.I. is handling it"
-    owner   blue     "You are handling it" (the owner took the chat over, the customer is not waiting)
-    log     grey     "Only logged": the A.I. does not answer here (not allowed, no bot, bot off) and nobody waits
+    who     màu      nghĩa
+    you     vàng     "Cần bạn": khách đang chờ mà không ai lo, có người gọi A.I. trong chat chủ
+                     chưa cho phép, hoặc A.I. viết sẵn bản nháp đang chờ duyệt
+    ai      tím      "A.I. đang lo"
+    owner   xanh     "Bạn đang lo" (chủ đã nhận chat, khách không phải chờ)
+    log     xám      "Chỉ ghi lại": A.I. không trả lời ở đây (chưa cho phép, không có bot, bot
+                     tắt) và không ai đang chờ
 
-`who_code` names the exact case so the screen can say one sentence about it.
+`who_code` gọi tên đúng trường hợp để màn hình nói được một câu về nó.
 
-Pure functions: the caller passes the bot record, whether the bot is running, the approval queue and whether the
-customer waits (the inbox's existing "need reply" rule, `conversations.can_tra_loi`).
-"""
+Toàn hàm thuần: nơi gọi đưa vào bản ghi bot, bot có đang chạy không, hàng chờ duyệt, và khách có
+đang chờ không (theo luật "cần trả lời" sẵn có của hộp thư, `conversations.can_tra_loi`)."""
 
 from __future__ import annotations
 
@@ -27,9 +27,47 @@ WHO = ('you', 'ai', 'owner', 'log')
 
 
 def raw_account(conv: dict) -> str:
-    """The raw channel account id of a conversation row ("zalo_personal:zalo-1" -> "zalo-1")."""
-    key = str((conv or {}).get('channel_account_id') or '')
-    return key.split(':', 1)[1] if ':' in key else key
+    """Id tài khoản kênh trần của một dòng hội thoại ("zalo_personal:zalo-1" thành "zalo-1")."""
+    joined = str((conv or {}).get('channel_account_id') or '')
+    _prefix, colon, rest = joined.partition(':')
+    return rest if colon else joined
+
+
+def _ready_draft(metadata) -> Optional[dict]:
+    """Bản nháp A.I. đang chờ duyệt, chỉ khi nó thật sự có chữ."""
+    if not isinstance(metadata, dict):
+        return None
+    draft = metadata.get('draft')
+    if isinstance(draft, dict) and str(draft.get('text') or '').strip():
+        return draft
+    return None
+
+
+def _unallowed_case(bot, waiting: bool, no_bot_wanted: bool):
+    if waiting:
+        return 'you', 'waiting'
+    if bot:
+        return 'log', 'not_allowed'
+    return 'log', 'no_bot_wanted' if no_bot_wanted else 'no_bot'
+
+
+def _classify(*, allowed, called, draft, bot, mode, running, waiting, no_bot_wanted):
+    """Cặp (who, who_code), xét theo thứ tự ưu tiên từ trên xuống."""
+    if called and not allowed:
+        return 'you', 'pending'
+    if draft:
+        # Bản trả lời A.I. viết đang chờ chủ duyệt, ở chế độ nào cũng vậy (chế độ nháp, hoặc chủ
+        # bấm "A.I. trả lời").
+        return 'you', 'draft_ready'
+    if not allowed:
+        return _unallowed_case(bot, waiting, no_bot_wanted)
+    if mode == 'human':
+        return ('you', 'waiting_you') if waiting else ('owner', 'you')
+    if mode == 'draft':
+        return 'ai', 'draft_mode'
+    if running:
+        return 'ai', 'ai'
+    return ('you', 'bot_off_waiting') if waiting else ('log', 'bot_off')
 
 
 def state(
@@ -40,61 +78,38 @@ def state(
     waiting: bool = False,
     no_bot_wanted: bool = False,
 ) -> dict:
-    """`{"who", "who_code", "ai_allowed", "pending", "draft"}` for one conversation row.
+    """Trả `{"who", "who_code", "ai_allowed", "pending", "draft"}` cho một dòng hội thoại.
 
-    `bot`: the record of the bot on duty in this chat (None when the chat has no bot). `running`: that bot is running.
-    `pending`: {chat id: times someone called the bot there} from the bot's approval queue (only real calls count, a
-    group the bot merely saw is not one). `waiting`: the customer is waiting for an answer.
-    `no_bot_wanted`: the owner marked this channel account "No bot needed" (Channels tab)."""
-    c = conv or {}
-    chat_id = str(c.get('external_chat_id') or '')
-    mode = str(c.get('mode') or 'ai')
-    meta = c.get('metadata') if isinstance(c.get('metadata'), dict) else {}
-    draft = (
-        meta.get('draft')
-        if isinstance(meta.get('draft'), dict) and str(meta['draft'].get('text') or '').strip()
-        else None
+    `bot`: bản ghi bot trực chat này (None nếu chat không có bot). `running`: bot đó đang chạy.
+    `pending`: {id chat: số lần có người gọi bot ở đó} lấy từ hàng chờ duyệt của bot (chỉ tính lần
+    gọi thật, nhóm bot chỉ nhìn thấy thì không tính). `waiting`: khách đang chờ trả lời.
+    `no_bot_wanted`: chủ đánh dấu tài khoản kênh này "Không cần bot" (tab Kênh)."""
+    row = conv or {}
+    chat_id = str(row.get('external_chat_id') or '')
+    calls = int((pending or {}).get(chat_id) or 0)
+    draft = _ready_draft(row.get('metadata'))
+    allowed = False
+    if bot:
+        chat_type = str(row.get('chat_type') or 'private')
+        allowed = bool(chatbot_store.chat_allowed(bot, chat_type, chat_id, raw_account(row)))
+    who, code = _classify(
+        allowed=allowed,
+        called=calls,
+        draft=draft,
+        bot=bot,
+        mode=str(row.get('mode') or 'ai'),
+        running=running,
+        waiting=waiting,
+        no_bot_wanted=no_bot_wanted,
     )
-    pending = int((pending or {}).get(chat_id) or 0)
-    allowed = bool(bot) and chatbot_store.chat_allowed(
-        bot, str(c.get('chat_type') or 'private'), chat_id, raw_account(c)
-    )
-    out = {'ai_allowed': allowed, 'pending': pending, 'draft': draft}
-    if pending and not allowed:
-        return dict(out, who='you', who_code='pending')
-    if draft:
-        # A reply the A.I. wrote waits for the owner, whatever the mode (drafts mode, or the owner's "A.I. reply").
-        return dict(out, who='you', who_code='draft_ready')
-    if not allowed:
-        if waiting:
-            return dict(out, who='you', who_code='waiting')
-        return dict(
-            out,
-            who='log',
-            who_code='not_allowed' if bot else ('no_bot_wanted' if no_bot_wanted else 'no_bot'),
-        )
-    if mode == 'human':
-        return (
-            dict(out, who='you', who_code='waiting_you')
-            if waiting
-            else dict(out, who='owner', who_code='you')
-        )
-    if mode == 'draft':
-        return dict(out, who='ai', who_code='draft_mode')
-    if not running:
-        return (
-            dict(out, who='you', who_code='bot_off_waiting')
-            if waiting
-            else dict(out, who='log', who_code='bot_off')
-        )
-    return dict(out, who='ai', who_code='ai')
+    return {'ai_allowed': allowed, 'pending': calls, 'draft': draft, 'who': who, 'who_code': code}
 
 
 def count(states: Iterable[dict]) -> dict:
-    """How many conversations each `who` holds, for the quick filters and the tab badge."""
-    out = {w: 0 for w in WHO}
-    for s in states:
-        w = (s or {}).get('who')
-        if w in out:
-            out[w] += 1
-    return out
+    """Số cuộc trò chuyện của từng `who`, cho bộ lọc nhanh và số trên tab."""
+    totals = dict.fromkeys(WHO, 0)
+    for item in states:
+        who = (item or {}).get('who')
+        if who in totals:
+            totals[who] += 1
+    return totals

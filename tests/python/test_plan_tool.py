@@ -215,7 +215,7 @@ check(
 )
 check('GET /chat/plan reports it', '@app.get("/chat/plan")' in src)
 js = (ROOT / 'dashboard' / 'chat-steps.js').read_text(encoding='utf-8')
-check('the composer + menu has the switch', 'id: "plan-tool"' in js and 'plan_tool: !!on' in js)
+check('the composer + menu has the switch', "id: 'plan-tool'" in js and 'plan_tool: !!on' in js)
 check('the step block names a naota_plan call', 'naota_plan' in js)
 
 print('\n' + (f'{len(fails)} FAIL' if fails else 'All green'))

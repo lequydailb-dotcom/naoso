@@ -1,266 +1,343 @@
-"""Read-only document tools for a dedicated bot at the "read_docs" level.
+"""The read-only document tools of a dedicated bot set to the "read_docs" level.
 
-Why this level exists. At the "suggest" level a bot has no tools: Naota searches the bot's brain
-by keyword BEFORE the turn and pastes the best chunks into the prompt. That keeps the bot honest,
-but it misses whenever the customer's words differ from the document's ("đổi trả" vs "hoàn trả").
-The "auto" level fixes that by handing the bot the hub's file tools, and with them write access and
-every connected data source, all steered by a stranger. The chosen middle ground is: "đọc được brain nhưng không ghi".
+Where this level sits. At "suggest" a bot gets no tools: before the turn Naota runs a keyword
+search over the bot's brain and pastes the best chunks into the prompt. That keeps answers
+grounded, but it fails whenever the customer words things differently from the document
+("đổi trả" against "hoàn trả"). "auto" solves that by giving the bot the hub's file tools, which
+also means write access and every connected data source, driven by a stranger. The owner picked
+the middle: "đọc được brain nhưng không ghi".
 
-So this module is the WHOLE tool set of that level, and it is deliberately tiny:
+This module is therefore the complete tool set of that level, kept small on purpose:
 
-1. **Three tools, all read-only.** List the documents, search them, open one. No write tool, no
-   MCP source, no plugin, no skill, no lazy `naota_run_tool`. `mcp_hub.discover_all` returns this
-   set and nothing else for the mode, so no engine (API or Claude Code via the hub) sees more.
-2. **Same document set as the pre-turn search, minus a little.** A document is readable only if
-   `chatbot_grounding.ds_tai_lieu` lists it: `inbox/` (customer uploads), `memory/`, skills,
-   plugins, Naota' own convention files and the data cache are already excluded there, and this
-   module also drops `agents/` and `workflows/` (the owner's internal instructions). The tools
-   therefore never reveal anything the keyword search could not already put in a prompt.
-3. **The path a customer types never touches the filesystem.** `docs_read` matches it against
-   that list and opens the LISTED file, so `../`, absolute paths and symlinks lead nowhere.
-4. **Chat-scoped documents belong to one chat.** A file under `rieng-theo-nhom/<chat id>/`
-   or with a `chat_scope` frontmatter line joins the list only in a turn of that chat, for all three
-   tools and the reply judge's table of contents alike (`chatbot_grounding.scoped_paths` is the one
-   filter). The chat id is read from the turn the server bound (`turn_context`), in-process for API
-   engines and through the `X-Naota-Turn` key for Claude Code, never from a tool argument. No turn,
-   no chat id: no scoped document, and the list never names another chat's file.
+1. Three tools, every one read-only: list the documents, search them, open one. No write tool,
+   no MCP source, plugin, skill or lazy `naota_run_tool`. For this mode `mcp_hub.discover_all`
+   returns exactly this set, so no engine (API, or Claude Code through the hub) sees more.
+2. The documents are those of the pre-turn search, slightly fewer. A file is readable only when
+   `chatbot_grounding.ds_tai_lieu` lists it; that already leaves out `inbox/` (customer uploads),
+   `memory/`, skills, plugins, Naota's convention files and the data cache. On top of that this
+   module drops `agents/` and `workflows/`, which hold the owner's internal instructions. The
+   tools can never show anything the keyword search could not have put in a prompt anyway.
+3. A path typed by the customer is never handed to the filesystem. `docs_read` looks it up in
+   that list and only ever opens the listed file: `../`, absolute paths and symlinks go nowhere.
+4. Chat-scoped documents stay with their chat. A file under `rieng-theo-nhom/<chat id>/`, or one
+   with a `chat_scope` frontmatter line, appears only during a turn of that chat, in all three
+   tools and in the reply judge's table of contents (`chatbot_grounding.scoped_paths` is the
+   single filter). The chat id comes from the turn the server bound (`turn_context`), in-process
+   for API engines and via the `X-Naota-Turn` key for Claude Code, never from a tool argument.
+   Without a bound turn there is no chat id, hence no scoped document, and no other chat's file
+   is ever named.
 """
+
 from __future__ import annotations
 
 import asyncio
-
+import contextlib
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import chatbot_grounding
 import turn_context
 
-MODE = "read_docs"
+MODE = 'read_docs'
 
-# Folders the pre-turn search reads but a stranger with an "open any document" tool should not:
-# they hold the owner's instructions to agents, not knowledge for customers.
-EXTRA_SKIP = {"agents", "workflows"}
+# Read by the pre-turn search but kept from a stranger holding an "open any document" tool:
+# these folders carry the owner's instructions to agents, not knowledge for customers.
+_OWNER_FOLDERS = frozenset(('agents', 'workflows'))
 
-READ_MAX = 20_000          # characters returned by one docs_read call
-LIST_MAX = 8_000           # characters returned by docs_list
-SEARCH_K = 6               # chunks returned by docs_search
-SEARCH_CHUNK = 1_200       # characters per search chunk
-INDEX_MAX = 1_500          # characters of the table of contents handed to the reply judge
+_READ_LIMIT = 20_000  # characters one docs_read call returns
+_LIST_LIMIT = 8_000  # characters docs_list returns
+_SEARCH_HITS = 6  # chunks docs_search returns
+_CHUNK_LIMIT = 1_200  # characters kept of each search chunk
+INDEX_MAX = 1_500  # characters of the table of contents given to the reply judge
+
+_FRONTMATTER = re.compile(r'\A---\n.*?\n---\n', re.DOTALL)
 
 
-def _root(vault_root: Any) -> Optional[Path]:
-    if not vault_root:
-        return None
-    try:
-        r = Path(str(vault_root)).expanduser().resolve()
-    except Exception:
-        return None
-    return r if r.is_dir() else None
+def _root(vault_root: Any) -> Path | None:
+    """The brain folder as an absolute path, or None when it is missing or not a folder."""
+    folder = None
+    if vault_root:
+        with contextlib.suppress(Exception):
+            folder = Path(str(vault_root)).expanduser().resolve()
+    return folder if folder is not None and folder.is_dir() else None
+
+
+def _posix(path: Any) -> str:
+    return str(path or '').replace('\\', '/')
 
 
 def turn_chat_id():
-    """The chat of the turn running this tool call, "" when no turn is bound (then no scoped document).
+    """The chat of the turn making this tool call, or "" when no turn is bound (and then no
+    scoped document is visible).
 
-    An internal API turn carries `doc_scopes` instead (set by the host, `chatbot_grounding.add_turn_scopes`):
-    that tuple is returned, and the chat id is never used as a scope there, even when the tuple is empty."""
-    t = turn_context.current() or {}
-    if "doc_scopes" in t:
-        return tuple(t.get("doc_scopes") or ())
-    return str(t.get("chat_id") or "").strip()
+    An internal API turn carries `doc_scopes` instead, set by the host through
+    `chatbot_grounding.add_turn_scopes`. That tuple is returned as is, and the chat id is never
+    used as a scope for such a turn, not even when the tuple is empty."""
+    bound = turn_context.current() or {}
+    if 'doc_scopes' in bound:
+        return tuple(bound.get('doc_scopes') or ())
+    return str(bound.get('chat_id') or '').strip()
 
 
 def turn_files() -> tuple:
-    """The documents of the bot running this tool call (a bot reads its Agent's documents, never the
-    whole brain): the files of its Agent's Documents section. No bot on the turn: no document (fail closed)."""
-    t = turn_context.current() or {}
+    """Documents of the bot making this tool call: the files in its Agent's Documents section,
+    never the whole brain. With no bot on the turn the answer is empty (fail closed)."""
+    bound = turn_context.current() or {}
+    bot_id = str(bound.get('bot_id') or '')
+    partner = str(bound.get('bot_partner') or '')
+    # Imported here: chatbot_runtime imports this module. Any failure means no documents.
     try:
-        import chatbot_runtime
-        return chatbot_runtime.bot_doc_files_by_id(str(t.get("bot_id") or ""), str(t.get("bot_partner") or ""))
-    except Exception:   # noqa: BLE001
+        from chatbot_runtime import bot_doc_files_by_id
+
+        return bot_doc_files_by_id(bot_id, partner)
+    except Exception:  # noqa: BLE001 - fail closed
         return ()
 
 
-def allowed_docs(vault_root: Any, chat_id: Any = None, files: Optional[tuple] = None) -> List[str]:
-    """Relative posix paths of every document the tools may show, in a stable order. `chat_id` adds that chat's
-    scoped documents (see `chatbot_grounding.scoped_paths`); `files` limits them to the bot's Agent documents
-    (`turn_files`, None = the whole brain, kept for callers outside a bot turn)."""
-    r = _root(vault_root)
-    if r is None:
+def _inside(root: Path, rel: str) -> bool:
+    """True when `rel` still resolves inside `root` (a symlink out of the brain does not)."""
+    with contextlib.suppress(OSError):
+        return (root / rel).resolve().is_relative_to(root)
+    return False
+
+
+def _in_skipped_folder(rel: str) -> bool:
+    folders = rel.split('/')[:-1]
+    return any(folder.lower() in _OWNER_FOLDERS for folder in folders)
+
+
+def allowed_docs(vault_root: Any, chat_id: Any = None, files: tuple | None = None) -> list[str]:
+    """Every document the tools may show, as relative posix paths in a stable order. `chat_id`
+    adds that chat's scoped documents (see `chatbot_grounding.scoped_paths`); `files` narrows the
+    list to the bot's Agent documents (`turn_files`; None means the whole brain, for callers
+    outside a bot turn)."""
+    root = _root(vault_root)
+    if root is None:
         return []
-    out = []
-    for rel in chatbot_grounding.ds_tai_lieu(r, chat_id, files):
-        parts = rel.split("/")
-        if any(p.lower() in EXTRA_SKIP for p in parts[:-1]):
-            continue
-        # A symlink that points out of the brain is not a document of this brain.
-        try:
-            (r / rel).resolve().relative_to(r)
-        except (OSError, ValueError):
-            continue
-        out.append(rel)
-    return out
+    listed = chatbot_grounding.ds_tai_lieu(root, chat_id, files)
+    return [rel for rel in listed if not _in_skipped_folder(rel) and _inside(root, rel)]
 
 
-def _norm(p: Any) -> str:
-    s = str(p or "").strip().replace("\\", "/")
-    while s.startswith("./"):
-        s = s[2:]
-    return s.lstrip("/")
+def _clean_request(requested: Any) -> str:
+    text = _posix(requested).strip()
+    while text.startswith('./'):
+        text = text[2:]
+    return text.lstrip('/')
 
 
-def _match(vault_root: Any, requested: Any, chat_id: Any = None, files: Optional[tuple] = None) -> Optional[str]:
-    """The listed document the request names, or None. Exact first, then case-insensitive, then
-    a unique file-name match (models often drop the folder)."""
-    want = _norm(requested)
-    if not want:
+def _file_name(rel: str) -> str:
+    return rel.rsplit('/', 1)[-1]
+
+
+def _match(
+    vault_root: Any, requested: Any, chat_id: Any = None, files: tuple | None = None
+) -> str | None:
+    """The listed document a request points at, or None. Tried in order: the exact path, the
+    path ignoring case, then a file name that only one document has (models often leave out the
+    folder)."""
+    wanted = _clean_request(requested)
+    if not wanted:
         return None
     docs = allowed_docs(vault_root, chat_id, files)
-    if want in docs:
-        return want
-    low = want.lower()
-    for d in docs:
-        if d.lower() == low:
-            return d
-    by_name = [d for d in docs if d.rsplit("/", 1)[-1].lower() == low.rsplit("/", 1)[-1]]
-    return by_name[0] if len(by_name) == 1 else None
+    if wanted in docs:
+        return wanted
+    folded = wanted.lower()
+    same_path = next((doc for doc in docs if doc.lower() == folded), None)
+    if same_path is not None:
+        return same_path
+    name = _file_name(folded)
+    same_name = [doc for doc in docs if _file_name(doc).lower() == name]
+    return same_name[0] if len(same_name) == 1 else None
 
 
-def _headings(vault_root: Any, chat_id: Any = None, files: Optional[tuple] = None) -> Dict[str, List[str]]:
-    """{path: [section titles]} from the cached keyword index (no extra disk scan)."""
-    r = _root(vault_root)
-    if r is None:
+def _headings(vault_root: Any, chat_id: Any = None, files: tuple | None = None) -> dict:
+    """{path: [section titles]} taken from the cached keyword index, with no extra disk scan."""
+    root = _root(vault_root)
+    if root is None:
         return {}
-    ok = set(allowed_docs(r, chat_id, files))
-    out: Dict[str, List[str]] = {}
-    scoped = chatbot_grounding.scoped_docs(r, chat_id, files) or None
-    for m in chatbot_grounding.chi_muc(r, scoped, files).get("manh") or []:
-        path = str(m.get("path") or "").replace("\\", "/")
-        if path not in ok:
-            continue
-        ds = out.setdefault(path, [])
-        ten = str(m.get("ten") or "").strip()
-        if ten and ten not in ds and ten != Path(path).stem:
-            ds.append(ten)
-    for path in ok:
-        out.setdefault(path, [])
-    return out
+    readable = set(allowed_docs(root, chat_id, files))
+    scoped = chatbot_grounding.scoped_docs(root, chat_id, files) or None
+    chunks = chatbot_grounding.chi_muc(root, scoped, files).get('manh') or []
+    titles: dict = {}
+    for chunk in chunks:
+        path = _posix(chunk.get('path'))
+        if path in readable:
+            found = titles.setdefault(path, [])
+            title = str(chunk.get('ten') or '').strip()
+            # The document's own name is not a section heading.
+            if title and title != Path(path).stem and title not in found:
+                found.append(title)
+    for path in readable:
+        titles.setdefault(path, [])
+    return titles
 
 
-def table_of_contents(vault_root: Any, max_chars: int = INDEX_MAX, chat_id: Any = None,
-                      files: Optional[tuple] = None) -> str:
-    """One line per document ("path: heading · heading"), cut at `max_chars`. Empty when the brain
-    has no documents. Used by the reply judge: a bot that can open documents itself should not be
-    silenced just because the customer's words missed the keyword search."""
-    rows, used = [], 0
-    for path, hs in sorted(_headings(vault_root, chat_id, files).items()):
-        line = path + (": " + " · ".join(hs[:8]) if hs else "")
-        if used + len(line) + 1 > max_chars:
-            rows.append("…")
+def _fit_lines(lines, budget: int, step: int, overflow) -> list:
+    """Keep lines while `used + len(line) <= budget`, each costing len(line) + 1; when one does
+    not fit, append `overflow(kept_count)` and stop."""
+    kept = []
+    used = 0
+    for line in lines:
+        if used + len(line) + step > budget:
+            kept.append(overflow(len(kept)))
             break
-        rows.append(line)
+        kept.append(line)
         used += len(line) + 1
-    return "\n".join(rows)
+    return kept
 
 
-# ============================================================
-# Tools
-# ============================================================
-def _tool(name: str, description: str, props: dict, required: list) -> dict:
-    return {"fn": name, "server": "naota", "name": name, "description": description,
-            "schema": {"type": "object", "properties": props, "required": required}}
+def table_of_contents(
+    vault_root: Any, max_chars: int = INDEX_MAX, chat_id: Any = None, files: tuple | None = None
+) -> str:
+    """One line per document ("path: heading · heading"), cut at `max_chars`; empty when the
+    brain has no documents. The reply judge uses it: a bot able to open documents itself should
+    not be muted just because the customer's words missed the keyword search."""
+    titles = _headings(vault_root, chat_id, files)
+    lines = []
+    for path in sorted(titles):
+        heads = titles[path]
+        lines.append(f'{path}: {" · ".join(heads[:8])}' if heads else path)
+    return '\n'.join(_fit_lines(lines, max_chars, 1, lambda _kept: '…'))
 
 
-def _route(call) -> dict:
-    return {"call": call, "source_type": "builtin", "source_id": "naota-bot-docs", "effect": "read",
-            "required_mode": "readonly", "health": "healthy"}
+# ---- the three tools -------------------------------------------------------------------------
+def _spec(name: str, description: str, properties: dict, required: list) -> dict:
+    schema = {'type': 'object', 'properties': properties, 'required': required}
+    return dict(fn=name, server='naota', name=name, description=description, schema=schema)
 
 
-def build(vault_root: Any) -> Tuple[List[dict], Dict[str, dict]]:
-    """(tools_spec, route) for one bot brain. No brain, no tools."""
-    r = _root(vault_root)
-    if r is None:
+def _route_entry(handler) -> dict:
+    return dict(
+        call=handler,
+        source_type='builtin',
+        source_id='naota-bot-docs',
+        effect='read',
+        required_mode='readonly',
+        health='healthy',
+    )
+
+
+_SEARCH_HELP = (
+    'Tìm trong tài liệu của bạn các đoạn chứa chữ của câu hỏi. Khách hay dùng chữ khác tài liệu, '
+    'nên tìm không ra thì thử lại bằng từ đồng nghĩa hoặc cách gọi khác trước khi kết luận là '
+    'không có.'
+)
+_LIST_HELP = (
+    'Liệt kê mọi tài liệu của bạn kèm tên các mục trong từng tài liệu. Dùng khi tìm theo chữ '
+    'không ra, để tự chọn tài liệu có vẻ đúng chủ đề rồi mở ra đọc.'
+)
+_READ_HELP = (
+    'Mở đọc trọn một tài liệu theo đường dẫn lấy từ naota_docs_list hoặc naota_docs_search.'
+)
+
+
+def _no_hit_text(query: str) -> str:
+    return (
+        f"Không có đoạn nào chứa các chữ của '{query}'. Thử lại bằng từ khác (từ đồng nghĩa, "
+        'cách gọi khác, có dấu hoặc không dấu), hoặc xem naota_docs_list để chọn tài liệu.'
+    )
+
+
+def _chunk_text(hit: dict) -> str:
+    body = str(hit.get('text') or '')
+    if len(body) > _CHUNK_LIMIT:
+        body = body[:_CHUNK_LIMIT] + '…'
+    source = str(hit.get('path')).replace('\\', '/')
+    return f'### {hit.get("ten")}\n(nguồn: {source})\n\n{body}'
+
+
+def _document_text(root: Path, rel: str) -> str:
+    target = (root / rel).resolve()
+    if not _inside(root, rel):
+        return 'ERROR: tài liệu này nằm ngoài brain nên không đọc được.'
+    try:
+        text = target.read_text(encoding='utf-8', errors='replace')
+    except OSError as err:
+        return f"ERROR: không đọc được '{rel}': {type(err).__name__}"
+    text = _FRONTMATTER.sub('', text, count=1)
+    if len(text) > _READ_LIMIT:
+        text = f'{text[:_READ_LIMIT]}\n… [cắt, tài liệu dài {len(text):,} ký tự]'
+    return f'# {rel}\n\n{text}'
+
+
+def build(vault_root: Any) -> tuple[list[dict], dict[str, dict]]:
+    """(tools_spec, route) for one bot brain; no brain means no tools."""
+    root = _root(vault_root)
+    if root is None:
         return [], {}
 
-    # The chat id is read at CALL time: one tool set serves every turn of the brain (`discover_all` builds it per
-    # request, the Claude Code config file is shared), so it must never be captured when the tools are built.
-    # each tool body runs on a worker thread. They walk the whole brain (`rglob`), which froze the server
-    # for 6 to 7 s on the owner's VPS while a bot answered a customer. The chat id is read here, on the turn's own
-    # context, then handed over (asyncio.to_thread also copies the context).
-    async def _list(args):
-        return await asyncio.to_thread(_list_sync, turn_chat_id())
+    # One tool set serves every turn of the brain (`discover_all` builds it per request and the
+    # Claude Code config file is shared), so the chat id is read when a tool is CALLED, never
+    # when the tools are built. The bodies walk the whole brain (`rglob`), which once froze the
+    # server for 6 to 7 s on the owner's VPS while a bot answered, so each body runs in a worker
+    # thread. The chat id is read first, on the turn's own context, and passed along
+    # (asyncio.to_thread copies the context as well).
+    def _list_sync(chat_key):
+        titles = _headings(root, chat_key, turn_files())
+        if not titles:
+            return '(brain này chưa có tài liệu nào)'
+        lines = []
+        for path in sorted(titles):
+            heads = titles[path]
+            lines.append(f'- {path} | mục: {" · ".join(heads[:12])}' if heads else f'- {path}')
 
-    def _list_sync(chat):
-        hs = _headings(r, chat, turn_files())
-        if not hs:
-            return "(brain này chưa có tài liệu nào)"
-        rows, used = [], 0
-        for path, ds in sorted(hs.items()):
-            line = "- " + path + (" | mục: " + " · ".join(ds[:12]) if ds else "")
-            if used + len(line) > LIST_MAX:
-                rows.append(f"… (còn {len(hs) - len(rows)} tài liệu, dùng naota_docs_search để tìm)")
-                break
-            rows.append(line)
-            used += len(line) + 1
-        return f"{len(hs)} tài liệu:\n" + "\n".join(rows)
+        def overflow(kept):
+            return f'… (còn {len(titles) - kept} tài liệu, dùng naota_docs_search để tìm)'
 
-    async def _search(args):
-        q = str((args or {}).get("query") or "").strip()
-        if not q:
-            return "ERROR: thiếu query"
-        return await asyncio.to_thread(_search_sync, q, turn_chat_id())
+        shown = _fit_lines(lines, _LIST_LIMIT, 0, overflow)
+        return f'{len(titles)} tài liệu:\n' + '\n'.join(shown)
 
-    def _search_sync(q, chat):
-        files = turn_files()
-        ok = set(allowed_docs(r, chat, files))
-        hits = [h for h in chatbot_grounding.tim(r, q, k=SEARCH_K * 3, chat_id=chat, files=files)
-                if str(h.get("path") or "").replace("\\", "/") in ok][:SEARCH_K]
-        if not hits:
-            return (f"Không có đoạn nào chứa các chữ của '{q}'. Thử lại bằng từ khác (từ đồng nghĩa, "
-                    f"cách gọi khác, có dấu hoặc không dấu), hoặc xem naota_docs_list để chọn tài liệu.")
-        parts = []
-        for h in hits:
-            t = str(h.get("text") or "")
-            t = t[:SEARCH_CHUNK] + ("…" if len(t) > SEARCH_CHUNK else "")
-            parts.append(f"### {h.get('ten')}\n(nguồn: {str(h.get('path')).replace(chr(92), '/')})\n\n{t}")
-        return "\n\n".join(parts)
+    def _search_sync(query, chat_key):
+        agent_files = turn_files()
+        readable = set(allowed_docs(root, chat_key, agent_files))
+        candidates = chatbot_grounding.tim(
+            root, query, k=_SEARCH_HITS * 3, chat_id=chat_key, files=agent_files
+        )
+        hits = [hit for hit in candidates if _posix(hit.get('path')) in readable][:_SEARCH_HITS]
+        if hits:
+            return '\n\n'.join(_chunk_text(hit) for hit in hits)
+        return _no_hit_text(query)
 
-    async def _read(args):
-        return await asyncio.to_thread(_read_sync, (args or {}).get("path"), turn_chat_id())
+    def _read_sync(path, chat_key):
+        rel = _match(root, path, chat_key, turn_files())
+        if rel:
+            return _document_text(root, rel)
+        return (
+            f"ERROR: không có tài liệu '{path}' trong danh sách được đọc. "
+            'Gọi naota_docs_list để xem đường dẫn đúng.'
+        )
 
-    def _read_sync(path, chat):
-        rel = _match(r, path, chat, turn_files())
-        if not rel:
-            return (f"ERROR: không có tài liệu '{path}' trong danh sách được đọc. "
-                    f"Gọi naota_docs_list để xem đường dẫn đúng.")
-        p = (r / rel).resolve()
-        try:
-            p.relative_to(r)
-        except ValueError:
-            return "ERROR: tài liệu này nằm ngoài brain nên không đọc được."
-        try:
-            text = p.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            return f"ERROR: không đọc được '{rel}': {type(e).__name__}"
-        text = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)
-        if len(text) > READ_MAX:
-            text = text[:READ_MAX] + f"\n… [cắt, tài liệu dài {len(text):,} ký tự]"
-        return f"# {rel}\n\n{text}"
+    async def list_tool(arguments):
+        chat_key = turn_chat_id()
+        return await asyncio.to_thread(_list_sync, chat_key)
 
-    tools = [
-        _tool("naota_docs_search",
-              "Tìm trong tài liệu của bạn các đoạn chứa chữ của câu hỏi. Khách hay dùng chữ khác tài liệu, "
-              "nên tìm không ra thì thử lại bằng từ đồng nghĩa hoặc cách gọi khác trước khi kết luận là "
-              "không có.",
-              {"query": {"type": "string", "description": "Các từ cần tìm"}}, ["query"]),
-        _tool("naota_docs_list",
-              "Liệt kê mọi tài liệu của bạn kèm tên các mục trong từng tài liệu. Dùng khi tìm theo chữ "
-              "không ra, để tự chọn tài liệu có vẻ đúng chủ đề rồi mở ra đọc.",
-              {}, []),
-        _tool("naota_docs_read",
-              "Mở đọc trọn một tài liệu theo đường dẫn lấy từ naota_docs_list hoặc naota_docs_search.",
-              {"path": {"type": "string", "description": "Đường dẫn tài liệu, vd 'faq/doi-tra.md'"}}, ["path"]),
+    async def search_tool(arguments):
+        query = str((arguments or {}).get('query') or '').strip()
+        if not query:
+            return 'ERROR: thiếu query'
+        chat_key = turn_chat_id()
+        return await asyncio.to_thread(_search_sync, query, chat_key)
+
+    async def read_tool(arguments):
+        requested = (arguments or {}).get('path')
+        chat_key = turn_chat_id()
+        return await asyncio.to_thread(_read_sync, requested, chat_key)
+
+    path_arg = {'type': 'string', 'description': "Đường dẫn tài liệu, vd 'faq/doi-tra.md'"}
+    specs = [
+        _spec(
+            'naota_docs_search',
+            _SEARCH_HELP,
+            {'query': {'type': 'string', 'description': 'Các từ cần tìm'}},
+            ['query'],
+        ),
+        _spec('naota_docs_list', _LIST_HELP, {}, []),
+        _spec('naota_docs_read', _READ_HELP, {'path': path_arg}, ['path']),
     ]
-    route = {"naota_docs_search": _route(_search), "naota_docs_list": _route(_list),
-             "naota_docs_read": _route(_read)}
-    return tools, route
+    routes = {
+        'naota_docs_search': _route_entry(search_tool),
+        'naota_docs_list': _route_entry(list_tool),
+        'naota_docs_read': _route_entry(read_tool),
+    }
+    return specs, routes

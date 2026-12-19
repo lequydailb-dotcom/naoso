@@ -162,16 +162,16 @@ finally:
 
 # ---- 8. wiring ----
 src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-dt = src[src.index('        async def _do_turn(') : src.index('        async def run_turn(')]
+dt = src[src.index('class _TurnFrames:') : src.index('        async def run_turn(')]
 i_route = dt.find('"type": "route"')
 check(
     'every turn sends a route frame',
-    i_route > 0 and '_route_view(mcfg, _row0, (prov, kind, api_key, api_model))' in dt,
+    i_route > 0 and '_route_view(t.mcfg, t.row, (t.prov, t.kind, t.api_key, t.api_model))' in dt,
 )
 check(
     'the route frame goes before the first status line', 0 < i_route < dt.find('"type": "status"')
 )
-check('a rerouted turn says so in its frame', '"rerouted": bool(_route)' in dt)
+check('a rerouted turn says so in its frame', '"rerouted": bool(t.route)' in dt)
 check('the endpoint for an empty chat exists', '@app.get("/chat/route")' in src)
 
 print()

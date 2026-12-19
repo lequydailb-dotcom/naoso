@@ -48,7 +48,7 @@ check(
 );
 check(
   'server: nhánh voice chỉ khi payload.voice + mode fast',
-  /payload\.get\("voice"\)/.test(main) && /_vconf\.get\("mode"\) == "fast"/.test(main),
+  /payload\.get\("voice"\)/.test(main) && /voice_conf\.get\("mode"\) == "fast"/.test(main),
 );
 
 // 2
@@ -65,12 +65,12 @@ check(
 check('voice.js: file quá nhỏ (dưới 2 KB) không gửi', /blob\.size < 2000/.test(voice));
 
 // 3
-check('live: 16 kHz lên, 24 kHz xuống', /IN_RATE = 16000, OUT_RATE = 24000/.test(live));
+check('live: 16 kHz lên, 24 kHz xuống', /IN_RATE = 16000,\s*OUT_RATE = 24000/.test(live));
 check(
-  'live: interrupted -> flushPlayback',
-  /d\.type === "interrupted"\) \{[\s\S]{0,120}flushPlayback\(\)/.test(live),
+  'live: interrupted -> dropPlayback',
+  /d\.type === 'interrupted'\) \{[\s\S]{0,120}dropPlayback\(\)/.test(live),
 );
-check('live: gửi Int16 buffer nhị phân', /ws\.send\(floatToPcm16\(f32\)\.buffer\)/.test(live));
+check('live: gửi Int16 buffer nhị phân', /sendCapture\(toPcm16\(f32\)\.buffer, canSend, socket\)/.test(live));
 check(
   'voice.js: tải trước đoạn KẾ trong hàng đợi khi ở khúc cuối',
   /_preloadNextQueued\(\) \{/.test(voice) &&
@@ -87,26 +87,26 @@ check(
 );
 check(
   'server: làn nhanh chỉ đẩy câu đã khép qua split_speakable',
-  /voice_brain\.split_speakable\(text, sent_upto, final\)/.test(main),
+  /voice_brain\.split_speakable\(reply, spoken_upto, final\)/.test(main),
 );
 check(
   'live: có sendText và stop',
-  /sendText: sendText, sendContext: sendContext/.test(live) && /type: "stop"/.test(live),
+  /sendText: sendTypedText,\s*sendContext: sendPageContext/.test(live) && /type: 'stop'/.test(live),
 );
-check('live: phát nối tiếp theo nextAt', /nextAt = t \+ ab\.duration/.test(live));
+check('live: phát nối tiếp theo nextAt', /queueEnd = startAt \+ chunkBuffer\.duration/.test(live));
 check(
   'live: bị ngắt thì đo ms đã phát TRƯỚC khi xả rồi gửi khung played',
-  /var ms = playedMs\(\);[\s\S]{0,80}flushPlayback\(\);[\s\S]{0,80}sendJson\(\{ type: "played", ms: ms \}\)/.test(
+  /var heardMs = heardSoFarMs\(\);[\s\S]{0,80}dropPlayback\(\);[\s\S]{0,80}sendJson\(\{ type: 'played', ms: heardMs \}\)/.test(
     live,
   ),
 );
 check(
   'live: sendContext chỉ gửi khi đổi',
-  /if \(text === lastCtx/.test(live) &&
-    /type: "context"/.test(live) &&
-    /sendContext: sendContext/.test(live),
+  /if \(latest === lastCtx/.test(live) &&
+    /type: 'context'/.test(live) &&
+    /sendContext: sendPageContext/.test(live),
 );
-check('live: nhận reconnected', /d\.type === "reconnected"/.test(live));
+check('live: nhận reconnected', /reconnected: \(\) => notify\('onReconnected'\)/.test(live));
 check(
   'app.js: phiên Live gửi ngữ cảnh giao diện định kỳ',
   /setInterval\(pushLiveContext, 1500\)/.test(app) && /NaotaVoiceLive\.sendContext\(audioCtx\)/.test(app),

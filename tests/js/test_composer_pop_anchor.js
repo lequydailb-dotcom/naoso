@@ -48,9 +48,12 @@ check(
 // The model chip sits under the card on the right, so its list opens over it, kept inside the card.
 check(
   "the model list opens over its chip, not at the card's left edge",
-  /function open\(\) \{[\s\S]*?pop\.hidden = false; renderPop\(\);[\s\S]*?const btn = \$\("mbOpen"\), card = pop\.offsetParent;[\s\S]*?pop\.style\.left = \(btn \? Math\.min\(btn\.offsetLeft, maxLeft\) : 8\) \+ "px";/.test(
+  /function openModelList\(\) \{[\s\S]*?pop\.hidden = false;\s*drawModelList\(\);\s*alignOverChip\(pop, byId\('mbOpen'\)\);/.test(
     mp,
-  ),
+  ) &&
+    /function alignOverChip\(pop, chipButton\) \{\s*const card = pop\.offsetParent;[\s\S]*?const left = chipButton \? Math\.min\(chipButton\.offsetLeft, maxLeft\) : 8;\s*pop\.style\.left = left \+ 'px';/.test(
+      mp,
+    ),
 );
 
 // ---- CSS ----
@@ -77,15 +80,15 @@ const blk = (mp.match(/\/\/ POP_ANCHOR_BEGIN[\s\S]*?\/\/ POP_ANCHOR_END/) || [''
 check('the anchor block is found', !!blk);
 check(
   'it covers the model list, Effort, plan usage and the + menu',
-  blk.includes('const ANCHORED_POPS = ["mbPop", "effPop", "limitPop", "plusMenu"];'),
+  blk.includes("const ANCHORED_POPOVERS = ['mbPop', 'effPop', 'limitPop', 'plusMenu'];"),
 );
 check(
   'placed the moment one is shown, whoever shows it',
-  /new MutationObserver\(/.test(blk) && blk.includes('attributeFilter: ["hidden"]'),
+  /new MutationObserver\(/.test(blk) && blk.includes("attributeFilter: ['hidden']"),
 );
 check(
   'placed again when the card or the window changes size',
-  /new ResizeObserver\(/.test(blk) && blk.includes('addEventListener("resize"'),
+  /new ResizeObserver\(/.test(blk) && blk.includes("addEventListener('resize'"),
 );
 
 // ---- model-picker.js: run the block against a fake page ----
@@ -151,13 +154,13 @@ function fakePage(o) {
     this.observe = () => {};
   }
   const api = new Function(
-    '$',
+    'byId',
     'document',
     'getComputedStyle',
     'window',
     'MutationObserver',
     'ResizeObserver',
-    blk + '\nreturn { placePops, anyPopOpen };',
+    blk + '\nreturn { placePops: positionPopovers, anyPopOpen: somePopoverOpen };',
   )((id) => els[id] || null, document, getComputedStyle, window, MutationObserver, ResizeObserver);
   return { api, vars, pops };
 }

@@ -149,21 +149,19 @@ check(
 SRC = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check(
     'Claude Code lane asks for the stable prompt',
-    '"cli", cli.model or mcfg.get("claude_model") or "mặc định", kind, stable=_stable_sp)' in SRC,
+    '"cli", cli.model or t.mcfg.get("claude_model") or "mặc định", t.kind, stable=stable)' in SRC,
 )
 check(
     'Claude Code lane prefixes the turn facts header',
-    '_turn_facts_header(brain, conv_sid or "", _lang_qd.lang, first=not cli.session_id)' in SRC,
+    '_turn_facts_header(t.brain, t.sid or "", t.lang.lang, first=not cli.session_id)' in SRC,
 )
-check('agent DMs keep their own prompt', '_stable_sp = not _persona' in SRC)
+check('agent DMs keep their own prompt', 'stable = not t.persona' in SRC)
 check(
     'Codex, Grok and Antigravity lanes are untouched',
     all(
-        f'_subscription_system_prompt("{p}"' in SRC
-        or f'_subscription_system_prompt(\n                    "{p}"' in SRC
-        for p in ('codex', 'grok-cli', 'antigravity-cli')
+        f't.subscription_prompt("{p}"' in SRC for p in ('codex', 'grok-cli', 'antigravity-cli')
     )
-    and SRC.count('stable=_stable_sp') == 1,
+    and SRC.count('t.kind, stable=stable)') == 2,
 )
 
 print()

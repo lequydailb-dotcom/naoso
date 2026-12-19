@@ -29,6 +29,7 @@ decision layer directly which path the turn takes.
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
+import re
 import os
 import sys
 import tempfile
@@ -157,20 +158,22 @@ quota_check_at = runtime_source.find('quota_reason = context_compiler.quota_bloc
 quota_branch = runtime_source[quota_check_at : quota_check_at + 1800]
 check(
     'CANARY: over a SOFT budget falls back to the old path, NO reject',
-    'quota.get("soft")' in quota_branch
-    and '"legacy", "self_declared_soft_over_budget"' in quota_branch,
+    "budget.get('soft')" in quota_branch
+    and "fallback('self_declared_soft_over_budget')" in quota_branch
+    and "AdaptiveContextPlan('legacy', why" in runtime_source,
 )
-check('the reject branch for a REAL limit is still there', '"reject", quota_reason' in quota_branch)
+reject_match = re.search(r"'reject',\s*quota_reason", quota_branch)
+check('the reject branch for a REAL limit is still there', reject_match is not None)
 check(
     'the soft branch is tested BEFORE the reject branch',
-    quota_branch.find('quota.get("soft")') < quota_branch.find('"reject", quota_reason'),
+    reject_match is not None and -1 < quota_branch.find("budget.get('soft')") < reject_match.start(),
 )
 # Hand-declared and LEARNED limits are real numbers and must come before any self-declared ceiling.
-lookup_at = runtime_source.find('quota = self._quota(settings, provider, model)')
+lookup_at = runtime_source.find('budget = self._quota(settings, provider, model)')
 lookup_order = runtime_source[lookup_at : lookup_at + 700]
 check(
     'CANARY: hand-declared > learned > subscription ceiling > default API ceiling',
-    lookup_order.find('self._quota(')
+    -1 < lookup_order.find('self._quota(')
     < lookup_order.find('self._learned_quota(')
     < lookup_order.find('self._subscription_quota(')
     < lookup_order.find('self._api_context_quota('),
@@ -285,7 +288,7 @@ check(
     and 'tk-muc-na' in usage_js
     and 'không áp cho model đang dùng' in vi_strings.get('usage.muc.na', ''),
 )
-check('CANARY: and REALLY calls it when drawing the buttons', 'm.ap_dung === false' in usage_js)
+check('CANARY: and REALLY calls it when drawing the buttons', 'estimate.ap_dung === false' in usage_js)
 check('there is CSS for that mark', '.tk-muc-na{' in usage_js)
 
 # ------------------------------------------------------------------
@@ -298,7 +301,9 @@ warning_at = usage_js.find('res.j.canh_bao')
 warning_code = usage_js[warning_at : warning_at + 600]
 check(
     'CANARY: and puts it into the toast that is shown',
-    'cb' in warning_code and 'tk-muc-toast' in warning_code,
+    'const warnings = (res.j.canh_bao' in usage_js[warning_at - 40 : warning_at + 20]
+    and re.search(r"toastHtml\([^;]*warnings", warning_code) is not None
+    and "'<div class=\"tk-muc-toast'" in usage_js,
 )
 
 print(('\nFAILED: ' + ', '.join(failures)) if failures else '\nAll passed')

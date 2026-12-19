@@ -218,7 +218,7 @@ check(
 js = src('dashboard/inbox-stats.js')
 check(
     'Stats tab draws the box, its explanation behind (i)',
-    'st-mr-zalo-cb' in js and 'esc(t("ib.mr_zalo_info"))' in js and 'zCb.onchange' in js,
+    'st-mr-zalo-cb' in js and "esc(t('ib.mr_zalo_info'))" in js and 'zCb.onchange' in js,
 )
 VI = json.loads(src('dashboard/i18n/vi.json'))
 EN = json.loads(src('dashboard/i18n/en.json'))

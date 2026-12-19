@@ -25,6 +25,7 @@ different shape:
      `claude --model qwen3:4b-instruct`."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import re
 import sys
 
 try:
@@ -128,11 +129,16 @@ expect(
 # ---- 5. The CLI branch must not carry another provider's model name ----
 expect(
     'CANARY: nhánh Claude Code chỉ nhận model khi provider ĐÚNG là anthropic-cli',
-    main_src.count('cli.model = ((api_model if prov == "anthropic-cli" else "")') == 2,
+    # Web branch guards inline; Telegram branch through `own_model`. Both must exist, and every
+    # `cli.model =` assignment must take one of these guarded forms.
+    'cli.model = (t.api_model if t.prov == "anthropic-cli" else "") or' in main_src
+    and 'own_model = turn.api_model if turn.prov == "anthropic-cli" else ""' in main_src
+    and 'cli.model = own_model or turn.mcfg.get("claude_model")' in main_src
+    and len(re.findall(r'^\s*cli\.model = ', main_src, re.M)) == 2,
 )
 expect(
     'CANARY: không còn chỗ nào ném thẳng api_model cho binary `claude`',
-    'cli.model = api_model or mcfg.get' not in main_src,
+    re.search(r'cli\.model = (?:\w+\.)?api_model or', main_src) is None,
 )
 
 if failed_labels:

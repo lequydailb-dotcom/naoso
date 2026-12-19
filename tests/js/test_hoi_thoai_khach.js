@@ -192,13 +192,14 @@ check(
 // biet cai nao cua minh Bon thu phai giu:
 check(
   'kho tai khoan co truong brain rieng, khong suy tu bot',
-  SRV.includes('"brain": a.get("brain") or ""') &&
-    ACC.includes('def list_accounts(channel: str = "", brain: str = "")'),
+  SRV.includes("'brain': account.get('brain') or ''") &&
+    ACC.includes("def list_accounts(channel: str = '', brain: str = '')"),
 );
 check(
   'tai khoan CHUA gan brain hien o MOI brain (khong co token nao tang hinh)',
   // an empty brain (`mine`) still skips the filter, any spelling of the open brain matches.
-  /mine = _clean_brain\(a\.get\("brain"\)\)\s*\n\s*if br and mine and /.test(ACC),
+  /mine = _clean_brain\(entry\.get\('brain'\)\)\s*\n\s*return not \(wanted_brain and _foreign_brain\(mine, wanted_brain\)\)/.test(ACC) &&
+    /return bool\(owner\) and owner != wanted and /.test(ACC),
 );
 check(
   'tab goi API kem brain dang mo',
@@ -207,12 +208,12 @@ check(
 check(
   'co cong tac xem MOI brain, de tim lai tai khoan gan nham cho',
   /_allBrains \? '&tat_ca=1' : ''/.test(SRC) &&
-    KN.includes('t("ht.tk_xem_moi_brain")') &&
+    KN.includes("tr('ht.tk_xem_moi_brain')") &&
     /class="kn-allbr-cb"/.test(KN),
 );
 check(
   'hang loc noi ro dang xem brain nao (danh sach ngan di phai co ly do)',
-  KN.includes('t("ht.tk_loc_brain", { brain: C.brainName() })') &&
+  KN.includes("tr('ht.tk_loc_brain', { brain: ctx.brainName() })") &&
     /brainName: function \(\) \{\s*return brainLabel\(brain\(\)\);\s*\}/.test(SRC) &&
     VI['ht.tk_loc_brain'].includes('{brain}'),
 );
@@ -233,7 +234,7 @@ check(
   SRC.includes("window.t('ht.tk_chua_brain')") &&
     SRC.includes("window.t('ht.tk_bot_brain_khac', { brain: brainLabel(botBrain) })") &&
     /_allBrains \|\| accBrain !== openBrain/.test(SRC) &&
-    SRV.includes('"bot_brain": (b or {}).get("brain") or ""'),
+    SRV.includes("'bot_brain': owner.get('brain') or ''"),
 );
 check(
   'CANARY: khong con dan brain vo dieu kien vao sau ten bot',
@@ -244,8 +245,8 @@ check(
   'doi duoc brain cua tai khoan (loi thoat khi them nham cho)',
   SRC.includes("window.t('ht.lb_brain_tk')") &&
     /payload\.brain = brainSel\.value/.test(SRC) &&
-    ACC.includes('"brain"') &&
-    /"meta", "brain"\)/.test(ACC),
+    ACC.includes("'brain'") &&
+    /'meta', 'brain'\)/.test(ACC),
 );
 check(
   'bam Xoa thi go khoi bot roi xoa NGAY, trong mot lan hoi',
@@ -267,7 +268,8 @@ check(
 check(
   'server tat bot thi giao dien noi ra',
   /if \(resp && resp\.bot_tat\) alert\(window\.t\('ht\.da_tat_bot'/.test(SRC) &&
-    SRV.includes('bot_tat = b.get("name") or ""'),
+    SRV.includes("switched_off = bot.get('name') or ''") &&
+    SRV.includes("return {'ok': True, 'bot_tat': switched_off}"),
 );
 // CANARY: duong cut cu. Tab Chatbot chi nap bot cua brain dang mo, nen nhay sang do de sua
 // mot con bot o brain khac luon ket thuc bang "doi brain roi thu lai" ma khong noi brain nao.

@@ -14,7 +14,7 @@ function check(name, cond, extra) {
 const mp = fs.readFileSync(path.join(ROOT, 'dashboard', 'model-picker.js'), 'utf8');
 check(
   "the chat model bar tells the page when Naota Core's pin changes",
-  mp.includes('"naota:core-model"') && mp.includes('coreChanged()'),
+  mp.includes("'naota:core-model'") && mp.includes('announceCoreChange()'),
   '',
 );
 

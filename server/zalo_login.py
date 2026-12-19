@@ -1,16 +1,20 @@
-"""
-Đăng nhập Zalo bằng QR ngay trong UI Naota (connector "zalo" - CLI naota-zalo).
-Flow: POST /connect/zalo/start → spawn `npx -y --prefer-offline <gói> login --json` với HOME
-cô lập riêng cho tài khoản → bắt event {"event":"qr", dataUrl} đưa lên modal →
-user quét bằng app Zalo → thành công thì TỰ TẠO connection (config.home_dir trỏ
-home cô lập đó, mcp_store.resolved tự set env HOME/USERPROFILE khi chạy MCP).
-The session folder is read as well (`_watch_folder`): the QR picture and the account the CLI saves there stand in for
-JSON lines that never arrive.
+"""Zalo sign-in by QR code, inside Naota's own UI (connector "zalo", run by the naota-zalo CLI).
 
-Đã verify (zalo-agent-cli 1.6.2, giữ nguyên ở naota-zalo 1.0.0): account active là TOÀN CỤC theo home dir
-(thư mục phiên vẫn tên ~/.zalo-agent-cli để tài khoản đã đăng nhập không bị đăng xuất)
-→ mỗi connection 1 home riêng để nhiều tài khoản Zalo chạy song song.
+The path of one sign-in:
+  1. POST /connect/zalo/start launches `npx -y --prefer-offline <package> login --json`, with HOME
+     pointed at a fresh session folder that belongs to this sign-in alone.
+  2. The CLI prints {"event": "qr", "dataUrl": ...}; the dialog shows that picture.
+  3. The owner scans it with the Zalo app. On success a connection is created on its own: its
+     `config.home_dir` names the session folder, and `mcp_store.resolved` sets HOME/USERPROFILE
+     to it whenever the MCP server starts.
+The folder is also watched directly (`_watch_folder`): the QR picture and the account the CLI writes
+there replace JSON lines that sometimes never arrive.
+
+Checked against zalo-agent-cli 1.6.2 and unchanged in naota-zalo 1.0.0: the active account is
+global PER HOME folder (still named ~/.zalo-agent-cli so existing sign-ins survive). Hence one home
+per connection, which lets several Zalo accounts run side by side.
 """
+
 import base64
 import json
 import os
@@ -26,530 +30,732 @@ import localefmt
 import winproc
 from config import STATE_DIR
 
-_TIMEOUT = 180        # QR Zalo sống ngắn - quá 3 phút coi như hết hạn
+# A Zalo QR code lives briefly: after three minutes it is treated as expired.
+_TIMEOUT = 180
 _SESS_TTL = 900
-_POLL_S = 1.0         # how often the session folder is read for the QR picture and a saved account
-_SAVED_GRACE_S = 3.0  # how long the CLI's own success line may follow the account it saved before the folder decides
-_sessions = {}        # sid -> {state, qr, label, target, conn_id, error, proc, home, ts}
-# Every move to "done" or "error" goes through this lock, so the stdout reader, the folder watcher, the timeout and a
-# cancel never finish one sign-in twice (two connections) or remove a folder a connection was just saved with.
+# Seconds between looks into the session folder for a QR picture or a saved account.
+_POLL_S = 1.0
+# Once an account shows up in the folder, the CLI's own success line gets this long to arrive first.
+_SAVED_GRACE_S = 3.0
+# sid -> {state, qr, label, target, conn_id, error, proc, home, ts}
+_sessions = {}
+# Guards every switch to "done" or "error". The stdout reader, the folder watcher, the timeout and a
+# cancel can all race to end one sign-in; without the lock it could finish twice (two connections) or
+# delete a folder that a connection was just saved with.
 _lock = threading.RLock()
 
-_SUCCESS_EVENTS = {"login", "login_success", "success", "ready", "logged_in", "authenticated"}
-_ERROR_EVENTS = {"error", "failed", "login_error"}   # CLI in {"event":"login_error","message":...} khi QR hỏng
-_CLI_PACKAGE = "https://codeload.github.com/vuongtex/naota-zalo/tar.gz/refs/tags/v1.11.0"  # trùng zalo_cli.CLI_PACKAGE và catalog
+_SUCCESS_EVENTS = {'login', 'login_success', 'success', 'ready', 'logged_in', 'authenticated'}
+# The CLI says {"event": "login_error", "message": ...} when the QR flow breaks.
+_ERROR_EVENTS = {'error', 'failed', 'login_error'}
+# Must equal zalo_cli.CLI_PACKAGE and the catalog pin.
+_CLI_PACKAGE = 'https://codeload.github.com/vuongtex/naota-zalo/tar.gz/refs/tags/v1.11.0'
+
+_CLI_FOLDER = '.zalo-agent-cli'
+_OPEN_STATES = ('starting', 'qr')
+_CLOSED_STATES = ('done', 'error')
 
 
 def _sweep():
     now = time.time()
-    for sid in [k for k, v in _sessions.items() if now - v["ts"] > _SESS_TTL]:
+    stale = [sid for sid, sess in _sessions.items() if now - sess['ts'] > _SESS_TTL]
+    for sid in stale:
         cancel(sid)
         _sessions.pop(sid, None)
 
 
 def _npx_argv():
-    npx = shutil.which("npx")
-    if not npx:
+    launcher = shutil.which('npx')
+    if not launcher:
         return None
-    argv = [npx, "-y", "--prefer-offline", _CLI_PACKAGE, "login", "--json"]
-    if npx.lower().endswith((".cmd", ".bat")):
-        argv = ["cmd.exe", "/c"] + argv
-    return argv
+    command = [launcher, '-y', '--prefer-offline', _CLI_PACKAGE, 'login', '--json']
+    # A .cmd/.bat shim on Windows has to go through cmd.exe.
+    if launcher.lower().endswith(('.cmd', '.bat')):
+        return ['cmd.exe', '/c', *command]
+    return command
+
+
+def _cli_dir(home) -> str:
+    return os.path.join(str(home or ''), _CLI_FOLDER)
 
 
 def _qr_path(home):
-    return os.path.join(str(home or ""), ".zalo-agent-cli", "qr.png")
+    return os.path.join(_cli_dir(home), 'qr.png')
 
 
 def _png_data_url(path) -> str:
-    """A PNG file as a data URL, or "" while it is missing, too big, not a PNG or still being written (no IEND yet)."""
+    """Return the PNG at `path` as a data URL. '' while it is missing, over 2 MB, not a PNG, or
+    still being written (no IEND near the end yet)."""
     try:
         if os.path.getsize(path) > 2_000_000:
-            return ""
-        with open(path, "rb") as f:
-            data = f.read()
+            return ''
+        with open(path, 'rb') as handle:
+            content = handle.read()
     except OSError:
-        return ""
-    if not data.startswith(b"\x89PNG\r\n\x1a\n") or b"IEND" not in data[-12:]:
-        return ""
-    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        return ''
+    complete = content.startswith(b'\x89PNG\r\n\x1a\n') and b'IEND' in content[-12:]
+    if not complete:
+        return ''
+    return 'data:image/png;base64,' + base64.b64encode(content).decode('ascii')
 
 
 def _qr_from_event(obj, home):
-    """Lấy dataUrl QR từ event: ưu tiên dataUrl > image > đọc file png."""
-    for k in ("dataUrl", "data_url", "image"):
-        v = obj.get(k)
-        if isinstance(v, str) and v.startswith("data:image"):
-            return v
-    f = obj.get("file")
-    if isinstance(f, str) and os.path.isfile(f):
-        qr = _png_data_url(f)
-        if qr:
-            return qr
-    return _png_data_url(_qr_path(home))   # fallback: file mặc định của CLI trong home cô lập
+    """The QR picture from a CLI event: an inline data URL first, then a named PNG file, then the
+    CLI's default qr.png in the session folder."""
+    for field in ('dataUrl', 'data_url', 'image'):
+        candidate = obj.get(field)
+        if isinstance(candidate, str) and candidate.startswith('data:image'):
+            return candidate
+    named_file = obj.get('file')
+    if isinstance(named_file, str) and os.path.isfile(named_file):
+        from_file = _png_data_url(named_file)
+        if from_file:
+            return from_file
+    return _png_data_url(_qr_path(home))
+
+
+def _load_accounts_file(home):
+    """Parsed `accounts.json` of one session folder. Raises OSError or ValueError like json.load."""
+    with open(os.path.join(_cli_dir(home), 'accounts.json'), encoding='utf-8') as handle:
+        return json.load(handle)
 
 
 def _registry(home) -> dict:
-    """ownId -> display name from the CLI's `accounts.json` in one session folder; {} when absent or half written."""
+    """ownId -> display name, read from the CLI's `accounts.json` in one session folder. {} when the
+    file is missing or only half written."""
     try:
-        with open(os.path.join(str(home or ""), ".zalo-agent-cli", "accounts.json"), encoding="utf-8") as f:
-            data = json.load(f)
+        parsed = _load_accounts_file(home)
     except (OSError, ValueError):
         return {}
-    rows = data.get("accounts") if isinstance(data, dict) else data
-    return {str(a["ownId"]).strip(): str(a.get("name") or "").strip()
-            for a in (rows if isinstance(rows, list) else [])
-            if isinstance(a, dict) and str(a.get("ownId") or "").strip()}
+    entries = parsed.get('accounts') if isinstance(parsed, dict) else parsed
+    if not isinstance(entries, list):
+        return {}
+    names = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        own_id = str(entry.get('ownId') or '').strip()
+        if own_id:
+            names[own_id] = str(entry.get('name') or '').strip()
+    return names
 
 
 def account_ids(home) -> set:
-    """Zalo account ids (ownId) signed in under one session folder: the CLI's `accounts.json` registry plus its
-    `credentials/cred_<ownId>.json` files. Empty when the folder holds neither."""
-    base = os.path.join(str(home or ""), ".zalo-agent-cli")
-    ids = set(_registry(home))
+    """Every Zalo account id (ownId) signed in under one session folder, taken from the CLI's
+    `accounts.json` and from its `credentials/cred_<ownId>.json` files. Empty if neither exists."""
+    found = set(_registry(home))
     try:
-        for name in os.listdir(os.path.join(base, "credentials")):
-            if name.startswith("cred_") and name.endswith(".json") and len(name) > 10:
-                ids.add(name[5:-5])
+        cred_files = os.listdir(os.path.join(_cli_dir(home), 'credentials'))
     except OSError:
-        pass
-    return ids
+        return found
+    for file_name in cred_files:
+        if len(file_name) > 10 and file_name.startswith('cred_') and file_name.endswith('.json'):
+            found.add(file_name[5:-5])
+    return found
 
 
 def conn_home(c) -> str:
-    """The session folder (HOME) a saved Zalo connection runs naota-zalo with, "" when it has none."""
-    c = c or {}
-    return str(((c.get("env") or {}).get("HOME")) or ((c.get("config") or {}).get("home_dir")) or "")
+    """Session folder (HOME) a saved Zalo connection runs naota-zalo in; '' when it has none."""
+    conn = c or {}
+    from_env = (conn.get('env') or {}).get('HOME')
+    from_config = (conn.get('config') or {}).get('home_dir')
+    return str(from_env or from_config or '')
 
 
 def _same_folder(a: str, b: str) -> bool:
-    return bool(a and b) and os.path.realpath(a) == os.path.realpath(b)
+    if not a or not b:
+        return False
+    return os.path.realpath(a) == os.path.realpath(b)
 
 
-def _same_account(own_ids: set, home: str, skip: str = ""):
-    """The saved Zalo connection already signed in as one of `own_ids`, in another folder than `home` (and `skip`),
-    or None.
+def _same_account(own_ids: set, home: str, skip: str = ''):
+    """A saved Zalo connection, living in a folder other than `home` (and `skip`), that is already
+    signed in as one of `own_ids`; None if there is none.
 
-    Field reports 19-20/11/2026: a second Zalo connection is only safe when it is another account. Zalo keeps one live
-    socket per account, so two connections of the same nick evict each other and both bots miss most messages. The
-    phone that scans the QR decides the account, and nothing on the page showed it was the nick already connected."""
+    Learned from the field (19-20/11/2026): a second Zalo connection is only safe for a different
+    account. Zalo allows one live socket per account, so two connections of one nick keep kicking each
+    other off and both bots miss most messages. Which account a QR signs in is decided by the phone
+    that scans it, and the page gave no sign that it was the nick already connected."""
     if not own_ids:
         return None
     try:
-        conns = mcp_store.resolved(enabled_only=False)
-    except Exception:       # noqa: BLE001 - unsure means do not block a sign-in
+        saved = mcp_store.resolved(enabled_only=False)
+    except Exception:  # noqa: BLE001 - when unsure, never block a sign-in
         return None
-    for c in conns:
-        if c.get("connector_id") != "zalo":
+    for conn in saved:
+        if conn.get('connector_id') != 'zalo':
             continue
-        h = conn_home(c)
-        if not h or _same_folder(h, home) or _same_folder(h, skip):
+        folder = conn_home(conn)
+        if not folder or _same_folder(folder, home) or _same_folder(folder, skip):
             continue
-        if own_ids & account_ids(h):
-            return c
+        if account_ids(folder) & own_ids:
+            return conn
     return None
 
 
 def _connection(conn_id: str):
-    """The saved Zalo connection `conn_id` as `mcp_store.resolved` gives it, or None."""
+    """The saved Zalo connection `conn_id`, as `mcp_store.resolved` returns it, or None."""
     try:
-        return next((c for c in mcp_store.resolved(enabled_only=False)
-                     if c.get("id") == conn_id and c.get("connector_id") == "zalo"), None)
-    except Exception:       # noqa: BLE001
+        for conn in mcp_store.resolved(enabled_only=False):
+            if conn.get('id') == conn_id and conn.get('connector_id') == 'zalo':
+                return conn
+    except Exception:  # noqa: BLE001
         return None
+    return None
 
 
 def _read_registry_raw(home):
-    """The CLI's `accounts.json` in one folder as (rows, wrapped): its account list, and whether the file keeps it under
-    an "accounts" key. ([], False) when absent or unreadable."""
+    """`accounts.json` of one folder as (entries, wrapped): the list of account dicts, and whether the
+    file nests them under an "accounts" key. ([], False) when missing or unreadable."""
     try:
-        with open(os.path.join(str(home or ""), ".zalo-agent-cli", "accounts.json"), encoding="utf-8") as f:
-            data = json.load(f)
+        parsed = _load_accounts_file(home)
     except (OSError, ValueError):
         return [], False
-    if isinstance(data, dict):
-        rows = data.get("accounts")
-        return ([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []), True
-    return ([r for r in data if isinstance(r, dict)] if isinstance(data, list) else []), False
+    wrapped = isinstance(parsed, dict)
+    entries = parsed.get('accounts') if wrapped else parsed
+    if not isinstance(entries, list):
+        return [], wrapped
+    return [entry for entry in entries if isinstance(entry, dict)], wrapped
 
 
 def _write_private(path: str, text: str) -> None:
-    """Write a file only its owner can read, whole: written next to it, created owner-only from the start (the session
-    cookie is never readable by others, not even for a moment), then moved over it. A failed write leaves no copy."""
-    tmp = path + ".tmp"
+    """Replace `path` atomically with a file only its owner can read. The temporary copy is created
+    owner-only from the first byte, so the session cookie is never briefly world-readable; if anything
+    fails, no temporary copy is left behind."""
+    staging = path + '.tmp'
     try:
+        # A leftover .tmp from an earlier run would keep its old mode through O_CREAT, so drop it.
         try:
-            os.remove(tmp)           # a .tmp left by an older run would keep its own mode through O_CREAT
+            os.remove(staging)
         except FileNotFoundError:
             pass
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
+        descriptor = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.replace(staging, path)
     finally:
-        if os.path.exists(tmp):
+        if os.path.exists(staging):
             try:
-                os.remove(tmp)
+                os.remove(staging)
             except OSError:
                 pass
 
 
 def copy_sign_in(src_home: str, dst_home: str, own_ids: set) -> bool:
-    """Put the sign-in the QR just made (in the sign-in folder `src_home`) into a connection's own folder `dst_home`,
-    and make that account the active one there. Returns False when the sign-in folder holds no saved session.
+    """Carry the session a QR scan just produced (in the sign-in folder `src_home`) into a
+    connection's own folder `dst_home`, and make that account active there. False when the sign-in
+    folder has no saved session.
 
-    Only the session files move: the folder keeps its message history, group joins and settings, which naota-zalo
-    stores next to them and which a fresh folder would lose."""
-    src = os.path.join(src_home, ".zalo-agent-cli")
-    dst = os.path.join(dst_home, ".zalo-agent-cli")
-    ids = sorted(i for i in (set(own_ids or ()) | account_ids(src_home))
-                 if os.path.isfile(os.path.join(src, "credentials", f"cred_{i}.json")))
-    if not ids:
+    Only session files are copied. The destination keeps the message history, group joins and
+    settings naota-zalo stores beside them, all of which a brand-new folder would lose."""
+    source_dir = os.path.join(src_home, _CLI_FOLDER)
+    target_dir = os.path.join(dst_home, _CLI_FOLDER)
+
+    def cred_file(folder, own_id):
+        return os.path.join(folder, 'credentials', f'cred_{own_id}.json')
+
+    wanted = set(own_ids or ()) | account_ids(src_home)
+    moving = sorted(own_id for own_id in wanted if os.path.isfile(cred_file(source_dir, own_id)))
+    if not moving:
         return False
-    os.makedirs(os.path.join(dst, "credentials"), exist_ok=True)
-    for i in ids:
-        with open(os.path.join(src, "credentials", f"cred_{i}.json"), encoding="utf-8") as f:
-            _write_private(os.path.join(dst, "credentials", f"cred_{i}.json"), f.read())
-    fresh, _ = _read_registry_raw(src_home)
-    rows, wrapped = _read_registry_raw(dst_home)
-    by_id = {str(r.get("ownId") or "").strip(): r for r in fresh}
-    active = next((i for i in ids if (by_id.get(i) or {}).get("active")), ids[0])
-    known = set()
-    for r in rows:
-        oid = str(r.get("ownId") or "").strip()
-        known.add(oid)
-        if oid in by_id and by_id[oid].get("name"):
-            r["name"] = by_id[oid]["name"]
-        r["active"] = oid == active
-    for i in ids:
-        if i not in known:
-            row = dict(by_id.get(i) or {"ownId": i, "name": "", "proxy": None})
-            row["active"] = i == active
-            rows.append(row)
-    _write_private(os.path.join(dst, "accounts.json"),
-                   json.dumps({"accounts": rows} if wrapped else rows, ensure_ascii=False, indent=2))
+    os.makedirs(os.path.join(target_dir, 'credentials'), exist_ok=True)
+    for own_id in moving:
+        with open(cred_file(source_dir, own_id), encoding='utf-8') as handle:
+            _write_private(cred_file(target_dir, own_id), handle.read())
+
+    scanned, _ = _read_registry_raw(src_home)
+    entries, wrapped = _read_registry_raw(dst_home)
+    scanned_by_id = {str(entry.get('ownId') or '').strip(): entry for entry in scanned}
+    active = moving[0]
+    for own_id in moving:
+        if (scanned_by_id.get(own_id) or {}).get('active'):
+            active = own_id
+            break
+
+    present = set()
+    for entry in entries:
+        own_id = str(entry.get('ownId') or '').strip()
+        present.add(own_id)
+        fresh_name = own_id in scanned_by_id and scanned_by_id[own_id].get('name')
+        if fresh_name:
+            entry['name'] = scanned_by_id[own_id]['name']
+        entry['active'] = own_id == active
+    for own_id in moving:
+        if own_id in present:
+            continue
+        template = scanned_by_id.get(own_id) or {'ownId': own_id, 'name': '', 'proxy': None}
+        added = dict(template)
+        added['active'] = own_id == active
+        entries.append(added)
+
+    document = {'accounts': entries} if wrapped else entries
+    _write_private(
+        os.path.join(target_dir, 'accounts.json'),
+        json.dumps(document, ensure_ascii=False, indent=2),
+    )
     return True
 
 
-def _renew(sess, conn, own_ids):
-    """Finish a sign-in as a NEW SESSION of the saved connection `conn`: its id, name, brains and bots stay, only the
-    Zalo session is replaced, and naota-zalo restarts on it."""
-    name = str(conn.get("label") or "Zalo")
-    home = conn_home(conn)
-    try:
-        ok = bool(home) and copy_sign_in(sess["home"], home, own_ids)
-    except OSError as e:
-        sess.update(state="error", error=localefmt.chu(
-            f"Đăng nhập được nhưng không chép được phiên vào kết nối \"{name}\": {e}",
-            f"Signed in, but the session could not be copied into the connection \"{name}\": {e}"))
-        return
-    if not ok:
-        sess.update(state="error", error=localefmt.chu(
-            "Đăng nhập được nhưng Zalo chưa lưu phiên nào, nên kết nối chưa được làm mới. Bấm thử lại.",
-            "Signed in, but Zalo saved no session, so the connection was not renewed. Press try again."))
-        return
-    try:
-        import mcp_client
-        # The running naota-zalo still holds the old session in memory. One in the middle of a send is closed when
-        # the send is over; the next call starts it again on the new session.
-        mcp_client.pool.invalidate(conn["id"], defer_if_starting=True, defer_if_busy=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"[zalo_login] restart {conn['id']}: {type(e).__name__}: {e}", file=sys.stderr)
-    try:
-        import connect_health
-        connect_health.forget(conn["id"])
-    except Exception:       # noqa: BLE001
-        pass
-    # The sign-in folder only carried the session over: removed when the CLI has exited (`_reader`).
-    sess.update(state="done", label=name[:60], conn_id=conn["id"], renewed=True, drop_home=True)
+def _refresh_hub():
     try:
         import mcp_hub
+
         mcp_hub.invalidate_cache()
     except Exception:
         pass
+
+
+def _renew(sess, conn, own_ids):
+    """Complete a sign-in as a NEW SESSION of the saved connection `conn`. The connection keeps its
+    id, name, brains and bots; only the Zalo session is swapped, and naota-zalo restarts on it."""
+    name = str(conn.get('label') or 'Zalo')
+    folder = conn_home(conn)
+    try:
+        copied = bool(folder) and copy_sign_in(sess['home'], folder, own_ids)
+    except OSError as exc:
+        sess.update(
+            state='error',
+            error=localefmt.chu(
+                f'Đăng nhập được nhưng không chép được phiên vào kết nối "{name}": {exc}',
+                f'Signed in, but the session could not be copied into the connection "{name}": {exc}',
+            ),
+        )
+        return
+    if not copied:
+        sess.update(
+            state='error',
+            error=localefmt.chu(
+                'Đăng nhập được nhưng Zalo chưa lưu phiên nào, nên kết nối chưa được làm mới. '
+                'Bấm thử lại.',
+                'Signed in, but Zalo saved no session, so the connection was not renewed. '
+                'Press try again.',
+            ),
+        )
+        return
+    conn_id = conn['id']
+    try:
+        import mcp_client
+
+        # The running naota-zalo still has the old session in memory. If it is mid-send it closes
+        # once the send ends, and the next call starts it again on the new session.
+        mcp_client.pool.invalidate(conn_id, defer_if_starting=True, defer_if_busy=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[zalo_login] restart {conn_id}: {type(exc).__name__}: {exc}', file=sys.stderr)
+    try:
+        import connect_health
+
+        connect_health.forget(conn_id)
+    except Exception:  # noqa: BLE001
+        pass
+    # The sign-in folder was only a carrier; `_reader` deletes it once the CLI has exited.
+    sess.update(state='done', label=name[:60], conn_id=conn_id, renewed=True, drop_home=True)
+    _refresh_hub()
+
+
+def _scanned_ids(sess, obj) -> set:
+    reported = set()
+    for field in ('ownId', 'own_id'):
+        if str(obj.get(field) or '').strip():
+            reported.add(str(obj.get(field)).strip())
+    return reported | account_ids(sess['home'])
 
 
 def _finish_ok(sess, obj):
-    own = {str(obj.get(k)).strip() for k in ("ownId", "own_id") if str(obj.get(k) or "").strip()}
-    own |= account_ids(sess["home"])
+    own = _scanned_ids(sess, obj)
     target = None
-    if sess.get("target"):
-        # "Reconnect" on a Zalo card: this sign-in renews that connection instead of adding one.
-        target = _connection(sess["target"])
+    if sess.get('target'):
+        # "Reconnect" on a Zalo card: renew that connection rather than adding another one.
+        target = _connection(sess['target'])
         if target is None:
-            sess.update(state="error", error=localefmt.chu(
-                "Kết nối Zalo cần đăng nhập lại không còn nữa (vừa bị xoá?). Mở trang Kết nối rồi thử lại.",
-                "The Zalo connection to sign in again is gone (just deleted?). Open the Connections page and try "
-                "again."))
+            sess.update(
+                state='error',
+                error=localefmt.chu(
+                    'Kết nối Zalo cần đăng nhập lại không còn nữa (vừa bị xoá?). '
+                    'Mở trang Kết nối rồi thử lại.',
+                    'The Zalo connection to sign in again is gone (just deleted?). '
+                    'Open the Connections page and try again.',
+                ),
+            )
             return
-        had = account_ids(conn_home(target))
-        if had and own and not (own & had):
-            name = str(target.get("label") or "Zalo")
-            sess.update(state="error", wrong_account=True, error=localefmt.chu(
-                f"Nick vừa quét không phải nick của kết nối \"{name}\", nên Naota không đổi gì. Mở app Zalo bằng đúng "
-                "nick đó rồi quét lại. Muốn nối nick khác thì dùng nút thêm kết nối Zalo.",
-                f"The account you scanned is not the account of the connection \"{name}\", so Naota changed nothing. "
-                "Open the Zalo app signed in as that account and scan again. To connect another account, add a new "
-                "Zalo connection."))
+        known = account_ids(conn_home(target))
+        if known and own and not known & own:
+            name = str(target.get('label') or 'Zalo')
+            sess.update(
+                state='error',
+                wrong_account=True,
+                error=localefmt.chu(
+                    f'Nick vừa quét không phải nick của kết nối "{name}", nên Naota không đổi gì. '
+                    'Mở app Zalo bằng đúng nick đó rồi quét lại. '
+                    'Muốn nối nick khác thì dùng nút thêm kết nối Zalo.',
+                    f'The account you scanned is not the account of the connection "{name}", '
+                    'so Naota changed nothing. Open the Zalo app signed in as that account and scan '
+                    'again. To connect another account, add a new Zalo connection.',
+                ),
+            )
             return
-    dup = _same_account(own, sess["home"], skip=conn_home(target) if target else "")
-    if dup is not None and target is None:
-        # The account is already connected: scanning it again is a new sign-in of that connection (its session ran
-        # out, or the phone signed it out), not a second connection. Refusing it used to leave the owner stuck: the
-        # card could not show a QR, and the new scan was turned away as "already connected".
-        target = dup
-    elif dup is not None:
-        name = str(dup.get("label") or "Zalo")
-        sess.update(state="error", duplicate=True, error=localefmt.chu(
-            f"Nick Zalo vừa quét đã kết nối sẵn ở \"{name}\". Hai kết nối cùng một nick sẽ giành nhau và bot lỡ tin, nên "
-            f"Naota không đổi gì. Muốn đăng nhập lại nick này thì bấm Kết nối lại trên thẻ \"{name}\".",
-            f"The Zalo account you scanned is already connected as \"{name}\". Two connections of one account take the "
-            f"connection from each other and the bots miss messages, so Naota changed nothing. To sign this account in "
-            f"again, press Reconnect on the \"{name}\" card."))
-        return
+
+    twin = _same_account(own, sess['home'], skip=conn_home(target) if target else '')
+    if twin is not None:
+        if target is None:
+            # Already connected: a fresh scan of that account is a new sign-in of the same connection
+            # (its session expired, or the phone logged it out), not a second connection. Turning it
+            # away used to strand the owner, with a card that could not show a QR and a scan rejected
+            # as "already connected".
+            target = twin
+        else:
+            name = str(twin.get('label') or 'Zalo')
+            sess.update(
+                state='error',
+                duplicate=True,
+                error=localefmt.chu(
+                    f'Nick Zalo vừa quét đã kết nối sẵn ở "{name}". '
+                    'Hai kết nối cùng một nick sẽ giành nhau và bot lỡ tin, nên Naota không đổi gì. '
+                    f'Muốn đăng nhập lại nick này thì bấm Kết nối lại trên thẻ "{name}".',
+                    f'The Zalo account you scanned is already connected as "{name}". '
+                    'Two connections of one account take the connection from each other and the '
+                    'bots miss messages, so Naota changed nothing. '
+                    f'To sign this account in again, press Reconnect on the "{name}" card.',
+                ),
+            )
+            return
     if target is not None:
         _renew(sess, target, own)
         return
-    label = (obj.get("displayName") or obj.get("display_name") or obj.get("name")
-             or obj.get("ownId") or obj.get("own_id") or sess["label"] or "Zalo")
-    cid, err = mcp_store.add_connection("zalo", {
-        "label": str(label)[:60],
-        "config": {"home_dir": sess["home"]},
-    })
-    if err:
-        sess.update(state="error", error=localefmt.chu(f"Đăng nhập được nhưng không lưu kết nối: {err}",
-                                                       f"Signed in, but the connection could not be saved: {err}"))
+
+    label = (
+        obj.get('displayName')
+        or obj.get('display_name')
+        or obj.get('name')
+        or obj.get('ownId')
+        or obj.get('own_id')
+        or sess['label']
+        or 'Zalo'
+    )
+    short_label = str(label)[:60]
+    conn_id, problem = mcp_store.add_connection(
+        'zalo', {'label': short_label, 'config': {'home_dir': sess['home']}}
+    )
+    if problem:
+        sess.update(
+            state='error',
+            error=localefmt.chu(
+                f'Đăng nhập được nhưng không lưu kết nối: {problem}',
+                f'Signed in, but the connection could not be saved: {problem}',
+            ),
+        )
         return
-    sess.update(state="done", label=str(label)[:60], conn_id=cid)
-    try:
-        import mcp_hub
-        mcp_hub.invalidate_cache()
-    except Exception:
-        pass
+    sess.update(state='done', label=short_label, conn_id=conn_id)
+    _refresh_hub()
 
 
 def _finish_once(sess, obj):
-    """`_finish_ok` for a sign-in that is not over yet, at most once (the reader and the folder watcher both may)."""
+    """Run `_finish_ok` for a sign-in still in progress, at most once: both the stdout reader and
+    the folder watcher may try."""
     with _lock:
-        if sess.get("finishing") or sess.get("state") in ("done", "error"):
+        if sess.get('finishing') or sess.get('state') in _CLOSED_STATES:
             return
-        sess["finishing"] = True
+        sess.update(finishing=True)
         _finish_ok(sess, obj)
 
 
 def _fail(sess, msg):
     with _lock:
-        if sess.get("state") not in ("done", "error"):
-            sess.update(state="error", error=msg)
+        if sess.get('state') not in _CLOSED_STATES:
+            sess['state'], sess['error'] = 'error', msg
 
 
 def _stderr_tail(sess) -> str:
-    return str(sess.get("stderr_tail") or "")[-300:].strip()
+    collected = str(sess.get('stderr_tail') or '')
+    return collected[-300:].strip()
 
 
 def _drain_stderr(sess):
-    """Reads the CLI's stderr while it runs: a full pipe would stall it, and the last lines explain a failure."""
+    """Keep reading the CLI's stderr: a full pipe would freeze it, and the last lines explain why
+    a sign-in failed."""
+    stream = sess['proc'].stderr
     try:
-        for line in iter(sess["proc"].stderr.readline, ""):
-            sess["stderr_tail"] = (str(sess.get("stderr_tail") or "") + line)[-1000:]
-    except Exception:  # noqa: BLE001
+        for chunk in iter(stream.readline, ''):
+            kept = str(sess.get('stderr_tail') or '') + chunk
+            sess['stderr_tail'] = kept[-1000:]
+    except Exception:  # noqa: BLE001 - the tail is only a hint, never worth a crash
         pass
 
 
+def _show_qr(sess, picture, **extra):
+    with _lock:
+        if sess.get('state') in _OPEN_STATES:
+            sess.update(state='qr', qr=picture, **extra)
+
+
 def _watch_folder(sid):
-    """What the CLI leaves in the session folder, for when its JSON lines never reach Naota (the dialog
-    stayed on "starting" while qr.png sat in the folder). The saved QR picture shows as soon as it is complete, and an
-    account the CLI saved finishes the sign-in."""
-    saved_at = 0.0
+    """Read what the CLI leaves in the session folder, for the times its JSON lines never reach Naota
+    (the dialog sat on "starting" while qr.png was already there). A complete QR picture is shown at
+    once, and an account the CLI has saved ends the sign-in."""
+    first_seen = 0.0
     while True:
         time.sleep(_POLL_S)
         sess = _sessions.get(sid)
-        if not sess or sess.get("state") not in ("starting", "qr"):
+        if not sess or sess.get('state') not in _OPEN_STATES:
             return
-        path = _qr_path(sess["home"])
+        picture_path = _qr_path(sess['home'])
         try:
-            mtime = os.path.getmtime(path)
+            modified = os.path.getmtime(picture_path)
         except OSError:
-            mtime = 0
-        if mtime and mtime != sess.get("qr_mtime"):
-            qr = _png_data_url(path)
-            if qr:
-                with _lock:
-                    if sess.get("state") in ("starting", "qr"):
-                        sess.update(state="qr", qr=qr, qr_mtime=mtime)
-        accounts = _registry(sess["home"])
-        if not accounts:
+            modified = 0
+        if modified and modified != sess.get('qr_mtime'):
+            picture = _png_data_url(picture_path)
+            if picture:
+                _show_qr(sess, picture, qr_mtime=modified)
+        saved = _registry(sess['home'])
+        if not saved:
             continue
-        saved_at = saved_at or time.time()
-        if time.time() - saved_at < _SAVED_GRACE_S:
+        if not first_seen:
+            first_seen = time.time()
+        if time.time() - first_seen < _SAVED_GRACE_S:
             continue
-        own, name = next(iter(accounts.items()))
-        _finish_once(sess, {"ownId": own, "displayName": name})
-        # The CLI has nothing left to do. Give it a moment to exit, then stop it, which also ends the reader.
-        deadline = time.time() + 10
-        while sess["proc"].poll() is None and time.time() < deadline:
+        own_id, display_name = next(iter(saved.items()))
+        _finish_once(sess, {'ownId': own_id, 'displayName': display_name})
+        # Nothing is left for the CLI to do: allow it a moment to exit, then stop it, which also
+        # ends the reader thread.
+        give_up_at = time.time() + 10
+        while sess['proc'].poll() is None and time.time() < give_up_at:
             time.sleep(0.2)
         cancel(sid, keep=True)
         return
+
+
+def _parse_line(raw):
+    """A CLI stdout line as a dict, or None. npx progress or terminal codes may precede the JSON."""
+    text = (raw or '').strip()
+    brace = text.find('{')
+    if brace < 0:
+        return None
+    try:
+        parsed = json.loads(text[brace:])
+    except json.JSONDecodeError:
+        # Ordinary npx or log noise.
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_events(sess, proc):
+    for raw in iter(proc.stdout.readline, ''):
+        if sess.get('state') in _CLOSED_STATES:
+            return
+        event = _parse_line(raw)
+        if event is None:
+            continue
+        kind = str(event.get('event') or '').lower()
+        if kind == 'qr':
+            picture = _qr_from_event(event, sess['home'])
+            if picture:
+                _show_qr(sess, picture)
+            continue
+        bare_success = not kind and (event.get('ownId') or event.get('own_id'))
+        if kind in _SUCCESS_EVENTS or bare_success:
+            _finish_once(sess, event)
+            return
+        if kind in _ERROR_EVENTS:
+            reason = (
+                event.get('message')
+                or event.get('error')
+                or localefmt.chu('Đăng nhập thất bại', 'Sign-in failed')
+            )
+            _fail(sess, str(reason))
+            return
 
 
 def _reader(sid):
     sess = _sessions.get(sid)
     if not sess:
         return
-    proc = sess["proc"]
+    proc = sess['proc']
     try:
-        for raw in iter(proc.stdout.readline, ""):
-            if sess.get("state") in ("done", "error"):
-                break
-            raw = (raw or "").strip()
-            if "{" not in raw:
-                continue
-            try:
-                obj = json.loads(raw[raw.index("{"):])   # npx progress or a terminal code may sit before the JSON
-            except json.JSONDecodeError:
-                continue   # noise npx/log thường → bỏ qua
-            if not isinstance(obj, dict):
-                continue
-            ev = str(obj.get("event") or "").lower()
-            if ev == "qr":
-                qr = _qr_from_event(obj, sess["home"])
-                if qr:
-                    with _lock:
-                        if sess.get("state") in ("starting", "qr"):
-                            sess.update(state="qr", qr=qr)
-                continue
-            if ev in _SUCCESS_EVENTS or (not ev and (obj.get("ownId") or obj.get("own_id"))):
-                _finish_once(sess, obj)
-                break
-            if ev in _ERROR_EVENTS:
-                _fail(sess, str(obj.get("message") or obj.get("error")
-                                or localefmt.chu("Đăng nhập thất bại", "Sign-in failed")))
-                break
-    except Exception as e:
-        _fail(sess, f"{type(e).__name__}: {e}")
+        _read_events(sess, proc)
+    except Exception as exc:
+        _fail(sess, f'{type(exc).__name__}: {exc}')
     finally:
         try:
-            rc = proc.wait(timeout=5)
+            exit_code = proc.wait(timeout=5)
         except Exception:
-            # Still running after its last line: stop the whole tree before its session folder may be removed below.
+            # Still alive after its last line: kill the whole tree before the folder may be deleted.
             cancel(sid, keep=True)
             try:
                 proc.wait(timeout=5)
             except Exception:
                 pass
-            rc = None
+            exit_code = None
         with _lock:
-            # CLI thoát êm sau khi đã hiện QR mà chưa bắt được event success → coi là thành công
-            if sess.get("state") not in ("done", "error") and rc == 0 and sess.get("qr"):
+            # A clean exit after a QR was shown, with no success event caught, counts as success.
+            clean_exit = exit_code == 0 and sess.get('qr')
+            if clean_exit and sess.get('state') not in _CLOSED_STATES:
                 _finish_once(sess, {})
+            message = localefmt.chu('Đăng nhập chưa hoàn tất', 'Sign-in did not complete')
+            if exit_code:
+                message += f' (exit {exit_code})'
             tail = _stderr_tail(sess)
-            _fail(sess, localefmt.chu("Đăng nhập chưa hoàn tất", "Sign-in did not complete")
-                  + (f" (exit {rc})" if rc else "") + (f": {tail}" if tail else ""))
-        if sess.get("state") != "done" or sess.get("drop_home"):
-            # A failed, cancelled, expired or duplicate sign-in leaves a session folder nobody will use; a duplicate one
-            # even holds a working login of an account that is already connected. Before, every try left one.
-            # A sign-in that renewed a saved connection copied its session over (`_renew`): its folder is spent too.
-            shutil.rmtree(sess["home"], ignore_errors=True)
+            if tail:
+                message += f': {tail}'
+            _fail(sess, message)
+        if sess.get('drop_home') or sess.get('state') != 'done':
+            # Failed, cancelled, expired and duplicate sign-ins leave a folder nobody will use (a
+            # duplicate one even holds a working login of an account connected elsewhere); every
+            # attempt used to leave one behind. A renewing sign-in copied its session out (`_renew`),
+            # so its folder is spent as well.
+            shutil.rmtree(sess['home'], ignore_errors=True)
 
 
 def _watchdog(sid):
     time.sleep(_TIMEOUT)
     sess = _sessions.get(sid)
-    if not sess or sess.get("state") not in ("starting", "qr"):
+    state = sess.get('state') if sess else None
+    if state not in _OPEN_STATES:
         return
-    if sess.get("state") == "qr":
-        msg = localefmt.chu("Mã QR hết hạn, bấm thử lại", "The QR code expired, press try again")
+    if state == 'qr':
+        message = localefmt.chu(
+            'Mã QR hết hạn, bấm thử lại', 'The QR code expired, press try again'
+        )
     else:
-        mins, tail = max(1, _TIMEOUT // 60), _stderr_tail(sess)
-        msg = localefmt.chu(
-            f"Sau {mins} phút Zalo vẫn chưa gửi mã QR. Xem máy chạy Naota có vào được mạng không, rồi bấm thử lại.",
-            f"Zalo sent no QR code within {mins} minutes. Check that the machine running Naota is online, then press "
-            "try again.") + (f" ({tail})" if tail else "")
-    _fail(sess, msg)
-    if sess.get("state") == "error":
+        minutes = max(1, _TIMEOUT // 60)
+        message = localefmt.chu(
+            f'Sau {minutes} phút Zalo vẫn chưa gửi mã QR. '
+            'Xem máy chạy Naota có vào được mạng không, rồi bấm thử lại.',
+            f'Zalo sent no QR code within {minutes} minutes. '
+            'Check that the machine running Naota is online, then press try again.',
+        )
+        tail = _stderr_tail(sess)
+        if tail:
+            message += f' ({tail})'
+    _fail(sess, message)
+    if sess.get('state') == 'error':
         cancel(sid, keep=True)
 
 
-def start(label=None, conn_id=None):
-    """Bắt đầu 1 phiên đăng nhập QR. Trả {ok, sid} hoặc {ok:False, error}.
-
-    `conn_id`: a saved Zalo connection to sign in again ("Reconnect" on its card). The scan then renews that
-    connection's session instead of adding a connection (`_finish_ok`).
-
-    A sign-in still waiting for its scan is handed back instead of a new one (reopening the dialog, or the
-    page after F5, started one more CLI and one more session folder each time, all showing different QR codes)."""
-    _sweep()
-    conn_id = (conn_id or "").strip()
-    if conn_id and _connection(conn_id) is None:
-        return {"ok": False, "error": localefmt.chu("Không tìm thấy kết nối Zalo này", "This Zalo connection was not found")}
+def _waiting_sign_in(label, conn_id):
+    """sid of a sign-in still waiting for its scan, updated for the newest dialog; None if none."""
     with _lock:
-        for other_sid, other in list(_sessions.items()):
-            if other.get("state") in ("starting", "qr") and other["proc"].poll() is None:
-                if (label or "").strip():
-                    other["label"] = label.strip()
-                # The dialog opened last says what the scan is for.
-                other["target"] = conn_id
-                return {"ok": True, "sid": other_sid}
-    argv = _npx_argv()
-    if not argv:
-        return {"ok": False, "error": localefmt.chu("Cần cài Node.js 20+ (lệnh npx) trên máy chạy Naota - tải tại nodejs.org",
-                                                    "Node.js 20+ (the npx command) must be installed on the machine running Naota - download it at nodejs.org")}
+        for sid, sess in list(_sessions.items()):
+            if sess.get('state') not in _OPEN_STATES or sess['proc'].poll() is not None:
+                continue
+            fresh_label = (label or '').strip()
+            if fresh_label:
+                sess['label'] = fresh_label
+            # Whatever dialog opened last decides what the scan is for.
+            sess['target'] = conn_id
+            return sid
+    return None
+
+
+def start(label=None, conn_id=None):
+    """Begin a QR sign-in. Returns {ok, sid} or {ok: False, error}.
+
+    `conn_id` names a saved Zalo connection to sign in again ("Reconnect" on its card); the scan then
+    renews that connection's session instead of adding a new connection (`_finish_ok`).
+
+    A sign-in still waiting for its scan is returned instead of starting another. Reopening the
+    dialog, or the page after F5, used to launch one more CLI and one more session folder each time,
+    every one showing a different QR code."""
+    _sweep()
+    conn_id = conn_id.strip() if conn_id else ''
+    if conn_id and not _connection(conn_id):
+        return {
+            'ok': False,
+            'error': localefmt.chu(
+                'Không tìm thấy kết nối Zalo này', 'This Zalo connection was not found'
+            ),
+        }
+    reused = _waiting_sign_in(label, conn_id)
+    if reused is not None:
+        return {'ok': True, 'sid': reused}
+    command = _npx_argv()
+    if not command:
+        return {
+            'ok': False,
+            'error': localefmt.chu(
+                'Cần cài Node.js 20+ (lệnh npx) trên máy chạy Naota - tải tại nodejs.org',
+                'Node.js 20+ (the npx command) must be installed on the machine running Naota - '
+                'download it at nodejs.org',
+            ),
+        }
     sid = uuid.uuid4().hex[:10]
-    slug = mcp_store._slugify(label or "zalo")
-    # Kèm sid: 2 tài khoản đặt CÙNG tên gợi nhớ vẫn phải 2 home riêng (account active của
-    # zalo-agent-cli là toàn cục theo home - trùng home = tài khoản sau đè tài khoản trước).
-    home = str(STATE_DIR / "connector-home" / f"zalo-{slug}-{sid[:6]}")
+    # The sid goes into the folder name so two accounts given the SAME nickname still get separate
+    # homes: the CLI's active account is global per home, and a shared home lets the second account
+    # overwrite the first.
+    folder_name = f'zalo-{mcp_store._slugify(label or "zalo")}-{sid[:6]}'
+    home = str(STATE_DIR / 'connector-home' / folder_name)
     os.makedirs(home, exist_ok=True)
-    env = dict(os.environ)
-    env["HOME"] = home
-    env["USERPROFILE"] = home
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    else:
-        # Own process group, so `cancel` and the QR timeout take npx AND the node CLI under it through
-        # `winproc.kill_tree`. Before, only npx died and the CLI kept running with the fresh session folder.
-        kwargs["start_new_session"] = True
+    child_env = {**os.environ, 'HOME': home, 'USERPROFILE': home}
+    # Windows: no console window flashes up for npx (the shared helper). Elsewhere: a process group
+    # of its own, so `cancel` and the QR timeout reach npx AND the node CLI beneath it via
+    # `winproc.kill_tree`. Previously only npx died and the CLI lived on with the fresh session
+    # folder.
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                                errors="replace", env=env, **kwargs)
-    except OSError as e:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            env=child_env,
+            **(winproc.kwargs_no_window() or {'start_new_session': True}),
+        )
+    except OSError as exc:
         shutil.rmtree(home, ignore_errors=True)
-        return {"ok": False, "error": localefmt.chu(f"Không chạy được npx: {e}", f"Could not run npx: {e}")}
-    sess = {"state": "starting", "qr": "", "label": (label or "").strip(), "target": conn_id,
-            "conn_id": "", "error": "", "proc": proc, "home": home, "ts": time.time()}
+        return {
+            'ok': False,
+            'error': localefmt.chu(f'Không chạy được npx: {exc}', f'Could not run npx: {exc}'),
+        }
+    sess = {
+        'state': 'starting',
+        'qr': '',
+        'label': (label or '').strip(),
+        'target': conn_id,
+        'conn_id': '',
+        'error': '',
+        'proc': proc,
+        'home': home,
+        'ts': time.time(),
+    }
     with _lock:
         _sessions[sid] = sess
-    for target, arg in ((_reader, sid), (_watch_folder, sid), (_watchdog, sid), (_drain_stderr, sess)):
-        threading.Thread(target=target, args=(arg,), daemon=True).start()
-    return {"ok": True, "sid": sid}
+    workers = ((_reader, sid), (_watch_folder, sid), (_watchdog, sid), (_drain_stderr, sess))
+    for worker, argument in workers:
+        threading.Thread(target=worker, args=(argument,), daemon=True).start()
+    return {'ok': True, 'sid': sid}
 
 
 def status(sid):
     sess = _sessions.get(sid)
-    if not sess:
-        return {"state": "error", "error": localefmt.chu("Phiên đăng nhập không tồn tại (hết hạn?)",
-                                                       "The sign-in session does not exist (expired?)")}
-    return {"state": sess["state"], "qr": sess.get("qr", ""), "label": sess.get("label", ""),
-            "conn_id": sess.get("conn_id", ""), "error": sess.get("error", ""),
-            "renewed": bool(sess.get("renewed"))}
+    if sess is None:
+        return {
+            'state': 'error',
+            'error': localefmt.chu(
+                'Phiên đăng nhập không tồn tại (hết hạn?)',
+                'The sign-in session does not exist (expired?)',
+            ),
+        }
+    view = {'state': sess['state']}
+    for field in ('qr', 'label', 'conn_id', 'error'):
+        view[field] = sess.get(field, '')
+    view['renewed'] = bool(sess.get('renewed'))
+    return view
 
 
 def cancel(sid, keep=False):
     sess = _sessions.get(sid)
     if not sess:
-        return {"ok": True}
+        return {'ok': True}
     if not keep:
-        _fail(sess, localefmt.chu("Đã huỷ", "Cancelled"))
+        _fail(sess, localefmt.chu('Đã huỷ', 'Cancelled'))
+    proc = sess['proc']
     try:
-        if sess["proc"].poll() is None:
-            # Giết CẢ CÂY, không riêng launcher. Trên Windows npx chạy qua `cmd.exe /c`, nên
-            # kill() chỉ hạ cái vỏ còn tiến trình node cháu vẫn sống và vẫn giữ khoá trên thư
-            # mục home cô lập - lần xoá kết nối sau đó sẽ trượt mà không báo gì.
-            if not winproc.kill_tree(sess["proc"].pid):
-                sess["proc"].kill()
+        if proc.poll() is None:
+            # Kill the WHOLE tree, not just the launcher. On Windows npx runs under `cmd.exe /c`, so
+            # kill() would only end the shell while the node grandchild lives on, still locking the
+            # session folder; deleting the connection later would then fail without a word.
+            if not winproc.kill_tree(proc.pid):
+                proc.kill()
     except Exception:
         pass
-    return {"ok": True}
+    return {'ok': True}

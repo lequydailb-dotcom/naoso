@@ -1,27 +1,29 @@
-"""webhook_auth.py - who may send to a hook, and how a provider's signature is checked (webhook platform M4).
+"""Who may post to a webhook, and how each provider's signature is checked (webhook platform M4).
 
-Spec §10. Two locks, in this order, before anything is stored:
+Spec §10 puts two locks in front of storage, checked in this order:
 
-1. The Naota token. `Authorization: Bearer <token>` or a header the owner names (`X-Naota-Token` by default). The query
-   string `?token=` is accepted only for hooks created earlier (their senders were set up that way); the
-   dashboard warns that a token in a URL ends up in access logs. Only a SHA-256 of the token is stored.
-2. A provider profile (`verify`), checked on the RAW body:
+1. The Naota token, sent as `Authorization: Bearer <token>` or in a header the owner picks
+   (`X-Naota-Token` unless changed). `?token=` in the query string still works, but only for hooks
+   created back when senders were set up that way; the dashboard warns that a token in a URL lands
+   in access logs. Naota keeps only the SHA-256 of a token.
+2. A provider profile (`verify`), checked against the RAW body:
 
-    {"provider": "stripe",  "secret": ref}       Stripe-Signature t=..,v1=.. (several v1 accepted, 5 min window)
-    {"provider": "github",  "secret": ref}       X-Hub-Signature-256: sha256=<hex>; id X-GitHub-Delivery
-    {"provider": "shopify", "secret": ref}       X-Shopify-Hmac-Sha256: <base64>; id X-Shopify-Event-Id (else Webhook-Id)
+    {"provider": "stripe",  "secret": ref}       Stripe-Signature t=..,v1=.. (any v1 may match, 5 min window)
+    {"provider": "github",  "secret": ref}       X-Hub-Signature-256: sha256=<hex>; id from X-GitHub-Delivery
+    {"provider": "shopify", "secret": ref}       X-Shopify-Hmac-Sha256: <base64>; id X-Shopify-Event-Id or Webhook-Id
     {"provider": "systeme_io", "secret": ref}    X-Webhook-Signature, see SYSTEME_IO (NOT production verified)
     {"provider": "hmac_sha256", "secret": ref, "header": "X-Signature", "encoding": "hex"|"base64", "prefix": "",
-     "timestamp_header": "", "tolerance_s": 300}  any sender that signs the raw body
-    {"provider": "none"}                          the Naota token only (the default)
+     "timestamp_header": "", "tolerance_s": 300}  for any sender that signs the raw body
+    {"provider": "none"}                          the Naota token alone (the default)
 
-   The payload never chooses the algorithm, the header or the secret: they are the hook's. A signing secret can be
-   rotated with a bounded overlap: the previous secret keeps working until `previous_until` (spec §10: two keys, a
-   finite overlap); the key that matched (`current` / `previous`) and the time are stored with the event.
+   The algorithm, header and secret always come from the hook, never from the payload. Rotating a
+   signing secret leaves a bounded overlap: the old secret is still accepted until
+   `previous_until` (spec §10: two keys, finite overlap), and the event records which key matched
+   (`current` or `previous`) and when.
 
-POSCake: its webhook contract (signature header, event names, payload) is NOT known to this code and is not guessed.
-Use `none` (the Naota token) or `hmac_sha256` once the contract is confirmed against a real POSCake account; see
-docs/webhook-platform/poscake-migration.md.
+POSCake: this code does NOT know its webhook contract (signature header, event names, payload) and
+does not guess it. Use `none` (the Naota token), or `hmac_sha256` once the contract has been
+confirmed on a real POSCake account; see docs/webhook-platform/poscake-migration.md.
 """
 
 from __future__ import annotations
@@ -30,15 +32,17 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets as _rand
 import time
 from typing import Any, Optional
 from urllib.parse import parse_qs
 
 PROVIDERS = ('none', 'hmac_sha256', 'stripe', 'github', 'shopify', 'systeme_io')
-# `spec` = built from the provider's published documentation and checked against its documented example or scheme;
-# `unverified` = the documented scheme could not be checked from here (docs host unreachable, no real delivery).
-# NOTHING here is "production verified": that needs a real delivery from the provider (staging pack).
+# `spec`: written from the provider's published documentation and checked against its documented
+# example or scheme. `unverified`: the documented scheme could not be checked from here (docs host
+# unreachable, no real delivery). None of them is "production verified" yet; that takes a real
+# delivery from the provider (the staging pack).
 ADAPTER_STATUS = {
     'none': 'spec',
     'hmac_sha256': 'spec',
@@ -51,18 +55,20 @@ STRIPE_TOLERANCE_S = 300
 OVERLAP_DEFAULT_H = 24
 OVERLAP_MAX_H = 168
 DEFAULT_TOKEN_HEADER = 'x-naota-token'
-# Systeme.io (spec §10, [S5]): signature header `X-Webhook-Signature`, HMAC-SHA256 hex over the JSON as Systeme
-# normalises it (Unicode and slash escaping), dedup on `X-Webhook-Message-Id` (stable across retries), never the attempt
-# id. The exact normalisation could not be read from developer.systeme.io from this environment, so the check accepts
-# the raw body and the two PHP json_encode forms (default escaping, and JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES),
-# and records which one matched: the staging run decides, and the adapter stays `unverified` until then.
+# Systeme.io (spec §10, [S5]) signs with HMAC-SHA256 hex in `X-Webhook-Signature`, over the JSON as
+# Systeme normalises it (Unicode and slash escaping). Deliveries are deduplicated on
+# `X-Webhook-Message-Id`, which stays the same across retries (never on the attempt id). The exact
+# normalisation could not be read from developer.systeme.io here, so the raw body and both PHP
+# json_encode forms (default escaping, and JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) are
+# accepted and the matching one is recorded. The staging run will settle it; until then the
+# adapter stays `unverified`.
 SYSTEME_IO = {
     'sig': 'x-webhook-signature',
     'event': 'x-webhook-event',
     'id': 'x-webhook-message-id',
 }
 SYSTEME_FORMS = ('raw', 'php_default', 'php_unescaped')
-# Request headers kept with an event (spec §4.1 "headers allowed to be stored"): never credentials or signatures.
+# Request headers that may be kept with an event (spec §4.1): never credentials or signatures.
 STORED_HEADERS = (
     'content-type',
     'user-agent',
@@ -81,13 +87,25 @@ STORED_HEADERS = (
     'x-request-id',
     'idempotency-key',
 )
+# Headers that already carry something else, so they can never hold the Naota token.
+_RESERVED_HEADERS = ('authorization', 'cookie', 'content-length', 'host', 'x-forwarded-for')
+_SECRET_MIN, _SECRET_MAX = 8, 500
+_CONTACT_FIELD_SLUGS = ('first_name', 'surname', 'last_name', 'phone_number')
+_CONTACT_PLAIN_KEYS = ('first_name', 'last_name', 'phone', 'phone_number')
+_CONTACT_PATHS = (('data', 'contact'), ('contact',), ('data', 'customer'), ('customer',), ('data',))
 
 
 class VerifyError(ValueError):
-    """The verify config itself is wrong (shown when saving)."""
+    """The verify config itself is wrong (reported when the hook is saved)."""
 
 
-# ── the Naota token ──
+def _is_header_name(text: str) -> bool:
+    return len(text) <= 64 and all(ch.isalnum() or ch == '-' for ch in text)
+
+
+# ---------------------------------------------------------------- the Naota token
+
+
 def hash_token(token: str) -> str:
     return hashlib.sha256(str(token or '').encode('utf-8')).hexdigest()
 
@@ -97,42 +115,40 @@ def new_token() -> str:
 
 
 def token_header_name(name: Any) -> str:
-    """The owner's token header, validated (letters, digits, -; not a header that carries something else)."""
-    n = str(name or '').strip().lower()
-    if not n:
+    """The owner's token header, checked: letters, digits and '-', and no header used for anything else."""
+    wanted = str(name or '').strip().lower()
+    if not wanted:
         return DEFAULT_TOKEN_HEADER
-    if (
-        len(n) > 64
-        or not all(c.isalnum() or c == '-' for c in n)
-        or n in ('authorization', 'cookie', 'content-length', 'host', 'x-forwarded-for')
-        or n in STORED_HEADERS
-    ):
-        # A header Naota stores with the event (or uses as the delivery key) would put the token in the log and exports.
+    # A header Naota stores with the event (or keys deliveries on) would copy the token into the
+    # event log and exports.
+    if not _is_header_name(wanted) or wanted in _RESERVED_HEADERS or wanted in STORED_HEADERS:
         raise VerifyError(
             'the token header is a plain header name (letters, digits and -) that Naota does not '
             'store or use for anything else'
         )
-    return n
+    return wanted
+
+
+def _header_value(headers: Any, name: str) -> str:
+    return str(headers.get(name) or '').strip()
 
 
 def token_from_request(
     headers: Any, query: str, header: str = DEFAULT_TOKEN_HEADER, allow_query: bool = True
 ) -> str:
-    """Bearer first (keeps the secret out of access logs), then the hook's header, then ?token= when allowed."""
-    raw = str(headers.get('authorization') or '')
-    if raw[:7].lower() == 'bearer ':
-        return raw[7:].strip()
-    tok = str(headers.get(header or DEFAULT_TOKEN_HEADER) or '').strip()
-    if tok:
-        return tok
-    if header != DEFAULT_TOKEN_HEADER:
-        tok = str(headers.get(DEFAULT_TOKEN_HEADER) or '').strip()
-        if tok:
-            return tok
+    """The token from Bearer (which keeps it out of access logs), then the hook's header, then ?token= if allowed."""
+    authorization = str(headers.get('authorization') or '')
+    if authorization[:7].lower() == 'bearer ':
+        return authorization[7:].strip()
+    found = _header_value(headers, header or DEFAULT_TOKEN_HEADER)
+    if not found and header != DEFAULT_TOKEN_HEADER:
+        found = _header_value(headers, DEFAULT_TOKEN_HEADER)
+    if found:
+        return found
     if not allow_query:
         return ''
-    vals = parse_qs(query or '').get('token') or []
-    return str(vals[0]).strip() if vals else ''
+    values = parse_qs(query or '').get('token') or []
+    return str(values[0]).strip() if values else ''
 
 
 def token_ok(stored_hash: str, token: str) -> bool:
@@ -140,204 +156,269 @@ def token_ok(stored_hash: str, token: str) -> bool:
 
 
 def stored_headers(headers: Any) -> dict:
-    out = {}
-    for k in STORED_HEADERS:
+    kept = {}
+    for name in STORED_HEADERS:
         try:
-            v = headers.get(k)
+            value = headers.get(name)
         except Exception:
-            v = None
-        if v:
-            out[k] = str(v)[:300]
-    return out
+            value = None
+        if value:
+            kept[name] = str(value)[:300]
+    return kept
 
 
-# ── provider profiles ──
+# ---------------------------------------------------------------- provider profiles
+
+
+def _is_secret_ref(value: Any) -> bool:
+    return isinstance(value, dict) and '$secret' in value
+
+
+def _is_plain_secret(value: Any) -> bool:
+    return isinstance(value, str) and _SECRET_MIN <= len(value) <= _SECRET_MAX
+
+
+def _overlap_hours(cfg: dict) -> int:
+    try:
+        hours = int(cfg.get('overlap_h') or OVERLAP_DEFAULT_H)
+    except (TypeError, ValueError):
+        raise VerifyError('overlap_h must be hours')
+    if not 1 <= hours <= OVERLAP_MAX_H:
+        raise VerifyError(f'overlap_h from 1 to {OVERLAP_MAX_H} hours')
+    return hours
+
+
+def _previous_until(cfg: dict) -> float:
+    """When the old secret stops working, capped at the longest overlap from now (spec §10)."""
+    try:
+        until = float(cfg.get('previous_until') or 0)
+    except (TypeError, ValueError):
+        raise VerifyError('previous_until must be a time')
+    if not math.isfinite(until):
+        raise VerifyError('previous_until must be a time')
+    # Whatever was stored, the overlap never runs past the longest one counted from now.
+    return min(until, time.time() + OVERLAP_MAX_H * 3600)
+
+
+def _generic_hmac_options(cfg: dict) -> dict:
+    header = str(cfg.get('header') or '').strip()
+    if not header or not _is_header_name(header):
+        raise VerifyError('hmac_sha256 needs the signature header name')
+    encoding = str(cfg.get('encoding') or 'hex')
+    if encoding not in ('hex', 'base64'):
+        raise VerifyError('encoding is hex or base64')
+    options = {
+        'header': header.lower(),
+        'encoding': encoding,
+        'prefix': str(cfg.get('prefix') or '')[:20],
+    }
+    stamp_header = str(cfg.get('timestamp_header') or '').strip().lower()
+    if stamp_header:
+        try:
+            tolerance = int(cfg.get('tolerance_s') or 300)
+        except (TypeError, ValueError):
+            raise VerifyError('tolerance_s must be seconds')
+        options['timestamp_header'] = stamp_header
+        options['tolerance_s'] = max(30, min(tolerance, 3600))
+    return options
+
+
 def validate(cfg: Any) -> dict:
-    """Normalised config (secrets still as given: a plain string or a {"$secret"} reference), or VerifyError."""
+    """The normalised config, or VerifyError. Secrets stay as given (a string or a {"$secret"} ref)."""
     if cfg in (None, '', {}):
         return {}
     if not isinstance(cfg, dict):
         raise VerifyError('verify must be an object')
-    prov = str(cfg.get('provider') or 'none')
-    if prov == 'poscake':
+    provider = str(cfg.get('provider') or 'none')
+    if provider == 'poscake':
         raise VerifyError(
             "POSCake's webhook signature is not known yet: use provider none (the Naota token) or "
             "hmac_sha256 once POSCake's contract is confirmed"
         )
-    if prov not in PROVIDERS:
+    if provider not in PROVIDERS:
         raise VerifyError(f"provider is one of {', '.join(PROVIDERS)}")
-    if prov == 'none':
+    if provider == 'none':
         return {'provider': 'none'}
-    sec = cfg.get('secret')
-    if not (isinstance(sec, str) and 8 <= len(sec) <= 500) and not (
-        isinstance(sec, dict) and '$secret' in sec
-    ):
+    secret = cfg.get('secret')
+    if not (_is_plain_secret(secret) or _is_secret_ref(secret)):
         raise VerifyError("verify needs the provider's signing secret (8 to 500 characters)")
-    out = {'provider': prov, 'secret': sec}
-    try:
-        ov = int(cfg.get('overlap_h') or OVERLAP_DEFAULT_H)
-    except (TypeError, ValueError):
-        raise VerifyError('overlap_h must be hours')
-    if not 1 <= ov <= OVERLAP_MAX_H:
-        raise VerifyError(f'overlap_h from 1 to {OVERLAP_MAX_H} hours')
-    out['overlap_h'] = ov
-    prev = cfg.get('previous_secret')
-    if prev is not None:
-        if not (isinstance(prev, dict) and '$secret' in prev) and not (
-            isinstance(prev, str) and 8 <= len(prev) <= 500
-        ):
+    result = {'provider': provider, 'secret': secret, 'overlap_h': _overlap_hours(cfg)}
+    previous = cfg.get('previous_secret')
+    if previous is not None:
+        if not (_is_secret_ref(previous) or _is_plain_secret(previous)):
             raise VerifyError('previous_secret is set by Naota when the secret changes')
-        out['previous_secret'] = prev
-        try:
-            out['previous_until'] = float(cfg.get('previous_until') or 0)
-        except (TypeError, ValueError):
-            raise VerifyError('previous_until must be a time')
-        import math
-        import time as _t
-
-        if not math.isfinite(out['previous_until']):
-            raise VerifyError('previous_until must be a time')
-        # Bounded overlap (spec §10): never past the longest overlap from now, whatever was stored.
-        out['previous_until'] = min(out['previous_until'], _t.time() + OVERLAP_MAX_H * 3600)
-    if prov == 'hmac_sha256':
-        hdr = str(cfg.get('header') or '').strip()
-        if not hdr or len(hdr) > 64 or not all(c.isalnum() or c == '-' for c in hdr):
-            raise VerifyError('hmac_sha256 needs the signature header name')
-        enc = str(cfg.get('encoding') or 'hex')
-        if enc not in ('hex', 'base64'):
-            raise VerifyError('encoding is hex or base64')
-        out.update(header=hdr.lower(), encoding=enc, prefix=str(cfg.get('prefix') or '')[:20])
-        ts = str(cfg.get('timestamp_header') or '').strip().lower()
-        if ts:
-            try:
-                tol = int(cfg.get('tolerance_s') or 300)
-            except (TypeError, ValueError):
-                raise VerifyError('tolerance_s must be seconds')
-            out.update(timestamp_header=ts, tolerance_s=max(30, min(tol, 3600)))
-    return out
+        result['previous_secret'] = previous
+        result['previous_until'] = _previous_until(cfg)
+    if provider == 'hmac_sha256':
+        result.update(_generic_hmac_options(cfg))
+    return result
 
 
-def _h(headers: Any, name: str) -> str:
+# ---------------------------------------------------------------- signature checks
+
+
+def _read_header(headers: Any, name: str) -> str:
+    """A request header as text ('' when missing or when the headers object misbehaves)."""
     try:
         return str(headers.get(name) or headers.get(name.lower()) or '')
     except Exception:
         return ''
 
 
-def _eq(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode('utf-8', 'replace'), b.encode('utf-8', 'replace'))
+def _same(expected: str, received: str) -> bool:
+    """Constant-time text comparison."""
+    return hmac.compare_digest(
+        expected.encode('utf-8', 'replace'), received.encode('utf-8', 'replace')
+    )
 
 
-class _Num(str):
-    """A JSON number kept as its own text (so a re-serialisation writes exactly what was received)."""
+def _sign(key: bytes, message: bytes) -> bytes:
+    return hmac.new(key, message, hashlib.sha256).digest()
 
 
-def _php_dump(v: Any, unescaped: bool) -> str:
-    """PHP json_encode of a decoded document: key order kept, compact, `\\/` and `\\uXXXX` escaping by default;
-    with JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE slashes and UTF-8 stay as they are (U+2028/2029 still escaped,
-    as PHP >= 7.1 does without JSON_UNESCAPED_LINE_TERMINATORS)."""
-    if isinstance(v, _Num):
-        return str(v)
-    if v is True:
-        return 'true'
-    if v is False:
-        return 'false'
-    if v is None:
-        return 'null'
-    if isinstance(v, str):
-        s = json.dumps(v, ensure_ascii=not unescaped)
-        if unescaped:
-            return s.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
-        return s.replace('/', '\\/')
-    if isinstance(v, _Obj):
-        return (
-            '{'
-            + ','.join(_php_dump(k, unescaped) + ':' + _php_dump(x, unescaped) for k, x in v.pairs)
-            + '}'
-        )
-    if isinstance(v, list):
-        return '[' + ','.join(_php_dump(x, unescaped) for x in v) + ']'
-    return json.dumps(v)
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
 
 
-class _Obj:
+class _RawNumber(str):
+    """A JSON number kept as the exact text received, so writing it back changes nothing."""
+
+
+class _OrderedObject:
+    """A decoded JSON object as its (key, value) pairs, in the order they arrived."""
+
     __slots__ = ('pairs',)
 
     def __init__(self, pairs):
         self.pairs = pairs
 
 
+def _php_text(value: str, unescaped: bool) -> str:
+    if unescaped:
+        # UTF-8 and slashes stay as they are, but U+2028/U+2029 are still escaped, as PHP 7.1+
+        # does without JSON_UNESCAPED_LINE_TERMINATORS.
+        encoded = json.dumps(value, ensure_ascii=False)
+        return encoded.replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
+    return json.dumps(value, ensure_ascii=True).replace('/', '\\/')
+
+
+def _php_json(value: Any, unescaped: bool) -> str:
+    """PHP json_encode of a decoded document: compact, key order kept, `\\/` and `\\uXXXX` by default,
+    or with JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE when `unescaped`."""
+    # _RawNumber is a str, so it has to be recognised before plain strings.
+    if isinstance(value, _RawNumber):
+        return str(value)
+    if value is None or isinstance(value, bool):
+        return {True: 'true', False: 'false', None: 'null'}[value]
+    if isinstance(value, str):
+        return _php_text(value, unescaped)
+    if isinstance(value, _OrderedObject):
+        members = (
+            _php_json(key, unescaped) + ':' + _php_json(item, unescaped)
+            for key, item in value.pairs
+        )
+        return '{' + ','.join(members) + '}'
+    if isinstance(value, list):
+        return '[' + ','.join(_php_json(item, unescaped) for item in value) + ']'
+    return json.dumps(value)
+
+
 def systeme_forms(body: bytes) -> dict:
-    """{form: bytes} the Systeme.io signature may cover (see SYSTEME_IO)."""
-    out = {'raw': bytes(body or b'')}
+    """{form name: bytes} for each body form a Systeme.io signature may cover (see SYSTEME_IO)."""
+    forms = {'raw': bytes(body or b'')}
     try:
-        doc = json.loads(
+        document = json.loads(
             bytes(body).decode('utf-8'),
-            object_pairs_hook=_Obj,
-            parse_float=_Num,
-            parse_int=_Num,
-            parse_constant=_Num,
+            object_pairs_hook=_OrderedObject,
+            parse_float=_RawNumber,
+            parse_int=_RawNumber,
+            parse_constant=_RawNumber,
         )
     except (ValueError, UnicodeDecodeError, RecursionError):
-        return out
+        return forms
     try:
-        out['php_default'] = _php_dump(doc, False).encode('utf-8')
-        out['php_unescaped'] = _php_dump(doc, True).encode('utf-8')
+        forms['php_default'] = _php_json(document, False).encode('utf-8')
+        forms['php_unescaped'] = _php_json(document, True).encode('utf-8')
     except RecursionError:
         pass
-    return out
+    return forms
+
+
+def _check_stripe(cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
+    fields: dict = {}
+    for item in _read_header(headers, 'stripe-signature').split(','):
+        name, _, value = item.strip().partition('=')
+        fields.setdefault(name, []).append(value)
+    stamp = (fields.get('t') or [''])[0]
+    if not stamp.isdigit():
+        return False, 'Stripe-Signature missing or malformed', ''
+    if abs(now - int(stamp)) > STRIPE_TOLERANCE_S:
+        return False, 'Stripe signature too old (replay window)', ''
+    expected = _sign(key, stamp.encode() + b'.' + body).hex()
+    matched = any(_same(expected, candidate) for candidate in fields.get('v1', []))
+    return matched, 'Stripe signature does not match', 'v1'
+
+
+def _check_github(cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
+    received = _read_header(headers, 'x-hub-signature-256')
+    expected = 'sha256=' + _sign(key, body).hex()
+    return bool(received) and _same(expected, received), 'GitHub signature does not match', 'sha256'
+
+
+def _check_shopify(cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
+    received = _read_header(headers, 'x-shopify-hmac-sha256')
+    expected = _b64(_sign(key, body))
+    return (
+        bool(received) and _same(expected, received),
+        'Shopify signature does not match',
+        'base64',
+    )
+
+
+def _check_systeme(cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
+    received = _read_header(headers, SYSTEME_IO['sig']).strip().lower()
+    if not received:
+        return False, 'Systeme.io signature header missing', ''
+    for form, data in systeme_forms(body).items():
+        if _same(_sign(key, data).hex(), received):
+            return True, '', form
+    return False, 'Systeme.io signature does not match', ''
+
+
+def _check_generic(cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
+    message = body
+    stamp_header = cfg.get('timestamp_header')
+    if stamp_header:
+        stamp = _read_header(headers, stamp_header).strip()
+        # the tolerance is read only once the stamp is known to be digits
+        if not stamp.isdigit() or abs(now - int(stamp)) > int(cfg.get('tolerance_s') or 300):
+            return False, 'signature timestamp missing or outside the replay window', ''
+        message = stamp.encode() + b'.' + body
+    encoding = cfg.get('encoding', 'hex')
+    digest = _sign(key, message)
+    expected = cfg.get('prefix', '') + (digest.hex() if encoding == 'hex' else _b64(digest))
+    received = _read_header(headers, cfg['header']).strip()
+    if encoding == 'hex':
+        # hex compares case-insensitively; base64 does not
+        expected, received = expected.lower(), received.lower()
+    return bool(received) and _same(expected, received), 'signature does not match', encoding
+
+
+_CHECKS = {
+    'stripe': _check_stripe,
+    'github': _check_github,
+    'shopify': _check_shopify,
+    'systeme_io': _check_systeme,
+    'hmac_sha256': _check_generic,
+}
 
 
 def _check(prov: str, cfg: dict, key: bytes, headers: Any, body: bytes, now: float) -> tuple:
     """(ok, reason, scheme) for one secret."""
-    if prov == 'stripe':
-        parts: dict = {}
-        for item in _h(headers, 'stripe-signature').split(','):
-            k, _, v = item.strip().partition('=')
-            parts.setdefault(k, []).append(v)
-        ts = (parts.get('t') or [''])[0]
-        if not ts.isdigit():
-            return False, 'Stripe-Signature missing or malformed', ''
-        if abs(now - int(ts)) > STRIPE_TOLERANCE_S:
-            return False, 'Stripe signature too old (replay window)', ''
-        want = hmac.new(key, ts.encode() + b'.' + body, hashlib.sha256).hexdigest()
-        return (
-            any(_eq(want, v) for v in parts.get('v1', [])),
-            'Stripe signature does not match',
-            'v1',
-        )
-    if prov == 'github':
-        got = _h(headers, 'x-hub-signature-256')
-        want = 'sha256=' + hmac.new(key, body, hashlib.sha256).hexdigest()
-        return bool(got) and _eq(want, got), 'GitHub signature does not match', 'sha256'
-    if prov == 'shopify':
-        got = _h(headers, 'x-shopify-hmac-sha256')
-        want = base64.b64encode(hmac.new(key, body, hashlib.sha256).digest()).decode()
-        return bool(got) and _eq(want, got), 'Shopify signature does not match', 'base64'
-    if prov == 'systeme_io':
-        got = _h(headers, SYSTEME_IO['sig']).strip().lower()
-        if not got:
-            return False, 'Systeme.io signature header missing', ''
-        for form, data in systeme_forms(body).items():
-            if _eq(hmac.new(key, data, hashlib.sha256).hexdigest(), got):
-                return True, '', form
-        return False, 'Systeme.io signature does not match', ''
-    if prov == 'hmac_sha256':
-        msg = body
-        if cfg.get('timestamp_header'):
-            ts = _h(headers, cfg['timestamp_header']).strip()
-            if not ts.isdigit() or abs(now - int(ts)) > int(cfg.get('tolerance_s') or 300):
-                return False, 'signature timestamp missing or outside the replay window', ''
-            msg = ts.encode() + b'.' + body
-        dig = hmac.new(key, msg, hashlib.sha256).digest()
-        want = cfg.get('prefix', '') + (
-            dig.hex() if cfg.get('encoding', 'hex') == 'hex' else base64.b64encode(dig).decode()
-        )
-        got = _h(headers, cfg['header']).strip()
-        if cfg.get('encoding', 'hex') == 'hex':
-            want, got = want.lower(), got.lower()  # hex is case-insensitive (base64 is not)
-        return bool(got) and _eq(want, got), 'signature does not match', cfg.get('encoding', 'hex')
-    return False, 'unknown provider', ''
+    checker = _CHECKS.get(prov)
+    if checker is None:
+        return False, 'unknown provider', ''
+    return checker(cfg, key, headers, body, now)
 
 
 def verify(
@@ -348,9 +429,9 @@ def verify(
     now: Optional[float] = None,
     previous: str = '',
 ) -> tuple:
-    """(ok, reason) as before; see verify_ex for which key matched. Never raises."""
-    ok, why, _, _ = verify_ex(cfg, secret, headers, body, now, previous)
-    return ok, why
+    """(ok, reason), the older shape; verify_ex also says which key matched. Never raises."""
+    ok, reason, _key_version, _scheme = verify_ex(cfg, secret, headers, body, now, previous)
+    return ok, reason
 
 
 def verify_ex(
@@ -361,115 +442,125 @@ def verify_ex(
     now: Optional[float] = None,
     previous: str = '',
 ) -> tuple:
-    """(ok, reason, key_version, scheme). `secret` is the resolved current secret; `previous` the resolved previous
-    one, tried only while `previous_until` has not passed (the bounded overlap of a rotation)."""
-    prov = (cfg or {}).get('provider') or 'none'
-    if prov == 'none':
+    """(ok, reason, key_version, scheme).
+
+    `secret` is the resolved current secret and `previous` the resolved old one, which is tried
+    only until `previous_until` (the bounded overlap after a rotation).
+    """
+    provider = (cfg or {}).get('provider') or 'none'
+    if provider == 'none':
         return True, '', '', ''
-    now = time.time() if now is None else now
-    body = bytes(body or b'')
-    keys = []
+    moment = time.time() if now is None else now
+    raw = bytes(body or b'')
+    candidates = []
     if secret:
-        keys.append(('current', str(secret)))
-    if previous and float(cfg.get('previous_until') or 0) > now:
-        keys.append(('previous', str(previous)))
-    if not keys:
+        candidates.append(('current', str(secret)))
+    if previous and float(cfg.get('previous_until') or 0) > moment:
+        candidates.append(('previous', str(previous)))
+    if not candidates:
         return False, 'signing secret not available', '', ''
-    why = ''
-    for version, sec in keys:
+    reason = ''
+    for version, value in candidates:
         try:
-            ok, why, scheme = _check(prov, cfg, sec.encode('utf-8'), headers, body, now)
-        except Exception as e:
-            return False, f'signature check failed: {type(e).__name__}', '', ''
+            ok, reason, scheme = _check(provider, cfg, value.encode('utf-8'), headers, raw, moment)
+        except Exception as err:
+            return False, f'signature check failed: {type(err).__name__}', '', ''
         if ok:
             return True, '', version, scheme
-    return False, why, '', ''
+    return False, reason, '', ''
+
+
+# ---------------------------------------------------------------- the event itself
 
 
 def normalize(provider: str, headers: Any, doc: Any) -> dict:
-    """{provider, type, id, occurred_at} from the provider's own shape. Values the payload does not carry are ''."""
-    d = doc if isinstance(doc, dict) else {}
-    out = {'provider': provider or 'none', 'type': '', 'id': '', 'occurred_at': ''}
+    """{provider, type, id, occurred_at} read from the provider's own shape ('' where it says nothing)."""
+    data = doc if isinstance(doc, dict) else {}
+    event = {'provider': provider or 'none', 'type': '', 'id': '', 'occurred_at': ''}
     if provider == 'stripe':
-        out.update(
-            type=str(d.get('type') or ''),
-            id=str(d.get('id') or ''),
-            occurred_at=str(d.get('created') or ''),
-        )
+        event['type'] = str(data.get('type') or '')
+        event['id'] = str(data.get('id') or '')
+        event['occurred_at'] = str(data.get('created') or '')
     elif provider == 'github':
-        out.update(
-            type=_h(headers, 'x-github-event')
-            + (('.' + str(d['action'])) if d.get('action') else ''),
-            id=_h(headers, 'x-github-delivery'),
-        )
+        action = data.get('action')
+        suffix = ('.' + str(data['action'])) if action else ''
+        event['type'] = _read_header(headers, 'x-github-event') + suffix
+        event['id'] = _read_header(headers, 'x-github-delivery')
     elif provider == 'shopify':
-        out.update(
-            type=_h(headers, 'x-shopify-topic'),
-            id=_h(headers, 'x-shopify-event-id') or _h(headers, 'x-shopify-webhook-id'),
-            occurred_at=_h(headers, 'x-shopify-triggered-at'),
+        event['type'] = _read_header(headers, 'x-shopify-topic')
+        event['id'] = _read_header(headers, 'x-shopify-event-id') or _read_header(
+            headers, 'x-shopify-webhook-id'
         )
+        event['occurred_at'] = _read_header(headers, 'x-shopify-triggered-at')
     elif provider == 'systeme_io':
-        t = _h(headers, SYSTEME_IO['event']) or str(d.get('type') or d.get('event') or '')
-        out.update(
-            type=t.strip().lower().replace('_', '.'),
-            id=_h(headers, SYSTEME_IO['id']),
-            occurred_at=str(d.get('created_at') or d.get('createdAt') or ''),
+        kind = _read_header(headers, SYSTEME_IO['event']) or str(
+            data.get('type') or data.get('event') or ''
         )
-        contact = _systeme_contact(d)
+        event['type'] = kind.strip().lower().replace('_', '.')
+        event['id'] = _read_header(headers, SYSTEME_IO['id'])
+        event['occurred_at'] = str(data.get('created_at') or data.get('createdAt') or '')
+        contact = _systeme_contact(data)
         if contact:
-            out['contact'] = contact
-    return out
+            event['contact'] = contact
+    return event
 
 
 TRACE_EVENT_KEYS = ('provider', 'type', 'id', 'occurred_at', 'signed_form')
 
 
 def trace_event(ev: Optional[dict]) -> dict:
-    """What of the normalised event may be STORED (the trace, spec §5: no customer data): ids and the type. The
-    contact block is derived again from the body whenever the event runs (`run_event`)."""
-    return {k: ev[k] for k in TRACE_EVENT_KEYS if isinstance(ev, dict) and k in ev}
+    """The part of a normalised event that may be STORED in the trace (spec §5: no customer data).
+
+    Only ids and the type; the contact block is rebuilt from the body each time the event runs
+    (`run_event`).
+    """
+    if not isinstance(ev, dict):
+        return {}
+    return {key: ev[key] for key in TRACE_EVENT_KEYS if key in ev}
 
 
 def run_event(ev: Optional[dict], doc: Any) -> dict:
-    """The event as rules and templates read it (`_event`): the stored part plus, for Systeme.io, the contact block
-    taken from the body again (it is never stored in the trace)."""
-    out = dict(ev or {})
-    if out.get('provider') == 'systeme_io' and 'contact' not in out and isinstance(doc, dict):
-        c = _systeme_contact(doc)
-        if c:
-            out['contact'] = c
-    return out
+    """The event as rules and templates see it (`_event`): the stored part, plus for Systeme.io the
+    contact block read from the body again (it never goes into the trace)."""
+    event = dict(ev or {})
+    needs_contact = event.get('provider') == 'systeme_io' and 'contact' not in event
+    if needs_contact and isinstance(doc, dict):
+        contact = _systeme_contact(doc)
+        if contact:
+            event['contact'] = contact
+    return event
+
+
+def _dig(data: Any, path: tuple) -> Any:
+    node = data
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node
 
 
 def _systeme_contact(d: dict) -> dict:
-    """Best effort: the contact block appears under different keys in public examples (data.contact, contact,
-    data.customer). Only plain fields are taken."""
-    for path in (('data', 'contact'), ('contact',), ('data', 'customer'), ('customer',), ('data',)):
-        cur: Any = d
-        for k in path:
-            cur = cur.get(k) if isinstance(cur, dict) else None
-        if isinstance(cur, dict) and (cur.get('email') or cur.get('fields')):
-            out = {'email': str(cur.get('email') or '')}
-            fields = cur.get('fields')
-            if isinstance(fields, list):  # [{"slug": "first_name", "value": "Lan"}, ...]
-                for f in fields[:30]:
-                    if isinstance(f, dict) and f.get('slug') in (
-                        'first_name',
-                        'surname',
-                        'last_name',
-                        'phone_number',
-                    ):
-                        out[str(f['slug'])] = str(f.get('value') or '')
-            for k in ('first_name', 'last_name', 'phone', 'phone_number'):
-                if isinstance(cur.get(k), (str, int)):
-                    out[k] = str(cur[k])
-            return out
+    """Best effort, since public examples put the contact under different keys (data.contact,
+    contact, data.customer...). Only plain fields are taken."""
+    for path in _CONTACT_PATHS:
+        node = _dig(d, path)
+        if not isinstance(node, dict) or not (node.get('email') or node.get('fields')):
+            continue
+        contact = {'email': str(node.get('email') or '')}
+        fields = node.get('fields')
+        if isinstance(fields, list):  # [{"slug": "first_name", "value": "Lan"}, ...]
+            for field in fields[:30]:
+                if isinstance(field, dict) and field.get('slug') in _CONTACT_FIELD_SLUGS:
+                    contact[str(field['slug'])] = str(field.get('value') or '')
+        for key in _CONTACT_PLAIN_KEYS:
+            if isinstance(node.get(key), (str, int)):
+                contact[key] = str(node[key])
+        return contact
     return {}
 
 
 def idem_key(provider: str, headers: Any, doc: Any) -> str:
-    """The provider's own message id (stable across its retries), or '' when it has none."""
+    """The provider's own message id (the same on each of its retries), or '' when it has none."""
     if provider in ('none', 'hmac_sha256', ''):
         return ''
-    n = normalize(provider, headers, doc)
-    return f"{provider}:{n['id']}"[:200] if n.get('id') else ''
+    message_id = normalize(provider, headers, doc).get('id')
+    return f'{provider}:{message_id}'[:200] if message_id else ''

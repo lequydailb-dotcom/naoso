@@ -475,8 +475,8 @@ async def main():
     src5 = (SERVER / 'main.py').read_text(encoding='utf-8')
     check(
         'main: gặp NAOTA_ASK_MAIN thì kết thúc lượt giọng ngay và giao việc nền, không await run_turn',
-        'asyncio.create_task(_voice_bg_task(ask, conv_sid, brain, call_lang=_call_lang))' in src5
-        and '"background": ask' in src5
+        'asyncio.create_task(_voice_bg_task(ask, conv_sid, brain, call_lang=call_lang))' in src5
+        and 'close_turn(answer, engine_label, engine_model, background=ask)' in src5
         and 'await run_turn(conv_sid, user_message, brain, turn_tag, runtime_trace)\n\n        async def _voice_bg_task'
         not in src5,
     )
@@ -486,8 +486,8 @@ async def main():
     check(
         'main: việc nền có khoá phiên riêng để chạy song song, xong thì push_to_chat',
         'f"voice:{conv_sid}:{uuid.uuid4().hex[:8]}"' in src5
-        and '_voice_ask_naota(request, conv_sid, brain, key=khoa_mach, call_lang=call_lang)' in src5
-        and 'await push_to_chat(conv_sid, out' in src5
+        and '_voice_ask_naota(request, conv_sid, brain, key=engine_key, call_lang=call_lang)' in src5
+        and 'await push_to_chat(conv_sid, result' in src5
         and 'meta={"chat_id": circuit, "call_lang": call_lang}' in src5,
     )
     check(
@@ -503,13 +503,13 @@ async def main():
     check('main: nhánh voice trong WS', 'payload.get("voice")' in src and 'run_voice_turn(' in src)
     check(
         'main: làn nhanh chỉ đẩy phần đọc được qua split_speakable (marker không ra loa)',
-        'voice_brain.split_speakable(text, sent_upto, final)' in src,
+        'voice_brain.split_speakable(reply, spoken_upto, final)' in src,
     )
     check('main: bộ não giọng hỏng thì rơi về run_turn', 'rơi về bộ não chính' in src)
     check(
         'main: lệnh giao diện gọi THẲNG dashboard, không qua bộ não chính',
-        'voice_brain.parse_ui(text)' in src
-        and src.index('voice_brain.parse_ui(text)') < src.index('voice_brain.parse_marker(text)'),
+        'voice_brain.parse_ui(reply)' in src
+        and src.index('voice_brain.parse_ui(reply)') < src.index('voice_brain.parse_marker(reply)'),
     )
     check(
         'main: có POST /stt và GET /voice/options',
@@ -675,7 +675,7 @@ check(
 _src_main = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
 check(
     'main: làn nhanh bóc NAOTA_NGHE giữa lúc stream và ở lưới sau',
-    'voice_brain.tach_nghe_dau(text)' in _src_main and 'voice_brain.parse_nghe(text)' in _src_main,
+    'voice_brain.tach_nghe_dau(reply)' in _src_main and 'voice_brain.parse_nghe(reply)' in _src_main,
 )
 # Storage/UI correction and destructive rewrites are executed by test_voice_turn_integrity.py.
 _src_app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8', errors='replace')

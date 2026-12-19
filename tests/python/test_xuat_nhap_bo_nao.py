@@ -263,19 +263,25 @@ check('trần số file là 1 triệu, không còn trần 20.000', bx.MAX_FILES 
 bp = (ROOT / 'dashboard' / 'brain-picker.js').read_text(encoding='utf-8')
 check(
     'mỗi dòng có Xuất, Đổi tên, Xoá',
-    all(f'actBtn("{a}"' in bp for a in ('export', 'rename', 'delete')),
+    all(f"actBtn('{a}'" in bp for a in ('export', 'rename', 'delete')),
 )
 check(
     'cuối khung có Tạo, Tải lên, Thư mục ngoài',
-    all(f'data-foot="{a}"' in bp for a in ('new', 'import', 'folder')),
+    'data-foot="${kind}"' in bp
+    and all(
+        f"['{a}', " in bp.split('const FOOT_BUTTONS = [', 1)[1].split('];', 1)[0]
+        for a in ('new', 'import', 'folder')
+    ),
 )
 check(
     'xuất chạy nền rồi mới tải',
-    '"/brains/export/start"' in bp and '"/brains/export/file?id="' in bp,
+    "'/brains/export/start'" in bp and "'/brains/export/file?id='" in bp,
 )
 check(
     'tải lên từng phần, có tiến độ, gửi lại từ chỗ máy chủ báo',
-    '"/brains/import/chunk?id="' in bp and 'xhr.upload.onprogress' in bp and 'r.d.received' in bp,
+    "'/brains/import/chunk?id='" in bp
+    and 'xhr.upload.onprogress' in bp
+    and 'reply.d.received' in bp,
 )
 html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 check(
@@ -288,7 +294,9 @@ check(
 )
 for lang in ('vi', 'en'):
     dd = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
-    need = [k for k in set(__import__('re').findall(r't\("(bpick\.[a-z_]+)"', bp)) if not dd.get(k)]
+    need = [
+        k for k in set(__import__('re').findall(r"['\"](bpick\.[a-z_]+)['\"]", bp)) if not dd.get(k)
+    ]
     check(f'{lang}: đủ chữ cho khung chọn não', not need, need)
 
 # ---- 2026-11-10: a brain file from somebody else arrives with nothing armed, however it is spelled ----

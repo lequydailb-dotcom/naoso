@@ -357,13 +357,13 @@ def test_sessions_keep_and_clear_the_conversation(tmp_path):
 
 def test_main_wires_the_chat_branch():
     src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-    start = src.index('elif prov == "antigravity-cli":')
-    code_branch = src[start : src.index('elif prov == "openai-oauth":', start)]
-    assert 'acli.stream_turns = True' in code_branch and 'acli.warm_key = conv_sid' in code_branch
-    assert 'acli.resume_prompt' in code_branch and 'stable=_a_stable' in code_branch
-    stored_only_when_answered = 'if getattr(acli, "resumable", False) and acli.session_id:'
+    start = src.index('async def _turn_lane_antigravity(t):')
+    code_branch = src[start : src.index('async def _codex_heal_model(', start)]
+    assert 'agy.stream_turns = True' in code_branch and 'agy.warm_key = t.sid' in code_branch
+    assert 'agy.resume_prompt' in code_branch and 'stable=stable' in code_branch
+    stored_only_when_answered = 'if getattr(agy, "resumable", False) and agy.session_id:'
     assert stored_only_when_answered in code_branch, 'only a thread that answered is stored'
-    assert 'compaction.nen_mach_thue_bao(' in code_branch, "a long thread rotates like Grok's"
+    assert 't.thread_full(' in code_branch, "a long thread rotates like Grok's"
     forget = src[src.index('def _forget_agy_session()') :]
     forget = forget[: forget.index('\n\n\n')]
     assert 'warm_pool.POOL.drop_kind(agy_warm.KIND)' in forget, 'the shared reset drops warm agy'

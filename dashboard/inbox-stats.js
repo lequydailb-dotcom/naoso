@@ -1,283 +1,685 @@
-/* Stats tab of the Chatbot page (Chatbot v5).
+/* The Stats tab of the Chatbot page (Chatbot v5).
  *
- * Any period from the date range picker (date-range.js: today, last 7 / 30 / 90 days, last month, ... or days on the
- * calendar). A band with what the A.I. did for
- * you (answers, its share of all answers, the time it freed, answers while you rest), four tiles (customers served and
- * new ones, first-answer speed of the A.I. against yours, your own answers, chats waiting for you), customer messages
- * per hour, then two single-series bar lists: A.I. answers per channel and per bot (GET /conversations/insights).
+ * The period comes from the date range picker (date-range.js): today, the last 7 / 30 / 90 days, last month, and so
+ * on, or days picked on the calendar. The tab shows, from GET /conversations/insights:
+ *   - a band with what the A.I. did for the owner (answers, its share of all answers, the time it freed, answers sent
+ *     while the owner rests);
+ *   - four tiles (customers served and how many are new, first-answer speed of the A.I. against the owner's, the
+ *     owner's own answers, chats waiting for the owner);
+ *   - customer messages per hour of the day;
+ *   - A.I. answers per account and per bot.
  *
- * One account's
- * hand replies were lowering another account's A.I. share. An account picker keeps one account (remembered in this
- * browser), and the per-channel list became a per-account one: A.I. and hand replies side by side with the A.I. share.
+ * Hand replies on one account used to drag down the A.I. share of another, so an account picker narrows the tab to one
+ * account (remembered in this browser), and the per-account list puts A.I. and hand replies side by side with the
+ * A.I. share.
  *
- * The bar also holds the one-tap morning report switch (`morningHtml`, morning_report.py).
+ * The bar also carries the one-tap morning report switch (`morningHtml`, morning_report.py).
  *
- * Pure builders (`tilesHtml`, `barsHtml`, `fmtWait`) are exported so node can test them. Keys `ib.st_*`. */
+ * The pure builders (`tilesHtml`, `barsHtml`, `fmtWait` and the rest) are exported for the node tests. Keys `ib.st_*`. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var C = null, _body = null, _data = null, _err = "";
-  // The period: a quick range ({preset}) or days picked on the calendar ({from, to}), date-range.js. Remembered in this
-  // browser so the tab opens on the period the owner last looked at.
-  var KEY = "naota.stats.range", _range = { preset: "d7" };
-  try { var saved = JSON.parse(window.localStorage.getItem(KEY) || "null"); if (saved && (saved.preset || saved.from)) _range = saved; } catch (e) { /* no storage */ }
-  // The account picked ("" = every account), an inbox account key "<channel>:<id>".
-  var ACC_KEY = "naota.stats.account", _acc = "";
-  try { _acc = window.localStorage.getItem(ACC_KEY) || ""; } catch (e) { /* no storage */ }
+	// What conversations.js hands over: api, fd, toast, ic, logo, goWho.
+	var inbox = null;
+	var tabBody = null;
+	var insights = null;
+	var loadError = '';
 
-  function t(k, v) { return window.t(k, v); }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  function noIcon() { return ""; }
+	// Browser storage, ignored where there is none (private mode, the node tests).
+	function readStored(key) {
+		try {
+			return window.localStorage.getItem(key);
+		} catch (e) {
+			return null;
+		}
+	}
 
-  // Seconds to words: under a minute in seconds, under an hour in minutes, else hours with one decimal.
-  function fmtWait(s) {
-    if (s == null || isNaN(s)) return "-";
-    if (s < 60) return t("ib.st_sec", { n: Math.round(s) });
-    if (s < 3600) return t("ib.st_min", { n: Math.round(s / 60) });
-    return t("ib.st_hour", { n: Math.round(s / 360) / 10 });
-  }
+	function writeStored(key, value) {
+		try {
+			if (value === null) window.localStorage.removeItem(key);
+			else window.localStorage.setItem(key, value);
+		} catch (e) {
+			/* no storage */
+		}
+	}
 
-  // Change against the period before. `lowerBetter`: a shorter wait is good news.
-  function delta(now, before, lowerBetter) {
-    if (before == null || now == null || !before) return { text: before === 0 && now ? t("ib.st_new") : "", good: null, fresh: before === 0 && !!now };
-    var p = Math.round((now - before) / before * 100);
-    if (!p) return { text: t("ib.st_same"), good: null };
-    return { text: (p > 0 ? "+" : "") + p + "%", good: lowerBetter ? p < 0 : p > 0 };
-  }
+	// The period: a quick range ({preset}) or calendar days ({from, to}) from date-range.js, remembered so the tab opens
+	// on the period the owner last looked at.
+	var KEY = 'naota.stats.range';
+	var period = { preset: 'd7' };
+	try {
+		var stored = JSON.parse(readStored(KEY) || 'null');
+		if (stored && (stored.preset || stored.from)) period = stored;
+	} catch (e) {
+		/* unreadable: keep the default */
+	}
+	// The account picked, an inbox account key "<channel>:<id>"; "" is every account.
+	var ACC_KEY = 'naota.stats.account';
+	var account = readStored(ACC_KEY) || '';
 
-  // Minutes the owner did not spend typing: one minute for each answer the A.I. sent. An estimate,
-  // and the page says so in its note.
-  var MIN_PER_ANSWER = 1;
-  function savedText(ai) {
-    var m = Math.max(0, Number(ai) || 0) * MIN_PER_ANSWER;
-    return m < 60 ? t("ib.st_min", { n: m }) : t("ib.st_hour", { n: Math.round(m / 6) / 10 });
-  }
-  function fmtNum(n) { return Number(n || 0).toLocaleString("vi-VN"); }
-  // "+12% vs the period before", or just "nothing the period before" (not "... vs the period before" twice).
-  function vsText(dl) { return dl.fresh ? dl.text : t("ib.st_vs", { d: dl.text }); }
-  // The A.I.'s share of the answers, in whole percent (0 when nobody answered).
-  function shareOf(ai, human) { ai = Number(ai) || 0; human = Number(human) || 0; return ai + human ? Math.round(ai / (ai + human) * 100) : 0; }
+	function t(key, vars) {
+		return window.t(key, vars);
+	}
 
-  // The band at the top: what the chatbot did for the owner in the period, in three numbers.
-  function heroHtml(d, icon) {
-    var I = icon || noIcon, n = d.now || {}, b = d.before || {};
-    var ai = Number(n.ai) || 0, human = Number(n.human) || 0;
-    var share = shareOf(ai, human);
-    var dl = delta(ai, Number(b.ai) || 0, false);
-    var cls = dl.good === true ? " up" : dl.good === false ? " down" : "";
-    return '<section class="st-hero">' +
-      '<div class="st-hero-h"><span class="st-hero-ic">' + I("sparkles") + '</span><span class="st-hero-tt"><b>' +
-        esc(ai ? t("ib.st_hero", { ai: fmtNum(ai) }) : t("ib.st_hero_none")) + '</b>' +
-        (dl.text ? '<span class="st-d' + cls + '">' + esc(vsText(dl)) + '</span>' : "") + '</span></div>' +
-      '<div class="st-hero-k">' +
-        '<div><b>' + share + '%</b><span>' + esc(t("ib.st_share_l")) + '</span></div>' +
-        '<div><b>' + esc(savedText(ai)) + '</b><span>' + esc(t("ib.st_saved_l")) + '</span></div>' +
-        '<div><b>' + esc(fmtNum(n.ai_rest)) + '</b><span>' + esc(t("ib.st_rest_l")) + '</span></div>' +
-      '</div></section>';
-  }
+	var ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  // Four tiles: customers served (and how many are new), how soon the first answer comes (A.I. against you), what you
-  // answered yourself, and the chats waiting for you right now (opens the Needs you list).
-  function tilesHtml(d, icon) {
-    var I = icon || noIcon, n = d.now || {}, b = d.before || {};
-    var tile = function (ic, key, value, sub, extra) {
-      return '<div class="st-tile' + (extra || "") + '"><span class="st-k">' + I(ic) + ' ' + esc(t(key)) + '</span>' +
-        '<span class="st-v">' + value + '</span>' + (sub || "") + '</div>';
-    };
-    var dYou = delta(Number(n.human) || 0, Number(b.human) || 0, false);
-    var speed = '<span class="st-sp"><span class="st-sp-ai">' + esc(t("ib.st_speed_ai", { t: fmtWait(n.wait_ai) })) + '</span>' +
-      '<span class="st-sp-you">' + esc(t("ib.st_speed_you", { t: fmtWait(n.wait_human) })) + '</span></span>';
-    return tile("users", "ib.st_chats", esc(fmtNum(n.chats)),
-        n.new_chats ? '<span class="st-d">' + esc(t("ib.st_new_chats", { n: fmtNum(n.new_chats) })) + '</span>' : "") +
-      tile("zap", "ib.st_speed", speed, "", " st-speed") +
-      tile("hand", "ib.st_you", esc(fmtNum(n.human)), dYou.text ? '<span class="st-d">' + esc(vsText(dYou)) + '</span>' : "") +
-      '<div class="st-tile' + (d.needs_you ? " st-go" : "") + '" role="button" tabindex="0" data-go="you"><span class="st-k">' + I("inbox") + ' ' +
-        esc(t("ib.st_needs")) + '</span><span class="st-v">' + esc(fmtNum(d.needs_you)) + '</span></div>';
-  }
+	function esc(value) {
+		return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+			return ENTITIES[ch];
+		});
+	}
 
-  // Customer messages per hour of the day: 24 columns, the owner's rest hours (21:00 to 07:00) in the A.I.'s colour, the
-  // busiest hour named above the chart.
-  function hoursHtml(hours) {
-    var h = (hours && hours.length === 24) ? hours : [];
-    var max = h.reduce(function (m, v) { return Math.max(m, v || 0); }, 0);
-    if (!max) return '<section class="st-panel st-hours"><h3>' + esc(t("ib.st_hours")) + '</h3><p class="ib-hint">' + esc(t("ib.st_empty")) + '</p></section>';
-    var peak = h.indexOf(max);
-    return '<section class="st-panel st-hours"><h3>' + esc(t("ib.st_hours")) + '<small>' + esc(t("ib.st_peak", { a: peak, b: (peak + 1) % 24 })) +
-      '</small></h3><div class="st-cols" role="img" aria-label="' + esc(t("ib.st_hours")) + '">' + h.map(function (v, i) {
-        var rest = i >= 21 || i < 7;
-        return '<span class="st-col' + (rest ? " rest" : "") + (i === peak ? " peak" : "") + '" title="' + esc(t("ib.st_hour_t", { h: i, n: v || 0 })) +
-          '"><span style="height:' + (v ? Math.max(4, Math.round(v / max * 100)) : 0) + '%"></span></span>';
-      }).join("") + '</div><div class="st-cols-x" aria-hidden="true"><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>23h</span></div>' +
-      '<p class="st-legend"><span class="st-lg rest"></span>' + esc(t("ib.st_rest_lg")) + '</p></section>';
-  }
+	function noIcon() {
+		return '';
+	}
 
-  // `rows`: [{label, logo, value, title}] sorted by value. One series, one hue; the value is written at the bar's end.
-  function barsHtml(title, rows, empty) {
-    var max = rows.reduce(function (m, r) { return Math.max(m, r.value); }, 0);
-    return '<section class="st-panel"><h3>' + esc(title) + '</h3>' + (rows.length ? rows.map(function (r) {
-      var w = max ? Math.max(2, Math.round(r.value / max * 100)) : 0;
-      return '<div class="st-row" title="' + esc(r.title || "") + '"><span class="st-nm">' + (r.logo || "") + '<span>' + esc(r.label) + '</span></span>' +
-        '<span class="st-track"><span class="st-fill" style="width:' + w + '%"></span></span><span class="st-num">' + esc(r.value) + '</span></div>';
-    }).join("") : '<p class="ib-hint">' + esc(empty) + '</p>') + '</section>';
-  }
+	// Seconds in words: seconds under a minute, minutes under an hour, hours with one decimal above.
+	function fmtWait(s) {
+		if (s == null || isNaN(s)) return '-';
+		if (s < 60) return t('ib.st_sec', { n: Math.round(s) });
+		if (s < 3600) return t('ib.st_min', { n: Math.round(s / 60) });
+		return t('ib.st_hour', { n: Math.round(s / 360) / 10 });
+	}
 
-  // Per account: A.I. and hand replies as one bar in two colours, the A.I. share at the end. `rows`: [{label, logo, ai,
-  // human, title}], most answers first.
-  function accountsHtml(rows) {
-    var max = rows.reduce(function (m, r) { return Math.max(m, (r.ai || 0) + (r.human || 0)); }, 0);
-    return '<section class="st-panel st-accs"><h3>' + esc(t("ib.st_by_acc")) + '</h3>' + (rows.length ? rows.map(function (r) {
-      var ai = r.ai || 0, hu = r.human || 0;
-      var wa = max ? Math.round(ai / max * 100) : 0, wh = max ? Math.round(hu / max * 100) : 0;
-      return '<div class="st-acc" title="' + esc(r.title || "") + '"><div class="st-acc-h"><span class="st-nm">' + (r.logo || "") + '<span>' + esc(r.label) +
-        '</span></span><b>' + shareOf(ai, hu) + '%</b></div><span class="st-track st-split"><span class="st-fill" style="width:' + wa + '%"></span>' +
-        '<span class="st-fill hu" style="width:' + wh + '%"></span></span><span class="st-acc-n">' +
-        esc(t("ib.st_acc_n", { ai: fmtNum(ai), you: fmtNum(hu) })) + '</span></div>';
-    }).join("") + '<p class="st-legend"><span class="st-lg"></span>' + esc(t("ib.st_lg_ai")) + '<span class="st-lg hu"></span>' + esc(t("ib.st_lg_hand")) + '</p>'
-      : '<p class="ib-hint">' + esc(t("ib.st_empty")) + '</p>') + '</section>';
-  }
+	// Change against the period before. `lowerBetter`: for a wait, shorter is the good news.
+	function delta(now, before, lowerBetter) {
+		var comparable = before != null && now != null && before;
+		if (!comparable) {
+			var fresh = before === 0 && !!now;
+			return { text: before === 0 && now ? t('ib.st_new') : '', good: null, fresh: fresh };
+		}
+		var percent = Math.round(((now - before) / before) * 100);
+		if (!percent) return { text: t('ib.st_same'), good: null };
+		return {
+			text: (percent > 0 ? '+' : '') + percent + '%',
+			good: lowerBetter ? percent < 0 : percent > 0,
+		};
+	}
 
-  // The account picker: every account the inbox knows, "every account" first.
-  function accountPickerHtml(accounts, cur) {
-    if (!accounts || accounts.length < 2) return "";
-    return '<option value="">' + esc(t("ib.st_acc_all")) + '</option>' + accounts.map(function (a) {
-      return '<option value="' + esc(a.id) + '"' + (a.id === cur ? " selected" : "") + '>' + esc(a.name || a.id) + '</option>';
-    }).join("");
-  }
+	// Minutes the owner did not spend typing: one per answer the A.I. sent. An estimate, as the page's note says.
+	var MIN_PER_ANSWER = 1;
 
-  // The one-tap morning report (morning_report.py): a box to tick, the send time, "Send now", the explanation behind
-  // the (i). `st`: {on, at, pos, allowed} from GET /conversations/morning-report. `pos`: add yesterday's POS sales
-  // (a second box, off by default, shown once the report is on). `zalo`: a copy to the owner's own Zalo (a third box,
-  // off by default; `zalo_ready`/`zalo_why` say whether the owner's Zalo bot can reach them, the reason as its title).
-  function morningHtml(st) {
-    st = st || {};
-    var J = window.NaotaInfo;
-    var off = st.allowed === false;
-    return '<span class="st-mr"><label class="st-mr-on"' + (off ? ' title="' + esc(t("ib.st_mr_blocked")) + '"' : "") +
-      '><input type="checkbox" class="st-mr-cb"' + (st.on ? " checked" : "") + (off ? " disabled" : "") + '> <b>' +
-      esc(t("ib.st_mr_on")) + '</b></label><input type="time" class="st-mr-at" value="' + esc(st.at || "07:00") +
-      '" min="04:00" max="11:59" aria-label="' + esc(t("ib.st_mr_at")) + '"' + (st.on ? "" : " hidden") + '>' +
-      '<label class="st-mr-pos"' + (st.on ? "" : " hidden") + '><input type="checkbox" class="st-mr-pos-cb"' +
-      (st.pos ? " checked" : "") + '> ' + esc(t("ib.st_mr_pos")) + '</label>' +
-      '<label class="st-mr-zalo"' + (st.on ? "" : " hidden") + (st.zalo_why ? ' title="' + esc(st.zalo_why) + '"' : "") +
-      '><input type="checkbox" class="st-mr-zalo-cb"' + (st.zalo ? " checked" : "") +
-      (st.zalo_ready === false && !st.zalo ? " disabled" : "") + '> ' + esc(t("ib.st_mr_zalo")) + '</label>' +
-      '<button type="button" class="st-mr-send">' + esc(t("ib.st_mr_send")) + '</button>' +
-      (J ? J.btn(t("info.more")) + J.body(esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) +
-        "<br><br>" + esc(t("ib.mr_zalo_info"))) :
-        '<span class="info-body">' + esc(t("ib.mr_info")) + "<br><br>" + esc(t("ib.mr_pos_info")) + "<br><br>" +
-        esc(t("ib.mr_zalo_info")) + '</span>') + '</span>';
-  }
+	function savedText(ai) {
+		var minutes = Math.max(0, Number(ai) || 0) * MIN_PER_ANSWER;
+		if (minutes < 60) return t('ib.st_min', { n: minutes });
+		return t('ib.st_hour', { n: Math.round(minutes / 6) / 10 });
+	}
 
-  async function loadMorning() {
-    var box = _body && _body.querySelector(".st-mr-box");
-    if (!box) return;
-    var st;
-    try { st = await C.api("/conversations/morning-report"); } catch (e) { box.innerHTML = ""; return; }
-    box.innerHTML = morningHtml(st);
-    var cb = box.querySelector(".st-mr-cb"), at = box.querySelector(".st-mr-at"), send = box.querySelector(".st-mr-send");
-    var posBox = box.querySelector(".st-mr-pos"), posCb = box.querySelector(".st-mr-pos-cb");
-    var zBox = box.querySelector(".st-mr-zalo"), zCb = box.querySelector(".st-mr-zalo-cb");
-    async function save(fields) {
-      try {
-        var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd(Object.assign({ action: "save" }, fields)) });
-        cb.checked = !!r.on; at.value = r.at || "07:00"; at.hidden = !r.on;
-        posCb.checked = !!r.pos; posBox.hidden = !r.on;
-        zCb.checked = !!r.zalo; zBox.hidden = !r.on; zCb.disabled = r.zalo_ready === false && !r.zalo;
-        if (r.zalo_why) zBox.title = r.zalo_why; else zBox.removeAttribute("title");
-        if ("zalo" in fields) C.toast(!r.zalo ? t("ib.st_mr_zalo_off") : r.zalo_ready === false ? r.zalo_why : t("ib.st_mr_zalo_on"));
-        else if ("pos" in fields) C.toast(r.pos ? t("ib.st_mr_pos_on") : t("ib.st_mr_pos_off"));
-        else C.toast(r.on ? t("ib.st_mr_saved_on", { at: r.at }) : t("ib.st_mr_saved_off"));
-      } catch (e) { C.toast(e.message); }
-    }
-    cb.onchange = function () { save({ on: cb.checked ? "1" : "0", at: at.value }); };
-    at.onchange = function () { if (at.value) save({ at: at.value }); };
-    posCb.onchange = function () { save({ pos: posCb.checked ? "1" : "0" }); };
-    zCb.onchange = function () { save({ zalo: zCb.checked ? "1" : "0" }); };
-    send.onclick = async function () {
-      send.disabled = true;
-      try {
-        var r = await C.api("/conversations/morning-report", { method: "POST", body: C.fd({ action: "send" }) });
-        var z = r && r.zalo;
-        C.toast(!z ? t("ib.st_mr_sent") : z.sent ? t("ib.st_mr_sent_zalo") : t("ib.st_mr_sent_nozalo", { why: z.error || "" }));
-      } catch (e) { C.toast(e.message); }
-      send.disabled = false;
-    };
-  }
+	function fmtNum(n) {
+		return Number(n || 0).toLocaleString('vi-VN');
+	}
 
-  function render(body, ctx) {
-    C = ctx; _body = body;
-    body.innerHTML = '<div class="ib-v5 st-wrap"><div class="st-bar"><button type="button" class="st-range" aria-haspopup="dialog" aria-label="' +
-      esc(t("ib.st_period")) + '"></button><select class="st-accsel" aria-label="' + esc(t("ib.st_acc_pick")) + '" hidden></select>' +
-      '<span class="st-dates"></span><span class="st-mr-box"></span></div>' +
-      '<div class="st-body"><div class="ht-empty">' + esc(t("common.loading")) + '</div></div></div>';
-    var rb = body.querySelector(".st-range");
-    rb.onclick = function () {
-      if (!window.NaotaDateRange) return;
-      window.NaotaDateRange.open(rb, _range, function (r) {
-        _range = r || { preset: "d7" };
-        try { window.localStorage.setItem(KEY, JSON.stringify(_range)); } catch (e) { /* no storage */ }
-        load();
-      });
-    };
-    var sel = body.querySelector(".st-accsel");
-    sel.onchange = function () {
-      _acc = sel.value || "";
-      try { window.localStorage.setItem(ACC_KEY, _acc); } catch (e) { /* no storage */ }
-      load();
-    };
-    body.addEventListener("click", function (e) { var g = e.target.closest && e.target.closest("[data-go]"); if (g) C.goWho(g.dataset.go); });
-    body.addEventListener("keydown", function (e) {
-      var g = e.target.closest && e.target.closest("[data-go]");
-      if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); C.goWho(g.dataset.go); }
-    });
-    load();
-    loadMorning();
-  }
+	// "+12% vs the period before", or only "nothing the period before" (never "... vs the period before" twice).
+	function vsText(change) {
+		return change.fresh ? change.text : t('ib.st_vs', { d: change.text });
+	}
 
-  async function load() {
-    if (!_body) return;
-    var DR = window.NaotaDateRange, d = DR ? DR.dates(_range) : null;
-    var rb = _body.querySelector(".st-range"), sd = _body.querySelector(".st-dates");
-    if (rb) rb.innerHTML = C.ic("calendar") + ' <span>' + esc(DR ? DR.label(_range) : t("ib.st_period")) + '</span> ' + C.ic("chevron-down");
-    if (sd) sd.textContent = d && _range.preset ? DR.label({ from: d.from, to: d.to }) : "";
-    try {
-      _data = await C.api("/conversations/insights?" + (d ? "from=" + d.from + "&to=" + d.to : "days=7") +
-        (_acc ? "&account=" + encodeURIComponent(_acc) : ""));
-      _err = "";
-      // An account that is gone falls back to every account (the server already did).
-      if (_acc && _data && _data.account !== _acc) { _acc = ""; try { window.localStorage.removeItem(ACC_KEY); } catch (e) { /* no storage */ } }
-      var sel = _body.querySelector(".st-accsel");
-      if (sel) { sel.innerHTML = accountPickerHtml(_data.accounts, _acc); sel.hidden = !sel.innerHTML; }
-    }
-    catch (e) { _err = e.message; }
-    paint();
-  }
+	// The A.I.'s share of all answers in whole percent, 0 when nobody answered.
+	function shareOf(ai, human) {
+		var fromAi = Number(ai) || 0;
+		var total = fromAi + (Number(human) || 0);
+		return total ? Math.round((fromAi / total) * 100) : 0;
+	}
 
-  function paint() {
-    var box = _body && _body.querySelector(".st-body");
-    if (!box) return;
-    if (_err) { box.innerHTML = '<div class="ht-empty">' + esc(t("ht.loi_tai")) + ' ' + esc(_err) + '</div>'; return; }
-    var d = _data || {}, n = d.now || {}, b = d.before || {};
-    var names = {};
-    (d.accounts || []).forEach(function (a) { names[a.id] = a; });
-    var accs = Object.keys(n.by_account || {}).map(function (k) {
-      var x = n.by_account[k], a = names[k] || {}, ch = a.channel || k.split(":")[0];
-      return { label: a.name || k, logo: C.logo(ch, "18px"), ai: x.ai || 0, human: x.human || 0,
-               title: t("ib.st_ch_t", { ai: x.ai || 0, you: x.human || 0, kh: x.customer || 0 }) };
-    }).filter(function (r) { return r.ai || r.human; }).sort(function (x, y) { return (y.ai + y.human) - (x.ai + x.human); });
-    var bots = Object.keys(n.by_bot || {}).map(function (k) {
-      return { label: (d.bot_names || {})[k] || k, value: n.by_bot[k], title: t("ib.st_bot_t", { n: n.by_bot[k], b: (b.by_bot || {})[k] || 0 }) };
-    }).sort(function (x, y) { return y.value - x.value; });
-    box.innerHTML = heroHtml(d, C.ic) + '<div class="st-tiles">' + tilesHtml(d, C.ic) + '</div>' + hoursHtml(n.hours) +
-      '<div class="st-panels">' + accountsHtml(accs) + barsHtml(t("ib.st_by_bot"), bots, t("ib.st_empty")) + '</div>' +
-      '<p class="ib-hint">' + esc(t("ib.st_note")) + ' ' + esc(t("ib.st_est")) + '</p>';
-  }
+	function trendClass(change) {
+		if (change.good === true) return ' up';
+		return change.good === false ? ' down' : '';
+	}
 
-  window.NaotaInboxStats = { render: render, heroHtml: heroHtml, tilesHtml: tilesHtml, hoursHtml: hoursHtml, barsHtml: barsHtml, fmtWait: fmtWait,
-    delta: delta, savedText: savedText, accountsHtml: accountsHtml, accountPickerHtml: accountPickerHtml, shareOf: shareOf, vsText: vsText,
-    morningHtml: morningHtml };
+	// The band on top: what the chatbot did for the owner in the period, in three numbers.
+	function heroHtml(d, icon) {
+		var draw = icon || noIcon;
+		var now = d.now || {};
+		var before = d.before || {};
+		var ai = Number(now.ai) || 0;
+		var change = delta(ai, Number(before.ai) || 0, false);
+		var title = ai ? t('ib.st_hero', { ai: fmtNum(ai) }) : t('ib.st_hero_none');
+		var trend = change.text
+			? '<span class="st-d' + trendClass(change) + '">' + esc(vsText(change)) + '</span>'
+			: '';
+		var figure = function (value, labelKey) {
+			return '<div><b>' + value + '</b><span>' + esc(t(labelKey)) + '</span></div>';
+		};
+		return (
+			'<section class="st-hero"><div class="st-hero-h"><span class="st-hero-ic">' +
+			draw('sparkles') +
+			'</span><span class="st-hero-tt"><b>' +
+			esc(title) +
+			'</b>' +
+			trend +
+			'</span></div><div class="st-hero-k">' +
+			figure(shareOf(ai, Number(now.human) || 0) + '%', 'ib.st_share_l') +
+			figure(esc(savedText(ai)), 'ib.st_saved_l') +
+			figure(esc(fmtNum(now.ai_rest)), 'ib.st_rest_l') +
+			'</div></section>'
+		);
+	}
+
+	// Four tiles: customers served (and how many are new), how soon the first answer comes (A.I. against the owner),
+	// what the owner answered personally, and the chats waiting for the owner right now (opens the Needs you list).
+	function tilesHtml(d, icon) {
+		var draw = icon || noIcon;
+		var now = d.now || {};
+		var before = d.before || {};
+		var tile = function (iconName, key, value, sub, extraClass, attrs) {
+			return (
+				'<div class="st-tile' +
+				(extraClass || '') +
+				'"' +
+				(attrs || '') +
+				'><span class="st-k">' +
+				draw(iconName) +
+				' ' +
+				esc(t(key)) +
+				'</span><span class="st-v">' +
+				value +
+				'</span>' +
+				(sub || '') +
+				'</div>'
+			);
+		};
+		var note = function (text) {
+			return '<span class="st-d">' + esc(text) + '</span>';
+		};
+		var ownChange = delta(Number(now.human) || 0, Number(before.human) || 0, false);
+		var speed =
+			'<span class="st-sp"><span class="st-sp-ai">' +
+			esc(t('ib.st_speed_ai', { t: fmtWait(now.wait_ai) })) +
+			'</span><span class="st-sp-you">' +
+			esc(t('ib.st_speed_you', { t: fmtWait(now.wait_human) })) +
+			'</span></span>';
+		return (
+			tile(
+				'users',
+				'ib.st_chats',
+				esc(fmtNum(now.chats)),
+				now.new_chats ? note(t('ib.st_new_chats', { n: fmtNum(now.new_chats) })) : '',
+			) +
+			tile('zap', 'ib.st_speed', speed, '', ' st-speed') +
+			tile(
+				'hand',
+				'ib.st_you',
+				esc(fmtNum(now.human)),
+				ownChange.text ? note(vsText(ownChange)) : '',
+			) +
+			tile(
+				'inbox',
+				'ib.st_needs',
+				esc(fmtNum(d.needs_you)),
+				'',
+				d.needs_you ? ' st-go' : '',
+				' role="button" tabindex="0" data-go="you"',
+			)
+		);
+	}
+
+	function panel(extraClass, heading, inner) {
+		return (
+			'<section class="st-panel' + extraClass + '"><h3>' + heading + '</h3>' + inner + '</section>'
+		);
+	}
+
+	function hint(text) {
+		return '<p class="ib-hint">' + esc(text) + '</p>';
+	}
+
+	// The owner's rest hours, drawn in the A.I.'s colour: 21:00 to 07:00.
+	function isRestHour(hour) {
+		return hour >= 21 || hour < 7;
+	}
+
+	// Customer messages per hour of the day: 24 columns, rest hours marked, the busiest hour named above the chart.
+	function hoursHtml(hours) {
+		var perHour = hours && hours.length === 24 ? hours : [];
+		var top = perHour.reduce(function (best, v) {
+			return Math.max(best, v || 0);
+		}, 0);
+		var title = esc(t('ib.st_hours'));
+		if (!top) return panel(' st-hours', title, hint(t('ib.st_empty')));
+		var peak = perHour.indexOf(top);
+		var columns = perHour
+			.map(function (v, hour) {
+				var cls = 'st-col' + (isRestHour(hour) ? ' rest' : '') + (hour === peak ? ' peak' : '');
+				var height = v ? Math.max(4, Math.round((v / top) * 100)) : 0;
+				var tip = esc(t('ib.st_hour_t', { h: hour, n: v || 0 }));
+				return (
+					'<span class="' +
+					cls +
+					'" title="' +
+					tip +
+					'"><span style="height:' +
+					height +
+					'%"></span></span>'
+				);
+			})
+			.join('');
+		return panel(
+			' st-hours',
+			title + '<small>' + esc(t('ib.st_peak', { a: peak, b: (peak + 1) % 24 })) + '</small>',
+			'<div class="st-cols" role="img" aria-label="' +
+				title +
+				'">' +
+				columns +
+				'</div>' +
+				'<div class="st-cols-x" aria-hidden="true"><span>0h</span><span>6h</span><span>12h</span>' +
+				'<span>18h</span><span>23h</span></div>' +
+				'<p class="st-legend"><span class="st-lg rest"></span>' +
+				esc(t('ib.st_rest_lg')) +
+				'</p>',
+		);
+	}
+
+	function nameCell(row) {
+		return '<span class="st-nm">' + (row.logo || '') + '<span>' + esc(row.label) + '</span></span>';
+	}
+
+	// `rows`: [{label, logo, value, title}] sorted by value. One series, one hue, the value written at the bar's end.
+	function barsHtml(title, rows, empty) {
+		var top = rows.reduce(function (best, row) {
+			return Math.max(best, row.value);
+		}, 0);
+		var lines = rows.map(function (row) {
+			var width = top ? Math.max(2, Math.round((row.value / top) * 100)) : 0;
+			return (
+				'<div class="st-row" title="' +
+				esc(row.title || '') +
+				'">' +
+				nameCell(row) +
+				'<span class="st-track"><span class="st-fill" style="width:' +
+				width +
+				'%"></span></span>' +
+				'<span class="st-num">' +
+				esc(row.value) +
+				'</span></div>'
+			);
+		});
+		return panel('', esc(title), rows.length ? lines.join('') : hint(empty));
+	}
+
+	// Per account: A.I. and hand replies as one two-colour bar, the A.I. share at the end. `rows`: [{label, logo, ai,
+	// human, title}], most answers first.
+	function accountsHtml(rows) {
+		var top = rows.reduce(function (best, row) {
+			return Math.max(best, (row.ai || 0) + (row.human || 0));
+		}, 0);
+		var widthOf = function (n) {
+			return top ? Math.round((n / top) * 100) : 0;
+		};
+		var lines = rows.map(function (row) {
+			var ai = row.ai || 0;
+			var hand = row.human || 0;
+			return (
+				'<div class="st-acc" title="' +
+				esc(row.title || '') +
+				'"><div class="st-acc-h">' +
+				nameCell(row) +
+				'<b>' +
+				shareOf(ai, hand) +
+				'%</b></div><span class="st-track st-split">' +
+				'<span class="st-fill" style="width:' +
+				widthOf(ai) +
+				'%"></span>' +
+				'<span class="st-fill hu" style="width:' +
+				widthOf(hand) +
+				'%"></span></span>' +
+				'<span class="st-acc-n">' +
+				esc(t('ib.st_acc_n', { ai: fmtNum(ai), you: fmtNum(hand) })) +
+				'</span></div>'
+			);
+		});
+		var legend =
+			'<p class="st-legend"><span class="st-lg"></span>' +
+			esc(t('ib.st_lg_ai')) +
+			'<span class="st-lg hu"></span>' +
+			esc(t('ib.st_lg_hand')) +
+			'</p>';
+		var inner = rows.length ? lines.join('') + legend : hint(t('ib.st_empty'));
+		return panel(' st-accs', esc(t('ib.st_by_acc')), inner);
+	}
+
+	// The account picker: every account the inbox knows, with "every account" first. Nothing to pick with one.
+	function accountPickerHtml(accounts, cur) {
+		if (!accounts || accounts.length < 2) return '';
+		var options = accounts.map(function (a) {
+			return (
+				'<option value="' +
+				esc(a.id) +
+				'"' +
+				(a.id === cur ? ' selected' : '') +
+				'>' +
+				esc(a.name || a.id) +
+				'</option>'
+			);
+		});
+		return '<option value="">' + esc(t('ib.st_acc_all')) + '</option>' + options.join('');
+	}
+
+	// The one-tap morning report (morning_report.py): a box to tick, the send time, "Send now", and the explanation
+	// behind the (i). `st` is GET /conversations/morning-report: {on, at, pos, allowed, zalo, zalo_ready, zalo_why}.
+	// `pos` adds yesterday's POS sales (a second box, off by default, shown once the report is on). `zalo` sends a copy
+	// to the owner's own Zalo (a third box, off by default); `zalo_ready` and `zalo_why` tell whether the owner's Zalo
+	// bot can reach them, the reason shown as the box's title.
+	function morningHtml(st) {
+		st = st || {};
+		var tip = window.NaotaInfo;
+		var blocked = st.allowed === false;
+		var hiddenWhenOff = st.on ? '' : ' hidden';
+		var checked = function (on) {
+			return on ? ' checked' : '';
+		};
+		var explanation =
+			esc(t('ib.mr_info')) +
+			'<br><br>' +
+			esc(t('ib.mr_pos_info')) +
+			'<br><br>' +
+			esc(t('ib.mr_zalo_info'));
+		var about = tip
+			? tip.btn(t('info.more')) + tip.body(explanation)
+			: '<span class="info-body">' + explanation + '</span>';
+		return (
+			'<span class="st-mr"><label class="st-mr-on"' +
+			(blocked ? ' title="' + esc(t('ib.st_mr_blocked')) + '"' : '') +
+			'><input type="checkbox" class="st-mr-cb"' +
+			checked(st.on) +
+			(blocked ? ' disabled' : '') +
+			'> <b>' +
+			esc(t('ib.st_mr_on')) +
+			'</b></label>' +
+			'<input type="time" class="st-mr-at" value="' +
+			esc(st.at || '07:00') +
+			'" min="04:00" max="11:59" aria-label="' +
+			esc(t('ib.st_mr_at')) +
+			'"' +
+			hiddenWhenOff +
+			'>' +
+			'<label class="st-mr-pos"' +
+			hiddenWhenOff +
+			'><input type="checkbox" class="st-mr-pos-cb"' +
+			checked(st.pos) +
+			'> ' +
+			esc(t('ib.st_mr_pos')) +
+			'</label>' +
+			'<label class="st-mr-zalo"' +
+			hiddenWhenOff +
+			(st.zalo_why ? ' title="' + esc(st.zalo_why) + '"' : '') +
+			'><input type="checkbox" class="st-mr-zalo-cb"' +
+			checked(st.zalo) +
+			(st.zalo_ready === false && !st.zalo ? ' disabled' : '') +
+			'> ' +
+			esc(t('ib.st_mr_zalo')) +
+			'</label>' +
+			'<button type="button" class="st-mr-send">' +
+			esc(t('ib.st_mr_send')) +
+			'</button>' +
+			about +
+			'</span>'
+		);
+	}
+
+	var MORNING_URL = '/conversations/morning-report';
+
+	// The toast after a save, about the one setting that changed.
+	function savedToast(fields, r) {
+		if ('zalo' in fields) {
+			if (!r.zalo) return t('ib.st_mr_zalo_off');
+			return r.zalo_ready === false ? r.zalo_why : t('ib.st_mr_zalo_on');
+		}
+		if ('pos' in fields) return r.pos ? t('ib.st_mr_pos_on') : t('ib.st_mr_pos_off');
+		return r.on ? t('ib.st_mr_saved_on', { at: r.at }) : t('ib.st_mr_saved_off');
+	}
+
+	function sentToast(r) {
+		var zalo = r && r.zalo;
+		if (!zalo) return t('ib.st_mr_sent');
+		return zalo.sent
+			? t('ib.st_mr_sent_zalo')
+			: t('ib.st_mr_sent_nozalo', { why: zalo.error || '' });
+	}
+
+	async function loadMorning() {
+		var box = tabBody && tabBody.querySelector('.st-mr-box');
+		if (!box) return;
+		var st;
+		try {
+			st = await inbox.api(MORNING_URL);
+		} catch (e) {
+			box.innerHTML = '';
+			return;
+		}
+		box.innerHTML = morningHtml(st);
+		var cb = box.querySelector('.st-mr-cb');
+		var at = box.querySelector('.st-mr-at');
+		var send = box.querySelector('.st-mr-send');
+		var posBox = box.querySelector('.st-mr-pos');
+		var posCb = box.querySelector('.st-mr-pos-cb');
+		var zBox = box.querySelector('.st-mr-zalo');
+		var zCb = box.querySelector('.st-mr-zalo-cb');
+		// Show what the server kept, which may differ from what was sent.
+		function apply(r) {
+			cb.checked = !!r.on;
+			at.value = r.at || '07:00';
+			at.hidden = !r.on;
+			posCb.checked = !!r.pos;
+			posBox.hidden = !r.on;
+			zCb.checked = !!r.zalo;
+			zBox.hidden = !r.on;
+			zCb.disabled = r.zalo_ready === false && !r.zalo;
+			if (r.zalo_why) zBox.title = r.zalo_why;
+			else zBox.removeAttribute('title');
+		}
+		async function save(fields) {
+			try {
+				var body = inbox.fd(Object.assign({ action: 'save' }, fields));
+				var r = await inbox.api(MORNING_URL, { method: 'POST', body: body });
+				apply(r);
+				inbox.toast(savedToast(fields, r));
+			} catch (e) {
+				inbox.toast(e.message);
+			}
+		}
+		var flag = function (input) {
+			return input.checked ? '1' : '0';
+		};
+		cb.onchange = function () {
+			save({ on: flag(cb), at: at.value });
+		};
+		at.onchange = function () {
+			if (at.value) save({ at: at.value });
+		};
+		posCb.onchange = function () {
+			save({ pos: flag(posCb) });
+		};
+		zCb.onchange = function () {
+			save({ zalo: flag(zCb) });
+		};
+		send.onclick = async function () {
+			send.disabled = true;
+			try {
+				var r = await inbox.api(MORNING_URL, {
+					method: 'POST',
+					body: inbox.fd({ action: 'send' }),
+				});
+				inbox.toast(sentToast(r));
+			} catch (e) {
+				inbox.toast(e.message);
+			}
+			send.disabled = false;
+		};
+	}
+
+	function goTarget(e) {
+		return e.target.closest && e.target.closest('[data-go]');
+	}
+
+	function render(body, ctx) {
+		inbox = ctx;
+		tabBody = body;
+		body.innerHTML =
+			'<div class="ib-v5 st-wrap"><div class="st-bar"><button type="button" class="st-range" ' +
+			'aria-haspopup="dialog" aria-label="' +
+			esc(t('ib.st_period')) +
+			'"></button>' +
+			'<select class="st-accsel" aria-label="' +
+			esc(t('ib.st_acc_pick')) +
+			'" hidden></select>' +
+			'<span class="st-dates"></span><span class="st-mr-box"></span></div>' +
+			'<div class="st-body"><div class="ht-empty">' +
+			esc(t('common.loading')) +
+			'</div></div></div>';
+		var rangeBtn = body.querySelector('.st-range');
+		rangeBtn.onclick = function () {
+			if (!window.NaotaDateRange) return;
+			window.NaotaDateRange.open(rangeBtn, period, function (picked) {
+				period = picked || { preset: 'd7' };
+				writeStored(KEY, JSON.stringify(period));
+				load();
+			});
+		};
+		var accountSel = body.querySelector('.st-accsel');
+		accountSel.onchange = function () {
+			account = accountSel.value || '';
+			writeStored(ACC_KEY, account);
+			load();
+		};
+		// The "waiting for you" tile opens the Needs you list, by mouse or by keyboard.
+		body.addEventListener('click', function (e) {
+			var tile = goTarget(e);
+			if (tile) inbox.goWho(tile.dataset.go);
+		});
+		body.addEventListener('keydown', function (e) {
+			var tile = goTarget(e);
+			if (!tile || (e.key !== 'Enter' && e.key !== ' ')) return;
+			e.preventDefault();
+			inbox.goWho(tile.dataset.go);
+		});
+		load();
+		loadMorning();
+	}
+
+	function insightsUrl(days) {
+		var range = days ? 'from=' + days.from + '&to=' + days.to : 'days=7';
+		return (
+			'/conversations/insights?' +
+			range +
+			(account ? '&account=' + encodeURIComponent(account) : '')
+		);
+	}
+
+	async function load() {
+		if (!tabBody) return;
+		var picker = window.NaotaDateRange;
+		var days = picker ? picker.dates(period) : null;
+		var rangeBtn = tabBody.querySelector('.st-range');
+		var datesBox = tabBody.querySelector('.st-dates');
+		if (rangeBtn) {
+			var label = picker ? picker.label(period) : t('ib.st_period');
+			rangeBtn.innerHTML =
+				inbox.ic('calendar') + ' <span>' + esc(label) + '</span> ' + inbox.ic('chevron-down');
+		}
+		if (datesBox) {
+			datesBox.textContent =
+				days && period.preset ? picker.label({ from: days.from, to: days.to }) : '';
+		}
+		try {
+			insights = await inbox.api(insightsUrl(days));
+			loadError = '';
+			// An account that no longer exists falls back to every account, as the server already did.
+			if (account && insights && insights.account !== account) {
+				account = '';
+				writeStored(ACC_KEY, null);
+			}
+			var accountSel = tabBody.querySelector('.st-accsel');
+			if (accountSel) {
+				accountSel.innerHTML = accountPickerHtml(insights.accounts, account);
+				accountSel.hidden = !accountSel.innerHTML;
+			}
+		} catch (e) {
+			loadError = e.message;
+		}
+		paint();
+	}
+
+	// Rows for accountsHtml: accounts with at least one answer, most answers first.
+	function accountRows(d, now) {
+		var known = {};
+		(d.accounts || []).forEach(function (a) {
+			known[a.id] = a;
+		});
+		var counts = now.by_account || {};
+		return Object.keys(counts)
+			.map(function (key) {
+				var c = counts[key];
+				var meta = known[key] || {};
+				return {
+					label: meta.name || key,
+					logo: inbox.logo(meta.channel || key.split(':')[0], '18px'),
+					ai: c.ai || 0,
+					human: c.human || 0,
+					title: t('ib.st_ch_t', { ai: c.ai || 0, you: c.human || 0, kh: c.customer || 0 }),
+				};
+			})
+			.filter(function (row) {
+				return row.ai || row.human;
+			})
+			.sort(function (x, y) {
+				return y.ai + y.human - (x.ai + x.human);
+			});
+	}
+
+	// Rows for barsHtml: A.I. answers per bot, most first.
+	function botRows(d, now, before) {
+		var counts = now.by_bot || {};
+		var earlier = before.by_bot || {};
+		return Object.keys(counts)
+			.map(function (key) {
+				return {
+					label: (d.bot_names || {})[key] || key,
+					value: counts[key],
+					title: t('ib.st_bot_t', { n: counts[key], b: earlier[key] || 0 }),
+				};
+			})
+			.sort(function (x, y) {
+				return y.value - x.value;
+			});
+	}
+
+	function paint() {
+		var box = tabBody && tabBody.querySelector('.st-body');
+		if (!box) return;
+		if (loadError) {
+			box.innerHTML =
+				'<div class="ht-empty">' + esc(t('ht.loi_tai')) + ' ' + esc(loadError) + '</div>';
+			return;
+		}
+		var d = insights || {};
+		var now = d.now || {};
+		var accs = accountRows(d, now);
+		box.innerHTML =
+			heroHtml(d, inbox.ic) +
+			'<div class="st-tiles">' +
+			tilesHtml(d, inbox.ic) +
+			'</div>' +
+			hoursHtml(now.hours) +
+			'<div class="st-panels">' +
+			accountsHtml(accs) +
+			barsHtml(t('ib.st_by_bot'), botRows(d, now, d.before || {}), t('ib.st_empty')) +
+			'</div>' +
+			hint(t('ib.st_note') + ' ' + t('ib.st_est'));
+	}
+
+	window.NaotaInboxStats = {
+		render: render,
+		heroHtml: heroHtml,
+		tilesHtml: tilesHtml,
+		hoursHtml: hoursHtml,
+		barsHtml: barsHtml,
+		fmtWait: fmtWait,
+		delta: delta,
+		savedText: savedText,
+		accountsHtml: accountsHtml,
+		accountPickerHtml: accountPickerHtml,
+		shareOf: shareOf,
+		vsText: vsText,
+		morningHtml: morningHtml,
+	};
 })();

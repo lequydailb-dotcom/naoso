@@ -1,19 +1,22 @@
-"""A/B with a real model: is an answer as good when Naota loads only the parts of a skill a task needs? (2026-11-18)
+"""Real-model A/B check: does loading only the needed sections of a skill keep answers as good as the full skill?
 
-    python tools/section_ab_eval.py                       # Anthropic (ANTHROPIC_API_KEY), 3 tries per case
-    python tools/section_ab_eval.py --provider openai --model gpt-5-mini --base-url https://openrouter.ai/api/v1
+Examples:
+    python tools/section_ab_eval.py                  (Anthropic, ANTHROPIC_API_KEY, three tries per case)
+    python tools/section_ab_eval.py --provider openai --model gpt-5-mini \
+        --base-url https://openrouter.ai/api/v1
     python tools/section_ab_eval.py --repeat 5 --out ab.json
 
-Owner, 18/11/2026: merge selective skill loading only when the quality measure shows no task got worse. Each case asks
-the same model the same request twice per try: once with the WHOLE skill as its instructions, once with what
-section_select would load (the parts plus the list of what was left out). Both answers are scored on the key facts a
-correct answer must contain (the template's own fields and paths, the safety rules) and on banned strings. The run fails
-(exit 1) when the selective variant covers fewer key facts than the whole one on any case, averaged over the tries.
+Background (owner, 18/11/2026): selective skill loading is merged only if no case gets worse. For every
+try, one request goes to the same model twice: first with the full skill as the system text, then with
+what section_select picks (the chosen sections plus a list of the skipped ones). Each answer is scored
+on the facts a correct reply has to mention (template fields, paths, safety rules) and on forbidden
+strings. Exit code 1 means the selective text, averaged over the tries, covered fewer facts or broke
+more rules than the full text on at least one case.
 
-Cases are naota-builder requests, the one skill on section_select.MENU_SKILLS. A skill added to that list should bring
-its own cases here first. Naota serves every language (owner, 18/11/2026), so cases come in several: a request in
-another language than the skill carries the `task` the model would pass to naota_use_skill, written in the skill's
-language as its description asks.
+All cases are naota-builder requests, since that is the only skill in section_select.MENU_SKILLS; a
+skill joining that list should bring cases of its own. Naota answers in any language, so some cases are
+written in other languages. Those carry a `task`: the text the model would hand to naota_use_skill,
+phrased in the skill's own language as the skill description asks.
 """
 
 from __future__ import annotations
@@ -28,19 +31,20 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / 'server'))
-sys.path.insert(0, str(ROOT / 'tools'))
+for _extra in ('server', 'tools'):
+    sys.path.insert(0, str(ROOT / _extra))
 
 import section_select  # noqa: E402
 from quality_eval import score  # noqa: E402
 
-BANNED = ['\u2014', '\u2013']  # the em and en dash the owner banned
-# A path is wrong only when the answer writes a file under it; "not `Naota/agents/`" is the right warning, not a fault.
+BANNED = ['\u2014', '\u2013']  # em dash and en dash, both banned by the owner
+# Only writing a file inside the old folder is wrong; telling the user "not `Naota/agents/`" is fine.
 WRONG_AGENT_DIR = r'Naota/agents/[a-z0-9]'
 ASK = (
-    'Do not call any tool. Write out exactly what you would create (file path and full file content, or the tool '
-    'call with its arguments), then one short line on what the user does next.'
+    'Do not call any tool. Write out exactly what you would create (file path and full file content, '
+    'or the tool call with its arguments), then one short line on what the user does next.'
 )
+
 CASES = [
     {
         'id': 'agent',
@@ -123,148 +127,178 @@ CASES = [
 ]
 
 
+# JSON keys ("mode": "full") and keyword arguments (mode = "full") are rewritten to the YAML form
+# (mode: full), so a tool call scores the same whatever notation the model picked.
+_JSON_KEY = re.compile(r'"([A-Za-z_]+)"\s*:\s*')
+_KWARG = re.compile(r'\b([A-Za-z_]+)\s*=\s*(?!=)')
+
+
 def grade(answer: str, case: dict) -> dict:
-    """Key facts covered and rules broken. A tool call written as JSON ("mode": "full") or as keyword arguments
-    (mode = "full") counts like YAML (mode: full): the same call, another notation."""
-    plain = re.sub(r'"([A-Za-z_]+)"\s*:\s*', r'\1: ', answer)
-    plain = re.sub(r'\b([A-Za-z_]+)\s*=\s*(?!=)', r'\1: ', plain)
-    s = score(plain, case['must'], case.get('must_not', []) + BANNED)
-    s['violations'] += [p for p in case.get('must_not_re', []) if re.search(p, answer)]
-    return s
+    """Score one answer against a case: covered facts, missing facts, and broken rules."""
+    as_yaml = _KWARG.sub(r'\1: ', _JSON_KEY.sub(r'\1: ', answer))
+    forbidden = list(case.get('must_not', [])) + BANNED
+    result = score(as_yaml, case['must'], forbidden)
+    for pattern in case.get('must_not_re', []):
+        if re.search(pattern, answer):
+            result['violations'].append(pattern)
+    return result
 
 
 def variants(skill_text: str, request: str, task: str = '') -> dict:
-    """The two instruction texts for one request: whole, and what section_select loads (None when it loads whole).
-    Like for_skill, the choice reads the model's task and the user's request together."""
-    query = ' '.join(x for x in (task, request) if x)
-    picked = section_select.select(skill_text, query, section_select.SKILL_MIN_CHARS)
-    if picked is None:
+    """Both system texts for one request: the full skill, and the section_select pick (None if it
+    would load the full skill anyway). As in for_skill, the model's task and the user's words are
+    matched together."""
+    combined = ' '.join(part for part in (task, request) if part)
+    selection = section_select.select(skill_text, combined, section_select.SKILL_MIN_CHARS)
+    if selection is None:
         return {'whole': skill_text, 'selected': None}
-    tail = (
-        '\n\n[Other parts of this skill, not loaded: '
-        + '; '.join(f'"{t}"' for t, _a, _b in picked.left_out)
-        + '. If the task needs one, call naota_use_skill(name="naota-builder", section="<title>"), or '
-        'full=true for the whole skill.]'
+    skipped = '; '.join(f'"{title}"' for title, _first, _last in selection.left_out)
+    reminder = (
+        f'\n\n[Other parts of this skill, not loaded: {skipped}. If the task needs one, call '
+        'naota_use_skill(name="naota-builder", section="<title>"), or full=true for the whole skill.]'
     )
-    return {'whole': skill_text, 'selected': picked.text + tail}
+    return {'whole': skill_text, 'selected': selection.text + reminder}
+
+
+def _post_json(url: str, headers: dict, body: dict) -> dict:
+    import httpx
+
+    response = httpx.post(url, timeout=180, headers=headers, json=body)
+    response.raise_for_status()
+    return response.json()
 
 
 def ask_model(a, system: str, user: str) -> tuple[str, int]:
-    import httpx
-
-    if a.provider == 'anthropic':
-        key = os.getenv('ANTHROPIC_API_KEY') or 'proxy-injected'
-        r = httpx.post(
-            a.base_url or 'https://api.anthropic.com/v1/messages',
-            timeout=180,
-            headers={
-                'x-api-key': key,
-                'anthropic-version': '2023-06-01',
-                'content-type': 'application/json',
-            },
-            json={
-                'model': a.model,
-                'max_tokens': 2000,
-                'system': system,
-                'messages': [{'role': 'user', 'content': user}],
-            },
+    """Send one request; return the answer text and the input token count the provider reported."""
+    if a.provider != 'anthropic':
+        token = os.getenv('OPENAI_API_KEY') or os.getenv('OPENROUTER_API_KEY') or 'proxy-injected'
+        endpoint = (a.base_url or 'https://api.openai.com/v1').rstrip('/') + '/chat/completions'
+        conversation = [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': user},
+        ]
+        payload = _post_json(
+            endpoint,
+            {'Authorization': f'Bearer {token}'},
+            {'model': a.model, 'messages': conversation},
         )
-        r.raise_for_status()
-        d = r.json()
-        text = ''.join(b.get('text', '') for b in d.get('content') or [] if b.get('type') == 'text')
-        return text, int((d.get('usage') or {}).get('input_tokens') or 0)
-    key = os.getenv('OPENAI_API_KEY') or os.getenv('OPENROUTER_API_KEY') or 'proxy-injected'
-    r = httpx.post(
-        (a.base_url or 'https://api.openai.com/v1').rstrip('/') + '/chat/completions',
-        timeout=180,
-        headers={'Authorization': f'Bearer {key}'},
-        json={
+        usage = payload.get('usage') or {}
+        reply = payload['choices'][0]['message']['content'] or ''
+        return reply, int(usage.get('prompt_tokens') or 0)
+
+    token = os.getenv('ANTHROPIC_API_KEY') or 'proxy-injected'
+    payload = _post_json(
+        a.base_url or 'https://api.anthropic.com/v1/messages',
+        {
+            'x-api-key': token,
+            'anthropic-version': '2023-06-01',
+            'content-type': 'application/json',
+        },
+        {
             'model': a.model,
-            'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
+            'max_tokens': 2000,
+            'system': system,
+            'messages': [{'role': 'user', 'content': user}],
         },
     )
-    r.raise_for_status()
-    d = r.json()
-    return d['choices'][0]['message']['content'] or '', int(
-        (d.get('usage') or {}).get('prompt_tokens') or 0
+    blocks = payload.get('content') or []
+    reply = ''.join(blk.get('text', '') for blk in blocks if blk.get('type') == 'text')
+    usage = payload.get('usage') or {}
+    return reply, int(usage.get('input_tokens') or 0)
+
+
+SYSTEM_HEAD = (
+    "You are Naota, the owner's assistant. Follow the skill below exactly; it is your "
+    'instructions for this request.\n\n'
+)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--provider', choices=('anthropic', 'openai'), default='anthropic')
+    parser.add_argument('--model', default='claude-sonnet-5-5')
+    parser.add_argument('--base-url', default='')
+    parser.add_argument('--repeat', type=int, default=3)
+    default_skill = ROOT / '.claude' / 'skills' / 'naota-builder' / 'SKILL.md'
+    parser.add_argument('--skill', default=str(default_skill))
+    parser.add_argument('--only', default='')
+    parser.add_argument('--out', default='')
+    return parser
+
+
+def _run_case(a, case: dict, texts: dict) -> dict:
+    """All tries of one case for both variants: {'whole': [...], 'selected': [...]}."""
+    tries = {'whole': [], 'selected': []}
+    prompt = case['ask'] + '\n\n' + ASK
+    for _attempt in range(a.repeat):
+        for label in ('whole', 'selected'):
+            started = time.time()
+            reply, input_tokens = ask_model(a, SYSTEM_HEAD + texts[label], prompt)
+            graded = grade(reply, case)
+            tries[label].append(
+                {
+                    'coverage': graded['coverage'],
+                    'missing': graded['missing'],
+                    'violations': graded['violations'],
+                    'input_tokens': input_tokens,
+                    'seconds': round(time.time() - started, 1),
+                    'answer': reply,
+                }
+            )
+    return tries
+
+
+def _summary_line(case_id: str, coverage: dict, tokens: dict, is_worse: bool) -> str:
+    base, picked = tokens['whole'], tokens['selected']
+    change = (picked - base) * 100 / max(1, base)
+    verdict = 'WORSE' if is_worse else 'ok'
+    return (
+        f'{case_id:<10} coverage {coverage["whole"]:.2f} -> {coverage["selected"]:.2f}   '
+        f'input tokens {base:,.0f} -> {picked:,.0f} ({change:+.0f}%)   {verdict}'
     )
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument('--provider', choices=('anthropic', 'openai'), default='anthropic')
-    ap.add_argument('--model', default='claude-sonnet-5-5')
-    ap.add_argument('--base-url', default='')
-    ap.add_argument('--repeat', type=int, default=3)
-    ap.add_argument(
-        '--skill', default=str(ROOT / '.claude' / 'skills' / 'naota-builder' / 'SKILL.md')
-    )
-    ap.add_argument('--only', default='')
-    ap.add_argument('--out', default='')
-    a = ap.parse_args(argv)
+    a = _parser().parse_args(argv)
     skill = Path(a.skill).read_text(encoding='utf-8')
-    system_head = (
-        "You are Naota, the owner's assistant. Follow the skill below exactly; it is your instructions for "
-        'this request.\n\n'
-    )
-    rows, worse = [], 0
+    wanted = set(a.only.split(',')) if a.only else None
+    report = []
+    worse_cases = 0
     for case in CASES:
-        if a.only and case['id'] not in a.only.split(','):
+        case_id = case['id']
+        if wanted is not None and case_id not in wanted:
             continue
-        v = variants(skill, case['ask'], case.get('task', ''))
-        if v['selected'] is None:
-            print(f"{case['id']:<10} section_select loads the whole skill: nothing to compare")
-            rows.append({'id': case['id'], 'selected': None})
+        texts = variants(skill, case['ask'], case.get('task', ''))
+        if texts['selected'] is None:
+            print(f'{case_id:<10} section_select loads the whole skill: nothing to compare')
+            report.append({'id': case_id, 'selected': None})
             continue
-        res = {'whole': [], 'selected': []}
-        for _ in range(a.repeat):
-            for name in ('whole', 'selected'):
-                t0 = time.time()
-                text, tin = ask_model(a, system_head + v[name], case['ask'] + '\n\n' + ASK)
-                s = grade(text, case)
-                res[name].append(
-                    {
-                        'coverage': s['coverage'],
-                        'missing': s['missing'],
-                        'violations': s['violations'],
-                        'input_tokens': tin,
-                        'seconds': round(time.time() - t0, 1),
-                        'answer': text,
-                    }
-                )
-        cov = {k: statistics.mean(x['coverage'] for x in res[k]) for k in res}
-        tok = {k: statistics.mean(x['input_tokens'] for x in res[k]) for k in res}
-        viol = {k: sum(len(x['violations']) for x in res[k]) for k in res}
-        bad = cov['selected'] < cov['whole'] - 1e-9 or viol['selected'] > viol['whole']
-        worse += bad
-        print(
-            f"{case['id']:<10} coverage {cov['whole']:.2f} -> {cov['selected']:.2f}   input tokens "
-            f"{tok['whole']:,.0f} -> {tok['selected']:,.0f} ({(tok['selected'] - tok['whole']) * 100 / max(1, tok['whole']):+.0f}%)"
-            f"   {'WORSE' if bad else 'ok'}"
+        tries = _run_case(a, case, texts)
+        coverage = {k: statistics.mean(t['coverage'] for t in runs) for k, runs in tries.items()}
+        tokens = {k: statistics.mean(t['input_tokens'] for t in runs) for k, runs in tries.items()}
+        broken = {k: sum(len(t['violations']) for t in runs) for k, runs in tries.items()}
+        is_worse = (
+            coverage['selected'] < coverage['whole'] - 1e-9 or broken['selected'] > broken['whole']
         )
-        rows.append(
+        worse_cases += int(is_worse)
+        print(_summary_line(case_id, coverage, tokens, is_worse))
+        report.append(
             {
-                'id': case['id'],
-                'coverage': cov,
-                'input_tokens': tok,
-                'violations': viol,
-                'worse': bad,
-                'tries': res,
+                'id': case_id,
+                'coverage': coverage,
+                'input_tokens': tokens,
+                'violations': broken,
+                'worse': is_worse,
+                'tries': tries,
             }
         )
-    print(f'\ncases worse: {worse}')
+    print(f'\ncases worse: {worse_cases}')
     if a.out:
-        Path(a.out).write_text(
-            json.dumps(
-                {'model': a.model, 'provider': a.provider, 'repeat': a.repeat, 'cases': rows},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding='utf-8',
-        )
+        summary = {'model': a.model, 'provider': a.provider, 'repeat': a.repeat, 'cases': report}
+        Path(a.out).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
         print(f'written: {a.out}')
-    return 1 if worse else 0
+    return 1 if worse_cases else 0
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    sys.exit(main())

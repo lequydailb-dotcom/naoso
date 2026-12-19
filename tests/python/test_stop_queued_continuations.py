@@ -649,7 +649,7 @@ def is_stop_action_branch(node):
 stop_branch = next(node for node in ast.walk(MAIN_TREE) if is_stop_action_branch(node))
 check(
     "the socket's stop action goes through the same Stop as POST /stop",
-    'await _stop_web_chat(_sid)' in (ast.get_source_segment(MAIN_SOURCE, stop_branch) or '')
+    'await _stop_web_chat(chat_sid)' in (ast.get_source_segment(MAIN_SOURCE, stop_branch) or '')
     and 'job_tag = await _stop_web_chat(session_id)' in MAIN_SOURCE,
 )
 stop_helper = ast.get_source_segment(MAIN_SOURCE, main_async_def('_stop_web_chat')) or ''

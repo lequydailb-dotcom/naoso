@@ -56,7 +56,7 @@ for ten, nguon, tool_mac_dinh in (
     ):
         check(
             f'{ten}: có trần {bien} (mặc định {mac_dinh})',
-            re.search(rf'{bien}["\']\s*,\s*["\']{mac_dinh}["\']', nguon) is not None,
+            re.search(rf'{bien}[\'"]\s*,\s*[\'"]{mac_dinh}[\'"]', nguon) is not None,
         )
 
 # ---- 2. "0 = không giới hạn" phải là hành vi THẬT, không chỉ là con số trong mã ----
@@ -82,7 +82,7 @@ check(
 
 # ---- 2b. Hai trần đo SỰ IM LẶNG mặc định tắt, trần chờ TOOL thì không ----
 def _mac_dinh(nguon, bien):
-    m = re.search(rf'{bien}["\']\s*,\s*["\']([\d.]+)["\']', nguon)
+    m = re.search(rf'{bien}[\'"]\s*,\s*[\'"]([\d.]+)[\'"]', nguon)
     return float(m.group(1)) if m else -1
 
 
@@ -112,10 +112,10 @@ for ten in ('claude_warm.py', 'codex_steer.py'):
 
 # ---- 2c. Chốt trần và LÝ DO cùng lúc: suy ngược lý do lúc hết giờ là int(None) nổ ----
 than_query = sdk.split('async def query')[1]
-check('SDK: chốt trần kèm lý do trong cùng một nhánh', 'tran, ly_do' in than_query)
+check('SDK: chốt trần kèm lý do trong cùng một nhánh', 'limit, reason' in than_query)
 check(
     'SDK: thông báo chọn theo lý do đã chốt, không suy ngược',
-    'ly_do == "wall"' in than_query and 'ly_do == "tool"' in than_query,
+    "reason == 'wall'" in than_query and "reason == 'tool'" in than_query,
 )
 than_watchdog_cli = cli.split('def _watchdog(p):')[1].split('threading.Thread')[0]
 check(
@@ -126,12 +126,12 @@ check(
 # ---- 3. Cờ "đã có chữ chưa" phải thật sự được LẬT khi nhận dữ liệu ----
 # Quên lật cờ thì mọi khoảng lặng đều xài trần dài, tức là mất luôn tác dụng chống treo.
 than_query = sdk.split('async def query')[1]
-check('SDK: có cờ đánh dấu đã nhận sự kiện đầu', 'da_co_chu' in than_query)
-check('SDK: cờ khởi tạo là False', 'da_co_chu = False' in than_query)
-check('SDK: cờ được lật True sau khi nhận được message', 'da_co_chu = True' in than_query)
+check('SDK: có cờ đánh dấu đã nhận sự kiện đầu', 'got_first' in than_query)
+check('SDK: cờ khởi tạo là False', 'got_first = False' in than_query)
+check('SDK: cờ được lật True sau khi nhận được message', 'got_first = True' in than_query)
 check(
     'SDK: chọn trần theo cờ, không dùng cứng IDLE',
-    'tran, ly_do = IDLE' in than_query and 'tran, ly_do = FIRST_IDLE' in than_query,
+    'limit, reason = limits.idle' in than_query and 'limit, reason = limits.first' in than_query,
 )
 
 check('CLI: có cờ đánh dấu đã nhận dòng đầu', "'dong_dau'" in cli)
@@ -161,9 +161,7 @@ for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
 
 # ---- 6. Quy tắc cứng của dự án ----
 for ten, nguon in (('engine Claude SDK', sdk), ('engine Codex CLI', cli)):
-    doan = ''.join(
-        re.findall(r'"[^"]*đã dừng để tránh treo[^"]*"|\'[^\']*đã dừng để tránh treo[^\']*\'', nguon)
-    )
+    doan = ''.join(re.findall(r'"[^"]*đã dừng để tránh treo[^"]*"|\'[^\']*đã dừng để tránh treo[^\']*\'', nguon))
     check(f'{ten}: thông báo không có em/en dash', '—' not in doan and '–' not in doan)
 
 if _fails:

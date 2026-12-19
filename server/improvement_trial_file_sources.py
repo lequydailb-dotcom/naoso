@@ -1,9 +1,9 @@
-"""Owner-selected, current UTF-8 files inside the authenticated principal's brain.
+"""Trial sources made of current UTF-8 files the owner picked inside their own brain.
 
-The observer returns metadata only. Frozen inventories are re-read, never refreshed.
-Permission versions are hashes of observed authority projections, not monotonic ACL
-counters. Mutable files cannot prove retention of an old version, so snapshot_version
-is unsupported. This component neither executes tools nor writes filesystem state.
+Only metadata leaves this observer. A frozen inventory is read again and compared, never
+refreshed. Permission versions are hashes of the authority that was observed (lineage, modes,
+owners, native ACLs), not counters. Because a mutable file cannot prove an old version was kept,
+snapshot_version is not offered. Nothing here runs tools or writes to the filesystem.
 """
 
 from __future__ import annotations
@@ -23,311 +23,319 @@ from improvement_trial_selection import _identity as _read_identity, _read_stabl
 from improvement_trial_sources import validate_inventory
 from resonance_store import Principal
 
+_REF_PREFIX = 'brain-file:'
 _METADATA = {'timezone', 'data_period', 'cutoff', 'schema', 'freshness_policy'}
-_DENIED_PARTS = {
-    'state',
-    'auth',
-    'secrets',
-    'credentials',
-    'logs',
-    'cache',
-    'node_modules',
-    '__pycache__',
-    'venv',
-}
-_DENIED_NAMES = {
-    'settings',
-    'credentials',
-    'secrets',
-    'token',
-    'tokens',
-    'auth',
-    'id_rsa',
-    'id_ed25519',
-    'id_ecdsa',
-}
-_DENIED_SUFFIXES = {'.pem', '.key', '.p12', '.pfx', '.keystore', '.kdbx'}
+_FRESHNESS = 'require_current_version'
+# Folder names, file stems and suffixes that are never offered as a source.
+_DENIED_PARTS = frozenset(
+    'state auth secrets credentials logs cache node_modules __pycache__ venv'.split()
+)
+_DENIED_NAMES = frozenset(
+    'settings credentials secrets token tokens auth id_rsa id_ed25519 id_ecdsa'.split()
+)
+_DENIED_SUFFIXES = frozenset('.pem .key .p12 .pfx .keystore .kdbx'.split())
+_MAX_REFS = 1000
+_REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+_MANIFEST_KEYS = (
+    'source_ref',
+    'source_version',
+    'timezone',
+    'data_period',
+    'cutoff',
+    'schema',
+    'redaction',
+    'sufficient_source',
+)
+
+# Windows security API pieces used by _acl_hash.
+_OWNER_GROUP_DACL = 7  # OWNER | GROUP | DACL_SECURITY_INFORMATION
+_ERROR_INSUFFICIENT_BUFFER = 122
+# Linux extended attributes that carry access control.
+_ACL_XATTRS = ('system.posix_acl_access', 'system.posix_acl_default', 'security.selinux')
+_MISSING_XATTR = {errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP}
 
 
-def _relative(ref):
-    IC._text(ref)
-    if not ref.startswith('brain-file:') or redact(ref) != ref:
+def _part_denied(part: str) -> bool:
+    name = part.casefold()
+    if name.startswith('.') or name in _DENIED_PARTS or name in _DENIED_NAMES:
+        return True
+    stem = name.split('.', 1)[0]
+    return stem in _DENIED_NAMES or Path(name).suffix in _DENIED_SUFFIXES
+
+
+def _relative(source_ref):
+    """Validate a `brain-file:` reference and return its normalised relative path."""
+    IC._text(source_ref)
+    allowed = source_ref.startswith(_REF_PREFIX) and redact(source_ref) == source_ref
+    rel = IC.output_path(source_ref[len(_REF_PREFIX) :]) if allowed else ''
+    if not allowed or any(_part_denied(part) for part in rel.split('/')):
         raise PermissionError('brain_file_source_denied')
-    relative = IC.output_path(ref[len('brain-file:') :])
-    parts = relative.split('/')
-    for part in parts:
-        folded = part.casefold()
-        if (
-            folded.startswith('.')
-            or folded in _DENIED_PARTS
-            or folded in _DENIED_NAMES
-            or folded.split('.', 1)[0] in _DENIED_NAMES
-            or Path(folded).suffix in _DENIED_SUFFIXES
-        ):
-            raise PermissionError('brain_file_source_denied')
-    return relative
+    return rel
 
 
-def _metadata(value):
-    IC._fields(value, _METADATA)
-    value = IC._frozen(value)
-    if value['freshness_policy'] != 'require_current_version':
+def _metadata(supplied):
+    """Validate snapshot metadata supplied for one file and return it frozen."""
+    IC._fields(supplied, _METADATA)
+    frozen = IC._frozen(supplied)
+    if frozen['freshness_policy'] != _FRESHNESS:
         raise ValueError('unsupported_brain_file_freshness_policy')
-    # Reuse the inventory's exact snapshot metadata validation, without claiming authority.
-    validate_inventory(
-        [
-            {
-                **value,
-                'source_ref': 'metadata-validation',
-                'source_version': 'metadata-validation',
-                'identity': 'a' * 64,
-                'source_hash': 'b' * 64,
-                'fixture_hash': 'c' * 64,
-                'redaction': 'none',
-                'sufficient_source': True,
-                'permission_id': 'metadata-validation',
-                'permission_version': 1,
-            }
-        ]
+    # Borrow the inventory validator for the metadata fields only; the placeholders below
+    # grant nothing and the probe entry is discarded.
+    probe = dict(frozen)
+    probe.update(
+        source_ref='metadata-validation',
+        source_version='metadata-validation',
+        identity='a' * 64,
+        source_hash='b' * 64,
+        fixture_hash='c' * 64,
+        redaction='none',
+        sufficient_source=True,
+        permission_id='metadata-validation',
+        permission_version=1,
     )
-    return value
+    validate_inventory([probe])
+    return frozen
 
 
-def _linked(info):
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
+def _is_link_like(info):
+    """True for a symlink or a Windows reparse point (junction and friends)."""
+    attributes = getattr(info, 'st_file_attributes', 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & _REPARSE_POINT)
 
 
-def _incarnation(info):
-    # Windows birthtime survives content/mode edits. Platforms without birthtime
-    # conservatively invalidate on ctime changes rather than guessing an incarnation.
+def _incarnation_of(info):
+    # On Windows the birth time survives edits to content and mode. Where there is no birth
+    # time, ctime is used instead, so any change invalidates rather than guessing identity.
+    birth = getattr(info, 'st_birthtime_ns', info.st_ctime_ns)
     return {
         'device': info.st_dev,
         'inode': info.st_ino,
         'kind': stat.S_IFMT(info.st_mode),
-        'birth': getattr(info, 'st_birthtime_ns', info.st_ctime_ns),
+        'birth': birth,
     }
 
 
-def _acl_hash(path):
-    """Read actual native ACL metadata; failure never becomes a permissive default."""
-    if sys.platform == 'win32':
-        import ctypes
-        from ctypes import wintypes
+def _windows_acl_hash(path):
+    import ctypes
+    from ctypes import wintypes
 
-        function = ctypes.WinDLL('advapi32', use_last_error=True).GetFileSecurityW
-        function.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
-        function.restype = wintypes.BOOL
-        needed = wintypes.DWORD()
-        # OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
-        function(str(path), 7, None, 0, ctypes.byref(needed))
-        if ctypes.get_last_error() != 122 or not 1 <= needed.value <= MAX_ASSET_BYTES:
-            raise OSError('brain_file_acl_unavailable')
-        buffer = ctypes.create_string_buffer(needed.value)
-        if not function(
-            str(path), 7, buffer, len(buffer), ctypes.byref(needed)
-        ) or needed.value > len(buffer):
-            raise OSError('brain_file_acl_unavailable')
-        return hashlib.sha256(buffer.raw[: needed.value]).hexdigest()
+    get_security = ctypes.WinDLL('advapi32', use_last_error=True).GetFileSecurityW
+    get_security.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    get_security.restype = wintypes.BOOL
+    target = str(path)
+    size = wintypes.DWORD()
+    # First call only asks for the size and must fail with "insufficient buffer".
+    get_security(target, _OWNER_GROUP_DACL, None, 0, ctypes.byref(size))
+    size_ok = 1 <= size.value <= MAX_ASSET_BYTES
+    if ctypes.get_last_error() != _ERROR_INSUFFICIENT_BUFFER or not size_ok:
+        raise OSError('brain_file_acl_unavailable')
+    descriptor = ctypes.create_string_buffer(size.value)
+    filled = get_security(
+        target, _OWNER_GROUP_DACL, descriptor, len(descriptor), ctypes.byref(size)
+    )
+    if not filled or size.value > len(descriptor):
+        raise OSError('brain_file_acl_unavailable')
+    return hashlib.sha256(descriptor.raw[: size.value]).hexdigest()
+
+
+def _linux_acl_hash(path):
+    observed = {}
+    for attribute in _ACL_XATTRS:
+        try:
+            blob = os.getxattr(path, attribute, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno not in _MISSING_XATTR:
+                raise
+            observed[attribute] = 'absent'
+        else:
+            observed[attribute] = hashlib.sha256(blob).hexdigest()
+    return IM._hash(observed)
+
+
+def _acl_hash(target):
+    """Hash of the real native ACL data; when it cannot be read this raises, never allows."""
+    if sys.platform == 'win32':
+        return _windows_acl_hash(target)
     if sys.platform == 'linux' and hasattr(os, 'getxattr'):
-        projection = {}
-        for name in ('system.posix_acl_access', 'system.posix_acl_default', 'security.selinux'):
-            try:
-                value = os.getxattr(path, name, follow_symlinks=False)
-                projection[name] = hashlib.sha256(value).hexdigest()
-            except OSError as error:
-                if error.errno not in {errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP}:
-                    raise
-                projection[name] = 'absent'
-        return IM._hash(projection)
+        return _linux_acl_hash(target)
     raise OSError('brain_file_acl_platform_unverified')
 
 
-def _root(principal):
-    if not isinstance(principal, Principal):
+def _root(owner):
+    """The owner's brain folder, required to be canonical and free of links all the way up."""
+    if not isinstance(owner, Principal):
         raise PermissionError('owner_required')
-    raw = IM._brain(principal)
-    root = Path(raw)
-    if (
-        not root.is_absolute()
-        or os.path.normcase(os.path.normpath(raw)) != os.path.normcase(raw)
-        or root != Path(os.path.abspath(raw))
-    ):
+    brain_path = IM._brain(owner)
+    brain_root = Path(brain_path)
+    canonical = (
+        brain_root.is_absolute()
+        and os.path.normcase(os.path.normpath(brain_path)) == os.path.normcase(brain_path)
+        and brain_root == Path(os.path.abspath(brain_path))
+    )
+    if not canonical:
         raise PermissionError('canonical_brain_root_required')
+    # PermissionError is an OSError, so a bad folder and an unreadable one report the same way.
     try:
-        for ancestor in reversed((root, *root.parents)):
-            info = ancestor.lstat()
-            if _linked(info) or not stat.S_ISDIR(info.st_mode):
+        for folder in reversed((brain_root, *brain_root.parents)):
+            folder_stat = folder.lstat()
+            if _is_link_like(folder_stat) or not stat.S_ISDIR(folder_stat.st_mode):
                 raise PermissionError('brain_file_root_unavailable')
     except OSError:
         raise PermissionError('brain_file_root_unavailable') from None
-    return root
+    return brain_root
 
 
-def _authority(root, relative):
+def _authority(brain_root, rel_path):
+    """Observed authority for every step from `brain_root` down to the file, in order."""
+    chain = [brain_root]
+    for part in rel_path.split('/'):
+        chain.append(chain[-1] / part)
+    leaf = len(chain) - 1
+    observed = []
     try:
-        paths = [root]
-        for part in relative.split('/'):
-            paths.append(paths[-1] / part)
-        projection = []
-        for index, path in enumerate(paths):
-            info = path.lstat()
-            correct_kind = (
-                stat.S_ISREG(info.st_mode)
-                if index == len(paths) - 1
-                else stat.S_ISDIR(info.st_mode)
-            )
-            if (
-                _linked(info)
-                or not correct_kind
-                or (index == len(paths) - 1 and info.st_nlink != 1)
-            ):
+        for depth, step in enumerate(chain):
+            st = step.lstat()
+            is_leaf = depth == leaf
+            right_kind = stat.S_ISREG(st.st_mode) if is_leaf else stat.S_ISDIR(st.st_mode)
+            hard_linked = is_leaf and st.st_nlink != 1
+            if _is_link_like(st) or not right_kind or hard_linked:
                 raise PermissionError('brain_file_source_unavailable')
-            projection.append(
+            observed.append(
                 {
-                    'incarnation': _incarnation(info),
-                    'mode': stat.S_IMODE(info.st_mode),
-                    'uid': getattr(info, 'st_uid', None),
-                    'gid': getattr(info, 'st_gid', None),
-                    'attributes': getattr(info, 'st_file_attributes', 0),
-                    'acl_hash': _acl_hash(path),
+                    'incarnation': _incarnation_of(st),
+                    'mode': stat.S_IMODE(st.st_mode),
+                    'uid': getattr(st, 'st_uid', None),
+                    'gid': getattr(st, 'st_gid', None),
+                    'attributes': getattr(st, 'st_file_attributes', 0),
+                    'acl_hash': _acl_hash(step),
                 }
             )
-        return projection
     except OSError:
         raise PermissionError('brain_file_authority_unavailable') from None
+    return observed
+
+
+def _decode_text(raw: bytes) -> str:
+    try:
+        text = raw.decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        raise ValueError('brain_file_utf8_required') from None
+    if '\x00' in text or redact(text) != text:
+        raise ValueError('brain_file_sensitive_or_binary_input')
+    return text
+
+
+def _valid_scope(source_refs) -> bool:
+    if not isinstance(source_refs, list) or not 1 <= len(source_refs) <= _MAX_REFS:
+        return False
+    if not all(isinstance(ref, str) for ref in source_refs):
+        return False
+    return len(set(source_refs)) == len(source_refs)
 
 
 class BrainFileFixtures:
-    def __init__(self, initial_sources=None):
-        if initial_sources is None:
-            initial_sources = {}
-        if not isinstance(initial_sources, dict) or len(initial_sources) > 1000:
-            raise ValueError('invalid_brain_file_sources')
-        self.initial_sources = {}
-        for ref, value in initial_sources.items():
-            _relative(ref)
-            self.initial_sources[ref] = _metadata(value)
+    """Observer for owner-selected brain files, usable as a trial source provider."""
 
-    def _capture(self, principal, ref, metadata):
-        relative = _relative(ref)
-        metadata = _metadata(metadata)
-        root = _root(principal)
-        before = _authority(root, relative)
-        path = root.joinpath(*relative.split('/'))
-        raw, read_identity = _read_stable(path, MAX_ASSET_BYTES)
-        try:
-            text = raw.decode('utf-8', errors='strict')
-        except UnicodeError:
-            raise ValueError('brain_file_utf8_required') from None
-        if '\x00' in text or redact(text) != text:
-            raise ValueError('brain_file_sensitive_or_binary_input')
-        # Recheck root lineage after the read, including a moved/deleted ancestor.
-        if (
-            _root(principal) != root
-            or _authority(root, relative) != before
-            or _read_identity(path.lstat()) != read_identity
-        ):
+    def __init__(self, initial_sources=None):
+        chosen = {} if initial_sources is None else initial_sources
+        if not isinstance(chosen, dict) or len(chosen) > _MAX_REFS:
+            raise ValueError('invalid_brain_file_sources')
+        validated = {}
+        for source_ref, supplied in chosen.items():
+            _relative(source_ref)
+            validated[source_ref] = _metadata(supplied)
+        self.initial_sources = validated
+
+    def _capture(self, owner, source_ref, supplied):
+        """Read one file under a before/after authority check; return (entry, raw bytes)."""
+        rel = _relative(source_ref)
+        checked = _metadata(supplied)
+        brain_root = _root(owner)
+        lineage = _authority(brain_root, rel)
+        path = brain_root.joinpath(*rel.split('/'))
+        data, read_id = _read_stable(path, MAX_ASSET_BYTES)
+        _decode_text(data)
+        # Look again after reading: the root, any ancestor and the file must be unchanged,
+        # including an ancestor that was moved or deleted meanwhile.
+        unchanged = (
+            _root(owner) == brain_root
+            and _authority(brain_root, rel) == lineage
+            and _read_identity(path.lstat()) == read_id
+        )
+        if not unchanged:
             raise IM.ConflictError('brain_file_authority_changed')
-        root_identity = IM._hash(
-            {'path': os.path.normcase(str(root)), 'incarnation': before[0]['incarnation']}
+
+        root_id = IM._hash(
+            {'path': os.path.normcase(str(brain_root)), 'incarnation': lineage[0]['incarnation']}
         )
-        identity = IM._hash(
-            {
-                'root': root_identity,
-                'relative': relative,
-                'lineage': [item['incarnation'] for item in before],
-            }
+        lineage_ids = [step['incarnation'] for step in lineage]
+        identity = IM._hash({'root': root_id, 'relative': rel, 'lineage': lineage_ids})
+        grant = {
+            'actor': owner.by,
+            'root': root_id,
+            'ref': source_ref,
+            'projection': lineage,
+            'metadata': checked,
+        }
+        content_hash = hashlib.sha256(data).hexdigest()
+        entry = dict(checked)
+        entry.update(
+            source_ref=source_ref,
+            source_version=content_hash,
+            source_hash=content_hash,
+            fixture_hash=content_hash,
+            identity=identity,
+            redaction='none',
+            sufficient_source=True,
+            permission_id=IM._hash({'actor': owner.by, 'root': root_id, 'ref': source_ref}),
+            permission_version=int(IM._hash(grant), 16) + 1,
         )
-        permission_id = IM._hash({'actor': principal.by, 'root': root_identity, 'ref': ref})
-        authority = {
-            'actor': principal.by,
-            'root': root_identity,
-            'ref': ref,
-            'projection': before,
-            'metadata': metadata,
-        }
-        permission_version = int(IM._hash(authority), 16) + 1
-        digest = hashlib.sha256(raw).hexdigest()
-        entry = {
-            **metadata,
-            'source_ref': ref,
-            'source_version': digest,
-            'source_hash': digest,
-            'fixture_hash': digest,
-            'identity': identity,
-            'redaction': 'none',
-            'sufficient_source': True,
-            'permission_id': permission_id,
-            'permission_version': permission_version,
-        }
-        return validate_inventory([entry])[0], raw
+        return validate_inventory([entry])[0], data
+
+    def _observe(self, principal, source_refs, metadata):
+        entries = [self._capture(principal, ref, metadata[ref])[0] for ref in source_refs]
+        return validate_inventory(entries)
 
     def __call__(self, principal, source_refs, *, frozen_inventory=None):
-        _root(principal)
-        if (
-            not isinstance(source_refs, list)
-            or not 1 <= len(source_refs) <= 1000
-            or any(not isinstance(ref, str) for ref in source_refs)
-            or len(set(source_refs)) != len(source_refs)
-        ):
+        _root(principal)  # fail early for anyone but the owner
+        if not _valid_scope(source_refs):
             raise ValueError('invalid_brain_file_scope')
-        expected = None
-        if frozen_inventory is not None:
-            expected = validate_inventory(frozen_inventory)
-            mapping = {entry['source_ref']: entry for entry in expected}
-            if len(mapping) != len(expected) or set(mapping) != set(source_refs):
-                raise PermissionError('brain_file_scope_changed')
-            metadata = {
-                ref: {key: entry[key] for key in _METADATA} for ref, entry in mapping.items()
-            }
-        else:
-            metadata = self.initial_sources
-            if not set(source_refs) <= set(metadata):
+        frozen = None if frozen_inventory is None else validate_inventory(frozen_inventory)
+        if frozen is None:
+            per_ref = self.initial_sources
+            if not set(source_refs).issubset(per_ref):
                 raise PermissionError('brain_file_selection_required')
-        result = validate_inventory(
-            [self._capture(principal, ref, metadata[ref])[0] for ref in source_refs]
-        )
-        if expected is not None and result != expected:
+        else:
+            by_ref = {entry['source_ref']: entry for entry in frozen}
+            if len(by_ref) != len(frozen) or set(by_ref) != set(source_refs):
+                raise PermissionError('brain_file_scope_changed')
+            per_ref = {ref: {key: entry[key] for key in _METADATA} for ref, entry in by_ref.items()}
+
+        first = self._observe(principal, source_refs, per_ref)
+        if frozen is not None and first != frozen:
             raise IM.ConflictError('brain_file_frozen_source_changed')
-        # A later member can change an earlier member after its individual read
-        # bracket closed. Re-observe the entire set, including authority and root
-        # incarnation, and require the first inventory without refreshing any grant.
-        verified = validate_inventory(
-            [self._capture(principal, ref, metadata[ref])[0] for ref in source_refs]
-        )
-        if verified != result:
+        # Reading a later file can alter an earlier one after that file's own check closed.
+        # So the whole set is observed once more (authority and root included) and has to
+        # match the first pass exactly; no grant is refreshed on the way.
+        if self._observe(principal, source_refs, per_ref) != first:
             raise IM.ConflictError('brain_file_inventory_changed_during_capture')
-        return result
+        return first
 
     def capture(self, principal, source_ref, *, expected_entry):
-        expected = validate_inventory([expected_entry])[0]
-        if expected['source_ref'] != source_ref:
+        """Re-read one frozen entry and return its bytes plus the manifest for the trial."""
+        frozen = validate_inventory([expected_entry])[0]
+        if frozen['source_ref'] != source_ref:
             raise PermissionError('brain_file_scope_changed')
-        metadata = {key: expected[key] for key in _METADATA}
-        entry, raw = self._capture(principal, source_ref, metadata)
-        if entry != expected:
+        wanted = {key: frozen[key] for key in _METADATA}
+        entry, raw = self._capture(principal, source_ref, wanted)
+        if entry != frozen:
             raise IM.ConflictError('brain_file_frozen_source_changed')
-        manifest = {
-            key: entry[key]
-            for key in (
-                'source_ref',
-                'source_version',
-                'timezone',
-                'data_period',
-                'cutoff',
-                'schema',
-                'redaction',
-                'sufficient_source',
-            )
-        }
-        return {
-            'raw': raw,
-            'fixture': raw,
-            'manifest': {'version': 1, 'freshness': 'current', **manifest},
-        }
+        manifest = {'version': 1, 'freshness': 'current'}
+        manifest.update((key, entry[key]) for key in _MANIFEST_KEYS)
+        return {'raw': raw, 'fixture': raw, 'manifest': manifest}

@@ -1,65 +1,76 @@
-"""Remove Graph credentials at the public-output boundary, without mutating API data."""
+"""Strip Meta Graph credentials from anything about to be shown or returned.
 
-from __future__ import annotations
+The input is never modified: dicts, lists and strings come back as fresh copies with secret
+keys dropped, secret query parameters removed from URLs and inline tokens masked."""
 
 import re
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-_SECRET_KEYS = frozenset(
-    {
-        'access_token',
-        'input_token',
-        'appsecret_proof',
-        'app_secret',
-        'client_secret',
-        'refresh_token',
-        'fb_exchange_token',
-        'authorization',
-        'client_token',
-    }
+# Names that may appear inline as `name=value` / `name: value` in error text.
+_INLINE_NAMES = (
+    'access_token',
+    'input_token',
+    'appsecret_proof',
+    'app_secret',
+    'client_secret',
+    'refresh_token',
+    'fb_exchange_token',
+    'client_token',
 )
-_URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
-_ASSIGNMENT = re.compile(
-    r'((?:access_token|input_token|appsecret_proof|app_secret|client_secret|refresh_token|'
-    r"fb_exchange_token|client_token)\s*[=:]\s*)([^\s&,;\"'<>]+)",
+# Dict keys and URL parameters to drop; a header dump may also carry `Authorization`.
+_HIDDEN = frozenset(_INLINE_NAMES) | {'authorization'}
+
+MASK = '[REDACTED]'
+_LINK_PATTERN = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
+_INLINE_PATTERN = re.compile(
+    '((?:' + '|'.join(_INLINE_NAMES) + r')\s*[=:]\s*)([^\s&,;"\'<>]+)',
     re.IGNORECASE,
 )
-_BEARER = re.compile(r"\bBearer\s+[^\s,;\"'<>]+", re.IGNORECASE)
+_BEARER_PATTERN = re.compile(r'\bBearer\s+[^\s,;"\'<>]+', re.IGNORECASE)
 
 
-def _key(value):
-    return unquote(str(value)).casefold().replace('-', '_')
+def _is_hidden(name) -> bool:
+    normalized = unquote(str(name)).casefold().replace('-', '_')
+    return normalized in _HIDDEN
 
 
-def _url(match):
-    original = match.group(0)
+def _keep_public(pairs: list) -> list:
+    return [pair for pair in pairs if not _is_hidden(pair[0])]
+
+
+def _clean_link(found: re.Match) -> str:
+    link = found.group(0)
     try:
-        parts = urlsplit(original)
-        query = parse_qsl(parts.query, keep_blank_values=True)
-        safe = [(k, v) for k, v in query if _key(k) not in _SECRET_KEYS]
-        fragment = parse_qsl(parts.fragment, keep_blank_values=True)
-        safe_fragment = [(k, v) for k, v in fragment if _key(k) not in _SECRET_KEYS]
-        if safe == query and safe_fragment == fragment:
-            return original
-        return urlunsplit(
-            (parts.scheme, parts.netloc, parts.path, urlencode(safe), urlencode(safe_fragment))
-        )
+        pieces = urlsplit(link)
+        query = parse_qsl(pieces.query, keep_blank_values=True)
+        anchor = parse_qsl(pieces.fragment, keep_blank_values=True)
+        public_query, public_anchor = _keep_public(query), _keep_public(anchor)
+        if (public_query, public_anchor) == (query, anchor):
+            return link
+        rebuilt = pieces._replace(query=urlencode(public_query), fragment=urlencode(public_anchor))
+        return urlunsplit(rebuilt)
     except ValueError:
         return '[invalid Graph URL removed]'
 
 
-def sanitize_graph_output(value):
-    """Keep pagination cursors and public fields; remove secrets even in nested errors."""
-    if isinstance(value, dict):
-        return {
-            key: sanitize_graph_output(item)
-            for key, item in value.items()
-            if _key(key) not in _SECRET_KEYS
-        }
-    if isinstance(value, (list, tuple)):
-        return [sanitize_graph_output(item) for item in value]
-    if isinstance(value, str):
-        value = _URL.sub(_url, value)
-        value = _ASSIGNMENT.sub(lambda m: m.group(1) + '[REDACTED]', value)
-        return _BEARER.sub('Bearer [REDACTED]', value)
-    return value
+def _clean_text(text: str) -> str:
+    text = _LINK_PATTERN.sub(_clean_link, text)
+    text = _INLINE_PATTERN.sub(lambda found: found.group(1) + MASK, text)
+    return _BEARER_PATTERN.sub('Bearer ' + MASK, text)
+
+
+def sanitize_graph_output(value: object) -> object:
+    """Return `value` with credentials removed at any depth; cursors and public fields stay."""
+    match value:
+        case str():
+            return _clean_text(value)
+        case dict():
+            return {
+                name: sanitize_graph_output(item)
+                for name, item in value.items()
+                if not _is_hidden(name)
+            }
+        case list() | tuple():
+            return list(map(sanitize_graph_output, value))
+        case _:
+            return value

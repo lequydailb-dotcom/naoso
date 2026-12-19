@@ -231,9 +231,9 @@ for f in ('claude_cli.py', 'grok_cli.py', 'antigravity_cli.py'):
     )
 
 MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-i_nuoi = MAIN.find('_cau_nuoi = await _nhan_nuoi_tien_trinh(\n                        turn_tag')
+i_nuoi = MAIN.find('adopted = await _nhan_nuoi_tien_trinh(t.tag')
 i_hua = MAIN.find(
-    '_canh_bao = await _canh_bao_hua_suong(\n                        brain, WEB_CHAT_PREFIX'
+    'warning = await _canh_bao_hua_suong(t.brain, WEB_CHAT_PREFIX'
 )
 check('khung chat web nhận theo dõi TRƯỚC khi xét hứa suông', 0 < i_nuoi < i_hua, (i_nuoi, i_hua))
 check(

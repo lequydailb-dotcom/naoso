@@ -149,11 +149,11 @@ check(
 // 3. The fallbacks of other modules now write a hash that works
 // ============================================================
 for (const [file, want] of [
-  ['background-strip.js', 'location.hash = "#p=kanban"'],
-  ['chat-viec.js', 'location.hash = "#p=" + trang'],
+  ['background-strip.js', "location.hash = '#p=kanban'"],
+  ['chat-viec.js', "location.hash = '#p=' + page"],
   ['composer-plus.js', 'location.hash = "#p=" + id'],
   ['teams.js', "location.hash = '#p=mcp'"],
-  ['github-connect.js', 'location.hash = "#p=mcp"'],
+  ['github-connect.js', "location.hash = '#p=mcp'"],
 ]) {
   const src = D(file);
   check(file + ': the nav-store fallback writes #p=', src.includes(want));

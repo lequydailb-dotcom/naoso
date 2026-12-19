@@ -39,7 +39,7 @@ check(
 check('biên độ lúc ĐỌC cũ (0.25) đã bỏ', !/1 \+ 0\.25 \* this\.level/.test(src));
 
 // ---- 2. Làm trơn: chạy thật hàm lấy từ nguồn ----
-const m = src.match(/setLevel\(l\) \{[\s\S]*?\n  \}/);
+const m = src.match(/setLevel\(\w+\) \{[\s\S]*?\n\t\}/);
 check('tìm được setLevel trong nguồn', !!m);
 // Vật thể giả phải có _nhipVe: SetLevel còn báo cho bộ điều nhịp vẽ biết là có
 // tiếng nói (quả cầu đóng băng khi rảnh, xem test_qua_cau_nghi_khi_ranh.js). Ở đây chỉ soi
@@ -93,18 +93,10 @@ for (let i = 0; i < 120; i++) g3.setLevel(0);
 check('im 2 giây thì mức về gần 0', g3.level < 0.01, g3.level.toFixed(4));
 
 // ---- 3. Nhịp thở: quả cầu không được phình co như bơm hơi ----
-const p = src.match(/const pulse = this\._thinking[\s\S]*?;\n/);
+const p = src.match(/function graphBreath\(thinking, level, at\) \{[\s\S]*?\n\}/);
 check('tìm được công thức nhịp thở', !!p);
-const nhip = new Function(
-  'thinking',
-  'level',
-  't',
-  'const self = { _thinking: thinking, level: level };' +
-    (p
-      ? p[0].replace(/this\._thinking/g, 'self._thinking').replace(/this\.level/g, 'self.level')
-      : 'const pulse=1;') +
-    'return pulse;',
-);
+// graph.js tính nhịp thở trong một hàm thuần graphBreath(thinking, level, t): chạy thẳng hàm đó.
+const nhip = new Function('return ' + (p ? p[0] : 'function () { return 1; }'))();
 
 // Quét trọn vài chu kỳ, lấy mức âm CAO NHẤT (trường hợp xấu nhất).
 function bienDoNhip(thinking) {

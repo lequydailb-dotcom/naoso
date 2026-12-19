@@ -1,20 +1,23 @@
-"""Score a vendor's new speech-to-text model against the one in use before Naota switches to it.
+"""Decide whether a vendor's newer speech-to-text model may replace the one Naota uses now.
 
-Owner: "do the self-scoring, in the lean form". stt_models finds a vendor's newest ear model by its name; newest is
-not always best, and the risk that matters is a new model tuned for English that hears a Vietnamese sentence with
-English words worse than the old one. So before a switch both models hear the same short set of sentences and the
-new one is taken only when it is not worse. Runs only when a vendor shows a model Naota has not judged yet (a few
-times a year per vendor), never on a schedule, and only between models of the SAME vendor: which vendor's ear goes
-first stays the owner's rule (the main brain's vendor first, voice_ear.order).
+The owner asked for a lean self-check. stt_models spots a vendor's newest ear model by its name,
+but newer is not always better: the real danger is a model tuned for English that hears a
+Vietnamese sentence sprinkled with English words worse than the old one. So both models listen to
+the same small set of clips, and the newcomer is taken only if it is not worse.
 
-The set: the sentences of tools/stt_bench/corpus.py (Vietnamese, English, and Vietnamese with English terms, read
-whole by a Vietnamese voice, which is how people here speak them), made once with the free Edge voices Naota already
-reads aloud with, kept in <STATE_DIR>/stt_gate/. Recordings of a real voice in <STATE_DIR>/stt_bench/real/refs.tsv
-(the bench's own format: "file<TAB>exact sentence<TAB>term|term") are used too, and weigh like any other clip.
+When it runs: only after a vendor lists a model Naota has never judged (a few times a year per
+vendor), never on a timer, and only between two models of the SAME vendor. Which vendor is tried
+first remains the owner's rule (the main brain's vendor first, see voice_ear.order).
 
-Scored like tools/stt_bench: word error rate (WER) after lowercasing and dropping punctuation, and how many of the
-terms that make a command runnable ("Facebook ads", "ROAS", "John Smith") came through. Cost: about one minute of
-audio per model, a few cents on a paid key.
+The clips: the sentences of tools/stt_bench/corpus.py (Vietnamese, English, and Vietnamese with
+English terms, each read in full by a Vietnamese voice the way people here say them), synthesised
+once with the free Edge voices Naota already speaks with and cached in <STATE_DIR>/stt_gate/.
+Real recordings listed in <STATE_DIR>/stt_bench/real/refs.tsv (bench format: file, exact sentence,
+terms joined by "|", separated by tabs) join the set with the same weight.
+
+Scoring matches tools/stt_bench: word error rate after lowercasing and removing punctuation, plus
+how many of the terms a command needs ("Facebook ads", "ROAS", "John Smith") survived. Cost per
+model is roughly one minute of audio, a few cents on a paid key.
 """
 
 from __future__ import annotations
@@ -27,114 +30,130 @@ from pathlib import Path
 
 VI_VOICE = 'vi-VN-HoaiMyNeural'
 EN_VOICE = 'en-US-AriaNeural'
-LANG_HINT = (
-    'vi'  # what most voice messages carry (reply or interface language); both models get the same
-)
+# Language hint passed to both models alike; most voice notes carry Vietnamese.
+LANG_HINT = 'vi'
 
-# (id, Edge voice, sentence, terms that must come through for the command to run). From tools/stt_bench/corpus.py.
-SENTENCES = (
-    ('v2', VI_VOICE, 'Nhắc anh đi họp lúc ba giờ chiều', ()),
-    ('v3', VI_VOICE, 'Doanh thu tuần này tăng so với tuần trước', ()),
-    ('e1', EN_VOICE, 'Open the dashboard and show me the weekly sales report', ()),
-    ('e2', EN_VOICE, 'Send an email to the customer about the new order', ()),
+# (id, sentence, terms that must survive for the command to work), copied from tools/stt_bench/corpus.py.
+# Ids starting with "e" are English sentences and are read by the English voice.
+_CORPUS = (
+    ('v2', 'Nhắc anh đi họp lúc ba giờ chiều', ()),
+    ('v3', 'Doanh thu tuần này tăng so với tuần trước', ()),
+    ('e1', 'Open the dashboard and show me the weekly sales report', ()),
+    ('e2', 'Send an email to the customer about the new order', ()),
     (
         'm1',
-        VI_VOICE,
         'Mở dashboard Facebook ads rồi báo cáo ROAS tuần này',
         ('dashboard', 'Facebook ads', 'ROAS'),
     ),
-    ('m2', VI_VOICE, 'Gửi email cho khách hàng về đơn hàng mới', ('email',)),
-    (
-        'm3',
-        VI_VOICE,
-        'Naota ơi check inventory của sản phẩm bulong',
-        ('Naota', 'check', 'inventory'),
-    ),
-    ('m4', VI_VOICE, 'Tạo một workflow mới tên là daily report', ('workflow', 'daily report')),
-    ('m5', VI_VOICE, 'Kết nối MCP của Pancake POS', ('MCP', 'Pancake POS')),
-    ('m6', VI_VOICE, 'Đặt reminder họp team lúc ba giờ chiều', ('reminder', 'team')),
-    ('m8', VI_VOICE, 'Sync dữ liệu sang Google Sheets', ('Sync', 'Google Sheets')),
-    ('m9', VI_VOICE, 'Nhắn tin cho John Smith về deadline của dự án', ('John Smith', 'deadline')),
+    ('m2', 'Gửi email cho khách hàng về đơn hàng mới', ('email',)),
+    ('m3', 'Naota ơi check inventory của sản phẩm bulong', ('Naota', 'check', 'inventory')),
+    ('m4', 'Tạo một workflow mới tên là daily report', ('workflow', 'daily report')),
+    ('m5', 'Kết nối MCP của Pancake POS', ('MCP', 'Pancake POS')),
+    ('m6', 'Đặt reminder họp team lúc ba giờ chiều', ('reminder', 'team')),
+    ('m8', 'Sync dữ liệu sang Google Sheets', ('Sync', 'Google Sheets')),
+    ('m9', 'Nhắn tin cho John Smith về deadline của dự án', ('John Smith', 'deadline')),
     (
         'm10',
-        VI_VOICE,
         'Tăng budget của campaign remarketing lên hai triệu',
         ('budget', 'campaign', 'remarketing'),
     ),
 )
 
-MIN_CLIPS = 8  # fewer clips than this (no Edge voice reachable) is no measure: nothing is decided
-MIN_ANSWERED = 0.8  # a model that fails on more than a fifth of the clips is not usable
-WER_MARGIN = (
-    0.02  # two runs of the same model differ a little; the new model may be this much worse and win
+# (id, Edge voice, sentence, terms)
+SENTENCES = tuple(
+    (clip_id, EN_VOICE if clip_id.startswith('e') else VI_VOICE, sentence, terms)
+    for clip_id, sentence, terms in _CORPUS
 )
-TERMS_MARGIN = 1  # ... and miss at most one more term than the model in use
-GAP_S = {
-    'groq': 3.1
-}  # Groq's free tier allows ~20 transcriptions a minute (tools/stt_bench GROQ_GAP_S)
-NUM = {'hai': '2', 'ba': '3'}
+
+# Below this many clips (Edge voice unreachable) the comparison means nothing, so nothing is decided.
+MIN_CLIPS = 8
+# Share of clips a model must answer to count as working.
+MIN_ANSWERED = 0.8
+# Two runs of one model never score exactly alike; the newcomer may be this much worse in WER...
+WER_MARGIN = 0.02
+# ...and may lose at most this many more terms than the model in use.
+TERMS_MARGIN = 1
+# Pause between calls per vendor. Groq's free tier takes about 20 transcriptions a minute
+# (same figure as GROQ_GAP_S in tools/stt_bench).
+GAP_S = {'groq': 3.1}
+_DEFAULT_GAP = 0.3
+# Spoken numbers in the reference sentences, written as digits the way models usually return them.
+_SPOKEN_DIGITS = {'hai': '2', 'ba': '3'}
+_MIN_AUDIO_BYTES = 1000
+_PUNCTUATION = re.compile(r'[^\w\s]', re.U)
 
 
-# ---------------------------------------------------------------------------
-# Scoring (pure)
-# ---------------------------------------------------------------------------
-def norm(s: str, ref: bool = False) -> list:
-    s = unicodedata.normalize('NFC', str(s or '').lower())
-    s = re.sub(r'[^\w\s]', ' ', s, flags=re.U).replace('_', ' ')
-    toks = s.split()
-    return [NUM.get(w, w) for w in toks] if ref else toks
+# Scoring: pure functions, no I/O.
 
 
-def edit_distance(a: list, b: list) -> int:
-    d = list(range(len(b) + 1))
-    for i, x in enumerate(a, 1):
-        prev, d[0] = d[:], i
-        for j, y in enumerate(b, 1):
-            d[j] = min(prev[j] + 1, d[j - 1] + 1, prev[j - 1] + (x != y))
-    return d[-1]
+def _words(text: str, is_reference: bool = False) -> list:
+    """Lowercased words without punctuation; reference sentences also get their numbers as digits."""
+    cleaned = unicodedata.normalize('NFC', str(text or '').lower())
+    cleaned = _PUNCTUATION.sub(' ', cleaned).replace('_', ' ')
+    tokens = cleaned.split()
+    if not is_reference:
+        return tokens
+    return [_SPOKEN_DIGITS.get(tok, tok) for tok in tokens]
 
 
-def has_term(hyp: list, term: str) -> bool:
-    tt = norm(term)
-    n = len(tt)
-    if any(hyp[i : i + n] == tt for i in range(len(hyp) - n + 1)):
-        return True
-    return ''.join(tt) in ''.join(hyp)
+def _levenshtein(left: list, right: list) -> int:
+    """Word-level edit distance (insertions, deletions and substitutions all cost one)."""
+    row = list(range(len(right) + 1))
+    for i, word in enumerate(left, 1):
+        above = row[:]
+        row[0] = i
+        for j, other in enumerate(right, 1):
+            substitution = above[j - 1] + (word != other)
+            row[j] = min(above[j] + 1, row[j - 1] + 1, substitution)
+    return row[-1]
+
+
+def _term_heard(heard: list, term: str) -> bool:
+    """The term appears as consecutive words, or at least as the same letters run together."""
+    wanted = _words(term)
+    width = len(wanted)
+    for start in range(len(heard) - width + 1):
+        if heard[start : start + width] == wanted:
+            return True
+    return ''.join(wanted) in ''.join(heard)
 
 
 def score(rows: list) -> dict:
-    """rows [{"ref", "hyp" (None = the model failed on that clip), "terms"}] ->
-    {"wer", "terms", "terms_total", "answered", "clips"}. A failed clip counts every word wrong."""
-    err = n = hit = total = answered = 0
-    for r in rows:
-        ref = norm(r['ref'], True)
-        hyp = norm(r['hyp']) if r.get('hyp') is not None else []
-        answered += r.get('hyp') is not None
-        err += edit_distance(ref, hyp)
-        n += len(ref)
-        hits = [has_term(hyp, t) for t in r.get('terms') or ()]
-        hit += sum(hits)
-        total += len(hits)
-    return {
-        'wer': round(err / n, 3) if n else 1.0,
-        'terms': hit,
-        'terms_total': total,
-        'answered': answered,
-        'clips': len(rows),
-    }
+    """Score transcripts.
+
+    Each row is {"ref", "hyp", "terms"}, where hyp None means the model failed on that clip (all of
+    its words then count as wrong). Returns {"wer", "terms", "terms_total", "answered", "clips"}.
+    """
+    errors = words = found = expected = replied = 0
+    for row in rows:
+        reference = _words(row['ref'], True)
+        transcript = row.get('hyp')
+        answered = transcript is not None
+        heard = _words(transcript) if answered else []
+        replied += answered
+        errors += _levenshtein(reference, heard)
+        words += len(reference)
+        for term in row.get('terms') or ():
+            expected += 1
+            found += _term_heard(heard, term)
+    wer = round(errors / words, 3) if words else 1.0
+    return dict(wer=wer, terms=found, terms_total=expected, answered=replied, clips=len(rows))
+
+
+def _answer_rate(result: dict) -> float:
+    return result.get('answered', 0) / max(1, result.get('clips') or 0)
 
 
 def verdict(current: dict, candidate: dict) -> tuple:
-    """(take the candidate?, reason). Not worse than the model in use is enough: when equal, the newer one wins, so
-    Naota keeps up with the vendor."""
-    clips = max(1, candidate.get('clips') or 0)
-    if candidate.get('answered', 0) / clips < MIN_ANSWERED:
+    """(switch to the candidate?, reason code).
+
+    Being no worse is enough, so on a tie the newer model wins and Naota keeps pace with the vendor.
+    """
+    if _answer_rate(candidate) < MIN_ANSWERED:
         return False, 'candidate_fails'
-    if (current.get('answered', 0) / max(1, current.get('clips') or 0)) < MIN_ANSWERED:
-        return (
-            True,
-            'current_fails',
-        )  # the model in use no longer answers (retired): anything working wins
+    if _answer_rate(current) < MIN_ANSWERED:
+        # The model in use stopped answering (probably retired); any working model is better.
+        return True, 'current_fails'
     if candidate['wer'] > current['wer'] + WER_MARGIN:
         return False, 'more_word_errors'
     if candidate['terms'] < current['terms'] - TERMS_MARGIN:
@@ -142,126 +161,155 @@ def verdict(current: dict, candidate: dict) -> tuple:
     return True, 'not_worse'
 
 
-# ---------------------------------------------------------------------------
-# The clips
-# ---------------------------------------------------------------------------
-def _dir() -> Path:
-    import config as cfgmod
+# Building the clip set.
 
-    d = Path(cfgmod.STATE_DIR) / 'stt_gate'
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+
+def _state_path(*parts: str) -> Path:
+    import config
+
+    return Path(config.STATE_DIR).joinpath(*parts)
+
+
+def _cache_dir() -> Path:
+    folder = _state_path('stt_gate')
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 async def _tts(text: str, voice: str) -> bytes:
     import edge_tts
 
-    buf = bytearray()
-    async for chunk in edge_tts.Communicate(text, voice).stream():
-        if chunk.get('type') == 'audio':
-            buf.extend(chunk.get('data') or b'')
-    return bytes(buf)
+    audio = bytearray()
+    async for piece in edge_tts.Communicate(text, voice).stream():
+        if piece.get('type') == 'audio':
+            audio.extend(piece.get('data') or b'')
+    return bytes(audio)
 
 
-def _real_clips() -> list:
-    import config as cfgmod
+def _parse_ref_line(line: str, folder: Path):
+    """One refs.tsv line as a clip dict, or None for comments, incomplete lines and missing files."""
+    if line.startswith('#'):
+        return None
+    fields = line.split('\t')
+    if len(fields) < 2:
+        return None
+    filename, sentence = fields[0].strip(), fields[1].strip()
+    if not filename or not sentence:
+        return None
+    audio_file = folder / filename
+    if not audio_file.is_file():
+        return None
+    raw_terms = fields[2] if len(fields) > 2 else ''
+    terms = tuple(part.strip() for part in raw_terms.split('|') if part.strip())
+    return {
+        'id': f'real:{audio_file.name}',
+        'text': sentence,
+        'terms': terms,
+        'data': audio_file.read_bytes(),
+        'name': audio_file.name,
+    }
 
-    d = Path(cfgmod.STATE_DIR) / 'stt_bench' / 'real'
-    refs = d / 'refs.tsv'
-    out = []
+
+def _recorded_clips() -> list:
+    folder = _state_path('stt_bench', 'real')
+    listing = folder / 'refs.tsv'
     try:
-        lines = refs.read_text(encoding='utf-8').splitlines() if refs.exists() else []
+        text = listing.read_text(encoding='utf-8') if listing.exists() else ''
     except OSError:
-        lines = []
-    for line in lines:
-        cols = line.split('\t')
-        if line.startswith('#') or len(cols) < 2 or not cols[0].strip() or not cols[1].strip():
-            continue
-        p = d / cols[0].strip()
-        if p.is_file():
-            terms = tuple(
-                t.strip() for t in (cols[2] if len(cols) > 2 else '').split('|') if t.strip()
-            )
-            out.append(
-                {
-                    'id': 'real:' + p.name,
-                    'text': cols[1].strip(),
-                    'terms': terms,
-                    'data': p.read_bytes(),
-                    'name': p.name,
-                }
-            )
-    return out
+        text = ''
+    parsed = (_parse_ref_line(line, folder) for line in text.splitlines())
+    return [clip for clip in parsed if clip is not None]
 
 
-def _cached(path: Path) -> bytes:
-    """A clip already on disk, b"" when there is none (or it is too short to be one)."""
+def _load_cached(path: Path) -> bytes:
+    """Bytes of a clip saved earlier; b'' when it is missing or too small to be real audio."""
     try:
-        return path.read_bytes() if path.is_file() and path.stat().st_size >= 1000 else b''
+        if not path.is_file() or path.stat().st_size < _MIN_AUDIO_BYTES:
+            return b''
+        return path.read_bytes()
     except OSError:
         return b''
 
 
-def _keep(path: Path, audio: bytes) -> None:
-    path.write_bytes(audio)
+async def _synthetic_clip(folder: Path, clip_id: str, voice: str, sentence: str, terms):
+    """One corpus clip, read from the cache or synthesised and saved; None when the audio is too short."""
+    target = folder / f'{clip_id}.mp3'
+    audio = await asyncio.to_thread(_load_cached, target)
+    if not audio:
+        audio = await _tts(sentence, voice)
+        if len(audio) < _MIN_AUDIO_BYTES:
+            return None
+        await asyncio.to_thread(target.write_bytes, audio)
+    return {'id': clip_id, 'text': sentence, 'terms': terms, 'data': audio, 'name': target.name}
 
 
 async def clips() -> list:
-    """[{"id", "text", "terms", "data", "name"}]: the synthetic set (made once, then read from disk) plus real
-    recordings. [] when fewer than MIN_CLIPS could be had. Disk work runs in a thread, off the event loop."""
-    d = await asyncio.to_thread(_dir)
-    out = []
-    for cid, voice, text, terms in SENTENCES:
-        f = d / f'{cid}.mp3'
+    """All clips as [{"id", "text", "terms", "data", "name"}]: the synthetic set plus real recordings.
+
+    Returns [] when fewer than MIN_CLIPS are available. File access runs in worker threads so the
+    event loop is never blocked.
+    """
+    folder = await asyncio.to_thread(_cache_dir)
+    collected = []
+    for clip_id, voice, sentence, terms in SENTENCES:
         try:
-            audio = await asyncio.to_thread(_cached, f)
-            if not audio:
-                audio = await _tts(text, voice)
-                if len(audio) < 1000:
-                    continue
-                await asyncio.to_thread(_keep, f, audio)
-            out.append({'id': cid, 'text': text, 'terms': terms, 'data': audio, 'name': f.name})
-        except Exception as e:  # noqa: BLE001 - a clip we cannot make is one clip less
-            print(f'[stt gate] clip {cid}: {type(e).__name__}: {str(e)[:120]}', file=sys.stderr)
-    out += await asyncio.to_thread(_real_clips)
-    return out if len(out) >= MIN_CLIPS else []
+            clip = await _synthetic_clip(folder, clip_id, voice, sentence, terms)
+        except Exception as exc:  # noqa: BLE001 - losing one clip is acceptable
+            detail = str(exc)[:120]
+            print(f'[stt gate] clip {clip_id}: {type(exc).__name__}: {detail}', file=sys.stderr)
+            continue
+        if clip is not None:
+            collected.append(clip)
+    collected.extend(await asyncio.to_thread(_recorded_clips))
+    if len(collected) < MIN_CLIPS:
+        return []
+    return collected
 
 
-# ---------------------------------------------------------------------------
-# Running both models
-# ---------------------------------------------------------------------------
-async def _hear_all(vendor: str, key: str, model: str, items: list) -> dict:
+# Letting both models listen.
+
+
+def _transcript_of(result: dict):
+    """Text the model heard; '' when it answered but heard nothing, None when the call failed."""
+    if result.get('ok'):
+        return str(result.get('text') or '')
+    if result.get('ly_do') == 'khong_nghe_ro':
+        return ''
+    return None
+
+
+async def _transcribe_set(vendor: str, key: str, model: str, items: list) -> dict:
     import stt
 
-    rows = []
-    gap = GAP_S.get(vendor, 0.3)
-    for i, c in enumerate(items):
-        if i:
-            await asyncio.sleep(gap)
-        res = await stt.transcribe_with(vendor, c['data'], c['name'], key, model, LANG_HINT)
-        if res.get('ok'):
-            hyp = str(res.get('text') or '')
-        elif res.get('ly_do') == 'khong_nghe_ro':
-            hyp = ''  # answered, heard nothing: every word wrong, but the model works
-        else:
-            hyp = None
-        rows.append({'ref': c['text'], 'hyp': hyp, 'terms': c['terms']})
+    pause = GAP_S.get(vendor, _DEFAULT_GAP)
+    rows: list = []
+    for position, item in enumerate(items):
+        if position > 0:
+            await asyncio.sleep(pause)
+        result = await stt.transcribe_with(
+            vendor, item['data'], item['name'], key, model, LANG_HINT
+        )
+        rows.append({'ref': item['text'], 'hyp': _transcript_of(result), 'terms': item['terms']})
     return score(rows)
 
 
+def _describe(model: str, result: dict) -> str:
+    return f'{model} WER {result["wer"]} terms {result["terms"]}/{result["terms_total"]}'
+
+
 async def compare(vendor: str, key: str, current: str, candidate: str) -> dict:
-    """{"ok": True | False | None, "reason", "current": score, "candidate": score}. None: nothing could be measured
-    (no clips), so nothing is decided."""
-    items = await clips()
-    if not items:
+    """Run both models over the clip set.
+
+    Returns {"ok": True | False | None, "reason", "current": score, "candidate": score}; ok is None
+    when there were no clips to measure with, meaning no decision.
+    """
+    clip_set = await clips()
+    if not clip_set:
         return {'ok': None, 'reason': 'no_clips', 'current': {}, 'candidate': {}}
-    cur = await _hear_all(vendor, key, current, items)
-    cand = await _hear_all(vendor, key, candidate, items)
-    ok, why = verdict(cur, cand)
-    print(
-        f"[stt gate] {vendor}: {current} WER {cur['wer']} terms {cur['terms']}/{cur['terms_total']} | "
-        f"{candidate} WER {cand['wer']} terms {cand['terms']}/{cand['terms_total']} -> "
-        f"{'switch' if ok else 'keep'} ({why})",
-        file=sys.stderr,
-    )
-    return {'ok': ok, 'reason': why, 'current': cur, 'candidate': cand}
+    old_score = await _transcribe_set(vendor, key, current, clip_set)
+    new_score = await _transcribe_set(vendor, key, candidate, clip_set)
+    switch, reason = verdict(old_score, new_score)
+    action = 'switch' if switch else 'keep'
+    summary = f'{_describe(current, old_score)} | {_describe(candidate, new_score)}'
+    print(f'[stt gate] {vendor}: {summary} -> {action} ({reason})', file=sys.stderr)
+    return {'ok': switch, 'reason': reason, 'current': old_score, 'candidate': new_score}

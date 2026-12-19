@@ -254,7 +254,8 @@ _fresh = (ROOT / 'dashboard' / 'freshness.js').read_text(encoding='utf-8')
 # thích taiNhuTrang trong chính file đó cảnh báo.
 check(
     'freshness.js dùng CÙNG khoá vân tay với trang, không lệch sang số phiên bản',
-    'm.assets[rel]' in _fresh and 'var khoa' in _fresh,
+    'const cacheKey = encodeURIComponent(assets[name] || ' in _fresh
+    and "'?v=' + cacheKey" in _fresh,
 )
 
 # ============================================================

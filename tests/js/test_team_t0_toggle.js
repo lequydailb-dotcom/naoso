@@ -211,7 +211,7 @@ global.fetch = function (url, init) {
   const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'resonance-agent.js'), 'utf8');
   check(
     'trang Cài đặt không còn trình nghe công tắc cũ, có nút sang trang Cộng sự',
-    !SRC.includes('rsa-set-toggle') && SRC.includes('NaotaNav.go("workspace")'),
+    !SRC.includes('rsa-set-toggle') && SRC.includes("NaotaNav.go('workspace')"),
   );
   const CSS = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
   check(
@@ -239,9 +239,10 @@ global.fetch = function (url, init) {
   );
   check(
     'xác nhận ở bảng bên phải phát sự kiện trong tab',
-    /agents\/confirm[\s\S]{0,400}naota:resonance-agents-changed/.test(SRC),
+    /agents\/confirm[\s\S]{0,400}announceAgentsChanged\(\)/.test(SRC) &&
+      /function announceAgentsChanged\(\) \{[\s\S]{0,120}naota:resonance-agents-changed/.test(SRC),
   );
-  check('nút Quản lý mở đúng tab Trợ lý', SRC.includes('NaotaWorkspace.openTab("agent")'));
+  check('nút Quản lý mở đúng tab Trợ lý', SRC.includes("NaotaWorkspace.openTab('agent')"));
 
   // Hàm thuần của workspace.js chạy dưới node với DOM giả tối thiểu (như test_workspace.js).
   global.window = {

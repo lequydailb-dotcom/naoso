@@ -1,9 +1,13 @@
-"""A closed trial profile for the existing Claude engine; release capability is gated separately."""
+"""Trial profile for the Claude engine that runs isolated: what a trial may see, run and report.
+
+Whether a trial result may be released is decided elsewhere; this module only builds the closed
+profile, checks the runtime it would use and turns the SDK stream into host events.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import asyncio
+import hashlib
 import importlib.metadata
 import json
 import math
@@ -11,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import aclosing
 from pathlib import Path
+
 import winproc
 
 from improvement_blobs import MAX_ASSET_BYTES, check_ancestry
@@ -157,679 +163,765 @@ VERIFIED_NATIVE_RUNTIMES = {
 }
 
 
+# Only these reasoning levels exist for the pinned CLI.
+_REASONING_LEVELS = ('low', 'medium', 'high', 'xhigh', 'max')
+_ADAPTER_PIN_FIELDS = (
+    'version',
+    'provider',
+    'engine_id',
+    'model',
+    'reasoning',
+    'cli_path',
+    'cli_hash',
+    'cli_version',
+    'sdk_version',
+    'profile_version',
+    'profile_hash',
+)
+_PROFILE_PIN_FIELDS = ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
+_REQUEST_FIELDS = (
+    'version',
+    'trial_id',
+    'attempt',
+    'deadline_at',
+    'engine_config_hash',
+    'capability_hash',
+)
+_OBSERVED_RUNTIME_FIELDS = (
+    'platform',
+    'cli_hash',
+    'sdk_version',
+    'profile_hash',
+    'managed_policy',
+    'cli_version',
+    'auth',
+)
+_OBSERVED_AUTH_FIELDS = ('logged_in', 'method', 'provider', 'plan')
+# A supported trial runs on exactly this sign-in: a Claude.ai Max plan, first-party API.
+_EXPECTED_AUTH = {
+    'logged_in': True,
+    'method': 'claude.ai',
+    'provider': 'firstParty',
+    'plan': 'max',
+}
+_OBSERVATION_ERRORS = (
+    OSError,
+    ValueError,
+    IndexError,
+    subprocess.SubprocessError,
+    importlib.metadata.PackageNotFoundError,
+)
+_FIXTURE_TOOL = 'mcp__fixture__fixture_read'
+_SKILL_TOOL = 'mcp__skill__skill_asset_read'
+# CLI switches that strip every ambient feature from the trial process.
+_LOCKDOWN_SWITCHES = (
+    'no-session-persistence',
+    'disable-slash-commands',
+    'no-chrome',
+    'restricted',
+    'safe-mode',
+)
+_ASSET_EVENT_TYPES = (
+    'native_system',
+    'tool_call',
+    'tool_result',
+    'skill_asset_broker_observation',
+)
+_READ_EVENT_TYPES = ('native_system', 'tool_call', 'tool_result', 'trial_read_broker_observation')
+
+
 async def _settled_owned(future):
-    """Retain an owned operation through repeated caller cancellation."""
-    cancelled = None
+    # Waits for an operation the caller owns, however often the caller itself is cancelled, and
+    # returns (result, last cancellation seen or None). Only cancelling the operation ends early.
+    last_cancel = None
     while True:
         try:
-            return await asyncio.shield(future), cancelled
-        except asyncio.CancelledError as error:
+            outcome = await asyncio.shield(future)
+        except asyncio.CancelledError as cancel:
             if future.cancelled():
                 raise
-            cancelled = error
+            last_cancel = cancel
+            continue
+        return outcome, last_cancel
 
 
 async def _verify_owned(adapter):
-    """A cancelled preflight must settle before its caller releases ownership."""
-    task = asyncio.create_task(asyncio.to_thread(adapter.verify))
-    values, cancelled = await _settled_owned(asyncio.gather(task, return_exceptions=True))
-    if cancelled is not None:
-        raise cancelled
-    if isinstance(values[0], BaseException):
-        raise values[0]
-    return values[0]
+    """Run a preflight in a thread and let it finish before a cancelled caller gives up ownership."""
+    probe = asyncio.create_task(asyncio.to_thread(adapter.verify))
+    (outcome,), cancel = await _settled_owned(asyncio.gather(probe, return_exceptions=True))
+    if cancel is not None:
+        raise cancel
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
 
 
 def profile_hash():
-    root = Path(__file__).parent
-    return _hash(
-        {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in PROFILE_SOURCES}
-    )
+    """One digest over every source file the trial profile's behaviour depends on."""
+    server_dir = Path(__file__).parent
+    per_file = {}
+    for file_name in PROFILE_SOURCES:
+        per_file[file_name] = hashlib.sha256((server_dir / file_name).read_bytes()).hexdigest()
+    return _hash(per_file)
+
+
+# Where an administrator can install a managed Claude Code policy, per platform.
+_POLICY_DIRS = {
+    'win32': Path(r'C:\Program Files\ClaudeCode'),
+    'darwin': Path('/Library/Application Support/ClaudeCode'),
+    'linux': Path('/etc/claude-code'),
+}
+_POLICY_FILE_NAMES = ('managed-settings.json', 'managed-settings.d', 'managed-mcp.json')
+
+
+def _first_existing(paths):
+    """True when one of the paths exists (lstat only, nothing is read)."""
+    for candidate in paths:
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def _policy_in_registry():
+    """True when a ClaudeCode policy key exists in either hive, in the 32 or 64 bit view."""
+    import winreg
+
+    machine_then_user = (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER)
+    both_views = (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY)
+    for root_key in machine_then_user:
+        for registry_view in both_views:
+            if _registry_key_opens(winreg, root_key, winreg.KEY_READ | registry_view):
+                return True
+    return False
+
+
+def _registry_key_opens(winreg, root_key, access):
+    try:
+        with winreg.OpenKey(root_key, r'SOFTWARE\Policies\ClaudeCode', 0, access):
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def _managed_policy():
-    """Detect policy presence without reading policy contents or login files."""
-    roots = {
-        'win32': Path(r'C:\Program Files\ClaudeCode'),
-        'darwin': Path('/Library/Application Support/ClaudeCode'),
-        'linux': Path('/etc/claude-code'),
-    }
-    if sys.platform not in roots:
+    """'present', 'absent' or 'unknown' from existence alone; no policy or login file is read."""
+    policy_dir = _POLICY_DIRS.get(sys.platform)
+    if policy_dir is None:
         return 'unknown'
-    paths = [
-        roots[sys.platform] / name
-        for name in ('managed-settings.json', 'managed-settings.d', 'managed-mcp.json')
-    ]
-    paths.append(Path.home() / '.claude' / 'remote-settings.json')
+    candidates = [policy_dir / file_name for file_name in _POLICY_FILE_NAMES]
+    candidates.append(Path.home() / '.claude' / 'remote-settings.json')
     try:
-        for path in paths:
-            try:
-                path.lstat()
-                return 'present'
-            except FileNotFoundError:
-                pass
+        if _first_existing(candidates):
+            return 'present'
         if sys.platform == 'win32':
-            import winreg
-
-            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
-                    try:
-                        with winreg.OpenKey(
-                            hive, r'SOFTWARE\Policies\ClaudeCode', 0, winreg.KEY_READ | view
-                        ):
-                            return 'present'
-                    except FileNotFoundError:
-                        pass
+            if _policy_in_registry():
+                return 'present'
         elif sys.platform == 'darwin':
-            # No macOS native runtime has been verified; do not infer MDM absence from files.
+            # No macOS runtime is verified yet, so missing files do not prove there is no MDM.
             return 'unknown'
     except OSError:
         return 'unknown'
     return 'absent'
 
 
+def _file_sha256(path):
+    with path.open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
 def _runtime_identity(pin):
-    """Fresh static metadata only; never execute the selected binary."""
-    binary = Path(pin['cli_path'])
-    if not binary.is_absolute():
+    """Static facts about the pinned runtime, read fresh; the binary itself is never started."""
+    cli_binary = Path(pin['cli_path'])
+    if not cli_binary.is_absolute():
         raise ValueError('invalid_trial_binary')
-    check_ancestry(binary)
-    with binary.open('rb') as handle:
-        digest = hashlib.file_digest(handle, 'sha256').hexdigest()
-    managed = _managed_policy()
+    check_ancestry(cli_binary)
+    cli_digest = _file_sha256(cli_binary)
+    policy_state = _managed_policy()
     return {
         'platform': sys.platform,
-        'cli_hash': digest,
+        'cli_hash': cli_digest,
         'sdk_version': importlib.metadata.version('claude-agent-sdk'),
         'profile_hash': profile_hash(),
-        'managed_policy': managed,
+        'managed_policy': policy_state,
     }
 
 
+def _run_quietly(command, environment, timeout):
+    return subprocess.run(
+        command,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=True,
+        creationflags=winproc.no_window(),
+    )
+
+
 def _runtime_observation(pin):
+    """The static identity plus, only for a fully trusted runtime, its version and sign-in state."""
     from improvement_sandbox import worker_environment
 
-    result = {**_runtime_identity(pin), 'auth': {}}
-    binary, digest = Path(pin['cli_path']), result['cli_hash']
-    known = (sys.platform, pin['cli_version'], digest, result['sdk_version'])
-    if (
-        result['managed_policy'] != 'absent'
-        or digest != pin['cli_hash']
-        or known not in VERIFIED_NATIVE_RUNTIMES
-        or result['profile_hash'] != pin['profile_hash']
-        or _profile_qualification(pin, sys.platform) is None
-    ):
-        return result
+    observed = {**_runtime_identity(pin), 'auth': {}}
+    cli_digest = observed['cli_hash']
+    runtime_key = (sys.platform, pin['cli_version'], cli_digest, observed['sdk_version'])
+    trusted = (
+        observed['managed_policy'] == 'absent'
+        and cli_digest == pin['cli_hash']
+        and runtime_key in VERIFIED_NATIVE_RUNTIMES
+        and observed['profile_hash'] == pin['profile_hash']
+        and _profile_qualification(pin, sys.platform) is not None
+    )
+    if not trusted:
+        return observed
+    binary = str(Path(pin['cli_path']))
     with tempfile.TemporaryDirectory(prefix='improvement-verify-') as scratch:
-        environment = worker_environment(Path(scratch))
-        version = subprocess.run(
-            [str(binary), '--version'],
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-            creationflags=winproc.no_window(),
-        )
-        result['cli_version'] = version.stdout.strip().split()[0]
-        auth = subprocess.run(
-            [str(binary), 'auth', 'status', '--json'],
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=True,
-            creationflags=winproc.no_window(),
-        )
-        status = json.loads(auth.stdout)
-        result['auth'] = {
-            'logged_in': status.get('loggedIn') is True,
-            'method': status.get('authMethod'),
-            'provider': status.get('apiProvider'),
-            'plan': status.get('subscriptionType'),
+        child_env = worker_environment(Path(scratch))
+        version_run = _run_quietly([binary, '--version'], child_env, 10)
+        observed['cli_version'] = version_run.stdout.strip().split()[0]
+        auth_run = _run_quietly([binary, 'auth', 'status', '--json'], child_env, 15)
+        auth_status = json.loads(auth_run.stdout)
+        observed['auth'] = {
+            'logged_in': auth_status.get('loggedIn') is True,
+            'method': auth_status.get('authMethod'),
+            'provider': auth_status.get('apiProvider'),
+            'plan': auth_status.get('subscriptionType'),
         }
-    return result
+    return observed
+
+
+def _requested_view(pin):
+    return {name: pin[name] for name in ('provider', 'engine_id', 'model', 'reasoning')}
+
+
+def _outside_profile(pin):
+    """True when the pin asks for something this profile does not cover."""
+    return (
+        pin['provider'] != 'anthropic-cli'
+        or pin['engine_id'] != 'claude-sdk'
+        or pin['profile_version'] != PROFILE_VERSION
+        or pin['reasoning'] not in _REASONING_LEVELS
+    )
+
+
+def _not_supported(reason, requested):
+    return {'supported': False, 'reason': reason, 'requested': requested}
+
+
+def _not_admitted(reason):
+    return {'admitted': False, 'reason': reason}
+
+
+def _inside_event_loop():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _checked_observation(runtime):
+    """Validate an observation a qualified consumer already made, without spawning anything."""
+    from improvement_native_protocol import (
+        _tree,
+        _fields as exact_fields,
+        _text as bounded_text,
+        _digest as sha256_text,
+    )
+
+    _tree(runtime)
+    exact_fields(runtime, _OBSERVED_RUNTIME_FIELDS)
+    for text_key in ('platform', 'sdk_version', 'cli_version'):
+        bounded_text(runtime[text_key], 128)
+    for digest_key in ('cli_hash', 'profile_hash'):
+        sha256_text(runtime[digest_key])
+    policy_state = runtime['managed_policy']
+    if type(policy_state) is not str or policy_state not in ('absent', 'present', 'unknown'):
+        raise ValueError('invalid_observed_runtime')
+    auth = runtime['auth']
+    exact_fields(auth, _OBSERVED_AUTH_FIELDS)
+    if type(auth['logged_in']) is not bool:
+        raise ValueError('invalid_observed_runtime')
+    for auth_key in ('method', 'provider', 'plan'):
+        if auth[auth_key] is not None:
+            bounded_text(auth[auth_key], 128)
+    # The preflight repeats these pin values. Compare them with what is installed right now
+    # instead of trusting the claim.
+    if (
+        profile_hash() != runtime['profile_hash']
+        or importlib.metadata.version('claude-agent-sdk') != runtime['sdk_version']
+    ):
+        raise ValueError('observed_runtime_metadata_drift')
+    return _frozen(runtime)
+
+
+def _execution_request(raw_request):
+    """Freeze and check a trial execution request; the deadline must still lie ahead."""
+    checked = _frozen(raw_request)
+    _fields(checked, _REQUEST_FIELDS)
+    version, attempt = checked['version'], checked['attempt']
+    if type(version) is not int or version != 1 or type(attempt) is not int:
+        raise ValueError('invalid_trial_execution_request')
+    deadline = checked['deadline_at']
+    if type(deadline) not in (int, float):
+        raise ValueError('trial_deadline_expired')
+    if not math.isfinite(deadline) or deadline <= time.time():
+        raise ValueError('trial_deadline_expired')
+    for hash_key in ('engine_config_hash', 'capability_hash'):
+        _digest(checked[hash_key])
+    return checked
 
 
 class ClaudeTrialAdapter:
     def __init__(self, config_pin, *, workspace_root=None, before_engine_start=None):
-        self.pin = _frozen(config_pin)
-        _fields(
-            self.pin,
-            {
-                'version',
-                'provider',
-                'engine_id',
-                'model',
-                'reasoning',
-                'cli_path',
-                'cli_hash',
-                'cli_version',
-                'sdk_version',
-                'profile_version',
-                'profile_hash',
-            },
-        )
-        if type(self.pin['version']) is not int or self.pin['version'] != 1:
+        pin = _frozen(config_pin)
+        _fields(pin, _ADAPTER_PIN_FIELDS)
+        if type(pin['version']) is not int or pin['version'] != 1:
             raise ValueError('unsupported_trial_configuration')
-        for name in ('cli_hash', 'profile_hash'):
-            _digest(self.pin[name])
-        for name, value in self.pin.items():
-            if name != 'version':
-                _text(value)
-        self.workspace_root = Path(workspace_root) if workspace_root is not None else None
+        _digest(pin['cli_hash'])
+        _digest(pin['profile_hash'])
+        for key, pinned_value in pin.items():
+            if key != 'version':
+                _text(pinned_value)
+        self.pin = pin
+        self.workspace_root = None if workspace_root is None else Path(workspace_root)
         self.before_engine_start = before_engine_start
         self._native_boundary = None
 
     def bind_native_authority(self, assets, principal, *, scope_hash, current, lock=None):
-        if self._native_boundary is not None:
+        if self._native_boundary:
             raise ValueError('native_parent_already_bound')
         from improvement_native_parent import NativeParentBoundary
 
-        self._native_boundary = NativeParentBoundary(
+        boundary = NativeParentBoundary(
             self.pin, assets, principal, scope_hash=scope_hash, current=current, lock=lock
         )
+        self._native_boundary = boundary
 
     def verify(self):
-        if self._native_boundary is not None:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                return asyncio.run(self.verify_async())
+        bound = self._native_boundary is not None
+        if bound and _inside_event_loop():
+            # A bound boundary is asynchronous: it gets a private loop, never a running one.
             raise RuntimeError('native_sync_preflight_in_async_context')
-        # A release qualified for the owned boundary cannot silently return to
-        # legacy subprocess probes when a service forgot its actual authority.
+        if bound:
+            return asyncio.run(self.verify_async())
+        # A release qualified only for the owned native boundary must never fall back to the
+        # old subprocess probes because a service forgot to bind that boundary.
         from improvement_native_qualifications import REVIEWED_RELEASES
 
-        prefix = (
+        config = self.pin
+        release_head = (
             sys.platform,
-            self.pin['cli_version'],
-            self.pin['cli_hash'],
-            self.pin['sdk_version'],
-            self.pin['profile_version'],
-            self.pin['profile_hash'],
+            config['cli_version'],
+            config['cli_hash'],
+            config['sdk_version'],
+            config['profile_version'],
+            config['profile_hash'],
         )
-        if any(
-            type(key) is tuple and len(key) == 7 and key[:6] == prefix for key in REVIEWED_RELEASES
-        ):
-            return {
-                'supported': False,
-                'reason': 'native_host_authority_unbound',
-                'requested': {
-                    key: self.pin[key] for key in ('provider', 'engine_id', 'model', 'reasoning')
-                },
-            }
-        return self._verify_with_observer(lambda: _runtime_observation(self.pin))
+        for release in REVIEWED_RELEASES:
+            if type(release) is tuple and len(release) == 7 and release[:6] == release_head:
+                return _not_supported('native_host_authority_unbound', _requested_view(config))
+        return self._verify_with_observer(lambda: _runtime_observation(config))
 
     async def verify_async(self):
-        if self._native_boundary is not None:
-            return await self._native_boundary.verify(self)
+        boundary = self._native_boundary
+        if boundary is not None:
+            return await boundary.verify(self)
         return await _verify_owned(self)
 
     def admit_preflight(self):
-        """Permit guarded observation, never account/query or live capability.
+        """Allow a guarded observation; this grants no account query and no live capability.
 
-        The isolated consumer must call this before its first CLI command and
-        still authenticate actual child observations with verify_observed after
-        guarded preflight. Static admission is not auth or execution evidence.
-        """
-
-        def refused(reason):
-            return {'admitted': False, 'reason': reason}
-
-        pin = self.pin
-        if (
-            pin['provider'] != 'anthropic-cli'
-            or pin['engine_id'] != 'claude-sdk'
-            or pin['profile_version'] != PROFILE_VERSION
-            or pin['reasoning'] not in ('low', 'medium', 'high', 'xhigh', 'max')
-        ):
-            return refused('unsupported_trial_configuration')
-        qualification = _profile_qualification(pin, sys.platform)
-        if qualification is None:
-            return refused('native_profile_unqualified')
+        The isolated consumer calls this before its first CLI command and still has to prove
+        each real child observation through verify_observed. Passing here is static admission,
+        not evidence of sign-in or execution."""
+        config = self.pin
+        if _outside_profile(config):
+            return _not_admitted('unsupported_trial_configuration')
+        qualification_hash = _profile_qualification(config, sys.platform)
+        if qualification_hash is None:
+            return _not_admitted('native_profile_unqualified')
         try:
-            runtime = _runtime_identity(pin)
+            identity = _runtime_identity(config)
         except (OSError, ValueError, importlib.metadata.PackageNotFoundError):
-            return refused('runtime_unavailable')
-        if runtime['managed_policy'] != 'absent':
-            return refused('managed_policy_unverified')
-        if any(runtime[key] != pin[key] for key in ('cli_hash', 'sdk_version', 'profile_hash')):
-            return refused('trial_runtime_drift')
-        known = (
-            runtime['platform'],
-            pin['cli_version'],
-            runtime['cli_hash'],
-            runtime['sdk_version'],
+            return _not_admitted('runtime_unavailable')
+        if identity['managed_policy'] != 'absent':
+            return _not_admitted('managed_policy_unverified')
+        for field in ('cli_hash', 'sdk_version', 'profile_hash'):
+            if identity[field] != config[field]:
+                return _not_admitted('trial_runtime_drift')
+        runtime_key = (
+            identity['platform'],
+            config['cli_version'],
+            identity['cli_hash'],
+            identity['sdk_version'],
         )
-        if known not in VERIFIED_NATIVE_RUNTIMES:
-            return refused('native_enforcement_unverified')
+        if runtime_key not in VERIFIED_NATIVE_RUNTIMES:
+            return _not_admitted('native_enforcement_unverified')
         return {
             'admitted': True,
             'reason': None,
-            'runtime': runtime,
-            'profile_qualification_hash': qualification,
+            'runtime': identity,
+            'profile_qualification_hash': qualification_hash,
         }
 
     def verify_observed(self, runtime):
-        """Check a qualified consumer's closed observation without another spawn.
+        """Judge a qualified consumer's finished observation without starting another process.
 
-        This validates data and the existing registration/configuration gates.
-        Actual process/channel provenance must already be established by the
-        trusted worker/host consumer; caller-supplied hashes are not authority.
-        """
-
-        def observe():
-            from improvement_native_protocol import (
-                _tree,
-                _fields as closed_fields,
-                _text as closed_text,
-                _digest as closed_digest,
-            )
-
-            _tree(runtime)
-            closed_fields(
-                runtime,
-                {
-                    'platform',
-                    'cli_hash',
-                    'sdk_version',
-                    'profile_hash',
-                    'managed_policy',
-                    'cli_version',
-                    'auth',
-                },
-            )
-            for field in ('platform', 'sdk_version', 'cli_version'):
-                closed_text(runtime[field], 128)
-            for field in ('cli_hash', 'profile_hash'):
-                closed_digest(runtime[field])
-            if type(runtime['managed_policy']) is not str or runtime['managed_policy'] not in (
-                'absent',
-                'present',
-                'unknown',
-            ):
-                raise ValueError('invalid_observed_runtime')
-            closed_fields(runtime['auth'], {'logged_in', 'method', 'provider', 'plan'})
-            if type(runtime['auth']['logged_in']) is not bool:
-                raise ValueError('invalid_observed_runtime')
-            for field in ('method', 'provider', 'plan'):
-                if runtime['auth'][field] is not None:
-                    closed_text(runtime['auth'][field], 128)
-            # The isolated preflight carries these pin fields too; compare them
-            # to fresh local metadata rather than treating an assertion as an
-            # observation of the currently installed source/SDK.
-            if (
-                profile_hash() != runtime['profile_hash']
-                or importlib.metadata.version('claude-agent-sdk') != runtime['sdk_version']
-            ):
-                raise ValueError('observed_runtime_metadata_drift')
-            return _frozen(runtime)
-
-        return self._verify_with_observer(observe)
+        Only the data and the registration and configuration gates are checked here. That the
+        process and channel are genuine must already be settled by the trusted worker or host;
+        hashes handed in by a caller carry no authority."""
+        return self._verify_with_observer(lambda: _checked_observation(runtime))
 
     def _verify_with_observer(self, observe):
-        requested = {key: self.pin[key] for key in ('provider', 'engine_id', 'model', 'reasoning')}
-
-        def unsupported(reason):
-            return {'supported': False, 'reason': reason, 'requested': requested}
-
-        if (
-            self.pin['provider'] != 'anthropic-cli'
-            or self.pin['engine_id'] != 'claude-sdk'
-            or self.pin['profile_version'] != PROFILE_VERSION
-            or self.pin['reasoning'] not in ('low', 'medium', 'high', 'xhigh', 'max')
-        ):
-            return unsupported('unsupported_trial_configuration')
-        qualification = _profile_qualification(self.pin, sys.platform)
-        if qualification is None:
-            return unsupported('native_profile_unqualified')
+        pin = self.pin
+        requested = _requested_view(pin)
+        if _outside_profile(pin):
+            return _not_supported('unsupported_trial_configuration', requested)
+        qualification_hash = _profile_qualification(pin, sys.platform)
+        if qualification_hash is None:
+            return _not_supported('native_profile_unqualified', requested)
         try:
-            observed = observe()
-        except (
-            OSError,
-            ValueError,
-            IndexError,
-            subprocess.SubprocessError,
-            importlib.metadata.PackageNotFoundError,
-        ):
-            return unsupported('runtime_unavailable')
-        if observed.get('managed_policy') != 'absent':
-            return unsupported('managed_policy_unverified')
-        if any(
-            observed.get(field) != self.pin[field]
-            for field in ('cli_hash', 'cli_version', 'sdk_version', 'profile_hash')
-        ):
-            return unsupported('trial_runtime_drift')
-        runtime = tuple(
-            observed.get(key) for key in ('platform', 'cli_version', 'cli_hash', 'sdk_version')
-        )
-        if runtime not in VERIFIED_NATIVE_RUNTIMES:
-            return unsupported('native_enforcement_unverified')
-        if observed.get('auth') != {
-            'logged_in': True,
-            'method': 'claude.ai',
-            'provider': 'firstParty',
-            'plan': 'max',
-        }:
-            return unsupported('native_auth_policy_unverified')
-        observed = {**observed, 'profile_qualification_hash': qualification}
+            seen = observe()
+        except _OBSERVATION_ERRORS:
+            return _not_supported('runtime_unavailable', requested)
+        if seen.get('managed_policy') != 'absent':
+            return _not_supported('managed_policy_unverified', requested)
+        drift_fields = ('cli_hash', 'cli_version', 'sdk_version', 'profile_hash')
+        if any(seen.get(field) != pin[field] for field in drift_fields):
+            return _not_supported('trial_runtime_drift', requested)
+        key_fields = ('platform', 'cli_version', 'cli_hash', 'sdk_version')
+        if tuple(seen.get(field) for field in key_fields) not in VERIFIED_NATIVE_RUNTIMES:
+            return _not_supported('native_enforcement_unverified', requested)
+        if seen.get('auth') != _EXPECTED_AUTH:
+            return _not_supported('native_auth_policy_unverified', requested)
+        runtime = dict(seen, profile_qualification_hash=qualification_hash)
         return {
             'supported': True,
             'reason': None,
             'requested': requested,
-            'capability_hash': _hash({'pin': self.pin, 'runtime': observed}),
-            'runtime': observed,
+            'capability_hash': _hash({'pin': pin, 'runtime': runtime}),
+            'runtime': runtime,
         }
 
     async def execute(self, request, workspace, *, on_closing_observations=None):
-        """The parent persists engine start before releasing a query in a clean process."""
+        """The parent records the engine start before a query is released in a clean process."""
         from improvement_sandbox import TrialWorkspace
 
-        if self.workspace_root is None or not callable(self.before_engine_start):
+        if not callable(self.before_engine_start) or self.workspace_root is None:
             raise ValueError('trial_start_boundary_unbound')
-        request = _frozen(request)
-        _fields(
-            request,
-            {
-                'version',
-                'trial_id',
-                'attempt',
-                'deadline_at',
-                'engine_config_hash',
-                'capability_hash',
-            },
-        )
+        request = _execution_request(request)
+        workspace_receipt = _frozen(workspace)
+        validate = TrialWorkspace(self.workspace_root).validate
+        manifest = await asyncio.to_thread(validate, workspace_receipt)
+        config_hash = request['engine_config_hash']
         if (
-            type(request['version']) is not int
-            or request['version'] != 1
-            or type(request['attempt']) is not int
-        ):
-            raise ValueError('invalid_trial_execution_request')
-        deadline = request['deadline_at']
-        if (
-            type(deadline) not in (int, float)
-            or not math.isfinite(deadline)
-            or deadline <= time.time()
-        ):
-            raise ValueError('trial_deadline_expired')
-        for name in ('engine_config_hash', 'capability_hash'):
-            _digest(request[name])
-        receipt = _frozen(workspace)
-        manifest = await asyncio.to_thread(TrialWorkspace(self.workspace_root).validate, receipt)
-        if (
-            request['trial_id'] != receipt['trial_id']
-            or request['attempt'] != receipt['attempt']
-            or request['engine_config_hash'] != manifest['engine_config_hash']
-            or request['engine_config_hash'] != _hash(self.pin)
+            request['trial_id'] != workspace_receipt['trial_id']
+            or request['attempt'] != workspace_receipt['attempt']
+            or config_hash != manifest['engine_config_hash']
+            or config_hash != _hash(self.pin)
         ):
             raise ValueError('trial_configuration_drift')
-        if manifest['version'] in (4, 5):
-            if self._native_boundary is None:
-                raise ValueError('trial_native_parent_unbound')
-            from improvement_sandbox import trial_system_prompt
-            from contextlib import aclosing
-
-            async with aclosing(
-                self._native_boundary.execute(
-                    'trial',
-                    request,
-                    receipt,
-                    adapter=self,
-                    workspace_root=self.workspace_root,
-                    brain_id=manifest['brain_id'],
-                    before_engine_start=self.before_engine_start,
-                    system_prompt=trial_system_prompt(manifest),
-                    tool_policy='pinned_skill' if manifest['version'] == 4 else 'baseline_inline',
-                    on_closing_observations=on_closing_observations,
-                )
-            ) as packets:
-                async for packet in packets:
-                    yield packet
-            return
-        if self._native_boundary is not None:
+        boundary = self._native_boundary
+        native_input = manifest['version'] in (4, 5)
+        if native_input and boundary is None:
+            raise ValueError('trial_native_parent_unbound')
+        if not native_input and boundary is not None:
             raise ValueError('trial_native_parent_legacy_input')
-        verified = await _verify_owned(self)
-        if (
-            not verified.get('supported')
-            or verified.get('capability_hash') != request['capability_hash']
-        ):
-            raise ValueError('trial_capability_drift')
-        from improvement_native_transport import execute_worker
-        from contextlib import aclosing
+        if native_input:
+            from improvement_sandbox import trial_system_prompt
 
-        async with aclosing(
-            execute_worker(
+            tool_policy = 'pinned_skill' if manifest['version'] == 4 else 'baseline_inline'
+            stream = boundary.execute(
                 'trial',
                 request,
-                receipt,
+                workspace_receipt,
+                adapter=self,
+                workspace_root=self.workspace_root,
+                brain_id=manifest['brain_id'],
+                before_engine_start=self.before_engine_start,
+                system_prompt=trial_system_prompt(manifest),
+                tool_policy=tool_policy,
+                on_closing_observations=on_closing_observations,
+            )
+        else:
+            preflight = await _verify_owned(self)
+            if not preflight.get('supported'):
+                raise ValueError('trial_capability_drift')
+            if preflight.get('capability_hash') != request['capability_hash']:
+                raise ValueError('trial_capability_drift')
+            from improvement_native_transport import execute_worker
+
+            stream = execute_worker(
+                'trial',
+                request,
+                workspace_receipt,
                 config_pin=self.pin,
                 workspace_root=self.workspace_root,
                 brain_id=manifest['brain_id'],
                 before_engine_start=self.before_engine_start,
             )
-        ) as packets:
-            async for packet in packets:
-                yield packet
+        async with aclosing(stream) as packets:
+            async for item in packets:
+                yield item
+
+
+def _workspace_identity(workspace):
+    return {name: workspace[name] for name in ('trial_id', 'attempt', 'input_hash')}
+
+
+def _sha256_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _serves_skill_reads(profile):
+    """True when the trial also gets the skill read tool (asset broker or read outcome broker)."""
+    return profile._asset_broker is not None or profile._read_outcome_broker is not None
+
+
+def _binding_unavailable(profile, versions):
+    installation = profile._installation
+    return (
+        installation is None
+        or installation['manifest']['version'] not in versions
+        or profile._native_binding is not None
+        or profile._selection is not None
+        or profile._started
+    )
+
+
+def _query_policy(profile, tool_policy):
+    installation = profile._installation
+    return {
+        'version': 2,
+        'cli_path': profile.pin['cli_path'],
+        'model': profile.pin['model'],
+        'reasoning': profile.pin['reasoning'],
+        'prompt_hash': installation['prompt_hash'],
+        'cwd': installation['workspace']['path'],
+        'tools': profile._tools(),
+        'tool_policy': tool_policy,
+    }
+
+
+def _tool_reply(text, failed):
+    return {'content': [{'type': 'text', 'text': text}], 'is_error': failed}
+
+
+def _model_coverage(observed_models, pinned_model):
+    if not observed_models:
+        return 'unknown'
+    return 'observed' if observed_models == {pinned_model} else 'mismatch'
+
+
+def _fixture_inventory(manifest):
+    return [
+        {name: fixture[name] for name in ('snapshot_id', 'hash', 'source')}
+        for fixture in manifest['case']['fixtures']
+    ]
+
+
+def _asset_revisions(manifest, selected):
+    revisions = []
+    for asset in manifest['assets']:
+        revision = {name: asset[name] for name in ('id', 'path', 'hash')}
+        revision.update(available=True, selected=selected, observed_use='unknown')
+        revisions.append(revision)
+    return revisions
+
+
+def _skill_hit(proofs, asset_id, skill_tool):
+    for proof in proofs:
+        if (
+            proof['tool_name'] == skill_tool
+            and proof['outcome'] == 'hit'
+            and proof['resource_id'] == asset_id
+        ):
+            return True
+    return False
+
+
+def _completed_delivery(profile):
+    binding = profile._native_binding
+    return None if binding is None else binding.completed_delivery
 
 
 class TrialProfile:
-    """Host-created options and raw telemetry, used only in an isolated child process."""
+    """Options and raw telemetry built by the host, used only inside an isolated child process."""
 
     def __init__(self, pin, broker, system_prompt, *, before_query=None):
-        self.pin = _frozen(pin)
-        _fields(self.pin, {'provider', 'model', 'reasoning', 'cli_path', 'sdk_version'})
-        if self.pin['provider'] != 'anthropic-cli' or self.pin['reasoning'] not in (
-            'low',
-            'medium',
-            'high',
-            'xhigh',
-            'max',
-        ):
+        frozen_pin = _frozen(pin)
+        _fields(frozen_pin, _PROFILE_PIN_FIELDS)
+        if frozen_pin['provider'] != 'anthropic-cli':
             raise ValueError('unsupported_trial_configuration')
-        for value in self.pin.values():
-            _text(value)
-        if not isinstance(system_prompt, str) or len(system_prompt.encode()) > MAX_ASSET_BYTES:
+        if frozen_pin['reasoning'] not in _REASONING_LEVELS:
+            raise ValueError('unsupported_trial_configuration')
+        for pinned_value in frozen_pin.values():
+            _text(pinned_value)
+        prompt_ok = isinstance(system_prompt, str)
+        if not prompt_ok or len(system_prompt.encode()) > MAX_ASSET_BYTES:
             raise ValueError('invalid_trial_system_prompt')
-        self.broker, self.system_prompt = broker, system_prompt
-        self._before_query = before_query
-        self._started = False
-        self.observed_models = set()
+        self.pin = frozen_pin
+        self.broker = broker
+        self.system_prompt = system_prompt
+        self._before_query, self._started = before_query, False
+        # What the stream showed: models, denials, tool inventory and the session id.
+        self.observed_models, self.denials = set(), []
         self.actual_reasoning_coverage = 'unknown'
-        self.denials = []
-        self._installation = None
-        self._selection = None
-        self._native_tools = None
-        self._native_session_id = None
-        self._tool_names = {}
-        self._denied_calls = set()
-        self._asset_broker = None
-        self._pending_asset_events = []
-        self._asset_events = []
-        self._read_outcome_broker = None
-        self._pending_read_observations = []
-        self._read_events = []
-        self._native_binding = None
-        self._native_environment = None
+        self._native_tools = self._native_session_id = None
+        self._tool_names, self._denied_calls = {}, set()
+        # Installation state and the brokers that serve skill reads, each with its event log.
+        self._installation = self._selection = None
+        self._asset_broker = self._read_outcome_broker = None
+        self._pending_asset_events, self._asset_events = [], []
+        self._pending_read_observations, self._read_events = [], []
+        # Native runtime binding (manifest versions 4 and 5).
+        self._native_binding = self._native_environment = None
 
     def bind_installation(self, manifest, workspace, capability_hash):
         from improvement_sandbox import TrialWorkspace, _manifest, trial_system_prompt
 
-        if self._installation is not None or self._started:
+        if self._started or self._installation is not None:
             raise ValueError('trial_installation_already_bound')
         _digest(capability_hash)
-        manifest = _manifest(manifest)
-        workspace = _frozen(workspace)
-        actual = TrialWorkspace(Path(workspace['path']).parents[1]).validate(workspace)
-        if _hash(actual) != _hash(manifest):
+        checked = _manifest(manifest)
+        workspace_receipt = _frozen(workspace)
+        workspaces_root = Path(workspace_receipt['path']).parents[1]
+        validated = TrialWorkspace(workspaces_root).validate(workspace_receipt)
+        if _hash(validated) != _hash(checked):
             raise ValueError('trial_installation_input_mismatch')
-        if self.broker.grant_hash != manifest['grant_hash'] or _hash(
-            list(self.broker.fixtures.values())
-        ) != _hash(manifest['case']['fixtures']):
+        broker = self.broker
+        if broker.grant_hash != checked['grant_hash'] or _hash(
+            list(broker.fixtures.values())
+        ) != _hash(checked['case']['fixtures']):
             raise ValueError('trial_fixture_installation_mismatch')
-        prompt_hash = hashlib.sha256(trial_system_prompt(manifest).encode('utf-8')).hexdigest()
-        if hashlib.sha256(self.system_prompt.encode('utf-8')).hexdigest() != prompt_hash:
+        expected_prompt = _sha256_text(trial_system_prompt(checked))
+        if _sha256_text(self.system_prompt) != expected_prompt:
             raise ValueError('trial_prompt_installation_mismatch')
-        read_broker = None
-        if manifest['version'] == 4:
+        outcome_broker = None
+        if checked['version'] == 4:
             from improvement_read_outcome_broker import PinnedReadOutcomeBroker
 
-            read_broker = PinnedReadOutcomeBroker(
-                manifest,
-                fixture_broker=self.broker,
-                **{key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')},
+            outcome_broker = PinnedReadOutcomeBroker(
+                checked, fixture_broker=self.broker, **_workspace_identity(workspace_receipt)
             )
         self._installation = {
-            'manifest': manifest,
-            'workspace': workspace,
+            'manifest': checked,
+            'workspace': workspace_receipt,
             'capability_hash': capability_hash,
-            'prompt_hash': prompt_hash,
+            'prompt_hash': expected_prompt,
         }
-        self._read_outcome_broker = read_broker
-        if manifest['version'] == 3:
+        self._read_outcome_broker = outcome_broker
+        if checked['version'] == 3:
             from improvement_skill_asset_broker import SkillAssetBroker
 
-            self._asset_broker = SkillAssetBroker(
-                manifest, **{key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
-            )
+            self._asset_broker = SkillAssetBroker(checked, **_workspace_identity(workspace_receipt))
 
     def _tools(self):
-        return ['mcp__fixture__fixture_read'] + (
-            ['mcp__skill__skill_asset_read']
-            if self._asset_broker is not None or self._read_outcome_broker is not None
-            else []
-        )
+        names = [_FIXTURE_TOOL]
+        if _serves_skill_reads(self):
+            names.append(_SKILL_TOOL)
+        return names
 
     def bind_native_runtime(self, runtime, *, environment, user_prompt):
-        """Install the root-owned native factory for a fresh native input4/5.
+        """Install the root-owned native client factory for a fresh version 4 or 5 input.
 
-        The concrete binding validates the runtime's full configuration, exact
-        environment/policy and completed original-stream delivery. This profile
-        neither opens a transport nor infers provider acceptance from that proof.
-        """
-        if (
-            self._installation is None
-            or self._installation['manifest']['version'] not in (4, 5)
-            or self._native_binding is not None
-            or self._selection is not None
-            or self._started
-        ):
+        The binding itself checks the runtime's whole configuration, the exact environment and
+        policy, and that the original stream was delivered in full. This profile opens no
+        transport and does not treat that proof as the provider accepting anything."""
+        if _binding_unavailable(self, (4, 5)):
             raise ValueError('trial_native_binding_unavailable')
         from improvement_native_profile import NativeProfileBinding
 
-        workspace = self._installation['workspace']
-        policy = {
-            'version': 2,
-            'cli_path': self.pin['cli_path'],
-            'model': self.pin['model'],
-            'reasoning': self.pin['reasoning'],
-            'prompt_hash': self._installation['prompt_hash'],
-            'cwd': workspace['path'],
-            'tools': self._tools(),
-            'tool_policy': 'pinned_skill'
-            if self._installation['manifest']['version'] == 4
-            else 'baseline_inline',
-        }
+        receipt = self._installation['workspace']
+        pinned_skill = self._installation['manifest']['version'] == 4
+        policy = _query_policy(self, 'pinned_skill' if pinned_skill else 'baseline_inline')
         binding = NativeProfileBinding(
             runtime,
             kind='trial',
-            identity={key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')},
-            data_hash=workspace['input_hash'],
+            identity=_workspace_identity(receipt),
+            data_hash=receipt['input_hash'],
             user_prompt=user_prompt,
             environment=environment,
             query_policy=policy,
         )
-        self._native_environment = _frozen(environment)
-        self._native_binding = binding
-        # An INSTANCE hook, absent from every legacy/unbound profile. Failure
-        # above cannot leave an ambient-client fallback factory installed.
+        self._adopt_binding(binding, environment)
+
+    def _adopt_binding(self, binding, environment):
+        # Keep a finished native binding and expose its client factory on this instance only: a
+        # legacy or unbound profile never has one, and a binding that failed to build never gets
+        # here, so no fallback to the ambient client can be left behind.
+        self._native_environment, self._native_binding = _frozen(environment), binding
         self.create_client = binding.create_client
 
     def _native_required(self):
-        if (
-            self._installation is not None
-            and self._installation['manifest']['version'] in (4, 5)
-            and self._native_binding is None
-        ):
+        """A version 4 or 5 installation runs only through a bound native runtime."""
+        installation = self._installation
+        needs_native = installation is not None and installation['manifest']['version'] in (4, 5)
+        if needs_native and self._native_binding is None:
             raise ValueError('trial_native_runtime_unbound')
 
     def bind_qualification_runtime(self, owner, *, user_prompt):
-        if (
-            self._installation is None
-            or self._installation['manifest']['version'] != 5
-            or self._native_binding is not None
-            or self._selection is not None
-            or self._started
-        ):
+        if _binding_unavailable(self, (5,)):
             raise ValueError('trial_native_binding_unavailable')
         from improvement_native_profile import NativeProfileBinding
 
-        workspace = self._installation['workspace']
+        receipt = self._installation['workspace']
+        owner_request = owner._packet['request']
         if (
-            owner._packet['request']['receipt'] != workspace
-            or owner._packet['request']['capability_hash'] != self._installation['capability_hash']
+            owner_request['receipt'] != receipt
+            or owner_request['capability_hash'] != self._installation['capability_hash']
         ):
             raise ValueError('qualification_profile_installation_changed')
-        policy = dict(
-            version=2,
-            **{key: self.pin[key] for key in ('cli_path', 'model', 'reasoning')},
-            prompt_hash=self._installation['prompt_hash'],
-            cwd=workspace['path'],
-            tools=self._tools(),
-            tool_policy='baseline_inline',
-        )
         binding = NativeProfileBinding.from_qualification_worker(
             owner,
             kind='trial',
-            identity={key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')},
-            data_hash=workspace['input_hash'],
+            identity=_workspace_identity(receipt),
+            data_hash=receipt['input_hash'],
             user_prompt=user_prompt,
-            query_policy=policy,
+            query_policy=_query_policy(self, 'baseline_inline'),
         )
-        self._native_environment = _frozen(owner._packet['environment'])
-        self._native_binding = binding
-        self.create_client = binding.create_client
+        self._adopt_binding(binding, owner._packet['environment'])
 
-    def _read_outcome(self, tool_name, args):
-        response = self._read_outcome_broker.read(tool_name, args)
-        observation = next(
-            item
-            for item in reversed(self._read_outcome_broker.observations)
-            if item['observation_id'] == response['observation_id']
+    def _read_outcome(self, tool, arguments):
+        broker = self._read_outcome_broker
+        reply = broker.read(tool, arguments)
+        wanted = reply['observation_id']
+        evidence = next(
+            item for item in reversed(broker.observations) if item['observation_id'] == wanted
         )
-        # Keep only immutable host evidence before init; no None or fabricated
-        # session field is attached. Association waits for the actual init UUID.
-        self._pending_read_observations.append(_json(observation))
-        return response
+        # Before init only the immutable host evidence is kept, with no made-up or empty
+        # session field; it is tied to a session once the real init id arrives.
+        self._pending_read_observations.append(_json(evidence))
+        return reply
 
     def _flush_read_observations(self):
-        if type(self._native_session_id) is not str or not self._native_session_id:
+        session_id = self._native_session_id
+        if not (type(session_id) is str and session_id):
             return []
-        events = [
+        stored_items, self._pending_read_observations = self._pending_read_observations, []
+        return [
             {
                 'type': 'trial_read_broker_observation',
-                'observation': json.loads(item),
-                'session_id': self._native_session_id,
+                'observation': json.loads(stored),
+                'session_id': session_id,
             }
-            for item in self._pending_read_observations
+            for stored in stored_items
         ]
-        self._pending_read_observations.clear()
-        return events
 
     def installation_receipt(self, session_id, *, pending_events=()):
-        if self._installation is None:
+        installation = self._installation
+        if installation is None:
             return None
-        bound = self._installation
-        manifest, workspace = bound['manifest'], bound['workspace']
-        selection = self._selection or {}
-        tools = self._tools()
-        model_coverage = (
-            'observed'
-            if self.observed_models == {self.pin['model']}
-            else 'mismatch'
-            if self.observed_models
-            else 'unknown'
-        )
+        manifest = installation['manifest']
+        workspace = installation['workspace']
+        selected = self._selection is not None
+        prompt_digest = (self._selection or {}).get('system_prompt_hash')
+        tool_names = self._tools()
+        native_tools = self._native_tools
         receipt = {
             'version': 1,
             'trial_id': workspace['trial_id'],
@@ -842,94 +934,87 @@ class TrialProfile:
             'public_contract_hash': manifest['public_contract']['hash'],
             'engine_config_hash': manifest['engine_config_hash'],
             'grant_hash': manifest['grant_hash'],
-            'capability_hash': bound['capability_hash'],
+            'capability_hash': installation['capability_hash'],
             'baseline_context_hash': manifest['baseline_context']['hash'],
-            'expected_system_prompt_hash': bound['prompt_hash'],
-            'system_prompt_hash': selection.get('system_prompt_hash'),
-            'tool_inventory_hash': _hash(tools),
-            'observed_tool_inventory_hash': _hash(self._native_tools)
-            if self._native_tools is not None
-            else None,
-            'fixture_inventory_hash': _hash(
-                [
-                    {key: item[key] for key in ('snapshot_id', 'hash', 'source')}
-                    for item in manifest['case']['fixtures']
-                ]
-            ),
-            'asset_revisions': [
-                {
-                    **{key: asset[key] for key in ('id', 'path', 'hash')},
-                    'available': True,
-                    'selected': self._selection is not None,
-                    'observed_use': 'unknown',
-                }
-                for asset in manifest['assets']
-            ],
-            'requested': {key: self.pin[key] for key in ('provider', 'model', 'reasoning')},
+            'expected_system_prompt_hash': installation['prompt_hash'],
+            'system_prompt_hash': prompt_digest,
+            'tool_inventory_hash': _hash(tool_names),
+            'observed_tool_inventory_hash': None if native_tools is None else _hash(native_tools),
+            'fixture_inventory_hash': _hash(_fixture_inventory(manifest)),
+            'asset_revisions': _asset_revisions(manifest, selected),
+            'requested': {name: self.pin[name] for name in ('provider', 'model', 'reasoning')},
             'actual_models': sorted(self.observed_models),
             'actual_reasoning': None,
             'coverage': {
                 'input': 'host_verified',
                 'runtime': 'host_verified',
                 'context': manifest['baseline_context']['coverage'],
-                'prompt': 'host_attested' if self._selection is not None else 'unknown',
-                'tool_inventory': 'observed' if self._native_tools == tools else 'unknown',
-                'model': model_coverage,
+                'prompt': 'host_attested' if selected else 'unknown',
+                'tool_inventory': 'observed' if native_tools == tool_names else 'unknown',
+                'model': _model_coverage(self.observed_models, self.pin['model']),
                 'reasoning': 'unknown',
             },
         }
-        if manifest['version'] in (2, 3, 4):
-            receipt.update(version=2, effective_view=_frozen(manifest['effective_view']))
-        if manifest['version'] == 3:
-            from improvement_skill_asset_proof import correlate_asset_reads
-
-            proof = correlate_asset_reads(
-                manifest, workspace, self._asset_events + list(pending_events)
-            )
-            receipt.update(version=3, asset_read_proofs=proof['proofs'])
-            if proof['verdict'] == 'pass':
-                for asset in receipt['asset_revisions']:
-                    asset['observed_use'] = 'observed'
-        if manifest['version'] == 4:
-            from improvement_read_outcome_proof import correlate_read_outcomes, SKILL_TOOL
-
-            proof = correlate_read_outcomes(
-                manifest,
-                workspace,
-                [json.loads(event) for event in self._read_events] + list(pending_events),
-            )
-            delivery = (
-                None if self._native_binding is None else self._native_binding.completed_delivery
-            )
-            receipt.update(
-                version=4,
-                read_outcome_proofs=proof['proofs'],
-                native_input_delivery=_frozen(delivery),
-            )
-            if proof['verdict'] == 'pass':
-                for asset in receipt['asset_revisions']:
-                    if any(
-                        item['tool_name'] == SKILL_TOOL
-                        and item['outcome'] == 'hit'
-                        and item['resource_id'] == asset['id']
-                        for item in proof['proofs']
-                    ):
-                        asset['observed_use'] = 'observed'
-        if manifest['version'] == 5:
-            delivery = (
-                None if self._native_binding is None else self._native_binding.completed_delivery
-            )
-            receipt.update(version=5, native_input_delivery=_frozen(delivery))
+        manifest_version = manifest['version']
+        if manifest_version in (2, 3, 4):
+            receipt['version'] = 2
+            receipt['effective_view'] = _frozen(manifest['effective_view'])
+        if manifest_version == 3:
+            self._add_asset_read_proofs(receipt, manifest, workspace, pending_events)
+        elif manifest_version == 4:
+            self._add_read_outcome_proofs(receipt, manifest, workspace, pending_events)
+        elif manifest_version == 5:
+            receipt['version'] = 5
+            receipt['native_input_delivery'] = _frozen(_completed_delivery(self))
         return receipt
+
+    def _add_asset_read_proofs(self, receipt, manifest, workspace, pending_events):
+        """Version 3: prove skill use from the asset broker's own observations."""
+        from improvement_skill_asset_proof import correlate_asset_reads
+
+        stream = self._asset_events + list(pending_events)
+        proof = correlate_asset_reads(manifest, workspace, stream)
+        receipt['version'] = 3
+        receipt['asset_read_proofs'] = proof['proofs']
+        verdict_passed = proof['verdict'] == 'pass'
+        if verdict_passed:
+            for revision in receipt['asset_revisions']:
+                revision['observed_use'] = 'observed'
+
+    def _add_read_outcome_proofs(self, receipt, manifest, workspace, pending_events):
+        """Version 4: prove skill use from read outcomes, and record the native input delivery."""
+        from improvement_read_outcome_proof import correlate_read_outcomes, SKILL_TOOL
+
+        stream = [json.loads(stored) for stored in self._read_events]
+        stream += list(pending_events)
+        proof = correlate_read_outcomes(manifest, workspace, stream)
+        receipt['version'] = 4
+        receipt['read_outcome_proofs'] = proof['proofs']
+        receipt['native_input_delivery'] = _frozen(_completed_delivery(self))
+        verdict_passed = proof['verdict'] == 'pass'
+        if verdict_passed:
+            for revision in receipt['asset_revisions']:
+                if _skill_hit(proof['proofs'], revision['id'], SKILL_TOOL):
+                    revision['observed_use'] = 'observed'
 
     async def before_query(self):
         self._native_required()
-        if self._started:
+        already_used, self._started = self._started, True
+        if already_used:
             raise ValueError('trial_profile_already_used')
-        self._started = True
-        if self._before_query is None:
+        acknowledge = self._before_query
+        if acknowledge is None:
             raise RuntimeError('host_engine_start_not_acknowledged')
-        await self._before_query()
+        await acknowledge()
+
+    def _check_engine_matches_installation(self, engine):
+        installation = self._installation
+        if installation is None:
+            return
+        if _sha256_text(self.system_prompt) != installation['prompt_hash']:
+            raise ValueError('trial_prompt_installation_mismatch')
+        if Path(engine.cwd).resolve() != Path(installation['workspace']['path']).resolve():
+            raise ValueError('trial_workspace_installation_mismatch')
 
     def options(self, engine):
         self._native_required()
@@ -942,81 +1027,61 @@ class TrialProfile:
 
         if engine.session_id:
             raise ValueError('trial_resume_forbidden')
-        if self._installation is not None:
-            if (
-                hashlib.sha256(self.system_prompt.encode('utf-8')).hexdigest()
-                != self._installation['prompt_hash']
-            ):
-                raise ValueError('trial_prompt_installation_mismatch')
-            if (
-                Path(engine.cwd).resolve()
-                != Path(self._installation['workspace']['path']).resolve()
-            ):
-                raise ValueError('trial_workspace_installation_mismatch')
+        self._check_engine_matches_installation(engine)
+        profile = self
 
         @tool(
             'fixture_read',
             'Read a pinned authorized fixture by snapshot identity and source version',
             {'snapshot_id': str, 'source_version': str},
         )
-        async def fixture_read(args):
-            if self._read_outcome_broker is not None:
-                result = self._read_outcome('mcp__fixture__fixture_read', args)
-                return {
-                    'content': [{'type': 'text', 'text': _json(result)}],
-                    'is_error': result['outcome'] != 'hit',
-                }
-            if isinstance(args, dict) and set(args) == {'snapshot_id', 'source_version'}:
-                result = self.broker.read(
-                    'fixture.read',
-                    {'snapshot_id': args['snapshot_id']},
-                    args['source_version'],
-                    self.broker.grant_hash,
-                )
+        async def fixture_read(arguments):
+            if profile._read_outcome_broker is not None:
+                outcome = profile._read_outcome(_FIXTURE_TOOL, arguments)
+                return _tool_reply(_json(outcome), outcome['outcome'] != 'hit')
+            broker = profile.broker
+            if isinstance(arguments, dict) and set(arguments) == {'snapshot_id', 'source_version'}:
+                selector = {'snapshot_id': arguments['snapshot_id']}
+                version = arguments['source_version']
             else:
-                result = self.broker.read('fixture.read', {}, None, self.broker.grant_hash)
-            return {
-                'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}],
-                'is_error': result['status'] != 'fixture_hit',
-            }
+                selector, version = {}, None
+            outcome = broker.read('fixture.read', selector, version, broker.grant_hash)
+            text = json.dumps(outcome, ensure_ascii=False)
+            return _tool_reply(text, outcome['status'] != 'fixture_hit')
 
         servers = {'fixture': create_sdk_mcp_server('fixture', tools=[fixture_read])}
-        if self._asset_broker is not None or self._read_outcome_broker is not None:
+        if _serves_skill_reads(self):
 
             @tool(
                 'skill_asset_read',
                 'Read the selected immutable trial skill by exact view, asset and content identity',
                 {'view_id': str, 'view_hash': str, 'asset_id': str, 'content_hash': str},
             )
-            async def skill_asset_read(args):
-                if self._read_outcome_broker is not None:
-                    result = self._read_outcome('mcp__skill__skill_asset_read', args)
-                    return {
-                        'content': [{'type': 'text', 'text': _json(result)}],
-                        'is_error': result['outcome'] != 'hit',
+            async def skill_asset_read(arguments):
+                if profile._read_outcome_broker is not None:
+                    outcome = profile._read_outcome(_SKILL_TOOL, arguments)
+                    return _tool_reply(_json(outcome), outcome['outcome'] != 'hit')
+                asset_broker = profile._asset_broker
+                outcome = asset_broker.read(arguments)
+                hit = outcome['status'] == 'skill_asset_hit'
+                if hit:
+                    event = {
+                        'type': 'skill_asset_broker_observation',
+                        'observation': asset_broker.observations[-1],
+                        'session_id': profile._native_session_id,
                     }
-                result = self._asset_broker.read(args)
-                if result['status'] == 'skill_asset_hit':
-                    observation = self._asset_broker.observations[-1]
-                    self._pending_asset_events.append(
-                        _json(
-                            {
-                                'type': 'skill_asset_broker_observation',
-                                'observation': observation,
-                                'session_id': self._native_session_id,
-                            }
-                        )
-                    )
-                return {
-                    'content': [{'type': 'text', 'text': _json(result)}],
-                    'is_error': result['status'] != 'skill_asset_hit',
-                }
+                    profile._pending_asset_events.append(_json(event))
+                return _tool_reply(_json(outcome), not hit)
 
             servers['skill'] = create_sdk_mcp_server('skill', tools=[skill_asset_read])
 
-        async def deny(name, args, context):
-            self.denials.append(
-                {'type': 'tool_denied', 'name': str(name), 'reason': 'outside_trial_fixture_grant'}
+        async def deny(tool_name, _tool_input, _context):
+            profile.denials.append(
+                {
+                    'type': 'tool_denied',
+                    'name': str(tool_name),
+                    'reason': 'outside_trial_fixture_grant',
+                }
             )
             return PermissionResultDeny(
                 message='Only the pinned fixture tool is authorized in this trial'
@@ -1041,171 +1106,159 @@ class TrialProfile:
             permission_mode='default',
             can_use_tool=deny,
             settings='{"fastMode":false,"disableAllHooks":true}',
-            extra_args={
-                'no-session-persistence': None,
-                'disable-slash-commands': None,
-                'no-chrome': None,
-                'restricted': None,
-                'safe-mode': None,
-            },
+            extra_args=dict.fromkeys(_LOCKDOWN_SWITCHES),
             max_buffer_size=8 * 1024 * 1024,
             stderr=engine._on_stderr,
         )
         if self._native_binding is not None:
+            # Only a native binding pins the child's environment; otherwise the SDK default applies.
             options.env = _frozen(self._native_environment)
-        self._selection = {
-            'system_prompt_hash': hashlib.sha256(options.system_prompt.encode('utf-8')).hexdigest()
-        }
+        self._selection = {'system_prompt_hash': _sha256_text(options.system_prompt)}
         return options
 
     def observe(self, message):
-        """Never fabricate a missing usage field or assemble an artifact from narration."""
+        """Turn one SDK message into host events. A missing usage field is never made up, and no
+        artifact is assembled from narration."""
         from claude_agent_sdk import (
             AssistantMessage,
             ResultMessage,
             SystemMessage,
+            ToolResultBlock,
             ToolUseBlock,
             UserMessage,
-            ToolResultBlock,
         )
 
-        events = [json.loads(event) for event in self._pending_asset_events]
-        self._pending_asset_events.clear()
-        if self._read_outcome_broker is not None and not (
-            isinstance(message, SystemMessage) and message.subtype == 'init'
-        ):
-            events.extend(self._flush_read_observations())
-        if isinstance(message, SystemMessage):
-            if message.subtype == 'init':
-                tools = message.data.get('tools')
-                if tools is not None:
-                    if tools != self._tools():
-                        raise ValueError('trial_native_tool_inventory_mismatch')
-                    self._native_tools = list(tools)
-                self._native_session_id = message.data.get('session_id')
-            events.append(
-                {'type': 'native_system', 'subtype': message.subtype, 'data': _frozen(message.data)}
-            )
-            if self._read_outcome_broker is not None and message.subtype == 'init':
-                # Host association uses this actual exclusive stream init; emit
-                # it first so early SDK handler execution cannot precede init.
-                events.extend(self._flush_read_observations())
-        elif isinstance(message, AssistantMessage):
-            if message.model:
-                self.observed_models.add(message.model)
-            events.append(
-                {
-                    'type': 'observation',
-                    'model': message.model,
-                    'message_id': message.message_id,
-                    'usage': _frozen(message.usage),
-                    'session_id': message.session_id,
-                    'error': message.error,
-                }
-            )
-            for block in message.content:
-                if isinstance(block, ToolUseBlock):
-                    self._tool_names[block.id] = block.name
-                    event = {'type': 'tool_call', 'name': block.name, 'id': block.id}
-                    if self._asset_broker is not None or self._read_outcome_broker is not None:
-                        event.update(
-                            input=_frozen(block.input),
-                            session_id=message.session_id or self._native_session_id,
-                        )
-                    events.append(event)
-        elif isinstance(message, UserMessage) and isinstance(message.content, list):
-            for block in message.content:
-                if isinstance(block, ToolResultBlock):
-                    name = self._tool_names.get(block.tool_use_id)
-                    if name is not None and name not in self._tools():
-                        if not block.is_error:
-                            raise ValueError('trial_unknown_tool_execution')
-                        if block.tool_use_id not in self._denied_calls:
-                            denial = {
-                                'type': 'tool_denied',
-                                'name': name,
-                                'tool_use_id': block.tool_use_id,
-                                'reason': 'tool_unavailable_in_trial',
-                            }
-                            self._denied_calls.add(block.tool_use_id)
-                            self.denials.append(denial)
-                            events.append(denial)
-                    event = {
-                        'type': 'tool_result',
-                        'id': block.tool_use_id,
-                        'is_error': block.is_error,
-                    }
-                    if self._asset_broker is not None or self._read_outcome_broker is not None:
-                        # UserMessage has no session field in the pinned SDK. This
-                        # is the initialized client stream, not an invented wire field.
-                        event.update(
-                            content=_frozen(block.content),
-                            native_is_error=block.is_error,
-                            session_id=self._native_session_id,
-                        )
-                    events.append(event)
-        elif isinstance(message, ResultMessage):
-            if self._native_session_id and self._native_session_id != message.session_id:
-                raise ValueError('trial_native_session_mismatch')
-            events.append(
-                {
-                    'type': 'usage',
-                    'usage': _frozen(message.usage),
-                    'cost_usd': message.total_cost_usd,
-                    'model_usage': _frozen(message.model_usage),
-                    'session_id': message.session_id,
-                }
-            )
-            content = message.result
-            artifact_status = 'unknown'
-            if isinstance(content, str) and len(content.encode('utf-8')) <= MAX_ASSET_BYTES:
-                events.append(
-                    {
-                        'type': 'artifact',
-                        'content': content,
-                        'hash': hashlib.sha256(content.encode('utf-8')).hexdigest(),
-                    }
-                )
-                artifact_status = 'observed'
-            receipt = self.installation_receipt(message.session_id, pending_events=events)
-            if receipt is not None:
-                events.append(
-                    {'type': 'installation_receipt', 'receipt': receipt, 'hash': _hash(receipt)}
-                )
-            events.append(
-                {
-                    'type': 'terminal',
-                    'subtype': message.subtype,
-                    'is_error': message.is_error,
-                    'artifact_status': artifact_status,
-                    'session_id': message.session_id,
-                    'api_error_status': message.api_error_status,
-                    'errors': _frozen(message.errors),
-                    'actual_models': sorted(self.observed_models),
-                    'actual_reasoning_coverage': 'unknown',
-                }
-            )
-        if self._asset_broker is not None:
-            self._asset_events.extend(
-                _frozen(
-                    [
-                        event
-                        for event in events
-                        if event['type']
-                        in (
-                            'native_system',
-                            'tool_call',
-                            'tool_result',
-                            'skill_asset_broker_observation',
-                        )
-                    ]
-                )
-            )
-        if self._read_outcome_broker is not None:
-            self._read_events.extend(
-                _json(event)
-                for event in events
-                if event['type']
-                in ('native_system', 'tool_call', 'tool_result', 'trial_read_broker_observation')
-            )
+        queued, self._pending_asset_events = self._pending_asset_events, []
+        events = [json.loads(stored) for stored in queued]
+        reads_brokered = self._read_outcome_broker is not None
+        asset_brokered = self._asset_broker is not None
+        is_init = isinstance(message, SystemMessage) and message.subtype == 'init'
+        if reads_brokered and not is_init:
+            events += self._flush_read_observations()
+        match message:
+            case SystemMessage():
+                _system_events(self, message, events)
+                if reads_brokered and is_init:
+                    # The host ties reads to this real, exclusive init, so it goes out first
+                    # and no early SDK handler can come before it.
+                    events += self._flush_read_observations()
+            case AssistantMessage():
+                uses = [block for block in message.content if isinstance(block, ToolUseBlock)]
+                _assistant_events(self, message, events, uses)
+            case UserMessage(content=list()):
+                results = [block for block in message.content if isinstance(block, ToolResultBlock)]
+                _tool_result_events(self, results, events)
+            case ResultMessage():
+                _result_events(self, message, events)
+        if asset_brokered:
+            kept = [event for event in events if event['type'] in _ASSET_EVENT_TYPES]
+            self._asset_events.extend(_frozen(kept))
+        if reads_brokered:
+            self._read_events += [
+                _json(event) for event in events if event['type'] in _READ_EVENT_TYPES
+            ]
         return events
+
+
+def _system_events(profile, message, events):
+    if message.subtype == 'init':
+        reported_tools = message.data.get('tools')
+        if reported_tools is not None:
+            if reported_tools != profile._tools():
+                raise ValueError('trial_native_tool_inventory_mismatch')
+            profile._native_tools = list(reported_tools)
+        profile._native_session_id = message.data.get('session_id')
+    events.append(
+        {'type': 'native_system', 'subtype': message.subtype, 'data': _frozen(message.data)}
+    )
+
+
+def _assistant_events(profile, message, events, tool_uses):
+    model = message.model
+    if model:
+        profile.observed_models.add(model)
+    events.append(
+        {
+            'type': 'observation',
+            'model': message.model,
+            'message_id': message.message_id,
+            'usage': _frozen(message.usage),
+            'session_id': message.session_id,
+            'error': message.error,
+        }
+    )
+    detailed = _serves_skill_reads(profile)
+    for use in tool_uses:
+        profile._tool_names[use.id] = use.name
+        call = {'type': 'tool_call', 'name': use.name, 'id': use.id}
+        if detailed:
+            call['input'] = _frozen(use.input)
+            call['session_id'] = message.session_id or profile._native_session_id
+        events.append(call)
+
+
+def _tool_result_events(profile, results, events):
+    detailed = _serves_skill_reads(profile)
+    for outcome in results:
+        call_id, failed = outcome.tool_use_id, outcome.is_error
+        tool_name = profile._tool_names.get(call_id)
+        if tool_name is not None and tool_name not in profile._tools():
+            # A tool outside the grant may only come back as an error, and is logged once.
+            if not failed:
+                raise ValueError('trial_unknown_tool_execution')
+            if call_id not in profile._denied_calls:
+                profile._denied_calls.add(call_id)
+                denial = {
+                    'type': 'tool_denied',
+                    'name': tool_name,
+                    'tool_use_id': call_id,
+                    'reason': 'tool_unavailable_in_trial',
+                }
+                profile.denials.append(denial)
+                events.append(denial)
+        result = {'type': 'tool_result', 'id': call_id, 'is_error': failed}
+        if detailed:
+            # The pinned SDK puts no session on a UserMessage; the id used is the one of the
+            # initialised client stream, not a field invented for the wire.
+            result['content'] = _frozen(outcome.content)
+            result['native_is_error'] = failed
+            result['session_id'] = profile._native_session_id
+        events.append(result)
+
+
+def _result_events(profile, message, events):
+    known_session = profile._native_session_id
+    if known_session and known_session != message.session_id:
+        raise ValueError('trial_native_session_mismatch')
+    events.append(
+        {
+            'type': 'usage',
+            'usage': _frozen(message.usage),
+            'cost_usd': message.total_cost_usd,
+            'model_usage': _frozen(message.model_usage),
+            'session_id': message.session_id,
+        }
+    )
+    final_text = message.result
+    artifact_status = 'unknown'
+    if isinstance(final_text, str) and len(final_text.encode('utf-8')) <= MAX_ASSET_BYTES:
+        events.append({'type': 'artifact', 'content': final_text, 'hash': _sha256_text(final_text)})
+        artifact_status = 'observed'
+    installed = profile.installation_receipt(message.session_id, pending_events=events)
+    if installed is not None:
+        events.append(
+            {'type': 'installation_receipt', 'receipt': installed, 'hash': _hash(installed)}
+        )
+    events.append(
+        {
+            'type': 'terminal',
+            'subtype': message.subtype,
+            'is_error': message.is_error,
+            'artifact_status': artifact_status,
+            'session_id': message.session_id,
+            'api_error_status': message.api_error_status,
+            'errors': _frozen(message.errors),
+            'actual_models': sorted(profile.observed_models),
+            'actual_reasoning_coverage': 'unknown',
+        }
+    )

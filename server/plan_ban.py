@@ -1,251 +1,360 @@
-"""A plan account its provider LOCKED (terms of service): the breaker that stops Naota moving to the card's next account.
+"""Breaker for a plan account its provider LOCKED (terms of service): keep Naota off the card's other accounts.
 
-A provider can lock a plan account; Google's sentence for Antigravity reads "This service has been
-disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product."
-Google's consumer FAQ calls wrapping `agy` in other apps and automated account rotation unsupported. Until now a lock
-read as one more refused run: the account rested 6 hours (aux_engine.cooldown_for, a 403) while the same job ran at
-once on the card's next Google account, and the locked one was tried again 6 hours later. The owner keeps rotation on
-subscription plans and the people who use it accept that risk; this module does what Naota can: not make a lock worse.
+Providers can lock a plan account. Google's wording for Antigravity is "This service has been
+disabled in this account for violation of Terms of Service. Please submit an appeal to continue
+using this product." Google's consumer FAQ lists wrapping `agy` inside other apps, and automated
+account rotation, as unsupported. Before this module a lock looked like any other refused run: the
+account rested for 6 hours (aux_engine.cooldown_for, a 403), the same job ran straight away on the
+card's next Google account, and the locked account was retried 6 hours later. The owner keeps
+rotation on for subscription plans and its users accept that risk; what Naota can do is avoid
+making a lock worse.
 
-The breaker: the first lock seen on a plan card pauses the WHOLE card (every account of it). Chat turns, customer bots,
-workflow steps, team turns and background work then use the next card of the usage order, never another account of
-the locked card. The owner is told once, with what to do. The pause is kept over a restart and lifts when the owner
-turns off or removes the locked account on the Models page (plan_accounts.save) or chooses the card on purpose
-(main._clear_pin_limit), so the remaining accounts only run again after a person has looked.
+How the breaker works: the first lock seen on a plan card pauses the WHOLE card, all of its
+accounts. Chat turns, customer bots, workflow steps, team turns and background work then move to
+the next card in the usage order, never to another account of the locked card. The owner gets one
+notice saying what to do. The pause survives a restart, and lifts once the owner switches off or
+removes the locked account on the Models page (plan_accounts.save) or picks the card deliberately
+(main._clear_pin_limit), so the remaining accounts only run again after a person has checked.
 
-Only text the PROVIDER prints for a locked account trips it, and only in an engine's own error (an `error` event, a
-failed final, an HTTP error): never in an answer, which can carry text a customer, an email or a web page wrote, so no
-customer can pause the owner's card by making a bot repeat the sentence. A quota refusal or a lost sign-in never trips
-it. While a card is paused, a caller that runs it anyway gets the LOCKED account (plan_accounts.fallback), which the
-provider refuses again, never a healthy one. The app is imported lazily (config, inbox, plan_accounts), so the
-detector can be tested alone.
+Only the provider's own wording for a locked account trips it, and only inside an engine's own
+error (an `error` event, a failed final, an HTTP error). Answers never count, since an answer can
+quote text from a customer, an email or a web page, and no customer should be able to pause the
+owner's card by getting a bot to repeat the sentence. A quota refusal or a lost sign-in never trips
+it. While a card is paused, a caller that runs it anyway receives the LOCKED account
+(plan_accounts.fallback), which the provider refuses again, never a healthy one. config, inbox and
+plan_accounts are imported lazily so the detector can be tested on its own.
 
-Paths that call a plan's HTTP door themselves (ChatGPT: the Responses calls of bots, the owner's text-only turns and
-image look-ups in engine via bot_oauth_rotation, dictation in stt, image vision, image generation, ChatGPT Live) use
-the same breaker: a lock they meet trips it (`note_error`), and while the card is paused they refuse
-here with `refusal` instead of calling the account, so a voice call or a dictated sentence never reaches a healthy
-account of a paused card either.
+Paths that call a plan's HTTP endpoint directly (ChatGPT: bots' Responses calls, the owner's
+text-only turns and image look-ups in engine via bot_oauth_rotation, dictation in stt, image
+vision, image generation, ChatGPT Live) share this breaker: a lock they hit trips it
+(`note_error`), and while the card is paused they refuse here with `refusal` rather than call the
+account, so a voice call or a dictated sentence never reaches a healthy account of a paused card.
 """
+
 from __future__ import annotations
 
 import json
 import os
 import sys
-import time
+from contextlib import suppress
 from pathlib import Path
+from time import time as _now
 
-# What a provider says when it locked the account, lower case, matched inside one line. The first two are Google's
-# sentence as users quoted it on Google's forum (Antigravity CLI, Gemini CLI, December 2026). OpenAI names a
-# deactivated account `account_deactivated`; Anthropic's API says "This organization has been disabled."
-_PATTERNS = (
-    "disabled in this account for violation of terms of service",
-    "submit an appeal to continue using this product",
-    "account_deactivated", "account has been deactivated",
-    "organization has been disabled",
+# Lower-case phrases a provider uses for a locked account, matched within a single line. The first
+# two are Google's sentence as quoted by users on Google's forum (Antigravity CLI, Gemini CLI,
+# December 2026). OpenAI calls a deactivated account `account_deactivated`; Anthropic's API says
+# "This organization has been disabled."
+_LOCK_PHRASES = (
+    'disabled in this account for violation of terms of service',
+    'submit an appeal to continue using this product',
+    'account_deactivated',
+    'account has been deactivated',
+    'organization has been disabled',
 )
-# A line about an MCP server is that server's account, never the plan's (as signin_loss._NOT_THE_PLAN).
-_NOT_THE_PLAN = ("mcp",)
+# Lines about an MCP server concern that server's account, not the plan (like signin_loss._NOT_THE_PLAN).
+_NOT_THE_PLAN = ('mcp',)
 ERROR_SCAN_CHARS = 2000
 
-_FILE = "plan_bans.json"
-_NAMES = {"antigravity-cli": "Antigravity CLI", "openai-oauth": "ChatGPT", "grok-cli": "Grok Build",
-          "anthropic-cli": "Claude Code"}
-_cache = {"key": None, "data": {}}
+_STATE_FILE = 'plan_bans.json'
+_CARD_NAMES = {
+    'antigravity-cli': 'Antigravity CLI',
+    'openai-oauth': 'ChatGPT',
+    'grok-cli': 'Grok Build',
+    'anthropic-cli': 'Claude Code',
+}
+_DETAIL_LIMIT = 300
+_cache = {'key': None, 'data': {}}
+
+
+def _log(message: str) -> None:
+    print(f'[plan ban] {message}', file=sys.stderr)
+
+
+def _bilingual(vietnamese: str, english: str) -> str:
+    import localefmt
+
+    return localefmt.chu(vietnamese, english)
+
+
+def _card_name(provider: str) -> str:
+    return _CARD_NAMES.get(provider, provider)
+
+
+def _is_lock_line(line: str) -> bool:
+    about_mcp = any(marker in line for marker in _NOT_THE_PLAN)
+    return not about_mcp and any(phrase in line for phrase in _LOCK_PHRASES)
 
 
 def is_ban_error(text) -> bool:
-    """Whether an engine's own ERROR says the provider locked the plan account. Never pass it an answer (see above)."""
-    raw = str(text or "").strip()
-    if not raw:
-        return False
-    for line in raw[:ERROR_SCAN_CHARS].lower().splitlines():
-        if any(skip in line for skip in _NOT_THE_PLAN):
-            continue
-        if any(p in line for p in _PATTERNS):
-            return True
-    return False
+    """True when an engine's own ERROR says the provider locked the plan account.
+
+    Never give it an answer (see the module note).
+    """
+    head = str(text or '').strip()[:ERROR_SCAN_CHARS].lower()
+    return any(_is_lock_line(line) for line in head.splitlines())
 
 
 def _path() -> Path:
-    import config as cfgmod
-    return Path(cfgmod.STATE_DIR) / _FILE
+    """Where the locks are kept: plan_bans.json in Naota's state folder."""
+    import config
+
+    return Path(config.STATE_DIR) / _STATE_FILE
 
 
-def _load() -> dict:
-    """{provider: {account_id: {'at': epoch, 'text': str}}}, re-read only when the file changed."""
-    p = _path()
+def _fingerprint(target: Path):
+    """(path, mtime, size) of the state file, or None when it cannot be read."""
     try:
-        st = p.stat()
-        key = (str(p), st.st_mtime_ns, st.st_size)
+        info = target.stat()
     except OSError:
-        _cache.update(key=None, data={})
+        return None
+    return str(target), info.st_mtime_ns, info.st_size
+
+
+def _parse(target: Path) -> dict:
+    try:
+        parsed = json.loads(target.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
         return {}
-    if _cache["key"] != key:
-        try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            d = {}
-        _cache.update(key=key, data=d if isinstance(d, dict) else {})
-    return _cache["data"]
+    return parsed if isinstance(parsed, dict) else {}
 
 
-def _save(d: dict) -> None:
-    p = _path()
-    tmp = p.with_name(p.name + ".tmp")
+def _state() -> dict:
+    """{provider: {account_id: {'at': epoch, 'text': str}}}, read again only after the file changes."""
+    target = _path()
+    fingerprint = _fingerprint(target)
+    if fingerprint is None:
+        _cache.update(key=None, data={})
+    elif _cache['key'] != fingerprint:
+        _cache.update(key=fingerprint, data=_parse(target))
+    return _cache['data']
+
+
+def _store(state: dict) -> None:
+    target = _path()
+    staging = target.with_name(target.name + '.tmp')
     try:
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, p)
-    except OSError as e:
-        print(f"[plan ban] save: {type(e).__name__}: {e}", file=sys.stderr)
-    _cache["key"] = None
+        staging.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+        _private_mode(staging)
+        os.replace(staging, target)
+    except OSError as exc:
+        _log(f'save: {type(exc).__name__}: {exc}')
+    _cache['key'] = None
 
 
-def locked(provider: str) -> dict:
-    """{account_id: {'at', 'text'}} of the card's accounts known to be locked."""
-    d = _load().get(str(provider or ""))
-    return dict(d) if isinstance(d, dict) else {}
+def _private_mode(path: Path) -> None:
+    """Owner-only permissions where the OS supports them (not on Windows)."""
+    with suppress(OSError):
+        os.chmod(path, 0o600)
 
 
-def paused(provider: str) -> bool:
-    """Whether the breaker holds the card: one of its accounts is locked and the owner has not acted yet."""
-    return bool(locked(provider))
+def _copy_cards(state: dict) -> dict:
+    """A writable copy holding only well-formed cards."""
+    return {card: dict(accounts) for card, accounts in state.items() if isinstance(accounts, dict)}
 
 
-def trip(provider: str, account: str, text, now: float = None, tell: bool = True) -> bool:
-    """Record that `account` of plan card `provider` was locked; the card pauses. True when the card was running until
-    now (the owner is then told once). Never raises: a mark must not turn one failure into two."""
-    prov, acc = str(provider or ""), str(account or "") or "main"
-    if not prov:
+def locked(provider) -> dict:
+    """{account_id: {'at', 'text'}} for the card's accounts known to be locked."""
+    entry = _state().get(str(provider or ''))
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def paused(provider) -> bool:
+    """True while the breaker holds the card: an account is locked and the owner has not acted."""
+    return len(locked(provider)) > 0
+
+
+def _model_accounts(provider: str) -> list:
+    import config
+    import plan_accounts
+
+    model_settings = config.read_settings().get('model') or {}
+    return plan_accounts.accounts(model_settings, provider)
+
+
+def _owner_turned_off(provider: str, account: str) -> bool:
+    """True when the owner switched this account off on the Models page and another account of
+    the card is still on, so the card runs without it.
+
+    False when that cannot be told, and when no other account is on: a card left with only a
+    switched-off account still runs on it (plan_accounts.current), so its lock must still pause the
+    card and be reported.
+    """
+
+    def decide() -> bool:
+        roster = _model_accounts(provider)
+        this_off = any(entry['id'] == account and not entry['enabled'] for entry in roster)
+        return this_off and any(entry['enabled'] for entry in roster if entry['id'] != account)
+
+    # Unknown counts as "on", so the lock is still recorded.
+    return _safely(decide, False)
+
+
+def _record(card: str, account: str, text, now, tell: bool) -> bool:
+    state = _copy_cards(_state())
+    first_lock = not state.get(card)
+    if account in state.get(card, {}):
         return False
-    if _switched_off(prov, acc):
-        # The owner already turned this account off (the step the notice asks for after a lock), so it no longer runs
-        # the card. Paths that always use account 1's token (dictation, image vision, text-only turns) still meet its
-        # lock; recording it again would pause the healthy accounts the owner kept on, silently (the notice is
-        # deduplicated). Same rule as `forget`.
+    when = _now() if now is None else now
+    summary = ' '.join(str(text or '').split())[:_DETAIL_LIMIT]
+    state.setdefault(card, {})[account] = {'at': float(when), 'text': summary}
+    _store(state)
+    _log(f'{card} account {account} was locked by its provider: the card is paused')
+    if tell and first_lock:
+        _notify_owner(card, account, summary)
+    return first_lock
+
+
+def trip(provider, account, text, now: float | None = None, tell: bool = True) -> bool:
+    """Record that `account` of plan card `provider` is locked, which pauses the card.
+
+    Returns True when the card was running until now (the owner is then told once). Never raises:
+    recording a failure must not cause a second one.
+    """
+    card = str(provider or '')
+    who = str(account or '') or 'main'
+    # The owner has already switched this account off (the step the notice asks for after a lock),
+    # so it no longer runs the card. Paths that always take account 1's token (dictation, image
+    # vision, text-only turns) still run into its lock; recording it again would quietly pause the
+    # healthy accounts the owner left on (the notice is deduplicated). `forget` follows the same rule.
+    if not card or _owner_turned_off(card, who):
         return False
     try:
-        d = {k: dict(v) for k, v in _load().items() if isinstance(v, dict)}
-        first = not d.get(prov)
-        if acc in d.get(prov, {}):
-            return False
-        d.setdefault(prov, {})[acc] = {"at": float(time.time() if now is None else now),
-                                       "text": " ".join(str(text or "").split())[:300]}
-        _save(d)
-        print(f"[plan ban] {prov} account {acc} was locked by its provider: the card is paused", file=sys.stderr)
-        if tell and first:
-            _tell(prov, acc, d[prov][acc]["text"])
-        return first
-    except Exception as e:  # noqa: BLE001
-        print(f"[plan ban] trip {prov}: {type(e).__name__}: {e}", file=sys.stderr)
+        return _record(card, who, text, now, tell)
+    except Exception as exc:  # noqa: BLE001
+        _log(f'trip {card}: {type(exc).__name__}: {exc}')
         return False
 
 
-def _switched_off(provider: str, account: str) -> bool:
-    """Whether the owner turned this account of the card off on the Models page while another account of the card stays
-    on (the card then runs without it). False when unknown, and when no other account is on: a card left with only a
-    switched-off account still runs on it (plan_accounts.current), so its lock must still pause the card and be told."""
+def note_error(provider: str, text, account: str = 'main') -> bool:
+    """An engine's own error on a path that calls the plan directly: trip the breaker if it is a lock.
+
+    True when this paused the card. Never give it an answer (see the module note).
+    """
+    return is_ban_error(text) and trip(provider, account, text)
+
+
+def refusal(provider) -> str:
+    """The error a direct-call path returns instead of calling a paused card; "" when it runs.
+
+    The wording matches neither the lock sentence nor a lost sign-in, so it cannot trip or mark
+    anything itself.
+    """
+    if paused(provider) is False:
+        return ''
+    name = _card_name(provider)
+    english = f"{name} is paused because its provider locked one of the card's accounts."
+    vietnamese = (
+        f'{name} đang tạm ngắt vì nhà cung cấp đã khoá một tài khoản của thẻ. '
+        'Xem thông báo ở chuông để mở lại.'
+    )
+    full_english = english + ' See the notice in the bell to reopen it.'
+    # Without the locale helper, the plain English line is enough.
+    return _safely(lambda: _bilingual(vietnamese, full_english), english)
+
+
+def forget(provider, account_ids) -> bool:
+    """The owner switched off or removed these accounts: drop their locks; the card runs again
+    once none is left."""
+    card = str(provider or '')
+    gone = {str(item) for item in account_ids or ()}
+    state = _state()
+    current = state.get(card)
+    touched = isinstance(current, dict) and bool(gone & set(current))
+    if touched:
+        state = _copy_cards(state)
+        remaining = {key: value for key, value in state[card].items() if key not in gone}
+        if remaining:
+            state[card] = remaining
+        else:
+            del state[card]
+        _store(state)
+    return touched
+
+
+def clear(provider) -> bool:
+    """The owner picked the card deliberately: drop every lock on it. True when there was one."""
+    card = str(provider or '')
+    state = _state()
+    had_locks = bool(state.get(card))
+    if had_locks:
+        _store({key: value for key, value in state.items() if key != card})
+    return had_locks
+
+
+def _safely(compute, fallback):
+    """compute(), or `fallback` when it raises (settings unreadable, odd data)."""
     try:
-        import config as cfgmod
-        import plan_accounts
-        lst = plan_accounts.accounts(cfgmod.read_settings().get("model") or {}, provider)
-        return any(a["id"] == account and not a["enabled"] for a in lst) and any(
-            a["enabled"] for a in lst if a["id"] != account)
-    except Exception:  # noqa: BLE001 - unknown is "on": a lock is still recorded
-        return False
+        return compute()
+    except Exception:  # noqa: BLE001
+        return fallback
 
 
-def note_error(provider: str, text, account: str = "main") -> bool:
-    """An engine's own error on a path that calls the plan directly: trip the breaker when it is the provider's lock.
-    True when this paused the card. Never pass it an answer (see the module note)."""
-    return trip(provider, account, text) if is_ban_error(text) else False
+def _listed_names(provider: str, account: str):
+    roster = _model_accounts(provider)
+    position = next((i for i, entry in enumerate(roster) if entry['id'] == account), None)
+    if position is None:
+        return None
+    several = len(roster) > 1
+    label = roster[position]['label']
+    if label:
+        return label, label, several
+    return f'tài khoản {position + 1}', f'account {position + 1}', several
 
 
-def refusal(provider: str) -> str:
-    """The error a path that calls the plan directly gives instead of calling it while the card is paused; "" when the
-    card runs. Worded so it matches neither the lock sentence nor a lost sign-in (it must not trip or mark anything)."""
-    if not paused(provider):
-        return ""
-    name = _NAMES.get(provider, provider)
+def _account_names(provider: str, account: str) -> tuple:
+    """(Vietnamese name, English name, several) for an account as the Models page shows it.
+
+    The name is its label, or else its position in the card's list. `several` is True when the
+    card holds more than one account, so the page shows the list with its Off and Remove buttons.
+    """
+    named = _safely(lambda: _listed_names(provider, account), None)
+    if named is not None:
+        return named
+    if account == 'main':
+        return 'tài khoản 1', 'account 1', False
+    return 'một tài khoản', 'one account', True
+
+
+def _next_steps(vi_account: str, en_account: str, several: bool) -> tuple:
+    """(Vietnamese, English) advice on how to reopen the card."""
+    if not several:
+        return (
+            'Khi tài khoản đã được mở lại, chọn lại thẻ làm model chính ở trang Models để dùng tiếp.',
+            'Once the account is reopened, choose the card as the main model again on the Models '
+            'page to use it.',
+        )
+    return (
+        f'Ở trang Models, Tắt hoặc Gỡ {vi_account} trong danh sách tài khoản của thẻ thì thẻ chạy '
+        'lại bằng các tài khoản còn lại; chọn lại thẻ làm model chính cũng mở lại.',
+        f"On the Models page, turn off or remove {en_account} in the card's account list and the "
+        'card runs again on the other accounts; choosing the card as the main model again also '
+        'reopens it.',
+    )
+
+
+def _notify_owner(provider: str, account: str, detail: str) -> None:
+    name = _card_name(provider)
+    vi_account, en_account, several = _account_names(provider, account)
+    vi_steps, en_steps = _next_steps(vi_account, en_account, several)
+    vi_detail = f' Chi tiết: {detail}' if detail else ''
+    en_detail = f' Details: {detail}' if detail else ''
+    vietnamese = (
+        f'{name}: {vi_account} vừa bị nhà cung cấp khoá (báo vi phạm điều khoản). Naota đã tạm '
+        f'ngắt cả thẻ {name} và KHÔNG tự chuyển sang tài khoản khác của thẻ này; việc mới chạy bằng '
+        'model kế tiếp trong thứ tự (nếu có). Nên làm: kháng nghị theo email của nhà cung cấp. '
+        f'{vi_steps}{vi_detail}'
+    )
+    english = (
+        f'{name}: {en_account} was just locked by its provider (a terms of service violation). '
+        f'Naota paused the whole {name} card and will NOT move to another account of it; new work '
+        "runs on the next model in the order (if any). What to do: appeal through the provider's "
+        f'email. {en_steps}{en_detail}'
+    )
     try:
-        import localefmt
-        return localefmt.chu(
-            f"{name} đang tạm ngắt vì nhà cung cấp đã khoá một tài khoản của thẻ. Xem thông báo ở chuông để mở lại.",
-            f"{name} is paused because its provider locked one of the card's accounts. See the notice in the bell "
-            "to reopen it.")
-    except Exception:  # noqa: BLE001 - the plain English line
-        return f"{name} is paused because its provider locked one of the card's accounts."
+        from inbox import add as add_notice
 
-
-def forget(provider: str, account_ids) -> bool:
-    """The owner turned off or removed these accounts: their locks go, and the card runs again once none is left."""
-    prov = str(provider or "")
-    ids = {str(a) for a in (account_ids or ())}
-    d = _load()
-    cur = d.get(prov)
-    if not isinstance(cur, dict) or not ids & set(cur):
-        return False
-    d = {k: dict(v) for k, v in d.items() if isinstance(v, dict)}
-    for a in ids:
-        d[prov].pop(a, None)
-    if not d[prov]:
-        d.pop(prov)
-    _save(d)
-    return True
-
-
-def clear(provider: str) -> bool:
-    """The owner chose the card on purpose: every lock of it goes. True when there was one."""
-    prov = str(provider or "")
-    d = _load()
-    if not d.get(prov):
-        return False
-    _save({k: v for k, v in d.items() if k != prov})
-    return True
-
-
-def _account_info(provider: str, account: str) -> tuple:
-    """(vi name, en name, several) of an account as the Models page shows it: its label, or its place in the card's
-    list. `several`: the card holds more than one account, so the page draws the list with its Off and Remove."""
-    try:
-        import config as cfgmod
-        import plan_accounts
-        lst = plan_accounts.accounts(cfgmod.read_settings().get("model") or {}, provider)
-        for i, a in enumerate(lst):
-            if a["id"] == account:
-                if a["label"]:
-                    return a["label"], a["label"], len(lst) > 1
-                return f"tài khoản {i + 1}", f"account {i + 1}", len(lst) > 1
-    except Exception:  # noqa: BLE001 - a plain name only
-        pass
-    return ("tài khoản 1", "account 1", False) if account == "main" else ("một tài khoản", "one account", True)
-
-
-def _tell(provider: str, account: str, detail: str) -> None:
-    name = _NAMES.get(provider, provider)
-    vi_acc, en_acc, several = _account_info(provider, account)
-    if several:
-        vi_do = (f"Ở trang Models, Tắt hoặc Gỡ {vi_acc} trong danh sách tài khoản của thẻ thì thẻ chạy lại bằng các "
-                 "tài khoản còn lại; chọn lại thẻ làm model chính cũng mở lại.")
-        en_do = (f"On the Models page, turn off or remove {en_acc} in the card's account list and the card runs again "
-                 "on the other accounts; choosing the card as the main model again also reopens it.")
-    else:
-        vi_do = "Khi tài khoản đã được mở lại, chọn lại thẻ làm model chính ở trang Models để dùng tiếp."
-        en_do = "Once the account is reopened, choose the card as the main model again on the Models page to use it."
-    try:
-        import inbox
-        import localefmt
-        inbox.add(localefmt.chu(
-            f"{name}: {vi_acc} vừa bị nhà cung cấp khoá (báo vi phạm điều khoản). Naota đã tạm ngắt cả thẻ {name} và "
-            "KHÔNG tự chuyển sang tài khoản khác của thẻ này; việc mới chạy bằng model kế tiếp trong thứ tự (nếu có). "
-            f"Nên làm: kháng nghị theo email của nhà cung cấp. {vi_do}" + (f" Chi tiết: {detail}" if detail else ""),
-            f"{name}: {en_acc} was just locked by its provider (a terms of service violation). Naota paused the whole "
-            f"{name} card and will NOT move to another account of it; new work runs on the next model in the order "
-            f"(if any). What to do: appeal through the provider's email. {en_do}"
-            + (f" Details: {detail}" if detail else "")),
-            kind="system", dedup=f"plan-ban:{provider}:{account}")
-    except Exception as e:  # noqa: BLE001 - a missed notice never fails the turn
-        print(f"[plan ban] notice {provider}: {type(e).__name__}: {e}", file=sys.stderr)
+        add_notice(
+            _bilingual(vietnamese, english), kind='system', dedup=f'plan-ban:{provider}:{account}'
+        )
+    except Exception as exc:  # noqa: BLE001 - a missed notice must never fail the turn
+        _log(f'notice {provider}: {type(exc).__name__}: {exc}')

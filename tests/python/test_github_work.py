@@ -1,10 +1,11 @@
-"""What github_work.after_turn does once a chat turn ends.
+"""What github_work.after_turn does once a chat turn has finished.
 
-    python tests/run.py github_work      (offline: a local fake GitHub plus bare repos; needs git and bash)
+Run with: python tests/run.py github_work
+(offline: a local fake GitHub and bare repos; git and bash must be installed)
 
-Phase G2 rules: when a turn changed an attached repo, the quality gate runs and its result is
-posted back into that chat; an unchanged turn runs nothing; a failing check is reported as a
-failure; and a chat with no repos costs nothing at all.
+Phase G2 rules: when a turn changed an attached repo, the quality gate runs and its verdict is
+posted into that chat; a turn with no changes runs nothing; a red check is reported as red; and a
+chat with no repos attached costs nothing at all.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,110 +29,117 @@ os.environ['NAOTA_GITHUB_API'] = fake.url
 import github_repos  # noqa: E402
 import github_work  # noqa: E402
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
 REPO = 'acme/app'
 CHECK_COMMAND = 'bash check.sh'
-# check.sh only passes once src/a.py says a = 2.
-REPO_FILES = {
-    'README.md': 'app\n',
-    'src/a.py': 'a = 1\n',
-    'check.sh': "grep -q 'a = 2' src/a.py\n",
-}
-
-chat_posts = []  # (session id, text, ok)
+messages = []  # (session id, text, passed) for every verdict posted into a chat
 
 
-async def record_post(sid, text, ok):
-    chat_posts.append((sid, text, ok))
+async def record_message(session_id, text, passed):
+    messages.append((session_id, text, passed))
 
 
-github_work.configure(notify=record_post)
-BRAIN = tempfile.mkdtemp(prefix='brain-')
-fake.add_repo(REPO, files=REPO_FILES)
+github_work.configure(notify=record_message)
+brain_dir = tempfile.mkdtemp(prefix='brain-')
+fake.add_repo(
+    REPO,
+    files={
+        'README.md': 'app\n',
+        'src/a.py': 'a = 1\n',
+        'check.sh': "grep -q 'a = 2' src/a.py\n",
+    },
+)
 github_repos.connect(GOOD_TOKEN)
-attached = github_repos.attach('chat', BRAIN, BRAIN, [REPO])
+attached = github_repos.attach('chat', brain_dir, brain_dir, [REPO])
 worktree = Path(attached['repos'][0]['worktree'])
-github_repos.set_checks(BRAIN, REPO, [{'run': CHECK_COMMAND}])
+github_repos.set_checks(brain_dir, REPO, [{'run': CHECK_COMMAND}])
 
 
-def end_turn(session='chat'):
-    return asyncio.run(github_work.after_turn(session, BRAIN))
+def finish_turn(session='chat'):
+    return asyncio.run(github_work.after_turn(session, brain_dir))
 
 
-def set_value(value):
+def edit_source(value):
     (worktree / 'src/a.py').write_text(f'a = {value}\n', encoding='utf-8')
 
 
-expect('a turn that changed nothing runs no gate', end_turn() == [] and chat_posts == [])
+def last_message():
+    return messages[-1]
 
-set_value(3)
-reports = end_turn()
-expect(
-    'a changed repo is gated after the turn', len(reports) == 1 and reports[0]['full_name'] == REPO
-)
-last_sid, last_text, last_ok = chat_posts[-1]
-expect(
-    'criterion 5: the failing check is reported as a failure',
-    reports[0]['ok'] is False and last_ok is False,
-)
-expect(
-    'the chat message names the repo and the failing command',
-    last_sid == 'chat' and REPO in last_text and CHECK_COMMAND in last_text,
-)
-posts_so_far = len(chat_posts)
-expect('the same state is not gated twice', end_turn() == [] and len(chat_posts) == posts_so_far)
 
-# After a restart the memory of gated states is gone, so the same red state is gated again. Its
-# fix was already requested, so no new turn starts and the row must not be left "running"
-# (that left the chat icon pulsing orange forever).
+check('no gate runs after a turn that changed nothing', finish_turn() == [] and messages == [])
+
+edit_source(3)
+reports = finish_turn()
+check(
+    'the changed repo is gated when the turn ends',
+    len(reports) == 1 and reports[0]['full_name'] == REPO,
+)
+check(
+    'criterion 5: a failing check comes back as a failure',
+    reports[0]['ok'] is False and last_message()[2] is False,
+)
+session_id, text, _ = last_message()
+check(
+    'the chat message names both the repo and the failing command',
+    session_id == 'chat' and REPO in text and CHECK_COMMAND in text,
+)
+count_before = len(messages)
+check(
+    'an unchanged state is never gated a second time',
+    finish_turn() == [] and len(messages) == count_before,
+)
+
+# After a restart the memory of gated states is gone, so the same red state gets gated again. Its
+# fix was already requested, so no new turn is started; the row must not be left "running" (that
+# made the chat icon pulse orange forever).
 github_work._last_gate.clear()
-end_turn()
-expect(
-    'a re-gated red state whose fix was already asked for is not left running',
+finish_turn()
+check(
+    'a red state gated again after its fix was requested is not left running',
     github_work.st().get('chat', REPO)['exec'] == 'stuck',
 )
 
-set_value(2)
-reports = end_turn()
-expect(
-    'after the fix the gate passes',
-    reports and reports[0]['ok'] is True and chat_posts[-1][2] is True,
+edit_source(2)
+reports = finish_turn()
+check(
+    'once fixed, the gate passes',
+    reports and reports[0]['ok'] is True and last_message()[2] is True,
 )
-expect('a chat without repos does nothing', end_turn('other-chat') == [])
+check('a chat with no repos attached does nothing', finish_turn('other-chat') == [])
+check(
+    'saved checks win over suggested ones',
+    github_repos.get_checks(brain_dir, REPO)['custom'] is True,
+)
+github_repos.set_checks(brain_dir, REPO, None)
+check(
+    'clearing the checks returns to the suggestions',
+    github_repos.get_checks(brain_dir, REPO)['custom'] is False,
+)
 
-expect(
-    'saved checks are used instead of suggestions',
-    github_repos.get_checks(BRAIN, REPO)['custom'] is True,
-)
-github_repos.set_checks(BRAIN, REPO, None)
-expect(
-    'reset goes back to the suggested checks',
-    github_repos.get_checks(BRAIN, REPO)['custom'] is False,
-)
-
-prompt = github_repos.prompt_block('chat', BRAIN)
-expect(
-    'the prompt asks for a reproducing test and forbids skipping tests',
+prompt = github_repos.prompt_block('chat', brain_dir)
+check(
+    'the prompt demands a reproducing test and bans skipping tests',
     'TÁI HIỆN' in prompt and 'KHÔNG bỏ qua' in prompt,
 )
 (worktree / 'AGENTS.md').write_text('Always run make lint.\n', encoding='utf-8')
-prompt = github_repos.prompt_block('chat', BRAIN)
-expect(
-    "spec 7.1: the repo's AGENTS.md reaches the prompt of every engine",
+prompt = github_repos.prompt_block('chat', brain_dir)
+check(
+    "spec 7.1: the repo's AGENTS.md is part of every engine's prompt",
     'Always run make lint.' in prompt,
 )
 
 fake.close()
 print()
-if _failures:
-    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
+if failed_checks:
+    print(f'FAIL {len(failed_checks)} test: ' + ', '.join(failed_checks))
     sys.exit(1)
 print('TẤT CẢ PASS')

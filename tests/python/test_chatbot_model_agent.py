@@ -143,7 +143,7 @@ for label, bot in (
 main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: _tg_answer uses _chat_provider_bot for a dedicated bot',
-    '_chat_provider_bot(mcfg, bot) if bot' in main_src,
+    'if bot:\n        prov, kind, api_key, api_model = _chat_provider_bot(mcfg, bot)' in main_src,
 )
 check(
     'CANARY: the old branch that took the main model for a bot is gone',

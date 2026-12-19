@@ -126,14 +126,14 @@ expect(
 # ---- 3. Both crc32 implementations must agree bit for bit, or the watchdog cries wolf ----
 expect(
     'freshness.js tự cài crc32, không GỌI crypto.subtle',
-    '0xEDB88320' in FRESHNESS_JS and 'crypto.subtle.digest' not in FRESHNESS_JS,
+    '0xedb88320' in FRESHNESS_JS.lower() and 'crypto.subtle.digest' not in FRESHNESS_JS,
 )
 # Why no crypto.subtle: it only exists in a secure context, and Naota is very often
 # opened over plain http:// on the VPS IP; relying on it would mute the watchdog exactly
 # when it matters.
 expect(
     'CANARY: có ghi lý do không dùng crypto.subtle (http:// theo IP là ca thật)',
-    'ngữ cảnh bảo mật' in FRESHNESS_JS,
+    'it only exists in a secure context' in FRESHNESS_JS,
 )
 
 CRC32_POLY = 0xEDB88320
@@ -182,23 +182,22 @@ expect(
 # the copy the browser is running, so the default cache mode has to stay.
 expect(
     'CANARY: tải file KHÔNG ép làm mới (phải đo đúng bản đang chạy)',
-    'cache: "reload"' not in FRESHNESS_JS and 'cache: "no-cache"' not in FRESHNESS_JS,
+    all(f'cache: {q}{mode}{q}' not in FRESHNESS_JS for q in '"\'' for mode in ('reload', 'no-cache')),
 )
-expect('nhưng /app-version thì hỏi thẳng máy chủ', 'cache: "no-store"' in FRESHNESS_JS)
-# An automatic reload would throw away whatever the user is typing, worse than the bug.
+expect('nhưng /app-version thì hỏi thẳng máy chủ', "cache: 'no-store'" in FRESHNESS_JS)
+# Tự tải lại là cướp mất câu người dùng đang gõ dở - tệ hơn hẳn cái nó chữa.
 expect(
     'CANARY: KHÔNG tự động tải lại trang, chỉ mời',
-    'location.reload()' in FRESHNESS_JS and 'KHÔNG tự tải lại trang' in FRESHNESS_JS,
+    'location.reload()' in FRESHNESS_JS and 'Never reload on its own' in FRESHNESS_JS,
 )
-for label, needle in (
-    ('có chống vòng lặp tải lại vô tận', 'naota-fresh-reloaded'),
-    ('tải lại rồi vẫn cũ thì đổi sang câu chỉ thẳng cách làm', 'Ctrl+Shift+R'),
-    ('gọi ĐÚNG TÊN file đang cũ (để còn lần ra tầng cache nào giữ)', 'ds.slice(0, 3).join'),
-    ('đo SAU khi trang dựng xong, không làm chậm lúc mở app', 'addEventListener("load"'),
-    ('server chưa nhúng khối (bản cũ) thì im lặng, không phá gì', 'if (!m) return;'),
-):
-    expect(label, needle in FRESHNESS_JS)
-expect('không dùng em dash trong mã nguồn (luật CLAUDE.md)', chr(0x2014) not in FRESHNESS_JS)
+expect('có chống vòng lặp tải lại vô tận', 'naota-fresh-reloaded' in FRESHNESS_JS)
+expect('tải lại rồi vẫn cũ thì đổi sang câu chỉ thẳng cách làm', 'Ctrl+Shift+R' in FRESHNESS_JS)
+expect(
+    'gọi ĐÚNG TÊN file đang cũ (để còn lần ra tầng cache nào giữ)', 'names.slice(0, 3).join' in FRESHNESS_JS
+)
+expect('đo SAU khi trang dựng xong, không làm chậm lúc mở app', "addEventListener('load'" in FRESHNESS_JS)
+expect('server chưa nhúng khối (bản cũ) thì im lặng, không phá gì', 'if (!manifest) return;' in FRESHNESS_JS)
+expect('không dùng em dash trong mã nguồn (luật CLAUDE.md)', '—' not in FRESHNESS_JS)
 
 print()
 if failed_labels:

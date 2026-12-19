@@ -154,10 +154,16 @@ check(
 PICKER = (ROOT / 'dashboard' / 'model-picker.js').read_text(encoding='utf-8')
 check(
     'bảng chọn model không tự bật bàn phím trên màn cảm ứng',
-    'pointer: coarse' in PICKER and 'camUng()' in PICKER,
+    'pointer: coarse' in PICKER and 'isTouchScreen()' in PICKER,
 )
-check('bảng chọn model mở ngay, không chờ mạng', 'noWait: true' in PICKER and 'o.cho' in PICKER)
-check('bấm lại tên nhà đang mở là thu danh sách', 'expanded === prov.dataset.prov ? ""' in PICKER)
+check(
+    'bảng chọn model mở ngay, không chờ mạng',
+    'noWait: true' in PICKER and 'listOptions.cho' in PICKER,
+)
+check(
+    'bấm lại tên nhà đang mở là thu danh sách',
+    "openProvider = openProvider === pid ? '' : pid;" in PICKER,
+)
 
 if fails:
     raise SystemExit(f'\nFAIL - test_mobile_layout: {len(fails)} lỗi')

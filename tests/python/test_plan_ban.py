@@ -449,12 +449,13 @@ reset()
 src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check(
     'every sign-in mark hands over the refusal, so a lock is told apart',
-    src.count('_note_signin_lost(_lost, account=_turn_acc.get(_lost), text=raw)') == 1
+    src.count('_note_signin_lost(provider, account=self.accounts.get(provider), text=raw)') == 1
     and '_note_signin_lost(prov, account=account, text=out)' in src
     and 'text=error.detail)' in src
-    and '_note_signin_lost, prov, acc, None, lost if isinstance(lost, str) else "")' in src
-    and 'lost = (raw if t == "error" else "") or True' in src
-    and '_limit_frame(_ModelText(final_text), "claude-code",' in src,
+    and '_note_signin_lost, provider, account, None, detail)' in src
+    and 'detail = refusal if isinstance(refusal, str) else ""' in src
+    and 'refusal = content or True' in src
+    and 't.limit_frame(_ModelText(t.answer), "claude-code",' in src,
 )
 reset()
 

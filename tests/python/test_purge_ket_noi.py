@@ -333,7 +333,7 @@ src_cli = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
 i_cn = src_cli.index('async def close_now')
 check(
     'close_now await close() chứ không _close_later',
-    'await ent["obj"].close()' in src_cli[i_cn : i_cn + 900],
+    "await entry['obj'].close()" in src_cli[i_cn : i_cn + 900],
 )
 check(
     'kill_tree đã gom về winproc, không nhân bản trong mcp_client',

@@ -448,7 +448,7 @@ def main_slice(start_marker, end_marker):
 
 
 ledger_hooks = [
-    'turn=_turn_row,',
+    'turn=ledger_row)',
     '_CHAT_RUNTIME.on_start = _ledger_begin',
     'def _ledger_begin(sid, turn):\n    turn_ledger.begin(',
     'turn_ledger.begin(sid, int(row["user_mid"]), row["user_message"], row["user_text"], row["brain"])',

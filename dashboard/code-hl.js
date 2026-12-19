@@ -1,329 +1,357 @@
-/* code-hl.js - Tô màu cú pháp cho Ô SỬA CODE (textarea), dùng chung cho trình sửa đính
-   (console.js) và khung sửa bung giữa màn hình (file-editor.js).
+/* code-hl.js: syntax colouring for the CODE EDITING box (a textarea), shared by the docked
+   editor (console.js) and the centred pop-out editor (file-editor.js).
 
    window.NaotaCodeHL = { attach(textarea, lang), langFromPath(path), highlight(code, lang) }
 
-   Cách làm: KHÔNG thay textarea bằng contenteditable (mất undo của trình duyệt, mất gõ
-   tiếng Việt bằng bộ gõ ngoài, mất mọi phím tắt quen tay). Thay vào đó lồng một thẻ <pre>
-   đã tô màu NẰM DƯỚI, còn textarea ở trên với chữ trong suốt và con trỏ vẫn thấy. Người
-   dùng gõ vào textarea thật như cũ, chỉ khác là nhìn thấy màu bên dưới. Muốn hai lớp trùng
-   khít thì font, cỡ chữ, dòng cao, padding và luật xuống dòng phải Y HỆT - CSS ép cả hai
-   bằng cùng một bộ thuộc tính trong style.css (.jvhl-view và .jvhl-ta).
+   Approach: the textarea is NOT swapped for a contenteditable, because that would lose the
+   browser's undo, external Vietnamese input methods and every familiar shortcut. Instead a
+   coloured <pre> sits UNDER the textarea, whose text is transparent while its caret stays
+   visible. People type into the real textarea as before and see the colours through it. For
+   the two layers to line up, font, size, line height, padding and wrapping must be IDENTICAL;
+   style.css gives .jvhl-view and .jvhl-ta the same set of properties for that.
 
-   Vì sao có bộ tô màu riêng thay vì dùng lại `highlight` của chat-render.js: bộ đó viết cho
-   khối code trong chat, coi mọi thứ là ngôn ngữ kiểu C nên đọc HTML ra rất sai (tô "class"
-   thành từ khoá, tên thẻ và tên thuộc tính thì không tô gì). HTML lại đúng là thứ người dùng
-   mở ra sửa nhiều nhất. Nên ở đây có bộ đọc riêng cho markup, CSS và JSON; các ngôn ngữ còn
-   lại vẫn giao lại cho bộ chung, không chép lại logic.
+   Why not reuse `highlight` from chat-render.js: that one targets code blocks in chat and
+   treats everything as a C-like language, so HTML comes out badly ("class" coloured as a
+   keyword, tag and attribute names left plain), and HTML is what people open to edit most.
+   So markup, CSS and JSON get their own readers here; every other language is still handed
+   to the shared highlighter instead of duplicating it.
 
-   Ghi chú: KHÔNG dùng ký tự em dash ở bất kỳ đâu. */
+   Note: no em dash characters anywhere in this file. */
 (function () {
 	'use strict';
 
-	// File to hơn ngần này thì bỏ tô màu: mỗi lần gõ là dựng lại cả cây HTML, file vài trăm
-	// nghìn ký tự sẽ giật. Sửa vẫn bình thường, chỉ là chữ một màu.
-	var MAX_CHARS = 300000;
-	// Trên ngưỡng này thì hoãn tô lại theo hẹn giờ thay vì mỗi khung hình.
-	var DEBOUNCE_FROM = 60000;
+	// Above this size colouring is skipped: every keystroke rebuilds the whole HTML, which
+	// stutters on files of a few hundred thousand characters. Editing still works, in one colour.
+	var MAX_HIGHLIGHT_CHARS = 300000;
+	// From this size on, repaint on a short timer instead of on every animation frame.
+	var DEBOUNCE_FROM_CHARS = 60000;
+	var DEBOUNCE_MS = 120;
 
-	function esc(s) {
-		return String(s == null ? '' : s)
-			.replace(/&/g, '&amp;')
-			.replace(/</g, '&lt;')
-			.replace(/>/g, '&gt;');
-	}
-	function span(cls, text) {
-		return '<span class="tok-' + cls + '">' + esc(text) + '</span>';
+	function esc(value) {
+		var text = value == null ? '' : String(value);
+		return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 	}
 
-	// ---------------------------------------------------------------- ngôn ngữ theo đuôi file
-	var BY_EXT = {
-		html: 'html',
-		htm: 'html',
-		xhtml: 'html',
-		xml: 'xml',
-		svg: 'xml',
-		rss: 'xml',
-		xsl: 'xml',
-		css: 'css',
-		scss: 'css',
-		less: 'css',
-		js: 'js',
-		mjs: 'js',
-		cjs: 'js',
-		jsx: 'js',
-		ts: 'js',
-		tsx: 'js',
-		json: 'json',
-		jsonc: 'json',
-		webmanifest: 'json',
-		py: 'py',
-		pyw: 'py',
-		yaml: 'yaml',
-		yml: 'yaml',
-		toml: 'ini',
-		ini: 'ini',
-		conf: 'ini',
-		cfg: 'ini',
-		env: 'ini',
-		properties: 'ini',
-		sh: 'sh',
-		bash: 'sh',
-		zsh: 'sh',
+	function token(kind, text) {
+		return '<span class="tok-' + kind + '">' + esc(text) + '</span>';
+	}
+
+	// ------------------------------------------------------------ language from file extension
+	var EXTENSIONS = {
+		html: 'html htm xhtml',
+		xml: 'xml svg rss xsl',
+		css: 'css scss less',
+		js: 'js mjs cjs jsx ts tsx',
+		json: 'json jsonc webmanifest',
+		py: 'py pyw',
+		yaml: 'yaml yml',
+		ini: 'toml ini conf cfg env properties',
+		sh: 'sh bash zsh',
 		sql: 'sql',
 		go: 'go',
-		rs: 'rust',
+		rust: 'rs',
 		java: 'java',
-		c: 'c',
-		h: 'c',
-		cpp: 'c',
-		hpp: 'c',
+		c: 'c h cpp hpp',
 		cs: 'cs',
 		php: 'php',
-		rb: 'ruby',
+		ruby: 'rb',
 		lua: 'lua',
 		ps1: 'ps1',
-		bat: 'bat',
-		cmd: 'bat',
+		bat: 'bat cmd',
 	};
+	var LANG_OF_EXT = {};
+	Object.keys(EXTENSIONS).forEach(function (lang) {
+		EXTENSIONS[lang].split(' ').forEach(function (ext) {
+			LANG_OF_EXT[ext] = lang;
+		});
+	});
 
-	/** Đuôi file -> tên ngôn ngữ, hoặc "" nếu không nên tô màu (.md, .txt, .csv, .log...).
-      .md cố ý KHÔNG tô: nó mở bằng trình soạn WYSIWYG có thanh công cụ tự chèn chữ vào
-      textarea mà không bắn sự kiện input, lớp màu sẽ lệch với nội dung thật. */
-	function langFromPath(path) {
-		var base = String(path || '')
-			.replace(/\/+$/, '')
-			.split('/')
-			.pop();
-		var i = base.lastIndexOf('.');
-		if (i < 0) return '';
-		return BY_EXT[base.slice(i + 1).toLowerCase()] || '';
+	/** File extension to language name, or "" when the file should stay plain (.md, .txt,
+	 *  .csv, .log...). Markdown is left plain on purpose: it opens in the WYSIWYG editor whose
+	 *  toolbar writes into the textarea without an input event, so the colour layer would drift. */
+	function langFromPath(filePath) {
+		var name = String(filePath || '').replace(/\/+$/, '');
+		name = name.slice(name.lastIndexOf('/') + 1);
+		var dot = name.lastIndexOf('.');
+		if (dot === -1) return '';
+		var ext = name.slice(dot + 1).toLowerCase();
+		return LANG_OF_EXT[ext] || '';
 	}
 
-	// ---------------------------------------------------------------- markup (html, xml, svg)
-	function hlAttrs(s) {
-		var re = /([^\s=/>"']+)|(=)|("[^"]*"|'[^']*')|([\s\S])/g;
-		var out = '',
-			m,
-			choValue = false;
-		while ((m = re.exec(s)) !== null) {
-			if (m[1] != null) {
-				out += choValue ? span('s', m[1]) : span('a', m[1]);
-				choValue = false;
-			} else if (m[2] != null) {
-				out += '=';
-				choValue = true;
-			} else if (m[3] != null) {
-				out += span('s', m[3]);
-				choValue = false;
+	// ------------------------------------------------------------ markup (html, xml, svg)
+	var ATTR_TOKEN = /([^\s=/>"']+)|(=)|("[^"]*"|'[^']*')|([\s\S])/g;
+
+	// Attribute area of one tag: names, "=", quoted or bare values.
+	function paintAttributes(text) {
+		var html = '';
+		var afterEquals = false;
+		var hit;
+		ATTR_TOKEN.lastIndex = 0;
+		while ((hit = ATTR_TOKEN.exec(text))) {
+			var bare = hit[1],
+				quoted = hit[3];
+			if (bare != null || quoted != null) {
+				// A bare word right after "=" is an unquoted value, otherwise an attribute name.
+				var asValue = quoted != null || afterEquals;
+				html += token(asValue ? 's' : 'a', bare != null ? bare : quoted);
+				afterEquals = false;
+			} else if (hit[2] != null) {
+				html += '=';
+				afterEquals = true;
 			} else {
-				out += esc(m[4]);
+				// Whitespace or stray characters keep the pending "=" state.
+				html += esc(hit[4]);
 			}
 		}
-		return out;
+		return html;
 	}
 
-	function hlMarkup(code) {
-		var out = '',
-			i = 0,
-			n = code.length;
-		while (i < n) {
-			var lt = code.indexOf('<', i);
-			if (lt < 0) {
-				out += esc(code.slice(i));
+	// Index of the ">" that closes a tag, ignoring any ">" inside quotes (alt="a > b").
+	function tagCloseIndex(code, from) {
+		var quote = '';
+		for (var pos = from; pos < code.length; pos++) {
+			var ch = code.charAt(pos);
+			if (quote) {
+				if (ch === quote) quote = '';
+			} else if (ch === '"' || ch === "'") {
+				quote = ch;
+			} else if (ch === '>') {
+				return pos;
+			}
+		}
+		return code.length;
+	}
+
+	// End (exclusive) of a construct that runs to `marker`, or the end of the text.
+	function endAfter(code, marker, from) {
+		var at = code.indexOf(marker, from);
+		return at === -1 ? code.length : at + marker.length;
+	}
+
+	var TAG_START = /^<(\/?)([a-zA-Z][\w:.-]*)/;
+
+	function paintMarkup(code) {
+		var size = code.length;
+		var parts = [];
+		var cursor = 0;
+		while (cursor < size) {
+			var open = code.indexOf('<', cursor);
+			if (open === -1) {
+				parts.push(esc(code.slice(cursor)));
 				break;
 			}
-			out += esc(code.slice(i, lt));
-			if (code.substr(lt, 4) === '<!--') {
-				var endC = code.indexOf('-->', lt + 4);
-				endC = endC < 0 ? n : endC + 3;
-				out += span('c', code.slice(lt, endC));
-				i = endC;
+			parts.push(esc(code.slice(cursor, open)));
+
+			var head = code.substr(open, 9);
+			if (head.slice(0, 4) === '<!--') {
+				cursor = endAfter(code, '-->', open + 4);
+				parts.push(token('c', code.slice(open, cursor)));
 				continue;
 			}
-			if (code.substr(lt, 9).toLowerCase() === '<!doctype' || code.substr(lt, 2) === '<?') {
-				var endD = code.indexOf('>', lt);
-				endD = endD < 0 ? n : endD + 1;
-				out += span('k', code.slice(lt, endD));
-				i = endD;
+			if (head.toLowerCase() === '<!doctype' || head.slice(0, 2) === '<?') {
+				cursor = endAfter(code, '>', open);
+				parts.push(token('k', code.slice(open, cursor)));
 				continue;
 			}
-			var m = /^<(\/?)([a-zA-Z][\w:.-]*)/.exec(code.slice(lt, lt + 80));
-			if (!m) {
-				out += '&lt;';
-				i = lt + 1;
+
+			var tag = TAG_START.exec(code.slice(open, open + 80));
+			if (!tag) {
+				parts.push('&lt;');
+				cursor = open + 1;
 				continue;
 			}
-			// Tìm dấu ">" đóng thẻ, BỎ QUA dấu nằm trong chuỗi (vd alt="a > b").
-			var j = lt + m[0].length,
-				nhay = '';
-			while (j < n) {
-				var ch = code.charAt(j);
-				if (nhay) {
-					if (ch === nhay) nhay = '';
-				} else if (ch === '"' || ch === "'") nhay = ch;
-				else if (ch === '>') break;
-				j++;
-			}
-			var hetThe = j < n ? j + 1 : n;
-			out += span('t', '<' + m[1] + m[2]);
-			out += hlAttrs(code.slice(lt + m[0].length, j));
-			out += span('t', code.slice(j, hetThe));
-			i = hetThe;
-			// Ruột <style> và <script> là ngôn ngữ KHÁC, đọc bằng bộ tương ứng thay vì coi là chữ.
-			var ten = m[2].toLowerCase();
-			if (!m[1] && (ten === 'style' || ten === 'script') && code.charAt(j) === '>') {
-				var dong = code.toLowerCase().indexOf('</' + ten, i);
-				if (dong < 0) dong = n;
-				var ruot = code.slice(i, dong);
-				out += ten === 'style' ? hlCss(ruot) : hlChung(ruot, 'js');
-				i = dong;
+			var closing = tag[1],
+				tagName = tag[2];
+			var attrsFrom = open + tag[0].length;
+			var gt = tagCloseIndex(code, attrsFrom);
+			var after = Math.min(gt + 1, size);
+			parts.push(token('t', '<' + closing + tagName));
+			parts.push(paintAttributes(code.slice(attrsFrom, gt)));
+			parts.push(token('t', code.slice(gt, after)));
+			cursor = after;
+
+			// The body of <style> and <script> is another language; colour it with that reader.
+			var lowerName = tagName.toLowerCase();
+			var embedded = lowerName === 'style' || lowerName === 'script';
+			if (!closing && embedded && code.charAt(gt) === '>') {
+				var bodyEnd = code.toLowerCase().indexOf('</' + lowerName, cursor);
+				if (bodyEnd === -1) bodyEnd = size;
+				var body = code.slice(cursor, bodyEnd);
+				parts.push(lowerName === 'style' ? paintCss(body) : delegate(body, 'js'));
+				cursor = bodyEnd;
 			}
 		}
-		return out;
+		return parts.join('');
 	}
 
-	// ---------------------------------------------------------------- CSS
-	// Thu tu cac nhanh la CO Y, doi cho la sai ngay:
-	//   - nhanh "ten thuoc tinh" (co nhin truoc dau ":") phai dung TRUOC nhanh dinh danh, khong
-	//     thi "top" bi nuot thanh chu thuong va mat mau.
-	//   - nhanh "dinh danh" phai dung TRUOC nhanh so, de "h1" va ".col-12" duoc an nguyen cum.
-	//     Bo nhanh nay di thi "-12" trong ".col-12" hien ra mot manh mau cam giua ten lop.
-	//   - `-?\b\d` chu khong phai `\b-?\d`: dat \b truoc dau tru thi "-4px" khong khop, vi dau
-	//     tru lan khoang trang deu la ky tu khong-tu nen giua chung khong co ranh gioi tu.
-	var RE_CSS =
-		/(\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(@[\w-]+)|([-\w]+)(?=\s*:)|(#[0-9a-fA-F]{3,8}\b)|(-?[A-Za-z_][\w-]*)|(-?\b\d*\.?\d+(?:px|em|rem|%|vh|vw|s|ms|deg|fr|ch|pt)?\b)|([\s\S])/g;
-	function hlCss(code) {
-		RE_CSS.lastIndex = 0;
-		var out = '',
-			m;
-		while ((m = RE_CSS.exec(code)) !== null) {
-			if (m[1] != null) out += span('c', m[1]);
-			else if (m[2] != null) out += span('s', m[2]);
-			else if (m[3] != null) out += span('k', m[3]);
-			else if (m[4] != null) out += span('a', m[4]);
-			else if (m[5] != null) out += span('n', m[5]);
-			else if (m[6] != null) out += esc(m[6]);
-			else if (m[7] != null) out += span('n', m[7]);
-			else out += esc(m[8]);
-			if (RE_CSS.lastIndex === m.index) RE_CSS.lastIndex++;
+	// ------------------------------------------------------------ CSS
+	// The ORDER of the alternatives matters; swapping two breaks things at once:
+	//   * the property-name branch (looks ahead for ":") must precede the identifier branch,
+	//     otherwise "top" is taken as plain text and loses its colour;
+	//   * the identifier branch must precede numbers, so "h1" and ".col-12" stay whole;
+	//     without it the "-12" of ".col-12" would show as an orange chunk inside a class name;
+	//   * numbers use `-?\b\d`, not `\b-?\d`: with \b first, "-4px" never matches, because a
+	//     minus sign and a space are both non-word characters with no boundary between them.
+	var CSS_BRANCHES = [
+		String.raw`(\/\*[\s\S]*?\*\/)`,
+		String.raw`("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`,
+		String.raw`(@[\w-]+)`,
+		String.raw`([-\w]+)(?=\s*:)`,
+		String.raw`(#[0-9a-fA-F]{3,8}\b)`,
+		String.raw`(-?[A-Za-z_][\w-]*)`,
+		String.raw`(-?\b\d*\.?\d+(?:px|em|rem|%|vh|vw|s|ms|deg|fr|ch|pt)?\b)`,
+		String.raw`([\s\S])`,
+	];
+	var RE_CSS = new RegExp(CSS_BRANCHES.join('|'), 'g');
+	// Token class per capture group of RE_CSS; null means plain escaped text.
+	var CSS_KINDS = ['c', 's', 'k', 'a', 'n', null, 'n', null];
+
+	// Run `pattern` over `code` and let `render` turn each match into HTML.
+	function scan(pattern, code, render) {
+		var html = '';
+		var hit;
+		pattern.lastIndex = 0;
+		while ((hit = pattern.exec(code)) !== null) {
+			html += render(hit);
+			if (pattern.lastIndex === hit.index) pattern.lastIndex += 1;
 		}
-		return out;
+		return html;
 	}
 
-	// ---------------------------------------------------------------- JSON
-	var RE_JSON =
-		/("(?:\\.|[^"\\])*")(\s*:)?|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|(\btrue\b|\bfalse\b|\bnull\b)|([\s\S])/g;
-	function hlJson(code) {
-		RE_JSON.lastIndex = 0;
-		var out = '',
-			m;
-		while ((m = RE_JSON.exec(code)) !== null) {
-			if (m[1] != null) {
-				// Chuỗi đứng ngay trước dấu ":" là TÊN TRƯỜNG, tô khác giá trị cho dễ dò.
-				out += m[2] != null ? span('a', m[1]) + esc(m[2]) : span('s', m[1]);
-			} else if (m[3] != null) out += span('n', m[3]);
-			else if (m[4] != null) out += span('k', m[4]);
-			else out += esc(m[5]);
-			if (RE_JSON.lastIndex === m.index) RE_JSON.lastIndex++;
-		}
-		return out;
+	function paintCss(code) {
+		return scan(RE_CSS, code, function (hit) {
+			for (var group = 1; group < CSS_KINDS.length; group++) {
+				if (hit[group] == null) continue;
+				var kind = CSS_KINDS[group - 1];
+				return kind ? token(kind, hit[group]) : esc(hit[group]);
+			}
+			return esc(hit[CSS_KINDS.length]);
+		});
 	}
 
-	// ---------------------------------------------------------------- các ngôn ngữ còn lại
-	// Giao lại cho bộ tô màu của chat-render.js (đã dùng cho khối code trong chat) để một
-	// luật chỉ nằm ở một chỗ. Chưa nạp được thì trả chữ trơ, không nổ.
-	function hlChung(code, lang) {
-		var f = null;
-		if (typeof window !== 'undefined' && typeof window.NaotaHighlight === 'function')
-			f = window.NaotaHighlight;
-		if (!f) return esc(code);
+	// ------------------------------------------------------------ JSON
+	var RE_JSON = new RegExp(
+		[
+			String.raw`("(?:\\.|[^"\\])*")(\s*:)?`,
+			String.raw`(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)`,
+			String.raw`(\btrue\b|\bfalse\b|\bnull\b)`,
+			String.raw`([\s\S])`,
+		].join('|'),
+		'g',
+	);
+
+	function paintJson(code) {
+		return scan(RE_JSON, code, function (hit) {
+			var text = hit[1],
+				colon = hit[2];
+			// A string right before ":" is a KEY and gets its own colour, easier to scan.
+			if (text != null) return colon != null ? token('a', text) + esc(colon) : token('s', text);
+			if (hit[3] != null) return token('n', hit[3]);
+			if (hit[4] != null) return token('k', hit[4]);
+			return esc(hit[5]);
+		});
+	}
+
+	// ------------------------------------------------------------ every other language
+	// Handed to chat-render.js's highlighter (the one used for chat code blocks) so each rule
+	// lives in one place. If it is not loaded, or throws, the text comes back plain.
+	function delegate(code, lang) {
+		var shared = typeof window !== 'undefined' ? window.NaotaHighlight : null;
+		if (typeof shared !== 'function') return esc(code);
 		try {
-			return f(code, lang);
+			return shared(code, lang);
 		} catch (e) {
 			return esc(code);
 		}
 	}
 
-	function highlight(code, lang) {
-		code = String(code == null ? '' : code);
-		lang = String(lang || '').toLowerCase();
-		if (lang === 'html' || lang === 'xml') return hlMarkup(code);
-		if (lang === 'css') return hlCss(code);
-		if (lang === 'json') return hlJson(code);
-		return hlChung(code, lang);
+	var OWN_READERS = { html: paintMarkup, xml: paintMarkup, css: paintCss, json: paintJson };
+
+	function highlight(source, lang) {
+		var text = source == null ? '' : String(source);
+		var name = String(lang || '').toLowerCase();
+		var reader = Object.prototype.hasOwnProperty.call(OWN_READERS, name) ? OWN_READERS[name] : null;
+		return reader ? reader(text) : delegate(text, name);
 	}
 
-	// ---------------------------------------------------------------- gắn vào textarea
-	/** Bọc textarea bằng lớp tô màu. Trả về {refresh, detach} hoặc null nếu bỏ qua
-      (không có ngôn ngữ, file quá to, hoặc đã gắn rồi). */
-	function attach(ta, lang) {
-		if (!ta || !ta.parentNode || ta.__jvhl) return null;
-		if (!lang) return null;
-		if ((ta.value || '').length > MAX_CHARS) return null;
-		if (typeof document === 'undefined') return null;
+	// ------------------------------------------------------------ textarea overlay
+	/** Wrap a textarea with the colour layer. Returns {refresh, detach}, or null when skipped
+	 *  (no language, file too big, no DOM, or already attached). */
+	function attach(field, lang) {
+		var usable =
+			field &&
+			field.parentNode &&
+			!field.__jvhl &&
+			lang &&
+			(field.value || '').length <= MAX_HIGHLIGHT_CHARS;
+		if (!usable || typeof document === 'undefined') return null;
 
-		var cha = ta.parentNode;
+		var host = field.parentNode;
 		var wrap = document.createElement('div');
-		wrap.className = 'jvhl';
 		var view = document.createElement('pre');
+		wrap.className = 'jvhl';
 		view.className = 'jvhl-view';
 		view.setAttribute('aria-hidden', 'true');
-		cha.insertBefore(wrap, ta);
-		wrap.appendChild(view);
-		wrap.appendChild(ta);
-		ta.classList.add('jvhl-ta');
+		host.insertBefore(wrap, field);
+		wrap.append(view, field);
+		field.classList.add('jvhl-ta');
 
-		// Ô cha thường tự cuộn (.ne-src có overflow:auto). Giờ phần cuộn nằm trong textarea,
-		// để cha cuộn nữa thì có hai thanh cuộn lồng nhau. Nhớ giá trị cũ để gỡ ra trả lại.
-		var chaOverflowCu = cha.style.overflow;
-		cha.style.overflow = 'hidden';
+		// The host usually scrolls itself (.ne-src has overflow:auto). Scrolling now happens in
+		// the textarea, so a scrolling host would add a second, nested scrollbar. The old value
+		// is restored on detach.
+		var hostOverflow = host.style.overflow;
+		host.style.overflow = 'hidden';
 
-		var cho = 0,
-			hen = 0;
-		function ve() {
-			view.innerHTML = highlight(ta.value, lang) + '\n'; // "\n" thừa: giữ chỗ cho dòng cuối
-			dongBo();
+		var frame = 0;
+		var timer = 0;
+
+		function syncScroll() {
+			view.scrollTop = field.scrollTop;
+			view.scrollLeft = field.scrollLeft;
 		}
-		function dongBo() {
-			view.scrollTop = ta.scrollTop;
-			view.scrollLeft = ta.scrollLeft;
+		function paint() {
+			// The extra "\n" reserves room for the last line.
+			view.innerHTML = highlight(field.value, lang) + '\n';
+			syncScroll();
 		}
-		function henVe() {
-			if ((ta.value || '').length >= DEBOUNCE_FROM) {
-				clearTimeout(hen);
-				hen = setTimeout(ve, 120);
-				return;
+		function paintNextFrame() {
+			frame = 0;
+			paint();
+		}
+		function schedule() {
+			if ((field.value || '').length >= DEBOUNCE_FROM_CHARS) {
+				clearTimeout(timer);
+				timer = setTimeout(paint, DEBOUNCE_MS);
+			} else if (!frame) {
+				frame = requestAnimationFrame(paintNextFrame);
 			}
-			if (cho) return;
-			cho = requestAnimationFrame(function () {
-				cho = 0;
-				ve();
+		}
+
+		var listeners = [
+			['input', schedule],
+			['change', schedule],
+			['scroll', syncScroll],
+		];
+		function toggleListeners(method) {
+			listeners.forEach(function (pair) {
+				field[method](pair[0], pair[1]);
 			});
 		}
+		function detach() {
+			toggleListeners('removeEventListener');
+			clearTimeout(timer);
+			if (frame) cancelAnimationFrame(frame);
+			field.classList.remove('jvhl-ta');
+			field.__jvhl = undefined;
+			host.style.overflow = hostOverflow;
+			if (wrap.parentNode) wrap.parentNode.insertBefore(field, wrap);
+			wrap.remove();
+		}
 
-		ta.addEventListener('input', henVe);
-		ta.addEventListener('change', henVe);
-		ta.addEventListener('scroll', dongBo);
-		ve();
-
-		var api = {
-			refresh: ve,
-			detach: function () {
-				ta.removeEventListener('input', henVe);
-				ta.removeEventListener('change', henVe);
-				ta.removeEventListener('scroll', dongBo);
-				clearTimeout(hen);
-				if (cho) cancelAnimationFrame(cho);
-				ta.classList.remove('jvhl-ta');
-				delete ta.__jvhl;
-				cha.style.overflow = chaOverflowCu;
-				if (wrap.parentNode) wrap.parentNode.insertBefore(ta, wrap);
-				if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
-			},
-		};
-		ta.__jvhl = api;
-		return api;
+		toggleListeners('addEventListener');
+		paint();
+		field.__jvhl = { refresh: paint, detach: detach };
+		return field.__jvhl;
 	}
 
 	if (typeof window !== 'undefined') {

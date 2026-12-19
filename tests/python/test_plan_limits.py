@@ -516,7 +516,7 @@ check(
 than = src[i : i + 2500]
 check(
     'Grok chạy API key xAI thì không có gói',
-    '"grok-cli": grok_k.get("method") != "xai-api-key"' in than,
+    '"grok-cli": grok_auth.get("method") != "xai-api-key"' in than,
 )
 # The Claude name comes from the account that runs now (_claude_plan_name_now), account 1 via its sign-in.
 _ten_cl = src[
@@ -533,13 +533,13 @@ check(
 )
 check(
     'thẻ Models và vòng tròn dùng tên Anthropic đặt (goi_ten), không phải bảng tên tự điền',
-    "state['goi_ten'] = _ten_goi_dong(" in cli and 'cl.get("goi_ten") or plan_limits.ten_goi(' in _ten_cl,
+    "state['goi_ten'] = _ten_goi_dong(" in cli and 'status.get("goi_ten") or plan_limits.ten_goi(' in _ten_cl,
 )
 check(
     'không còn bảng tên gói điền tay',
     '_TEN_GOI' not in (ROOT / 'server' / 'plan_limits.py').read_text(encoding='utf-8'),
 )
-lf = src[src.find('def _limit_frame(') : src.find('def _limit_frame(') + 2600]
+lf = src[src.find('def limit_frame(') : src.find('def limit_frame(') + 2600]
 check(
     'lượt bị từ chối vì hết hạn mức thì vòng tròn đỏ',
     'plan_limits.ghi_het(engine_hint' in lf
@@ -550,12 +550,12 @@ _cp = src[src.find('def _clear_pin_limit(') : src.find('def _clear_pin_limit(') 
 check("picking a model on purpose lifts the ring's mark too", 'plan_limits.clear_het(key)' in _cp)
 check(
     'a turn that answers lifts an older mark',
-    'plan_limits.lift_het, prov,' in src and '_turn_t0 = time.time()' in src,
+    'plan_limits.lift_het, t.prov,' in src and 't.wall0 = time.time()' in src,
 )
 _aux = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
 check(
     'background refusals carry their model too',
-    'plan_limits.ghi_het(hint, float(hit.reset_epoch or 0), model=model)' in _aux,
+    'plan_limits.ghi_het(engine_hint, float(found.reset_epoch or 0), model=model_name)' in _aux,
 )
 
 if fails:

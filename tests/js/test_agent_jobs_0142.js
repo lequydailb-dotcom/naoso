@@ -820,7 +820,7 @@ function field(cls, value) {
   // ───────────── chữ và kiểu ─────────────
   check('không có em dash hay en dash trong mã', !/[\u2013\u2014]/.test(src));
   const keys = Array.from(
-    new Set((src.match(/"ajobs\.[a-z_.]+"/g) || []).map((k) => k.slice(1, -1))),
+    new Set((src.match(/['"]ajobs\.[a-z_.]+['"]/g) || []).map((k) => k.slice(1, -1))),
   );
   const missing = keys.filter((k) => !S[k]);
   check(

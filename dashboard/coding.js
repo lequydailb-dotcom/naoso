@@ -1,629 +1,691 @@
-/* coding.js - trang Coding: chat với engine, gắn được vào một THƯ MỤC trên máy.
+/* coding.js - trang Code: một khung chat với engine, có thể gắn vào một thư mục trên máy.
 
-   Đổi hướng sau khi dùng thử bản đầu và chỉ ra ba chỗ sai:
+   Những điều trang này giữ, mỗi điều là một lần dùng thử đã chỉ ra cách làm cũ sai:
 
-   1. **Vào là chat được ngay.** Bản đầu chặn bằng màn "Chưa có repo nào": chưa khai repo thì
-      không nhắn được câu nào. Đó là dựng một bước cài đặt chắn trước một trang CHAT, tức là
-      làm ngược chính cái spec của nó. Nay mở trang là có phiên, gõ là gửi; chưa gắn thư mục
-      thì lượt chat chạy trong bộ não như mọi phiên thường.
+   - Mở trang là chat được. Không có bước "khai báo repo" chắn trước: chưa gắn thư mục thì lượt
+     chat chạy trong bộ não như mọi phiên khác.
+   - Gắn THƯ MỤC bất kỳ, không bắt phải có `.git`. Git chỉ được đọc ra; ba chip cần git (nhánh,
+     worktree, điểm hồi) chỉ hiện khi thư mục đó đúng là một repo.
+   - Cột trái là danh sách PHIÊN, và đó chính là cột hội thoại của trang Trò chuyện, mượn qua
+     `NaotaChatSide.mount` với bộ lọc kênh (tab, gom nhóm, tìm, ghim, đổi tên, xoá...). Không vẽ
+     một bản rút gọn thứ hai.
+   - Chip mức quyền là Plan / Tự động / Toàn quyền. Plan còn bảo engine lập kế hoạch rồi dừng
+     (`coding_store.KHOI_PLAN`).
+   - Chọn thư mục bằng hộp duyệt dùng chung (`NaotaFolderPicker`, chạy trên `GET /browse`),
+     không bắt gõ tay đường dẫn tuyệt đối trên điện thoại.
 
-   2. **THƯ MỤC chứ không phải REPO.** Bản đầu bắt phải có `.git`, không có thì từ chối kèm
-      câu "chạy git init trước đi" - bắt người dùng làm việc vặt cho vừa mô hình dữ liệu của
-      Naota. Nay nhận mọi thư mục; git là thứ ĐỌC RA, và ba chip phụ thuộc git (nhánh,
-      worktree, điểm hồi) chỉ hiện khi thư mục đó thật sự là repo.
+   Bố cục: trái là phiên, giữa là khung chat mượn của app. Cây thư mục, trình sửa và terminal đã
+   có chỗ riêng nên không dựng lại ở đây. Dải chip ngữ cảnh đứng đầu #modelBar đã mượn.
 
-   3. **Cột trái là DANH SÁCH PHIÊN, không phải danh sách repo.** Câu hỏi người ta mở trang
-      này để trả lời là "việc nào đang dở", không phải "mình đã khai những thư mục nào". Thư
-      mục lùi về một menu ở chip.
-
-   Sửa tiếp hai chỗ nữa, cũng chỉ ra khi dùng thử:
-
-   4. **Cột trái là CHÍNH cột hội thoại của trang Trò chuyện**, mượn qua `NaotaChatSide.mount`
-      với bộ lọc kênh - nguyên hàng tab Hội thoại|Thư mục, thanh gom nhóm, ô tìm, ghim, nhóm
-      theo ngày, đổi tên, xoá, "Xem thêm". Bản trước tự vẽ một danh sách rút gọn: lại đúng
-      cái lỗi "dựng bản thứ hai" mà chính file này chép lời cảnh báo ở trên.
-
-   5. **Chip mức quyền đọc là Plan / Tự động / Toàn quyền**, và Plan không chỉ là chặn ghi mà
-      còn BẢO engine lập kế hoạch rồi dừng (xem `coding_store.KHOI_PLAN`).
-
-   Sửa chỗ thứ sáu:
-
-   6. **Thêm thư mục là DUYỆT rồi bấm chọn**, qua `NaotaFolderPicker` (hộp dùng chung, chạy
-      trên chính `GET /browse` mà hộp chọn brain vẫn dùng). Trước đó chỉ có một ô chữ trống:
-      trên điện thoại là gõ tay cả đường dẫn tuyệt đối, sai một ký tự thì nhận câu "không phải
-      thư mục" mà không biết sai ở đâu. Lại đúng cái lỗi "bắt người dùng khai dữ liệu cho vừa
-      mô hình bên trong".
-
-   Hai vùng: trái = phiên, giữa = khung chat MƯỢN của app. Không có cột Work Tree cố định -
-   cây thư mục, trình sửa file và terminal đã có chỗ riêng, dựng bản thứ hai ở đây là chép lại
-   từng đó thứ rồi để hai bản trôi lệch nhau.
-
-   Dải chip ngữ cảnh nhét vào chính #modelBar đã mượn, đứng TRƯỚC chip Model của app.
-
-   The pure function chipHtml is exported at the end of the file for node tests.
-   KHÔNG dùng ký tự em dash. Chữ hiện ra lấy từ từ điển window.t. */
+   chipHtml là hàm thuần, xuất ra ở cuối file cho test node. Chữ hiện ra lấy qua window.t.
+   Không dùng dấu gạch dài. */
 (function () {
-  "use strict";
+	'use strict';
 
-  // `W` thay cho `window` ở các chỗ chạm biến toàn cục: test node nạp thẳng file này để gọi
-  // hàm thuần, mà trong node không có `window` và chạm biến CHƯA KHAI là ReferenceError.
-  var W = (typeof window !== "undefined") ? window : {};
-  var t = function (k, v) { return (W.t ? W.t(k, v) : k); };
-  var ic = function (n, o) { return (W.ic ? W.ic(n, o) : ""); };
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
-    });
-  }
-  function brain() { try { return W.NaotaSessions ? W.NaotaSessions.brain() : "brain"; } catch (e) { return "brain"; } }
-  async function api(url, opt) { var r = await fetch(url, opt); return r.json(); }
-  function fd(o) {
-    var f = new FormData();
-    Object.keys(o).forEach(function (k) { if (o[k] !== undefined && o[k] !== null) f.append(k, o[k]); });
-    return f;
-  }
+	// Node (test nạp file để gọi chipHtml) không có `window`, và chạm một biến toàn cục chưa khai
+	// là ReferenceError. Mọi chỗ cần biến toàn cục đi qua W.
+	const W = typeof window !== 'undefined' ? window : {};
+	const t = (key, vars) => (W.t ? W.t(key, vars) : key);
+	const ic = (name, opts) => (W.ic ? W.ic(name, opts) : '');
+	const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => HTML_ENTITIES[ch]);
 
-  // Khoá từ điển của ba mức quyền, viết ĐỦ CHỮ chứ không ghép `"coding.mode_" + m`: ghép chuỗi
-  // thì bộ quét i18n không thấy khoá nào, nên xoá nhầm một dòng trong vi.json vẫn xanh và
-  // người dùng là người đầu tiên thấy mã khoá trên màn hình.
-  var MQ_KHOA = { suggest: "coding.mode_suggest", auto: "coding.mode_auto", full: "coding.mode_full" };
-  var MQ_GHI = { suggest: "coding.mode_suggest_note", auto: "coding.mode_auto_note",
-                 full: "coding.mode_full_note" };
-  function nhanQuyen(m) { return t(MQ_KHOA[m] || MQ_KHOA.auto); }
+	/** Run `work`, and give `fallback` if it throws: for calls into optional parts of the app that
+	 *  must never break this page. */
+	const quietly = (work, fallback) => {
+		try {
+			return work();
+		} catch (err) {
+			return fallback;
+		}
+	};
 
-  // Kênh của phiên Coding. Server là nguồn thật (coding_store.KENH) và trả về trong
-  // /coding/folders; hằng này chỉ là phương án khi lời gọi đó hỏng.
-  var KENH_MAC_DINH = "coding:phien";
+	const brain = () => quietly(() => (W.NaotaSessions ? W.NaotaSessions.brain() : 'brain'), 'brain');
+	const sid = () => (W.NaotaSessions ? W.NaotaSessions.current() : '');
+	const api = async (url, options) => (await fetch(url, options)).json();
+	const sessionPath = (id, tail = '') => '/coding/session/' + encodeURIComponent(id) + tail;
 
-  var S = {
-    el: null, thuMuc: [], rb: {}, cwd: "", tm: null, tmDs: [],
-    diemHoi: [], kenh: KENH_MAC_DINH, sidCoding: {}, phienTruoc: null,
-  };
-  var active = false, opening = 0;
+	/** FormData of the fields that have a value; undefined and null are left out. */
+	const formOf = (fields) => {
+		const form = new FormData();
+		for (const [name, value] of Object.entries(fields))
+			if (value !== undefined && value !== null) form.append(name, value);
+		return form;
+	};
 
-  // ============================================================
-  // Hàm thuần (test bằng node)
-  // ============================================================
+	const detach = (node) => node && node.parentNode && node.parentNode.removeChild(node);
+	const refreshSide = () =>
+		quietly(() => W.NaotaChatSide && W.NaotaChatSide.refresh && W.NaotaChatSide.refresh());
 
-  /** HTML của hàng chip ngữ cảnh. Thuần để test được không cần DOM.
-   *
-   *  `rb` là ràng buộc phiên, `tm` là thư mục đang gắn (null khi chưa gắn).
-   *
-   *  Luật:
-   *  - Chip THƯ MỤC và chip MỨC QUYỀN luôn có mặt. Mức quyền đã CÓ HIỆU LỰC ngay từ lượt
-   *    chat đầu tiên kể cả khi chưa gắn thư mục (server đọc nó cho mọi phiên kênh coding,
-   *    xem `_muc_quyen_luot_chat`), nên giấu chip đi là để người dùng chạy ở một mức quyền
-   *    mà họ không nhìn thấy và không đổi được. Bản này sửa đúng chỗ đó.
-   *  - Ba chip nhánh / worktree / điểm hồi chỉ hiện khi thư mục có git thật: bày một chip
-   *    "nhánh" trên thư mục không có git là hứa một nút bấm vào chỉ để nhận lỗi. */
-  function chipHtml(rb, tm) {
-    rb = rb || {};
-    var mq = rb.muc_quyen || "auto";
-    var chip = function (loai, noiDung, them) {
-      return '<button type="button" class="cd-chip' + (them || "") + '" data-cd="' + loai + '">' +
-        noiDung + "</button>";
-    };
-    var chipQuyen = function () {
-      return chip("quyen", ic("shield") + " " + esc(nhanQuyen(mq)), " cd-mq-" + esc(mq));
-    };
-    // the folder itself is shown and changed by the composer chip (composer-folder.js),
-    // so this row only carries the git chips and the permission level.
-    if (!tm) return chipQuyen();
-    var ra = "";
-    if (tm.la_git) {
-      var wt = !!(rb.worktree || "").trim();
-      ra += chip("nhanh", ic("git-branch") + " " + esc(rb.nhanh || tm.nhanh || t("coding.branch_unknown")));
-      ra += chip("worktree", (wt ? ic("check") : ic("folder-tree")) + " worktree", wt ? " on" : "");
-      ra += chip("diemhoi", ic("history") + " " + esc(t("coding.chip_ckpt")));
-    }
-    // Hoàn tác về mốc TỰ ĐỘNG. Không phụ thuộc git của thư mục (kho bóng của Naota lo),
-    // nên có ở mọi thư mục đã gắn.
-    ra += chip("hoantac", ic("undo-2") + " " + esc(t("coding.chip_undo")));
-    return ra + chipQuyen();
-  }
+	// The three permission levels and their dictionary keys. The keys are written out whole (no
+	// `'coding.mode_' + level`): the i18n scanner only finds literal keys, so a glued key could
+	// lose its vi.json line without any test turning red.
+	const LEVELS = ['suggest', 'auto', 'full'];
+	const LEVEL_LABEL = {
+		suggest: 'coding.mode_suggest',
+		auto: 'coding.mode_auto',
+		full: 'coding.mode_full',
+	};
+	const LEVEL_NOTE = {
+		suggest: 'coding.mode_suggest_note',
+		auto: 'coding.mode_auto_note',
+		full: 'coding.mode_full_note',
+	};
+	const levelLabel = (level) => t(LEVEL_LABEL[level] || LEVEL_LABEL.auto);
 
-  // ============================================================
-  // Khung trang
-  // ============================================================
-  /** Khung trang dùng ĐÚNG bộ lớp `.chatpage*` của trang Trò chuyện.
-   *
-   *  Không đặt bộ lớp riêng: toàn bộ luật xếp khung (bề rộng cột, min-height ở mọi tầng, thu
-   *  gọn cột, ngăn kéo trên màn hẹp) đã nằm trong `_injectChatCss` của console.js, mà
-   *  renderCoding gọi trước khi dựng trang này. Viết lại bộ lớp thứ hai là chép lại từng đó
-   *  luật rồi để hai bản trôi lệch nhau ngay lần sửa đầu tiên. */
-  function khung() {
-    return '' +
-      '<div class="chatpage" id="cdPage">' +
-        '<aside class="chatpage-side" id="cdSide"></aside>' +
-        '<div class="chatpage-main">' +
-          '<div class="chatpage-bar">' +
-            // Phone only, like the Chat page: opens the conversation drawer. On a
-            // computer the column folds with the button in its own corner instead.
-            '<button class="cp-ico-btn cp-side-toggle" type="button" id="cdLeftBtn" title="' +
-              esc(t("coding.toggle_list")) + '" aria-label="' + esc(t("coding.toggle_list")) + '">' + ic("panel-left") + "</button>" +
-            // the open conversation's name, as on the Chat page (sessions-ui.js renderTitle).
-            '<span class="cp-conv-host"></span>' +
-            // Chip gom nhóm hội thoại của trang Trò chuyện đậu vào đây, y như thanh tiêu đề
-            // của trang đó. Thiếu ô này thì NaotaChatSide.chip() không có chỗ để vẽ.
-            '<span class="proj-chip-host"></span>' +
-            // errors get their own slot, so a chip redraw cannot wipe them.
-            '<small class="cd-err ws-err" id="cdErr" role="status"></small>' +
-          "</div>" +
-          // Chỗ đứng của dải chip trên MÀN HẸP. Trên máy tính dải chip nằm trong #modelBar
-          // (một hàng đọc từ trái sang: thư mục, nhánh, worktree, điểm hồi, chế độ, model),
-          // nhưng điện thoại ẩn hẳn #modelBar (`.model-bar{display:none}` trong console.css).
-          // Dải chip ở lại trong một node display:none nên
-          // người dùng không thấy chỗ thêm thư mục lẫn chỗ đổi chế độ (đã dựng lại
-          // ở 390px: parent = modelBar, display = none). Nên màn hẹp cho nó hàng riêng.
-          '<div class="cd-chips-hep" id="cdChipsHep"></div>' +
-          '<div class="chatpage-slot" id="cdSlot"></div>' +
-          // Chỗ đứng cho trình sửa khi mở một file từ tab Thư mục của cột trái, hoặc từ chip
-          // "file đang mở" trên thanh đính kèm. `data-ne-host` là DẤU KHAI: thiếu nó thì
-          // _borrowNoteEditor của console.js không tìm ra khung nào để mượn, và cú bấm vào
-          // một file lặng lẽ không mở gì cả (đúng lỗi cũ đã gặp).
-          '<div class="chatpage-edit" id="cdEdit" data-ne-host></div>' +
-        "</div>" +
-      "</div>";
-  }
+	// The server owns the Coding channel name (coding_store.KENH) and sends it with
+	// /coding/sessions; this value is only used when that call fails.
+	const FALLBACK_CHANNEL = 'coding:phien';
 
-  async function render(el, opts) {
-    S.el = el; active = true;
-    nhoPhienTruoc();
-    el.innerHTML = khung();
-    if (opts && opts.borrow) opts.borrow(el.querySelector("#cdSlot"));
-    // Bật/tắt cột trái: gọi ĐÚNG hàm của console.js chứ không tự viết. Bản tự viết trước đây
-    // chỉ `toggle("side-thu")` - lớp thu gọn của MÁY TÍNH - nên trên điện thoại bấm nút lịch
-    // sử mà không có gì xảy ra (dựng lại ở 390px: sau cú bấm cột trái vẫn
-    // nằm ở x = -315). Màn hẹp chỉ hiểu lớp `side-open`, và còn cần ba đường ĐÓNG nữa mà bản
-    // tự viết cũng không có.
-    var bat = W.NaotaNeoCotTrai
-      ? W.NaotaNeoCotTrai(el.querySelector("#cdPage"), el.querySelector("#cdSide"),
-                          el.querySelector("#cdSlot"))
-      : function () { el.querySelector("#cdPage").classList.toggle("side-thu"); };
-    el.querySelector("#cdLeftBtn").onclick = bat;
-    await taiKenh();
+	// binding: the session's settings (branch, worktree, level); folder: the pinned folder or null.
+	const S = {
+		el: null,
+		kenh: FALLBACK_CHANNEL,
+		binding: {},
+		folder: null,
+		folders: [],
+		cwd: '',
+		checkpoints: [],
+		codingSids: {},
+		previousSid: null,
+	};
+	let active = false;
+	let openTicket = 0;
+	let _mqChip = null;
+	let _mqChipFn = null;
+	let originalOpen = null;
+	let outsideCloser = null;
 
-    // CỘT TRÁI = chính cột hội thoại của trang Trò chuyện, lọc theo kênh Coding. Mượn nguyên
-    // module nên có sẵn: tab Hội thoại|Thư mục, thanh gom nhóm, ô tìm, ghim, nhóm theo ngày,
-    // đổi tên, xoá, "Xem thêm". `onNew` bắt buộc phải truyền, vì nút "Hội thoại mới" mặc định
-    // mở một phiên chat THƯỜNG, mà phiên thường thì không chạy trong thư mục nào cả.
-    if (W.NaotaChatSide && W.NaotaChatSide.mount) {
-      W.NaotaChatSide.mount(el.querySelector("#cdSide"), { kenh: S.kenh, onNew: moPhienMoi });
-      // The collapse/expand pair in the column itself, the same as on the Chat page. Added
-      // after mount, which rewrites the column and would drop them.
-      if (W.NaotaSideFoldButtons) W.NaotaSideFoldButtons(el.querySelector("#cdPage"), el.querySelector("#cdSide"));
-      try { W.NaotaChatSide.chip(); } catch (e) {}
-    }
-    // Xoay ngang điện thoại, hoặc kéo cửa sổ qua ngưỡng 860px, là dải chip phải ĐỔI BÊN
-    // (#modelBar <-> hàng riêng). Không nghe thì sau khi xoay nó nằm trong node đang bị ẩn và
-    // biến mất y như lỗi gốc, chỉ khác là mất sau một thao tác thay vì mất ngay.
-    try {
-      _mqChip = W.matchMedia("(max-width: 860px)");
-      _mqChipFn = function () { if (active) veChip(); };
-      _mqChip.addEventListener("change", _mqChipFn);
-    } catch (e) { _mqChip = null; }
+	// ------------------------------------------------------------------ pure (node tests)
 
-    // The composer chip pins or unpins the working folder: reload the git chips.
-    W.addEventListener("naota:pinned-folder-changed", onPinned);
+	/** The context chip row as HTML. `binding` holds the session settings, `folder` the pinned
+	 *  folder (null when none).
+	 *  - The permission chip is always there: the server applies the level to every turn of a
+	 *    Coding session, folder or not (`_muc_quyen_luot_chat`), so hiding it would leave the user
+	 *    running at a level they can neither see nor change.
+	 *  - Branch, worktree and checkpoint need real git, so they only show for a git folder; a
+	 *    branch chip on a plain folder is a button that can only answer with an error.
+	 *  - The folder itself belongs to the composer chip (composer-folder.js), not to this row. */
+	const chipHtml = (binding, folder) => {
+		const settings = binding || {};
+		const level = settings.muc_quyen || 'auto';
+		const chip = (kind, inner, extraClass = '') =>
+			`<button type="button" class="cd-chip${extraClass}" data-cd="${kind}">${inner}</button>`;
+		const levelChip = chip(
+			'quyen',
+			ic('shield') + ' ' + esc(levelLabel(level)),
+			' cd-mq-' + esc(level),
+		);
+		if (!folder) return levelChip;
+		const parts = [];
+		if (folder.la_git) {
+			const onWorktree = Boolean((settings.worktree || '').trim());
+			const branch = settings.nhanh || folder.nhanh || t('coding.branch_unknown');
+			const worktreeIcon = onWorktree ? ic('check') : ic('folder-tree');
+			parts.push(
+				chip('nhanh', ic('git-branch') + ' ' + esc(branch)),
+				chip('worktree', worktreeIcon + ' worktree', onWorktree ? ' on' : ''),
+				chip('diemhoi', ic('history') + ' ' + esc(t('coding.chip_ckpt'))),
+			);
+		}
+		// Undo to an automatic snapshot works in any pinned folder: Naota's shadow store keeps
+		// the snapshots, the folder's own git is not involved.
+		parts.push(chip('hoantac', ic('undo-2') + ' ' + esc(t('coding.chip_undo'))), levelChip);
+		return parts.join('');
+	};
 
-    bocMoPhien();
-    await moPhienDau();
-  }
-  var _mqChip = null, _mqChipFn = null;
-  function onPinned(e) {
-    var d = (e && e.detail) || {};
-    if (active && d.sid && d.sid === sid()) taiRangBuoc(d.sid);
-  }
+	// ------------------------------------------------------------------ page frame
 
-  /** Bọc `NaotaSessions.open` trong lúc ở trang này.
-   *
-   *  Bấm một hội thoại ở cột trái là module lịch sử gọi thẳng `NaotaSessions.open`, không đi
-   *  qua file này, nên dải chip vẫn nói về phiên CŨ: sai thư mục, sai mức quyền, và người
-   *  dùng không có cách nào biết. Module đó không phát sự kiện nào, nên chỗ móc rẻ nhất là
-   *  bọc chính hàm ấy lại, và trả về nguyên trạng khi rời trang. */
-  var _openGoc = null;
-  function bocMoPhien() {
-    if (!W.NaotaSessions || _openGoc) return;
-    _openGoc = W.NaotaSessions.open;
-    W.NaotaSessions.open = function (id, still) {
-      var ra = _openGoc.apply(W.NaotaSessions, arguments);
-      if (id) { S.sidCoding[id] = 1; Promise.resolve(ra).then(function () { taiRangBuoc(id); }, function () {}); }
-      return ra;
-    };
-  }
-  function traMoPhien() {
-    if (_openGoc && W.NaotaSessions) { W.NaotaSessions.open = _openGoc; }
-    _openGoc = null;
-  }
+	/** The page reuses the `.chatpage*` classes of the Chat page as they are. Their layout rules
+	 *  (column widths, min-heights, folding, the phone drawer) live in console.js
+	 *  `_injectChatCss`, which renderCoding runs first; a second class set would drift away from
+	 *  those rules at the first edit. */
+	const pageFrame = (listLabel) =>
+		[
+			'<div class="chatpage" id="cdPage">',
+			'<aside class="chatpage-side" id="cdSide"></aside>',
+			'<div class="chatpage-main">',
+			'<div class="chatpage-bar">',
+			// Phone only, as on the Chat page: opens the conversation drawer. On a computer the
+			// column folds with the button in its own corner.
+			`<button class="cp-ico-btn cp-side-toggle" type="button" id="cdLeftBtn" title="${listLabel}"`,
+			` aria-label="${listLabel}">${ic('panel-left')}</button>`,
+			// Name of the open conversation (sessions-ui.js renderTitle).
+			'<span class="cp-conv-host"></span>',
+			// The Chat page's project chip lands here; without this host NaotaChatSide.chip()
+			// has nowhere to draw.
+			'<span class="proj-chip-host"></span>',
+			// Errors have a slot of their own, so redrawing the chips cannot wipe them.
+			'<small class="cd-err ws-err" id="cdErr" role="status"></small>',
+			'</div>',
+			// The chip row on a narrow screen. A phone hides #modelBar entirely
+			// (`.model-bar{display:none}` in console.css), and a row left inside it is invisible,
+			// taking the folder and level controls with it. Measured at 390px wide.
+			'<div class="cd-chips-hep" id="cdChipsHep"></div>',
+			'<div class="chatpage-slot" id="cdSlot"></div>',
+			// Where the editor opens a file picked in the Folder tab or from the open-file chip.
+			// `data-ne-host` is the marker console.js _borrowNoteEditor looks for: without it a
+			// click on a file silently opens nothing.
+			'<div class="chatpage-edit" id="cdEdit" data-ne-host></div>',
+			'</div>',
+			'</div>',
+		].join('');
 
-  function roi() {
-    dongBangHoanTac();
-    active = false;
-    dongMenu(); goChip(); traMoPhien(); traKhungChat();
-    // Gỡ hẳn: rời trang rồi mà còn nghe thì mỗi lần xoay máy lại gọi veChip() cho một trang
-    // không còn tồn tại, và mỗi lần vào lại trang là chồng thêm một người nghe nữa.
-    try { if (_mqChip && _mqChipFn) _mqChip.removeEventListener("change", _mqChipFn); } catch (e) {}
-    _mqChip = null; _mqChipFn = null;
-    W.removeEventListener("naota:pinned-folder-changed", onPinned);
-  }
+	const render = async (host, opts) => {
+		S.el = host;
+		active = true;
+		rememberPreviousSession();
+		host.innerHTML = pageFrame(esc(t('coding.toggle_list')));
+		if (opts && opts.borrow) opts.borrow(host.querySelector('#cdSlot'));
+		const page = host.querySelector('#cdPage');
+		// Fold or open the left column through console.js's own helper. A home-made toggle only
+		// knew the desktop class `side-thu`, so on a phone the history button did nothing (the
+		// column stayed at x = -315 after the tap) and none of the closing paths existed.
+		host.querySelector('#cdLeftBtn').onclick = W.NaotaNeoCotTrai
+			? W.NaotaNeoCotTrai(page, host.querySelector('#cdSide'), host.querySelector('#cdSlot'))
+			: function () {
+					page.classList.toggle('side-thu');
+				};
+		await loadChannel();
+		mountSideColumn(host);
+		watchNarrowScreen();
+		// The composer chip pins or unpins the working folder: reload the git chips.
+		W.addEventListener('naota:pinned-folder-changed', onPinnedFolder);
+		wrapSessionOpen();
+		await moPhienDau();
+	};
 
-  // ============================================================
-  // Dữ liệu
-  // ============================================================
-  // The Coding channel name comes from the server (coding_store.KENH). /coding/sessions returns
-  // it with a one-row list, much lighter than reading the whole folder registry for one field.
-  async function taiKenh() {
-    var r = await api("/coding/sessions?brain=" + encodeURIComponent(brain()) + "&limit=1");
-    if (!active) return;
-    if (r && r.kenh) S.kenh = r.kenh;
-  }
+	/** The left column is the Chat page's own history column, filtered to the Coding channel.
+	 *  `onNew` must be given: the default "new conversation" opens an ordinary chat, which runs in
+	 *  no folder at all. The fold and unfold pair is added after mount, which rewrites the column. */
+	const mountSideColumn = (host) => {
+		if (!W.NaotaChatSide || !W.NaotaChatSide.mount) return;
+		W.NaotaChatSide.mount(host.querySelector('#cdSide'), { kenh: S.kenh, onNew: moPhienMoi });
+		if (W.NaotaSideFoldButtons)
+			W.NaotaSideFoldButtons(host.querySelector('#cdPage'), host.querySelector('#cdSide'));
+		quietly(() => W.NaotaChatSide.chip());
+	};
 
-  /** Mở phiên để vào trang là gõ được ngay: lấy phiên gần nhất của kênh Coding, chưa có
-   *  phiên nào thì tạo một cái mới. Danh sách thì module lịch sử tự tải lấy. */
-  async function moPhienDau() {
-    var r = await api("/coding/sessions?brain=" + encodeURIComponent(brain()) + "&limit=1");
-    if (!active) return;
-    var ds = (r && r.phien) || [];
-    if (ds.length) await moPhien(ds[0].id);
-    else await moPhienMoi();
-  }
+	/** Turning the phone or dragging the window across 860px moves the chip row between
+	 *  #modelBar and its own row. Without this, after a turn the row sits in a hidden node. */
+	const watchNarrowScreen = () => {
+		try {
+			_mqChip = W.matchMedia('(max-width: 860px)');
+			_mqChipFn = () => active && drawChips();
+			_mqChip.addEventListener('change', _mqChipFn);
+		} catch (err) {
+			_mqChip = null;
+		}
+	};
 
-  // ============================================================
-  // Phiên
-  // ============================================================
-  function laPhienCoding(id) { return !!(id && S.sidCoding[id]); }
+	const onPinnedFolder = (event) => {
+		const detail = (event && event.detail) || {};
+		if (active && detail.sid && detail.sid === sid()) loadBinding(detail.sid);
+	};
 
-  function nhoPhienTruoc() {
-    try {
-      var cur = W.NaotaSessions && W.NaotaSessions.current();
-      if (cur && !laPhienCoding(cur)) S.phienTruoc = cur;
-    } catch (e) {}
-  }
+	/** While this page is open, wrap `NaotaSessions.open`. A click in the history column calls it
+	 *  directly and nothing tells this file, so the chips would keep describing the previous
+	 *  session (wrong folder, wrong level). The original is put back when the page is left. */
+	const wrapSessionOpen = () => {
+		if (!W.NaotaSessions || originalOpen) return;
+		originalOpen = W.NaotaSessions.open;
+		W.NaotaSessions.open = function (id) {
+			const opening = originalOpen.apply(W.NaotaSessions, arguments);
+			if (id) S.codingSids[id] = 1;
+			if (id)
+				Promise.resolve(opening).then(
+					() => void loadBinding(id),
+					() => {},
+				);
+			return opening;
+		};
+	};
 
-  /** Rời trang: trả khung chat về cuộc của bộ não chính.
-   *
-   *  Không trả thì tin gõ tiếp ở trang Trò chuyện rơi vào phiên Coding, tức là chạy với cwd
-   *  của một thư mục chứ không phải của brain. Đúng lỗi trang Cộng sự đã gặp và đã chữa. */
-  function traKhungChat() {
-    if (!W.NaotaSessions) return;
-    var cur = W.NaotaSessions.current();
-    if (!cur || (!laPhienCoding(cur) && cur === S.phienTruoc)) return;
-    W.NaotaSessions.new();
-    if (S.phienTruoc && S.phienTruoc !== cur && !laPhienCoding(S.phienTruoc)) {
-      try { W.NaotaSessions.open(S.phienTruoc); } catch (e) {}
-    }
-  }
+	const unwrapSessionOpen = () => {
+		if (originalOpen && W.NaotaSessions) W.NaotaSessions.open = originalOpen;
+		originalOpen = null;
+	};
 
-  async function moPhien(sid) {
-    if (!sid) return false;
-    var ticket = ++opening;
-    var still = function () { return active && ticket === opening; };
-    try {
-      S.sidCoding[sid] = 1;
-      if (W.NaotaSessions) await W.NaotaSessions.open(sid, still);
-      if (!still()) return false;
-      await taiRangBuoc(sid);
-      return true;
-    } catch (e) {
-      if (still()) veLoi(t("coding.err_session"));
-      return false;
-    }
-  }
+	const leave = () => {
+		closeUndoPanel();
+		active = false;
+		closeMenu();
+		detach(document.getElementById('cdChips'));
+		unwrapSessionOpen();
+		handBackChat();
+		// Stop listening for good: otherwise every turn of the phone redraws a page that is
+		// gone, and each visit stacks one more listener.
+		quietly(() => _mqChip && _mqChipFn && _mqChip.removeEventListener('change', _mqChipFn));
+		_mqChip = _mqChipFn = null;
+		W.removeEventListener('naota:pinned-folder-changed', onPinnedFolder);
+	};
 
-  async function moPhienMoi() {
-    var ticket = ++opening;
-    try {
-      // The project picked in the history column: the new chat is born in it, as on the Chat page.
-      var pid = (W.NaotaProjects && W.NaotaProjects.forChannel) ? W.NaotaProjects.forChannel(S.kenh) : "";
-      var n = await api("/sessions/new", { method: "POST", body: fd({ brain: brain(), channel: S.kenh, project_id: pid || "" }) });
-      if (!active || ticket !== opening) return false;
-      // Câu lỗi của server nói về khuôn dữ liệu bên trong, không nói người dùng phải làm gì,
-      // và không đi qua từ điển. Ghi console cho người sửa lỗi, màn hình dùng câu của mình.
-      if (!n || !n.id) { try { console.warn("POST /sessions/new:", n && n.error); } catch (e2) {} throw new Error("session"); }
-      S.sidCoding[n.id] = 1;
-      if (W.NaotaSessions) await W.NaotaSessions.open(n.id);
-      await taiRangBuoc(n.id);
-      // Cột trái là module lịch sử: bảo NÓ vẽ lại, không tự dựng danh sách thứ hai.
-      try { if (W.NaotaChatSide && W.NaotaChatSide.refresh) W.NaotaChatSide.refresh(); } catch (e) {}
-      return true;
-    } catch (e) {
-      veLoi(t("coding.err_session"));
-      return false;
-    }
-  }
+	// ------------------------------------------------------------------ sessions
 
-  // Errors go to the page bar slot #cdErr; an empty message clears it.
-  function veLoi(msg) {
-    var el = S.el && S.el.querySelector("#cdErr");
-    if (el) el.textContent = msg || "";
-  }
+	// One row of /coding/sessions carries the channel name, far lighter than the folder registry.
+	const loadChannel = async () => {
+		const r = await api('/coding/sessions?brain=' + encodeURIComponent(brain()) + '&limit=1');
+		if (active && r && r.kenh) S.kenh = r.kenh;
+	};
 
-  function sid() { return W.NaotaSessions ? W.NaotaSessions.current() : ""; }
+	/** Open the latest Coding session so the page can be typed in at once, or create one when
+	 *  there is none. The history column loads its own list. */
+	const moPhienDau = async () => {
+		const query = new URLSearchParams({ brain: brain(), limit: '1' });
+		const latest = await api('/coding/sessions?' + query);
+		if (!active) return;
+		const ds = (latest && latest.phien) || [];
+		if (ds.length) await moPhien(ds[0].id);
+		else await moPhienMoi();
+	};
 
-  async function taiRangBuoc(id) {
-    var r = await api("/coding/session/" + encodeURIComponent(id));
-    if (!active) return;
-    S.rb = (r && r.rang_buoc) || {};
-    S.tm = (r && r.thu_muc) || null;            // thư mục CHÍNH: engine đứng đó, git chạy đó
-    S.tmDs = (r && r.thu_muc_ds) || (S.tm ? [S.tm] : []);
-    S.cwd = (r && r.cwd) || "";
-    S.diemHoi = (r && r.diem_hoi) || [];
-    veLoi("");
-    veChip();
-  }
+	const isCodingSession = (id) => Boolean(id && S.codingSids[id]);
 
-  // ============================================================
-  // Hàng chip ngữ cảnh (nhét vào #modelBar đã mượn)
-  // ============================================================
-  /** Dải chip đứng ở ĐÂU, theo bề ngang màn hình.
-   *
-   *  Máy tính: trong #modelBar, để một hàng đọc từ trái sang là thư mục, nhánh, worktree,
-   *  điểm hồi, chế độ, rồi model. Điện thoại: hàng riêng của trang này, vì #modelBar bị ẩn
-   *  hẳn trên màn hẹp và dải chip nằm trong đó thì không ai thấy.
-   *
-   *  Tính lại MỖI LẦN vẽ chứ không nhớ một lần: người dùng xoay ngang điện thoại, hoặc kéo
-   *  cửa sổ trình duyệt qua ngưỡng, là chỗ đúng đổi bên. */
-  function hocChip() {
-    var hep = W.matchMedia && W.matchMedia("(max-width: 860px)").matches;
-    if (hep) return S.el && S.el.querySelector("#cdChipsHep");
-    return document.getElementById("modelBar");
-  }
+	const rememberPreviousSession = () =>
+		quietly(() => {
+			const current = W.NaotaSessions && W.NaotaSessions.current();
+			if (current && !isCodingSession(current)) S.previousSid = current;
+		});
 
-  function veChip() {
-    var bar = hocChip();
-    if (!bar) return;
-    var row = document.getElementById("cdChips");
-    if (row && row.parentElement !== bar) row.remove(), (row = null);
-    if (!row) {
-      row = document.createElement("div");
-      row.id = "cdChips";
-      row.className = "cd-chips";
-      bar.insertBefore(row, bar.firstChild);
-    }
-    var rb = S.rb || {};
-    row.innerHTML = chipHtml({ nhanh: rb.nhanh, worktree: rb.worktree, muc_quyen: rb.muc_quyen }, S.tm);
-    row.querySelectorAll("[data-cd]").forEach(function (n) {
-      n.onclick = function () { bamChip(n.dataset.cd, n); };
-    });
-  }
+	/** Leaving the page hands the chat box back to the brain's own conversation. Otherwise the
+	 *  next message typed on the Chat page lands in a Coding session and runs in a folder instead
+	 *  of the brain (the Team page had this bug and fixed it the same way). */
+	const handBackChat = () => {
+		const sessions = W.NaotaSessions;
+		if (!sessions) return;
+		const current = sessions.current();
+		const untouched = !isCodingSession(current) && current === S.previousSid;
+		if (!current || untouched) return;
+		sessions.new();
+		const previous = S.previousSid;
+		if (previous && previous !== current && !isCodingSession(previous))
+			quietly(() => sessions.open(previous));
+	};
 
-  /** Gỡ dải chip khỏi #modelBar khi rời trang.
-   *
-   *  Bắt buộc: #modelBar là node MƯỢN của app, nó được trả về HUD nguyên vẹn. Để lại dải chip
-   *  là trang Trò chuyện mọc thêm một hàng nói về một thư mục không còn liên quan. */
-  function goChip() {
-    var row = document.getElementById("cdChips");
-    if (row && row.parentNode) row.parentNode.removeChild(row);
-  }
+	const moPhien = async (id) => {
+		if (!id) return false;
+		const ticket = ++openTicket;
+		const still = () => active && ticket === openTicket;
+		try {
+			S.codingSids[id] = 1;
+			if (W.NaotaSessions) await W.NaotaSessions.open(id, still);
+			if (still()) await loadBinding(id);
+			return still() ? true : false;
+		} catch (err) {
+			if (still()) veLoi(t('coding.err_session'));
+			return false;
+		}
+	};
 
-  async function datRangBuoc(body) {
-    var id = sid();
-    if (!id) return;
-    var r = await api("/coding/session/" + encodeURIComponent(id), { method: "POST", body: fd(body) });
-    if (r && r.error) { veLoi(r.error); return; }
-    await taiRangBuoc(id);
-    try { if (W.NaotaChatSide && W.NaotaChatSide.refresh) W.NaotaChatSide.refresh(); } catch (e) {}
-  }
+	const moPhienMoi = async () => {
+		const ticket = ++openTicket;
+		try {
+			// A project picked in the history column hosts the new chat, as on the Chat page.
+			const projects = W.NaotaProjects;
+			const projectId = projects && projects.forChannel ? projects.forChannel(S.kenh) : '';
+			const created = await api('/sessions/new', {
+				method: 'POST',
+				body: formOf({ brain: brain(), channel: S.kenh, project_id: projectId || '' }),
+			});
+			if (!active || ticket !== openTicket) return false;
+			if (!created || !created.id) {
+				// The server's wording is about internal data shapes and skips the dictionary:
+				// it goes to the console for whoever debugs, the screen gets our own sentence.
+				quietly(() => console.warn('POST /sessions/new:', created && created.error));
+				throw new Error('session');
+			}
+			S.codingSids[created.id] = 1;
+			if (W.NaotaSessions) await W.NaotaSessions.open(created.id);
+			await loadBinding(created.id);
+			// The history column draws itself; ask it to, never keep a second list here.
+			refreshSide();
+			return true;
+		} catch (err) {
+			veLoi(t('coding.err_session'));
+			return false;
+		}
+	};
 
-  function bamChip(loai, node) {
-    if (loai === "nhanh") {
-      var ds = (S.tm && S.tm.nhanh_ds) || [];
-      if (!ds.length) return;
-      return menu(node, ds.map(function (b) {
-        return { nhan: b, bam: function () { datRangBuoc({ nhanh: b }); } };
-      }));
-    }
-    if (loai === "worktree") {
-      var dangCo = !!(S.rb.worktree || "").trim();
-      return datRangBuoc({ worktree: dangCo ? "0" : "1" });
-    }
-    if (loai === "quyen") return menu(node, ["suggest", "auto", "full"].map(function (m) {
-      // Kèm một dòng nói RÕ mức đó cho làm gì. Ba cái tên trần thì người dùng phải đoán
-      // "Tự động" có push hộ không, mà đoán sai ở mức này là mất việc thật.
-      return { nhan: nhanQuyen(m), phu: t(MQ_GHI[m]), chon: (S.rb.muc_quyen || "auto") === m,
-               bam: function () { datRangBuoc({ muc_quyen: m }); } };
-    }));
-    if (loai === "diemhoi") return menuDiemHoi(node);
-    if (loai === "hoantac") return menuHoanTac(node);
-  }
+	// Errors land in #cdErr in the page bar; an empty message clears it.
+	function veLoi(msg) {
+		const slot = S.el && S.el.querySelector('#cdErr');
+		if (slot) slot.textContent = msg || '';
+	}
 
-  // ============================================================
-  // Hoàn tác về mốc tự động (server/coding_checkpoint.py)
-  // ============================================================
-  function gioMoc(ts) {
-    try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (e) { return String(ts || ""); }
-  }
+	const loadBinding = async (id) => {
+		const reply = (await api(sessionPath(id))) || {};
+		if (!active) return;
+		S.binding = reply.rang_buoc || {};
+		// The MAIN folder: the engine stands there and git runs there.
+		S.folder = reply.thu_muc || null;
+		S.folders = reply.thu_muc_ds || (S.folder ? [S.folder] : []);
+		S.cwd = reply.cwd || '';
+		S.checkpoints = reply.diem_hoi || [];
+		veLoi('');
+		drawChips();
+	};
 
-  async function menuHoanTac(node) {
-    var r = await api("/coding/session/" + encodeURIComponent(sid()) + "/undo");
-    var ds = (r && r.moc) || [];
-    if (!ds.length) return menu(node, [{ nhan: t("coding.undo_empty"), phu: t("coding.undo_empty_note") }]);
-    menu(node, ds.map(function (m) {
-      return { nhan: t("coding.undo_item", { gio: gioMoc(m.luc) }), phu: m.ly_do || "",
-               bam: function () { moBangHoanTac(m); } };
-    }));
-  }
+	// ------------------------------------------------------------------ context chips
 
-  var NHAN_TT = { A: "coding.undo_st_added", M: "coding.undo_st_modified", D: "coding.undo_st_deleted" };
+	/** Where the chip row goes, decided again at every draw because the screen can turn.
+	 *  Computer: first in #modelBar, so one line reads folder, branch, worktree, checkpoint,
+	 *  level, model. Phone: this page's own row, since #modelBar is hidden there. */
+	function hocChip() {
+		const narrow = W.matchMedia && W.matchMedia('(max-width: 860px)').matches;
+		if (narrow) return S.el && S.el.querySelector('#cdChipsHep');
+		return document.getElementById('modelBar');
+	}
 
-  function dongBangHoanTac() {
-    var b = document.getElementById("cdUndo");
-    if (b && b.parentNode) b.parentNode.removeChild(b);
-    document.removeEventListener("keydown", phimBangHoanTac);
-  }
-  function phimBangHoanTac(e) { if (e.key === "Escape") dongBangHoanTac(); }
+	const newChipRow = (bar) => {
+		const created = document.createElement('div');
+		created.id = 'cdChips';
+		created.className = 'cd-chips';
+		bar.prepend(created);
+		return created;
+	};
 
-  async function moBangHoanTac(m) {
-    dongBangHoanTac();
-    var url = "/coding/session/" + encodeURIComponent(sid()) + "/undo/" + encodeURIComponent(m.id);
-    var b = document.createElement("div");
-    b.className = "cd-undo"; b.id = "cdUndo";
-    b.innerHTML = '<div class="cd-undo-box" role="dialog" aria-modal="true">' +
-      '<div class="cd-undo-head"><b>' + esc(t("coding.undo_title", { gio: gioMoc(m.luc) })) + "</b>" +
-      '<button type="button" class="cd-undo-x" aria-label="' + esc(t("coding.undo_close")) + '">' + ic("x") + "</button></div>" +
-      '<div class="cd-undo-body">' + esc(t("coding.undo_loading")) + "</div></div>";
-    document.body.appendChild(b);
-    b.onclick = function (e) { if (e.target === b) dongBangHoanTac(); };
-    b.querySelector(".cd-undo-x").onclick = dongBangHoanTac;
-    document.addEventListener("keydown", phimBangHoanTac);
-    var body = b.querySelector(".cd-undo-body");
-    var r = await api(url);
-    if (r && r.error) { body.textContent = r.error; return; }
-    var files = (r && r.file) || [];
-    if (!files.length) { body.textContent = t("coding.undo_nothing"); return; }
-    body.innerHTML = '<p class="cd-undo-note">' + esc(t("coding.undo_note")) + "</p>" +
-      '<ul class="cd-undo-list">' + files.map(function (f, i) {
-        return "<li><div class=\"cd-undo-row\"><span class=\"cd-undo-st st-" + esc(f.trang_thai) + "\">" +
-          esc(t(NHAN_TT[f.trang_thai] || NHAN_TT.M)) + "</span><code>" + esc(f.file) + "</code>" +
-          '<button type="button" data-diff="' + i + '">' + esc(t("coding.undo_diff")) + "</button></div>" +
-          '<pre class="cd-undo-diff" hidden></pre></li>';
-      }).join("") + "</ul>" +
-      '<div class="cd-undo-act"><button type="button" class="cd-undo-go">' + esc(t("coding.undo_restore")) +
-      '</button></div><div class="cd-undo-kq"></div>';
-    body.querySelectorAll("[data-diff]").forEach(function (nut) {
-      nut.onclick = async function () {
-        var f = files[Number(nut.dataset.diff)];
-        var pre = nut.closest("li").querySelector("pre");
-        if (!pre.hidden) { pre.hidden = true; return; }
-        pre.hidden = false; pre.textContent = t("coding.undo_loading");
-        var d = await api(url + "?file=" + encodeURIComponent(f.file));
-        pre.textContent = (d && (d.diff || d.error)) || t("coding.undo_no_diff");
-      };
-    });
-    body.querySelector(".cd-undo-go").onclick = async function () {
-      if (!W.confirm(t("coding.undo_confirm"))) return;
-      var kq = body.querySelector(".cd-undo-kq");
-      kq.textContent = t("coding.undo_loading");
-      var x = await api(url, { method: "POST", body: fd({}) });
-      if (x && x.error) { kq.textContent = x.error; return; }
-      var giu = (x && x.giu_nguyen) || [];
-      kq.innerHTML = "<p>" + esc(t("coding.undo_done", { n: ((x && x.da_tra) || []).length })) + "</p>" +
-        (giu.length ? "<p>" + esc(t("coding.undo_kept")) + "</p><ul>" +
-          giu.map(function (g) { return "<li><code>" + esc(g) + "</code></li>"; }).join("") + "</ul>" : "");
-      body.querySelector(".cd-undo-go").disabled = true;
-    };
-  }
+	const drawChips = () => {
+		const bar = hocChip();
+		if (!bar) return;
+		let row = document.getElementById('cdChips');
+		// A row that sits on the other side (the screen turned) is moved, never doubled.
+		if (row && row.parentElement !== bar) row.remove();
+		if (!row || row.parentElement !== bar) row = newChipRow(bar);
+		const settings = S.binding || {};
+		row.innerHTML = chipHtml(
+			{ nhanh: settings.nhanh, worktree: settings.worktree, muc_quyen: settings.muc_quyen },
+			S.folder,
+		);
+		row.querySelectorAll('[data-cd]').forEach((button) => {
+			button.onclick = () => onChip(button.dataset.cd, button);
+		});
+	};
 
+	const saveBinding = async (fields) => {
+		const id = sid();
+		if (!id) return;
+		const reply = await api(sessionPath(id), { method: 'POST', body: formOf(fields) });
+		if (reply && reply.error) return void veLoi(reply.error);
+		await loadBinding(id);
+		refreshSide();
+	};
 
-  function menuDiemHoi(node) {
-    var muc = [{
-      nhan: t("coding.ckpt_make"),
-      bam: async function () {
-        var r = await api("/coding/session/" + encodeURIComponent(sid()) + "/checkpoint", { method: "POST" });
-        if (r && r.error) veLoi(r.error); else await taiRangBuoc(sid());
-      },
-    }];
-    S.diemHoi.slice().reverse().forEach(function (d) {
-      muc.push({
-        nhan: t("coding.ckpt_back", { tag: d.tag }),
-        nguyHiem: true,
-        bam: async function () {
-          // `git reset --hard` không hỏi lại và không hoàn tác được, nên chỗ hỏi lại là đây.
-          if (!W.confirm(t("coding.ckpt_confirm", { tag: d.tag }))) return;
-          var r = await api("/coding/session/" + encodeURIComponent(sid()) + "/rollback",
-                            { method: "POST", body: fd({ tag: d.tag }) });
-          if (r && r.error) veLoi(r.error); else await taiRangBuoc(sid());
-        },
-      });
-    });
-    menu(node, muc);
-  }
+	const branchMenu = (node) => {
+		const branches = (S.folder && S.folder.nhanh_ds) || [];
+		if (branches.length)
+			menu(
+				node,
+				branches.map((name) => ({ label: name, run: () => saveBinding({ nhanh: name }) })),
+			);
+	};
 
-  // ============================================================
-  // Menu bật lên từ một chip
-  // ============================================================
-  function menu(anchor, muc) {
-    dongMenu();
-    var m = document.createElement("div");
-    m.className = "cd-menu"; m.id = "cdMenu";
-    m.innerHTML = muc.map(function (x, i) {
-      return '<button type="button" data-i="' + i + '" class="' +
-        (x.chon ? "on " : "") + (x.nguyHiem ? "nguy" : "") + '">' +
-        "<span>" + esc(x.nhan) + (x.phu ? '<small>' + esc(x.phu) + "</small>" : "") + "</span>" +
-        "</button>";
-    }).join("");
-    document.body.appendChild(m);
-    // Đặt menu vào chỗ trống THẬT quanh chip. Trước đây chỉ kẹp top >= 8: menu dài hơn
-    // khoảng trống phía trên thì tràn xuống đè cả chip lẫn thanh điều hướng.
-    // Nay: ưu tiên mở lên trên, chật quá thì lật xuống dưới, và cắt chiều cao theo chỗ trống
-    // để menu tự cuộn thay vì tràn ra ngoài màn hình.
-    // Trần trên là ĐÁY HEADER chứ không phải mép màn hình. Trên điện thoại hàng chip nằm
-    // ngay dưới header; kẹp ở 8px thì menu mở lên trên chui vào header, tên thư mục đè lên
-    // chip model và không bấm được gì (lỗi đã gặp). Chỗ phía trên không đủ
-    // thì menu tự lật xuống dưới chip.
-    var r = anchor.getBoundingClientRect();
-    var vv = W.visualViewport;
-    var vh = vv ? vv.offsetTop + vv.height : (W.innerHeight || 800);   // bàn phím mở thì đáy thật là đáy vùng nhìn thấy
-    var hdr = document.querySelector(".hud-top");
-    var tran = 8;
-    if (hdr) { var rh = hdr.getBoundingClientRect(); if (rh.height && rh.bottom < r.top) tran = Math.max(8, rh.bottom + 6); }
-    var tren = Math.max(0, r.top - tran - 6);
-    var duoi = Math.max(0, vh - r.bottom - 14);
-    var len = m.offsetHeight <= tren || tren >= duoi;
-    m.style.maxHeight = Math.max(160, len ? tren : duoi) + "px";
-    var cao = m.offsetHeight;
-    m.style.left = Math.max(8, Math.min(r.left, (W.innerWidth || 1200) - m.offsetWidth - 8)) + "px";
-    m.style.top = (len ? Math.max(tran, r.top - cao - 6)
-                       : Math.min(r.bottom + 6, Math.max(tran, vh - cao - 8))) + "px";
-    m.querySelectorAll("[data-i]").forEach(function (b) {
-      b.onclick = function () {
-        var x = muc[Number(b.dataset.i)];
-        dongMenu();
-        if (x && x.bam) x.bam();
-      };
-    });
-    // Bấm ra ngoài thì đóng. Phải NHỚ bộ nghe để gỡ: menu tích chọn vẽ lại sau mỗi lần tích,
-    // mỗi lần lại gắn thêm một bộ nghe, và chúng không tự rụng vì cú bấm trong menu đã bị
-    // chặn không cho lan ra document. Để đọng lại thì một menu mở sau đó bị đóng oan.
-    goBoDong();
-    _boDong = function () { dongMenu(); };
-    setTimeout(function () { if (_boDong) document.addEventListener("click", _boDong, { once: true }); }, 0);
-  }
-  var _boDong = null;
-  function goBoDong() {
-    if (!_boDong) return;
-    document.removeEventListener("click", _boDong, { once: true });
-    _boDong = null;
-  }
-  function dongMenu() {
-    goBoDong();
-    var m = document.getElementById("cdMenu");
-    if (m && m.parentNode) m.parentNode.removeChild(m);
-  }
+	// Each level comes with a line saying what it allows: from the bare names one has to guess
+	// whether "Tự động" pushes, and a wrong guess here costs real work.
+	const levelMenu = (node) =>
+		menu(
+			node,
+			LEVELS.map((level) => ({
+				label: levelLabel(level),
+				note: t(LEVEL_NOTE[level]),
+				selected: (S.binding.muc_quyen || 'auto') === level,
+				run: () => saveBinding({ muc_quyen: level }),
+			})),
+		);
 
-  // ============================================================
-  // Hoàn tác ở MỌI khung chat
-  // ============================================================
-  /** Mọi khung chat của chủ đều có terminal và mốc khôi phục, không riêng trang Code.
-   *  Trang Code có chip Hoàn tác; các khung chat còn lại nhận một mục trong menu "+" của ô soạn
-   *  tin, mở đúng bảng Hoàn tác ở trên cho phiên đang mở. */
-  function dangKyMenuHoanTac() {
-    if (!W.NaotaComposerMenu || !W.NaotaComposerMenu.register) return;
-    W.NaotaComposerMenu.register({
-      id: "undo", order: 25, icon: ic("undo-2"), label: "cp.undo", emptyKey: "coding.undo_empty",
-      submenu: function () {
-        var id = sid();
-        if (!id) return Promise.resolve([]);
-        return api("/coding/session/" + encodeURIComponent(id) + "/undo").then(function (r) {
-          return ((r && r.moc) || []).map(function (m) {
-            return { label: t("coding.undo_item", { gio: gioMoc(m.luc) }), hint: m.ly_do || "",
-                     run: function () { moBangHoanTac(m); } };
-          });
-        }, function () { return []; });
-      },
-    });
-  }
-  if (typeof document !== "undefined") {
-    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", dangKyMenuHoanTac);
-    else dangKyMenuHoanTac();
-  }
+	const toggleWorktree = () =>
+		saveBinding({ worktree: (S.binding.worktree || '').trim() ? '0' : '1' });
 
-  W.NaotaCoding = {
-    render: render, roi: roi,
-    // Exposed for node tests
-    chipHtml: chipHtml,
-  };
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { chipHtml: chipHtml };
-  }
+	const CHIP_ACTIONS = {
+		nhanh: branchMenu,
+		worktree: toggleWorktree,
+		quyen: levelMenu,
+		diemhoi: (node) => checkpointMenu(node),
+		hoantac: (node) => undoMenu(node),
+	};
+	const onChip = (kind, node) => {
+		const action = Object.prototype.hasOwnProperty.call(CHIP_ACTIONS, kind) && CHIP_ACTIONS[kind];
+		if (action) action(node);
+	};
+
+	// ------------------------------------------------------------------ undo (coding_checkpoint.py)
+
+	const stampText = (seconds) =>
+		quietly(() => new Date(Number(seconds) * 1000).toLocaleString(), String(seconds || ''));
+	const undoEntry = (mark) => t('coding.undo_item', { gio: stampText(mark.luc) });
+
+	const undoMenu = async (node) => {
+		const reply = await api(sessionPath(sid(), '/undo'));
+		const marks = (reply && reply.moc) || [];
+		const items = marks.length
+			? marks.map((mark) => ({
+					label: undoEntry(mark),
+					note: mark.ly_do || '',
+					run: () => void openUndoPanel(mark),
+				}))
+			: [{ label: t('coding.undo_empty'), note: t('coding.undo_empty_note') }];
+		menu(node, items);
+	};
+
+	const STATUS_LABEL = {
+		A: 'coding.undo_st_added',
+		M: 'coding.undo_st_modified',
+		D: 'coding.undo_st_deleted',
+	};
+
+	const onUndoKey = (event) => event.key === 'Escape' && closeUndoPanel();
+	const closeUndoPanel = () => {
+		detach(document.getElementById('cdUndo'));
+		document.removeEventListener('keydown', onUndoKey);
+	};
+
+	const undoFilesHtml = (files) =>
+		`<p class="cd-undo-note">${esc(t('coding.undo_note'))}</p><ul class="cd-undo-list">` +
+		files
+			.map(
+				(entry, index) =>
+					'<li><div class="cd-undo-row">' +
+					`<span class="cd-undo-st st-${esc(entry.trang_thai)}">` +
+					esc(t(STATUS_LABEL[entry.trang_thai] || STATUS_LABEL.M)) +
+					`</span><code>${esc(entry.file)}</code>` +
+					`<button type="button" data-diff="${index}">${esc(t('coding.undo_diff'))}</button>` +
+					'</div><pre class="cd-undo-diff" hidden></pre></li>',
+			)
+			.join('') +
+		'</ul><div class="cd-undo-act"><button type="button" class="cd-undo-go">' +
+		esc(t('coding.undo_restore')) +
+		'</button></div><div class="cd-undo-kq"></div>';
+
+	const restoredHtml = (outcome) => {
+		const restored = ((outcome && outcome.da_tra) || []).length;
+		const kept = (outcome && outcome.giu_nguyen) || [];
+		const keptList = kept.map((path) => `<li><code>${esc(path)}</code></li>`).join('');
+		const keptPart = kept.length ? `<p>${esc(t('coding.undo_kept'))}</p><ul>${keptList}</ul>` : '';
+		return `<p>${esc(t('coding.undo_done', { n: restored }))}</p>` + keptPart;
+	};
+
+	const undoPanelHtml = (mark) =>
+		'<div class="cd-undo-box" role="dialog" aria-modal="true"><div class="cd-undo-head"><b>' +
+		esc(t('coding.undo_title', { gio: stampText(mark.luc) })) +
+		`</b><button type="button" class="cd-undo-x" aria-label="${esc(t('coding.undo_close'))}">` +
+		ic('x') +
+		`</button></div><div class="cd-undo-body">${esc(t('coding.undo_loading'))}</div></div>`;
+
+	// One file's diff, folded back on a second click.
+	const toggleDiff = async (button, files, url) => {
+		const entry = files[Number(button.dataset.diff)];
+		const pre = button.closest('li').querySelector('pre');
+		if (!pre.hidden) return void (pre.hidden = true);
+		pre.hidden = false;
+		pre.textContent = t('coding.undo_loading');
+		const diff = await api(url + '?file=' + encodeURIComponent(entry.file));
+		pre.textContent = (diff && (diff.diff || diff.error)) || t('coding.undo_no_diff');
+	};
+
+	const restoreSnapshot = async (body, url, restoreButton) => {
+		if (!W.confirm(t('coding.undo_confirm'))) return;
+		const status = body.querySelector('.cd-undo-kq');
+		status.textContent = t('coding.undo_loading');
+		const outcome = await api(url, { method: 'POST', body: formOf({}) });
+		if (outcome && outcome.error) return void (status.textContent = outcome.error);
+		status.innerHTML = restoredHtml(outcome);
+		restoreButton.disabled = true;
+	};
+
+	const openUndoPanel = async (mark) => {
+		closeUndoPanel();
+		const url = sessionPath(sid(), '/undo/' + encodeURIComponent(mark.id));
+		const overlay = document.createElement('div');
+		overlay.className = 'cd-undo';
+		overlay.id = 'cdUndo';
+		overlay.innerHTML = undoPanelHtml(mark);
+		document.body.appendChild(overlay);
+		overlay.onclick = (event) => event.target === overlay && closeUndoPanel();
+		overlay.querySelector('.cd-undo-x').onclick = closeUndoPanel;
+		document.addEventListener('keydown', onUndoKey);
+		const body = overlay.querySelector('.cd-undo-body');
+		const listing = await api(url);
+		const files = (listing && listing.file) || [];
+		if (listing && listing.error) body.textContent = listing.error;
+		else if (!files.length) body.textContent = t('coding.undo_nothing');
+		else {
+			body.innerHTML = undoFilesHtml(files);
+			body.querySelectorAll('[data-diff]').forEach((button) => {
+				button.onclick = () => toggleDiff(button, files, url);
+			});
+			const restoreButton = body.querySelector('.cd-undo-go');
+			restoreButton.onclick = () => restoreSnapshot(body, url, restoreButton);
+		}
+	};
+
+	// ------------------------------------------------------------------ git checkpoints
+
+	const afterGitAction = async (reply) =>
+		reply && reply.error ? veLoi(reply.error) : await loadBinding(sid());
+
+	// `git reset --hard` neither asks nor can be undone, so the question is asked here.
+	const rollbackItem = (point) => ({
+		label: t('coding.ckpt_back', { tag: point.tag }),
+		danger: true,
+		run: async () => {
+			if (!W.confirm(t('coding.ckpt_confirm', { tag: point.tag }))) return;
+			const form = formOf({ tag: point.tag });
+			await afterGitAction(
+				await api(sessionPath(sid(), '/rollback'), { method: 'POST', body: form }),
+			);
+		},
+	});
+
+	const checkpointMenu = (node) => {
+		const makeItem = {
+			label: t('coding.ckpt_make'),
+			run: async () =>
+				afterGitAction(await api(sessionPath(sid(), '/checkpoint'), { method: 'POST' })),
+		};
+		menu(node, [makeItem, ...[...S.checkpoints].reverse().map(rollbackItem)]);
+	};
+
+	// ------------------------------------------------------------------ chip pop-up menu
+
+	const menuItemHtml = (item, index) => {
+		const state = (item.selected ? 'on ' : '') + (item.danger ? 'nguy' : '');
+		const note = item.note ? `<small>${esc(item.note)}</small>` : '';
+		return `<button type="button" data-i="${index}" class="${state}"><span>${esc(item.label)}${note}</span></button>`;
+	};
+
+	/** Put the menu in the space that is really free around the chip: above by preference, below
+	 *  when above is too tight, with its height cut to the space so it scrolls instead of
+	 *  spilling. The ceiling is the bottom of the header, not the screen edge: on a phone the chip
+	 *  row sits right under the header, and a menu opening into it covered the model chip. */
+	const placeMenu = (box, chipRect) => {
+		const viewport = W.visualViewport;
+		// With the keyboard open the real bottom is the bottom of the visible area.
+		const floor = viewport ? viewport.offsetTop + viewport.height : W.innerHeight || 800;
+		const header = document.querySelector('.hud-top');
+		const headerRect = header && header.getBoundingClientRect();
+		const clearsHeader = headerRect && headerRect.height && headerRect.bottom < chipRect.top;
+		const ceiling = clearsHeader ? Math.max(8, headerRect.bottom + 6) : 8;
+		const above = Math.max(0, chipRect.top - ceiling - 6);
+		const below = Math.max(0, floor - chipRect.bottom - 14);
+		const upward = box.offsetHeight <= above || above >= below;
+		box.style.maxHeight = Math.max(160, upward ? above : below) + 'px';
+		const height = box.offsetHeight;
+		const widest = (W.innerWidth || 1200) - box.offsetWidth - 8;
+		box.style.left = Math.max(8, Math.min(chipRect.left, widest)) + 'px';
+		const top = upward
+			? Math.max(ceiling, chipRect.top - height - 6)
+			: Math.min(chipRect.bottom + 6, Math.max(ceiling, floor - height - 8));
+		box.style.top = top + 'px';
+	};
+
+	const menu = (anchor, items) => {
+		closeMenu();
+		const box = document.createElement('div');
+		box.className = 'cd-menu';
+		box.id = 'cdMenu';
+		box.innerHTML = items.map(menuItemHtml).join('');
+		document.body.appendChild(box);
+		placeMenu(box, anchor.getBoundingClientRect());
+		box.querySelectorAll('[data-i]').forEach((button) => {
+			button.onclick = () => {
+				const picked = items[Number(button.dataset.i)];
+				closeMenu();
+				if (picked && picked.run) picked.run();
+			};
+		});
+		// A click outside closes it. The listener is remembered so it can be removed: clicks in
+		// the menu do not reach document, so a stale one would close the next menu by mistake.
+		dropOutsideCloser();
+		outsideCloser = () => closeMenu();
+		setTimeout(() => {
+			if (outsideCloser) document.addEventListener('click', outsideCloser, { once: true });
+		}, 0);
+	};
+
+	const dropOutsideCloser = () => {
+		if (!outsideCloser) return;
+		document.removeEventListener('click', outsideCloser, { once: true });
+		outsideCloser = null;
+	};
+
+	const closeMenu = () => {
+		dropOutsideCloser();
+		detach(document.getElementById('cdMenu'));
+	};
+
+	// ------------------------------------------------------------------ undo in every chat box
+
+	/** Every owner chat box has a terminal and restore points, not only the Code page. There the
+	 *  Undo chip opens the panel; the other chat boxes get an entry in the composer "+" menu that
+	 *  opens the same panel for the session in front. */
+	const undoSubmenu = () => {
+		const id = sid();
+		const asEntries = (reply) =>
+			((reply && reply.moc) || []).map((mark) => ({
+				label: undoEntry(mark),
+				hint: mark.ly_do || '',
+				run: () => void openUndoPanel(mark),
+			}));
+		return id ? api(sessionPath(id, '/undo')).then(asEntries, () => []) : Promise.resolve([]);
+	};
+
+	const registerComposerUndo = () => {
+		const composerMenu = W.NaotaComposerMenu;
+		if (!composerMenu || !composerMenu.register) return;
+		composerMenu.register({
+			id: 'undo',
+			order: 25,
+			icon: ic('undo-2'),
+			label: 'cp.undo',
+			emptyKey: 'coding.undo_empty',
+			submenu: undoSubmenu,
+		});
+	};
+
+	if (typeof document !== 'undefined' && document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', registerComposerUndo);
+	else if (typeof document !== 'undefined') registerComposerUndo();
+
+	W.NaotaCoding = { render, roi: leave, chipHtml };
+	if (typeof module !== 'undefined' && module.exports) module.exports = { chipHtml };
 })();

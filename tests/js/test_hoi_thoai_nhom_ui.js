@@ -63,7 +63,7 @@ check(
 );
 check(
   'tầng icon có phơi danh sách tên ra',
-  /names: function \(\) \{ return Object\.keys\(RAW\)\.sort\(\); \}/.test(ICONS),
+  /names: function \(\) \{\s*return Object\.keys\(RAW\)\.sort\(\);\s*\}/.test(ICONS),
 );
 check(
   'vẽ icon đã chọn bằng ic(), không phải đổ chữ ra',

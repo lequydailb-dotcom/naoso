@@ -1,30 +1,33 @@
-"""webhook_rollback.py - prepare a rollback of the webhook platform to an older build (spec §13).
+"""Get the webhook platform ready to run on an older Naota build again (spec section 13).
 
     python server/webhook_rollback.py --state-dir <STATE_DIR> [--check] [--force]
 
-The hooks live in `webhook_events.sqlite3` and `webhooks.json` was moved aside, so an older build started
-by mistake finds no stale hook list to run beside the new store. A deliberate rollback runs this tool FIRST, with the
-server stopped:
+Newer builds keep hooks in `webhook_events.sqlite3` and move `webhooks.json` out of the way, so
+an older build started by accident finds no stale hook list to run next to the new store. A
+deliberate rollback therefore runs this tool FIRST, with the server stopped. It:
 
   1. refuses while a worker still holds a live lease (a server is running), unless --force;
-  2. backs the store up with SQLite's backup API (`webhook_events.backup-<time>.sqlite3`, mode 600);
-  3. exports every event not settled yet (received, queued, running, unknown, waiting, blocked), with its body and its
-     deliveries, to `webhook_rollback-<time>/backlog.jsonl` (mode 600): the older build cannot run them, the owner
-     reconciles them from this file;
-  4. writes a `webhooks.json` the older build reads (id, name, brain, chat, token hash, target, workflow, text, level,
-     enabled, recent delivery keys). A hook that uses what the older build does not have (actions other than its own
-     task, rules, provider signatures) is written SWITCHED OFF, so the older build never runs something other than what
-     was configured;
-  5. records each hook's own switches (enabled, paused) and which hooks it switched off, then clears the migration
-     marker: the next upgrade imports that file again (changes made meanwhile are kept), gives each hook back its own
-     switch, and stops receiving on a hook the older build deleted;
-  6. holds every exported event as unknown, so an upgrade later never runs it beside a manual resend;
-  7. writes `report.txt` saying what will not run on the older build.
+  2. copies the store with SQLite's backup API to `webhook_events.backup-<time>.sqlite3` (600);
+  3. exports every unsettled event (received, queued, running, unknown, waiting, blocked) with
+     body and deliveries to `webhook_rollback-<time>/backlog.jsonl` (600); the older build cannot
+     run them, so the owner reconciles them from that file;
+  4. writes a `webhooks.json` in the older format (id, name, brain, chat, token hash, target,
+     workflow, text, level, enabled, recent delivery keys). Hooks that rely on features the old
+     build lacks (non-AI actions, rules, provider signatures...) are written SWITCHED OFF, so the
+     old build never runs something other than what was configured;
+  5. remembers each hook's own enabled/paused switches and which hooks it forced off, then clears
+     the migration marker. The next upgrade re-imports that file (keeping changes made meanwhile),
+     restores each hook's switches, and stops receiving on hooks the old build deleted;
+  6. parks every exported event as unknown, so a later upgrade never runs it next to a manual
+     resend;
+  7. writes `report.txt` listing what will not run on the older build.
 
-A paused hook is written switched off too: the older build cannot store events without running them.
+Paused hooks are written switched off too: the older build cannot store events without running
+them.
 
-`--check` writes nothing and prints the report. The store itself is left in place (the next upgrade uses it); nothing
-here deletes data. Rolling back the binary does not undo what actions already did outside: reconcile receipts first.
+`--check` writes nothing and only prints the report. The store stays where it is (the next
+upgrade uses it) and nothing is deleted. Rolling back the binary does not undo what actions
+already did elsewhere: reconcile receipts first.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import webhook_store  # noqa: E402
 
+# Hook fields an older build understands, copied as they are when present.
 LEGACY_FIELDS = (
     'id',
     'name',
@@ -58,185 +62,234 @@ LEGACY_FIELDS = (
     'history',
 )
 
+_KEPT_DELIVERY_KEYS = 50
+_LISTED_EVENTS = 200
+_AI_PLAIN_FIELDS = ('id', 'kind')
 
-def _private_write(path: Path, text: str) -> None:
+
+def _write_owner_only(path: Path, text: str) -> None:
+    """Write `text` to `path`, readable by the owner only (mode 600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(text)
+    handle = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, 'w', encoding='utf-8') as out:
+        out.write(text)
     os.chmod(path, 0o600)
 
 
+def _is_blank(value) -> bool:
+    if value is None or value is False:
+        return True
+    return isinstance(value, (str, dict, list)) and not value
+
+
+def _ai_extras(action: dict) -> list:
+    """Settings on an AI action beyond the bare task (approval, `when`, ordering, retries...)."""
+    return sorted(
+        field
+        for field, value in action.items()
+        if field not in _AI_PLAIN_FIELDS and not _is_blank(value)
+    )
+
+
+def _unsupported(hook: dict) -> list:
+    """Reasons this hook cannot run on the older build exactly as configured."""
+    reasons = []
+    actions = hook.get('actions') or []
+    foreign = [action for action in actions if action.get('kind') != 'ai']
+    if foreign:
+        listed = ', '.join(f'{action["id"]} ({action["kind"]})' for action in foreign)
+        reasons.append(f'actions {listed}')
+    # The old build runs the hook's task on every event, unconditionally and without approval,
+    # so an AI action carrying anything more cannot keep its meaning there.
+    for action in actions:
+        extras = _ai_extras(action) if action.get('kind') == 'ai' else []
+        if extras:
+            reasons.append(f'AI action {action.get("id")} with {", ".join(extras)}')
+    if hook.get('rules'):
+        reasons.append('rules (filter, mapping, business keys)')
+    provider = (hook.get('verify') or {}).get('provider')
+    if provider not in (None, '', 'none'):
+        reasons.append(f'signature check {hook["verify"]["provider"]}')
+    header = hook.get('token_header')
+    if header and str(header).lower() != 'x-naota-token':
+        reasons.append(f'token header {header}')
+    if hook.get('target') not in ('task', 'workflow'):
+        reasons.append('no task or workflow of its own')
+    if hook.get('paused'):
+        reasons.append('processing paused (the older build has no pause)')
+    return reasons
+
+
 def legacy_hook(h: dict, keys: list) -> tuple:
-    """(hook as the older build reads it, reasons it cannot run there as configured)."""
-    why = []
-    acts = [a for a in h.get('actions') or [] if a.get('kind') != 'ai']
-    if acts:
-        why.append('actions ' + ', '.join(f"{a['id']} ({a['kind']})" for a in acts))
-    # The older build runs the hook's own task on every event, with no approval and no condition: an AI action that
-    # carries anything more (approval, `when`, an order, retry settings) cannot run there as configured.
-    for a in h.get('actions') or []:
-        extra = (
-            sorted(
-                k
-                for k, v in a.items()
-                if k not in ('id', 'kind')
-                and not (v is None or v is False or (isinstance(v, (str, dict, list)) and not v))
-            )
-            if a.get('kind') == 'ai'
-            else []
+    """Return (the hook in the older build's format, reasons it cannot run there as configured)."""
+    reasons = _unsupported(h)
+    legacy = {}
+    for field in LEGACY_FIELDS:
+        if h.get(field) is not None:
+            legacy[field] = h.get(field)
+    legacy['count'] = int(h.get('count') or 0)
+    legacy['seen_keys'] = keys[-_KEPT_DELIVERY_KEYS:]
+    if reasons:
+        legacy['enabled'] = False
+    return legacy, reasons
+
+
+def _delivery_keys(store, hook_id: str) -> list:
+    """Idempotency keys the hook has already seen, oldest first, without their 'h:' prefix."""
+    cursor = store._db.execute(
+        "SELECT idem_key FROM dedup WHERE hook_id=? AND idem_key LIKE 'h:%' ORDER BY created_at",
+        (hook_id,),
+    )
+    return [row[0][len('h:') :] for row in cursor]
+
+
+def _clock(ts: float) -> str:
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))
+
+
+def _compose_report(now: float, hooks: list, forced_off: dict, unsettled: list) -> str:
+    out = [
+        f'Webhook rollback report ({_clock(now)})',
+        '',
+        f'Hooks: {len(hooks)}. Written switched off for the older build: {len(forced_off)}.',
+    ]
+    out.extend(
+        f'  - {hook_id}: uses {"; ".join(reasons)}' for hook_id, reasons in forced_off.items()
+    )
+    out.append('')
+    out.append(
+        f'Events not settled: {len(unsettled)} (the older build has no event store and will not '
+        'run them; reconcile them from backlog.jsonl).'
+    )
+    for event in unsettled[:_LISTED_EVENTS]:
+        out.append(
+            f'  - {event["id"]} hook {event["hook_id"]} {event["status"]} received '
+            + _clock(event['received_at'])
         )
-        if extra:
-            why.append(f"AI action {a.get('id')} with {', '.join(extra)}")
-    if h.get('rules'):
-        why.append('rules (filter, mapping, business keys)')
-    if (h.get('verify') or {}).get('provider') not in (None, '', 'none'):
-        why.append(f"signature check {h['verify']['provider']}")
-    if h.get('token_header') and str(h['token_header']).lower() != 'x-naota-token':
-        why.append(f"token header {h['token_header']}")
-    if h.get('target') not in ('task', 'workflow'):
-        why.append('no task or workflow of its own')
-    if h.get('paused'):
-        why.append('processing paused (the older build has no pause)')
-    out = {k: h.get(k) for k in LEGACY_FIELDS if h.get(k) is not None}
-    out['count'] = int(h.get('count') or 0)
-    out['seen_keys'] = keys[-50:]
-    if why:
-        out['enabled'] = False
-    return out, why
+    out.append('')
+    out.append(
+        'These events are now held as unknown: after an upgrade they wait for Mark done or Retry, '
+        'never run on their own.'
+    )
+    out.append(
+        'Actions already done outside are not undone by a rollback: check receipts before resending.'
+    )
+    return '\n'.join(out) + '\n'
+
+
+def _backlog_lines(store, unsettled: list) -> str:
+    """One JSON line per unsettled event, its raw body turned into text."""
+    rows = []
+    for event in unsettled:
+        full = store.get(event['id'], True)
+        raw = bytes(full.pop('body', b'') or b'')
+        full['body_text'] = raw.decode('utf-8', 'replace')
+        rows.append(json.dumps(full, ensure_ascii=False, default=str))
+    return '\n'.join(rows) + '\n' if rows else ''
+
+
+def _refusal(store, now: float, force: bool) -> str:
+    """Why the rollback must not go ahead, or '' when it may."""
+    if force:
+        return ''
+    live = store.live_leases(now)
+    if live:
+        return (
+            f'{live} event(s) are running under a live lease: stop the server first '
+            '(or pass --force if it is certainly stopped)'
+        )
+    if store.meta_get('rolled_back_at') and not store.meta_get('hooks_migrated'):
+        return (
+            'a rollback was already prepared and no newer build has run since: running it again '
+            'would overwrite webhooks.json and lose what the older build changed '
+            '(pass --force if that file is not in use)'
+        )
+    return ''
 
 
 def run(state_dir: Path, check: bool = False, force: bool = False, now: float = 0.0) -> dict:
     now = now or time.time()
-    db = state_dir / 'webhook_events.sqlite3'
-    if not db.exists():
+    db_path = state_dir / 'webhook_events.sqlite3'
+    if not db_path.exists():
         return {'ok': False, 'error': 'no webhook store in this state folder'}
-    st = webhook_store.Store(db)
+    store = webhook_store.Store(db_path)
     try:
-        leases = st.live_leases(now)
-        if leases and not force:
-            return {
-                'ok': False,
-                'error': f'{leases} event(s) are running under a live lease: stop the server first '
-                '(or pass --force if it is certainly stopped)',
-            }
-        if st.meta_get('rolled_back_at') and not st.meta_get('hooks_migrated') and not force:
-            return {
-                'ok': False,
-                'error': 'a rollback was already prepared and no newer build has run since: running it '
-                'again would overwrite webhooks.json and lose what the older build changed '
-                '(pass --force if that file is not in use)',
-            }
-        hooks = st.hooks_all()
-        open_ev = st.open_events()
-        legacy, blocked = [], {}
-        for h in hooks:
-            keys = [
-                r[0][2:]
-                for r in st._db.execute(
-                    "SELECT idem_key FROM dedup WHERE hook_id=? AND idem_key LIKE 'h:%' ORDER BY created_at",
-                    (h['id'],),
-                )
-            ]
-            lh, why = legacy_hook(h, keys)
-            legacy.append(lh)
-            if why:
-                blocked[h['id']] = why
-        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
-        out_dir = state_dir / f'webhook_rollback-{stamp}'
-        lines = [
-            f"Webhook rollback report ({time.strftime('%Y-%m-%d %H:%M', time.localtime(now))})",
-            '',
-            f'Hooks: {len(hooks)}. Written switched off for the older build: {len(blocked)}.',
-        ]
-        for hid, why in blocked.items():
-            lines.append(f"  - {hid}: uses {'; '.join(why)}")
-        lines += [
-            '',
-            f'Events not settled: {len(open_ev)} (the older build has no event store and will not run them;'
-            ' reconcile them from backlog.jsonl).',
-        ]
-        for e in open_ev[:200]:
-            lines.append(
-                f"  - {e['id']} hook {e['hook_id']} {e['status']} received "
-                f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(e['received_at']))}"
-            )
-        lines += [
-            '',
-            'These events are now held as unknown: after an upgrade they wait for Mark done or Retry, never run'
-            ' on their own.',
-            'Actions already done outside are not undone by a rollback: check receipts before resending.',
-        ]
-        report = '\n'.join(lines) + '\n'
-        if check:
-            return {
-                'ok': True,
-                'check': True,
-                'report': report,
-                'hooks': len(hooks),
-                'blocked': blocked,
-                'open_events': len(open_ev),
-            }
-        backup = st.backup(state_dir / f'webhook_events.backup-{stamp}.sqlite3')
-        rows = []
-        for e in open_ev:
-            ev = st.get(e['id'], True)
-            body = bytes(ev.pop('body', b'') or b'')
-            ev['body_text'] = body.decode('utf-8', 'replace')
-            rows.append(json.dumps(ev, ensure_ascii=False, default=str))
-        _private_write(out_dir / 'backlog.jsonl', '\n'.join(rows) + ('\n' if rows else ''))
-        _private_write(
-            state_dir / 'webhooks.json', json.dumps({'hooks': legacy}, ensure_ascii=False, indent=1)
-        )
-        st.meta_set(
-            'rollback_state',
-            json.dumps(
-                {
-                    'at': now,
-                    'hooks': [h['id'] for h in hooks],
-                    'forced_off': sorted(blocked),
-                    'enabled': {h['id']: bool(h.get('enabled', True)) for h in hooks},
-                    'paused': {h['id']: bool(h.get('paused')) for h in hooks},
-                }
-            ),
-        )
-        held = st.hold_for_rollback([e['id'] for e in open_ev], now)
-        st.meta_del('hooks_migrated')
-        st.meta_set('rolled_back_at', str(now))
-        _private_write(out_dir / 'report.txt', report)
-        return {
-            'ok': True,
-            'backup': str(backup),
-            'out_dir': str(out_dir),
-            'hooks': len(hooks),
-            'blocked': blocked,
-            'open_events': len(open_ev),
-            'held': held,
-            'report': report,
-        }
+        return _prepare(store, state_dir, check, force, now)
     finally:
-        st.close()
+        store.close()
+
+
+def _prepare(store, state_dir: Path, check: bool, force: bool, now: float) -> dict:
+    refused = _refusal(store, now, force)
+    if refused:
+        return {'ok': False, 'error': refused}
+
+    hooks = store.hooks_all()
+    unsettled = store.open_events()
+    legacy_hooks = []
+    forced_off = {}
+    for hook in hooks:
+        converted, reasons = legacy_hook(hook, _delivery_keys(store, hook['id']))
+        legacy_hooks.append(converted)
+        if reasons:
+            forced_off[hook['id']] = reasons
+
+    stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(now))
+    export_dir = state_dir / f'webhook_rollback-{stamp}'
+    report = _compose_report(now, hooks, forced_off, unsettled)
+    summary = {
+        'hooks': len(hooks),
+        'blocked': forced_off,
+        'open_events': len(unsettled),
+    }
+    if check:
+        return {'ok': True, 'check': True, 'report': report, **summary}
+
+    backup = store.backup(state_dir / f'webhook_events.backup-{stamp}.sqlite3')
+    _write_owner_only(export_dir / 'backlog.jsonl', _backlog_lines(store, unsettled))
+    legacy_file = json.dumps({'hooks': legacy_hooks}, ensure_ascii=False, indent=1)
+    _write_owner_only(state_dir / 'webhooks.json', legacy_file)
+    switches = {
+        'at': now,
+        'hooks': [hook['id'] for hook in hooks],
+        'forced_off': sorted(forced_off),
+        'enabled': {hook['id']: bool(hook.get('enabled', True)) for hook in hooks},
+        'paused': {hook['id']: bool(hook.get('paused')) for hook in hooks},
+    }
+    store.meta_set('rollback_state', json.dumps(switches))
+    held = store.hold_for_rollback([event['id'] for event in unsettled], now)
+    store.meta_del('hooks_migrated')
+    store.meta_set('rolled_back_at', str(now))
+    _write_owner_only(export_dir / 'report.txt', report)
+    return {
+        'ok': True,
+        'backup': str(backup),
+        'out_dir': str(export_dir),
+        **summary,
+        'held': held,
+        'report': report,
+    }
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description='Prepare a rollback of the Naota webhook platform to an older build.'
     )
-    ap.add_argument('--state-dir', required=True)
-    ap.add_argument('--check', action='store_true', help='only print what would happen')
-    ap.add_argument(
+    parser.add_argument('--state-dir', required=True)
+    parser.add_argument('--check', action='store_true', help='only print what would happen')
+    parser.add_argument(
         '--force',
         action='store_true',
         help='go on although a lease looks live (server certainly stopped)',
     )
-    a = ap.parse_args(argv)
-    res = run(Path(a.state_dir), check=a.check, force=a.force)
-    if not res.get('ok'):
-        print('refused:', res.get('error'), file=sys.stderr)
+    options = parser.parse_args(argv)
+    outcome = run(Path(options.state_dir), check=options.check, force=options.force)
+    if not outcome.get('ok'):
+        print('refused:', outcome.get('error'), file=sys.stderr)
         return 2
-    print(res['report'])
-    if not a.check:
-        print(f"backup: {res['backup']}\nfiles: {res['out_dir']}")
+    print(outcome['report'])
+    if not options.check:
+        print(f'backup: {outcome["backup"]}\nfiles: {outcome["out_dir"]}')
     return 0
 
 

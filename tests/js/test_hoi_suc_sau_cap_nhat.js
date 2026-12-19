@@ -137,16 +137,18 @@ function page({ downCalls, typed }) {
   const fresh = read('dashboard/freshness.js');
   check(
     'freshness.js offers NaotaReloadWhenReady',
-    /window\.NaotaReloadWhenReady = choSanRoiTaiLai;/.test(fresh),
+    /window\.NaotaReloadWhenReady = reloadWhenServerReady;/.test(fresh),
   );
   check(
     'it needs /app-version and vi.json as JSON twice in a row, 90 seconds at most',
-    /json\("\/app-version"\), json\("\/static\/i18n\/vi\.json"\)/.test(fresh) &&
-      /dat >= 2 \|\| Date\.now\(\) - batDau > 90000/.test(fresh),
+    /softJson\('\/app-version'\), softJson\('\/static\/i18n\/vi\.json'\)/.test(fresh) &&
+      /const READY_GIVE_UP_MS = 90000;/.test(fresh) &&
+      /const giveUp = Date\.now\(\) - waitingSince > READY_GIVE_UP_MS;/.test(fresh) &&
+      /if \(goodRounds >= 2 \|\| giveUp\) reloadPage\(\);/.test(fresh),
   );
   check(
     'a version change seen while updating goes through it',
-    /if \(window\.__naotaUpdating\) \{ choSanRoiTaiLai\(\); return; \}/.test(fresh),
+    /if \(window\.__naotaUpdating\) reloadWhenServerReady\(\);\s*else offerNewVersion\(/.test(fresh),
   );
   const consoleJs = read('dashboard/console.js');
   check(
@@ -164,12 +166,13 @@ function page({ downCalls, typed }) {
   // ───────── lighter idle loops ─────────
   check(
     'freshness.js hashes each asset set once per device',
-    /if \(daDo\(\)\) return;/.test(fresh) && /ghiDaDo\(!ds\.length\);/.test(fresh),
+    /if \(alreadyVerified\(\)\) return;/.test(fresh) &&
+      /const matched = stale\.length === 0;\s*rememberVerified\(matched\);/.test(fresh),
   );
   const pet = read('dashboard/pet.js');
   check(
     'pet draws 30 frames a second when idle, 15 asleep',
-    /var khoang = nguGat \? 66 : \(state === "idle" && now - chuotLuc > 1600 && gatLuc <= now \? 33 : 0\);/.test(
+    /if \(dozing\) return 66;\s*return state === 'idle' && now - pointerAt > 1600 && nodUntil <= now \? 33 : 0;/.test(
       pet,
     ),
   );

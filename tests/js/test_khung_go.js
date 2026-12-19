@@ -200,14 +200,14 @@ check(
 const coding = fs.readFileSync(path.join(ROOT, 'dashboard/coding.js'), 'utf8');
 check(
   'the Coding page still inserts its chip row into #modelBar (shown because it is no longer empty)',
-  coding.indexOf('getElementById("modelBar")') !== -1 &&
+  /getElementById\(['"]modelBar['"]\)/.test(coding) &&
     css.indexOf('.model-bar:empty { display: none; }') !== -1,
 );
 
 const slash = fs.readFileSync(path.join(ROOT, 'dashboard/chat-slash.js'), 'utf8');
 check(
   'the / menu anchors to the card (#hudVoice) and does not cover attachments',
-  slash.indexOf('input.closest(".hud-voice") || input') !== -1,
+  slash.indexOf("input.closest('.hud-voice') || input") !== -1,
 );
 
 // follow-ups.

@@ -176,8 +176,8 @@ check(
 check(
   'API công tắc đi đúng route chủ dự án; bảng bên phải hỏi host trạng thái của phiên đang mở',
   SRC.includes('/resonance/agents/toggle') &&
-    /"&session_id=" \+ q\(sid\)/.test(SRC) &&
-    SRC.includes('/goals/" + q('),
+    /'&session_id=' \+ q\(sid\)/.test(SRC) &&
+    SRC.includes("/goals/' + q("),
 );
 check(
   'không còn đọc hay ghi công tắc brain cũ ở giao diện',

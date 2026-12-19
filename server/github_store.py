@@ -1,20 +1,22 @@
-"""Durable state of GitHub work per conversation and repo (spec github-trong-chat-spec, section 14).
+"""Persistent record of GitHub work per conversation and repository (spec github-trong-chat-spec, section 14).
 
-One row per (conversation, repo): its branch, the commit Naota last pushed, the PR, and three SEPARATE state fields
-(section 12.1) from which the status icons are computed:
+Each (conversation, repo) pair has one row: its branch, the commit Naota pushed last, the PR, and
+three INDEPENDENT state fields (section 12.1) that the status icons are derived from:
 
-    exec   idle | running | done | stuck            what Naota is doing on it right now
-    ci     none | pending | running | green | red | no_ci | cancelled    for the pushed commit ONLY
-    integ  no_pr | pr_open | ready | merged | conflict | merge_failed
-    post_merge  "" | pending | green | red      checks of the merge commit on the base branch
+    exec        idle | running | done | stuck                 what Naota is doing with it now
+    ci          none | pending | running | green | red | no_ci | cancelled    for the pushed commit ONLY
+    integ       no_pr | pr_open | ready | merged | conflict | merge_failed
+    post_merge  "" | pending | green | red                     checks of the merge commit on the base branch
 
-Never one field for everything: a merged PR whose post-merge check failed keeps `merged` AND shows the warning.
+There is deliberately no single catch-all field: a merged PR whose post-merge check failed stays
+`merged` AND shows the warning.
 
-`steps` makes every outward action idempotent (push of a SHA, PR creation, a fix round for a SHA, a merge): an event
-that repeats, or a restart in the middle, finds the step already recorded and does not do it twice. `checks` keeps the
-check runs seen per SHA, so a result is always tied to the commit it belongs to. `metrics` is filled in phase G5.
+`steps` makes every outward action idempotent (pushing a SHA, opening a PR, a fix round for a SHA, a
+merge): a repeated event, or a restart halfway, finds the step recorded and skips it. `checks` stores
+the check runs seen for each SHA, so a result always belongs to its own commit. `metrics` is filled
+in phase G5.
 
-SQLite in WAL mode, one connection guarded by a lock, like task_store. No FastAPI, no main import.
+SQLite in WAL mode behind one lock-guarded connection, as in task_store. No FastAPI, no import of main.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from config import STATE_DIR
 
@@ -35,36 +37,116 @@ CI = ('none', 'pending', 'running', 'green', 'red', 'no_ci', 'cancelled')
 INTEG = ('no_pr', 'pr_open', 'ready', 'merged', 'conflict', 'merge_failed')
 POST_MERGE = ('', 'pending', 'green', 'red')
 
-_COLS = (
-    'sid',
-    'full_name',
-    'brain',
-    'branch',
-    'worktree',
-    'base_branch',
-    'head_sha',
-    'pushed_at',
-    'pr_number',
-    'pr_url',
-    'pr_node_id',
-    'exec',
-    'ci',
-    'integ',
-    'stuck_reason',
-    'fix_rounds',
-    'rerun_used',
-    'merge_block',
-    'gate',
-    'checks_summary',
-    'merged_sha',
-    'post_merge',
-    'title',
-    'engine',
-    'model',
-    'notified',
-    'created_at',
-    'updated_at',
+_TEXT = "TEXT NOT NULL DEFAULT ''"
+_ZERO_INT = 'INTEGER NOT NULL DEFAULT 0'
+_ZERO_REAL = 'REAL NOT NULL DEFAULT 0'
+
+# Column name and SQL declaration of the `work` table, in table order.
+_WORK_COLUMNS = (
+    ('sid', 'TEXT NOT NULL'),
+    ('full_name', 'TEXT NOT NULL'),
+    ('brain', _TEXT),
+    ('branch', _TEXT),
+    ('worktree', _TEXT),
+    ('base_branch', _TEXT),
+    ('head_sha', _TEXT),
+    ('pushed_at', _ZERO_REAL),
+    ('pr_number', _ZERO_INT),
+    ('pr_url', _TEXT),
+    ('pr_node_id', _TEXT),
+    ('exec', "TEXT NOT NULL DEFAULT 'idle'"),
+    ('ci', "TEXT NOT NULL DEFAULT 'none'"),
+    ('integ', "TEXT NOT NULL DEFAULT 'no_pr'"),
+    ('stuck_reason', _TEXT),
+    ('fix_rounds', _ZERO_INT),
+    ('rerun_used', _ZERO_INT),
+    ('merge_block', "TEXT NOT NULL DEFAULT '[]'"),
+    ('gate', "TEXT NOT NULL DEFAULT '{}'"),
+    ('checks_summary', "TEXT NOT NULL DEFAULT '[]'"),
+    ('merged_sha', _TEXT),
+    ('post_merge', _TEXT),
+    ('title', _TEXT),
+    ('engine', _TEXT),
+    ('model', _TEXT),
+    ('notified', _TEXT),
+    ('created_at', 'REAL NOT NULL'),
+    ('updated_at', 'REAL NOT NULL'),
 )
+_COLS = tuple(name for name, _ in _WORK_COLUMNS)
+
+_TABLES = (
+    ('work', _WORK_COLUMNS, 'PRIMARY KEY (sid, full_name)'),
+    (
+        'steps',
+        (('key', 'TEXT PRIMARY KEY'), ('done_at', 'REAL NOT NULL'), ('result', _TEXT)),
+        '',
+    ),
+    (
+        'checks',
+        (
+            ('full_name', 'TEXT NOT NULL'),
+            ('sha', 'TEXT NOT NULL'),
+            ('name', 'TEXT NOT NULL'),
+            ('status', _TEXT),
+            ('conclusion', _TEXT),
+            ('url', _TEXT),
+            ('job_id', _ZERO_INT),
+            ('seen_at', 'REAL NOT NULL'),
+        ),
+        'PRIMARY KEY (full_name, sha, name)',
+    ),
+    (
+        'queue',
+        (
+            ('id', 'INTEGER PRIMARY KEY AUTOINCREMENT'),
+            ('sid', 'TEXT NOT NULL'),
+            ('text', 'TEXT NOT NULL'),
+            ('state', "TEXT NOT NULL DEFAULT 'waiting'"),
+            ('created_at', 'REAL NOT NULL'),
+            ('started_at', _ZERO_REAL),
+        ),
+        '',
+    ),
+    (
+        'metrics',
+        (
+            ('id', 'INTEGER PRIMARY KEY AUTOINCREMENT'),
+            ('sid', 'TEXT NOT NULL'),
+            ('full_name', 'TEXT NOT NULL'),
+            ('engine', _TEXT),
+            ('model', _TEXT),
+            ('first_push_green', _ZERO_INT),
+            ('fix_rounds', _ZERO_INT),
+            ('review_findings', _ZERO_INT),
+            ('seconds', _ZERO_REAL),
+            ('outcome', _TEXT),
+            ('at', 'REAL NOT NULL'),
+        ),
+        '',
+    ),
+)
+
+# Fields that only accept a fixed set of values, and fields stored as JSON text.
+_ALLOWED_VALUES = {'exec': EXEC, 'ci': CI, 'integ': INTEG, 'post_merge': POST_MERGE}
+_JSON_LISTS = ('merge_block', 'checks_summary')
+_JSON_FIELDS = (*_JSON_LISTS, 'gate')
+_IMMUTABLE = ('sid', 'full_name', 'created_at')
+
+Row = dict[str, Any]
+
+
+def _ddl(table: str, columns, constraint: str) -> str:
+    lines = [f'{name} {declaration}' for name, declaration in columns]
+    if constraint:
+        lines.append(constraint)
+    return f'CREATE TABLE IF NOT EXISTS {table} (\n    ' + ',\n    '.join(lines) + '\n);'
+
+
+def _parse_json(raw, empty):
+    try:
+        return json.loads(raw or json.dumps(empty))
+    except ValueError:
+        return empty
 
 
 class Store:
@@ -72,334 +154,228 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._db.row_factory = sqlite3.Row
-        self._db.execute('PRAGMA journal_mode=WAL')
-        self._db.execute('PRAGMA busy_timeout=5000')
-        self._schema()
+        connection = sqlite3.connect(str(self.path), check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        for pragma in ('journal_mode=WAL', 'busy_timeout=5000'):
+            connection.execute(f'PRAGMA {pragma}')
+        self._db = connection
+        self._create_tables()
 
-    def _schema(self) -> None:
+    def _create_tables(self) -> None:
+        script = '\n'.join(_ddl(*table) for table in _TABLES)
         with self._lock:
-            self._db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS work (
-                    sid TEXT NOT NULL,
-                    full_name TEXT NOT NULL,
-                    brain TEXT NOT NULL DEFAULT '',
-                    branch TEXT NOT NULL DEFAULT '',
-                    worktree TEXT NOT NULL DEFAULT '',
-                    base_branch TEXT NOT NULL DEFAULT '',
-                    head_sha TEXT NOT NULL DEFAULT '',
-                    pushed_at REAL NOT NULL DEFAULT 0,
-                    pr_number INTEGER NOT NULL DEFAULT 0,
-                    pr_url TEXT NOT NULL DEFAULT '',
-                    pr_node_id TEXT NOT NULL DEFAULT '',
-                    exec TEXT NOT NULL DEFAULT 'idle',
-                    ci TEXT NOT NULL DEFAULT 'none',
-                    integ TEXT NOT NULL DEFAULT 'no_pr',
-                    stuck_reason TEXT NOT NULL DEFAULT '',
-                    fix_rounds INTEGER NOT NULL DEFAULT 0,
-                    rerun_used INTEGER NOT NULL DEFAULT 0,
-                    merge_block TEXT NOT NULL DEFAULT '[]',
-                    gate TEXT NOT NULL DEFAULT '{}',
-                    checks_summary TEXT NOT NULL DEFAULT '[]',
-                    merged_sha TEXT NOT NULL DEFAULT '',
-                    post_merge TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    engine TEXT NOT NULL DEFAULT '',
-                    model TEXT NOT NULL DEFAULT '',
-                    notified TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY (sid, full_name)
-                );
-                CREATE TABLE IF NOT EXISTS steps (
-                    key TEXT PRIMARY KEY,
-                    done_at REAL NOT NULL,
-                    result TEXT NOT NULL DEFAULT ''
-                );
-                CREATE TABLE IF NOT EXISTS checks (
-                    full_name TEXT NOT NULL,
-                    sha TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT '',
-                    conclusion TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    job_id INTEGER NOT NULL DEFAULT 0,
-                    seen_at REAL NOT NULL,
-                    PRIMARY KEY (full_name, sha, name)
-                );
-                CREATE TABLE IF NOT EXISTS queue (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sid TEXT NOT NULL,
-                    text TEXT NOT NULL,
-                    state TEXT NOT NULL DEFAULT 'waiting',
-                    created_at REAL NOT NULL,
-                    started_at REAL NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS metrics (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sid TEXT NOT NULL,
-                    full_name TEXT NOT NULL,
-                    engine TEXT NOT NULL DEFAULT '',
-                    model TEXT NOT NULL DEFAULT '',
-                    first_push_green INTEGER NOT NULL DEFAULT 0,
-                    fix_rounds INTEGER NOT NULL DEFAULT 0,
-                    review_findings INTEGER NOT NULL DEFAULT 0,
-                    seconds REAL NOT NULL DEFAULT 0,
-                    outcome TEXT NOT NULL DEFAULT '',
-                    at REAL NOT NULL
-                );
-                """
-            )
+            self._db.executescript(script)
             self._db.commit()
 
     def close(self) -> None:
         with self._lock:
             self._db.close()
 
-    # ---- work rows ----
-    @staticmethod
-    def _row(r: sqlite3.Row) -> Dict[str, Any]:
-        d = dict(r)
-        for k in ('merge_block', 'checks_summary'):
-            try:
-                d[k] = json.loads(d.get(k) or '[]')
-            except ValueError:
-                d[k] = []
-        try:
-            d['gate'] = json.loads(d.get('gate') or '{}')
-        except ValueError:
-            d['gate'] = {}
-        return d
-
-    def get(self, sid: str, full_name: str) -> Optional[Dict[str, Any]]:
+    def _all(self, sql: str, params=()) -> list:
         with self._lock:
-            r = self._db.execute(
-                'SELECT * FROM work WHERE sid=? AND full_name=?', (sid, full_name)
-            ).fetchone()
-        return self._row(r) if r else None
+            return self._db.execute(sql, params).fetchall()
 
-    def ensure(self, sid: str, full_name: str, **fields) -> Dict[str, Any]:
-        now = time.time()
+    def _write(self, sql: str, params=()):
+        """Run one statement and commit; returns the cursor."""
         with self._lock:
-            self._db.execute(
-                'INSERT OR IGNORE INTO work (sid, full_name, created_at, updated_at) VALUES (?,?,?,?)',
-                (sid, full_name, now, now),
-            )
+            cursor = self._db.execute(sql, params)
             self._db.commit()
+            return cursor
+
+    # Work rows
+
+    @staticmethod
+    def _decode(record: sqlite3.Row) -> Row:
+        row = dict(record)
+        for field in _JSON_LISTS:
+            row[field] = _parse_json(row.get(field), [])
+        row['gate'] = _parse_json(row.get('gate'), {})
+        return row
+
+    def _rows(self, sql: str, params=()) -> list[Row]:
+        return [self._decode(record) for record in self._all(sql, params)]
+
+    def get(self, sid: str, full_name: str) -> Row | None:
+        found = self._rows('SELECT * FROM work WHERE sid=? AND full_name=?', (sid, full_name))
+        return found[0] if found else None
+
+    def ensure(self, sid: str, full_name: str, **fields) -> Row:
+        now = time.time()
+        self._write(
+            'INSERT OR IGNORE INTO work (sid, full_name, created_at, updated_at) VALUES (?,?,?,?)',
+            (sid, full_name, now, now),
+        )
         if fields:
             return self.update(sid, full_name, **fields)
         return self.get(sid, full_name) or {}
 
-    def update(self, sid: str, full_name: str, **fields) -> Dict[str, Any]:
-        sets, vals = [], []
-        for k, v in fields.items():
-            if k not in _COLS or k in ('sid', 'full_name', 'created_at'):
-                raise KeyError(k)
-            if (
-                k == 'exec'
-                and v not in EXEC
-                or k == 'ci'
-                and v not in CI
-                or k == 'integ'
-                and v not in INTEG
-                or k == 'post_merge'
-                and v not in POST_MERGE
-            ):
-                raise ValueError(f'{k}={v}')
-            if k in ('merge_block', 'checks_summary', 'gate'):
-                v = json.dumps(v, ensure_ascii=False)
-            sets.append(f'{k}=?')
-            vals.append(v)
-        sets.append('updated_at=?')
-        vals.append(time.time())
-        with self._lock:
-            self._db.execute(
-                f"UPDATE work SET {', '.join(sets)} WHERE sid=? AND full_name=?",
-                (*vals, sid, full_name),
-            )
-            self._db.commit()
+    def update(self, sid: str, full_name: str, **fields) -> Row:
+        assignments, values = [], []
+        for column, value in fields.items():
+            if column in _IMMUTABLE or column not in _COLS:
+                raise KeyError(column)
+            allowed = _ALLOWED_VALUES.get(column)
+            if allowed is not None and value not in allowed:
+                raise ValueError(f'{column}={value}')
+            if column in _JSON_FIELDS:
+                value = json.dumps(value, ensure_ascii=False)
+            assignments.append(f'{column}=?')
+            values.append(value)
+        assignments.append('updated_at=?')
+        values.append(time.time())
+        self._write(
+            f'UPDATE work SET {", ".join(assignments)} WHERE sid=? AND full_name=?',
+            (*values, sid, full_name),
+        )
         return self.get(sid, full_name) or {}
 
-    def for_session(self, sid: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            rows = self._db.execute(
-                'SELECT * FROM work WHERE sid=? ORDER BY created_at', (sid,)
-            ).fetchall()
-        return [self._row(r) for r in rows]
+    def for_session(self, sid: str) -> list[Row]:
+        return self._rows('SELECT * FROM work WHERE sid=? ORDER BY created_at', (sid,))
 
-    def running(self) -> List[Dict[str, Any]]:
-        """Rows marked as being worked on right now, pushed or not (for the restart cleanup)."""
-        with self._lock:
-            rows = self._db.execute("SELECT * FROM work WHERE exec='running'").fetchall()
-        return [self._row(r) for r in rows]
+    def running(self) -> list[Row]:
+        """Rows currently being worked on, pushed or not (used by the cleanup after a restart)."""
+        return self._rows("SELECT * FROM work WHERE exec='running'")
 
-    def active(self) -> List[Dict[str, Any]]:
-        """Rows the watcher must look at: a pushed commit whose CI or PR is not settled yet."""
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM work WHERE head_sha != '' AND ((ci IN ('pending','running') AND integ != 'merged') OR "
-                "integ IN ('pr_open','ready') OR (integ='merged' AND post_merge='pending'))"
-            ).fetchall()
-        return [self._row(r) for r in rows]
+    def active(self) -> list[Row]:
+        """Rows the watcher has to poll: a pushed commit whose CI or PR has not settled."""
+        return self._rows(
+            "SELECT * FROM work WHERE head_sha != '' AND ("
+            "(ci IN ('pending','running') AND integ != 'merged')"
+            " OR integ IN ('pr_open','ready')"
+            " OR (integ='merged' AND post_merge='pending'))"
+        )
 
-    def ship_pending(self) -> List[Dict[str, Any]]:
-        """Rows whose gate was green but whose push or PR failed (github_work retries them)."""
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM work WHERE exec='stuck' AND gate LIKE '%\"ship_failed\"%'"
-            ).fetchall()
-        return [self._row(r) for r in rows]
+    def ship_pending(self) -> list[Row]:
+        """Rows that passed the gate but failed to push or open the PR; github_work retries them."""
+        return self._rows("SELECT * FROM work WHERE exec='stuck' AND gate LIKE '%\"ship_failed\"%'")
 
-    def for_repo(self, brain: str, full_name: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            rows = self._db.execute(
-                'SELECT * FROM work WHERE brain=? AND lower(full_name)=lower(?)', (brain, full_name)
-            ).fetchall()
-        return [self._row(r) for r in rows]
+    def for_repo(self, brain: str, full_name: str) -> list[Row]:
+        return self._rows(
+            'SELECT * FROM work WHERE brain=? AND lower(full_name)=lower(?)', (brain, full_name)
+        )
 
-    def sessions(self, sids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
-        """Rows of many sessions at once (the chat list draws an icon per conversation)."""
-        out: Dict[str, List[Dict[str, Any]]] = {}
-        ids = [s for s in sids if s][:500]
-        if not ids:
-            return out
-        with self._lock:
-            rows = self._db.execute(
-                f"SELECT * FROM work WHERE sid IN ({','.join('?' * len(ids))})", ids
-            ).fetchall()
-        for r in rows:
-            d = self._row(r)
-            out.setdefault(d['sid'], []).append(d)
-        return out
+    def sessions(self, sids: list[str]) -> dict[str, list[Row]]:
+        """Rows of many conversations in one query (the chat list shows an icon per conversation)."""
+        grouped: dict[str, list[Row]] = {}
+        wanted = [sid for sid in sids if sid][:500]
+        if not wanted:
+            return grouped
+        marks = ','.join('?' for _ in wanted)
+        for row in self._rows(f'SELECT * FROM work WHERE sid IN ({marks})', wanted):
+            grouped.setdefault(row['sid'], []).append(row)
+        return grouped
 
     def delete_session(self, sid: str) -> None:
         with self._lock:
-            self._db.execute('DELETE FROM work WHERE sid=?', (sid,))
-            self._db.execute('DELETE FROM queue WHERE sid=?', (sid,))
+            for table in ('work', 'queue'):
+                self._db.execute(f'DELETE FROM {table} WHERE sid=?', (sid,))
             self._db.commit()
 
-    # ---- steps (idempotency) ----
+    # Steps, for idempotency
+
     def step_done(self, key: str) -> bool:
-        with self._lock:
-            return (
-                self._db.execute('SELECT 1 FROM steps WHERE key=?', (key,)).fetchone() is not None
-            )
+        return bool(self._all('SELECT 1 FROM steps WHERE key=?', (key,)))
 
     def mark_step(self, key: str, result: str = '') -> bool:
-        """Record a step. Returns False when it was already recorded (someone else did it first)."""
-        with self._lock:
-            cur = self._db.execute(
-                'INSERT OR IGNORE INTO steps (key, done_at, result) VALUES (?,?,?)',
-                (key, time.time(), result),
-            )
-            self._db.commit()
-            return cur.rowcount == 1
+        """Record a step; False when it was recorded already (someone else got there first)."""
+        cursor = self._write(
+            'INSERT OR IGNORE INTO steps (key, done_at, result) VALUES (?,?,?)',
+            (key, time.time(), result),
+        )
+        return cursor.rowcount == 1
 
-    # ---- checks ----
-    def save_checks(self, full_name: str, sha: str, runs: List[Dict[str, Any]]) -> None:
-        now = time.time()
-        with self._lock:
-            for r in runs:
-                self._db.execute(
-                    'INSERT INTO checks (full_name, sha, name, status, conclusion, url, job_id, seen_at) '
-                    'VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(full_name, sha, name) DO UPDATE SET '
-                    'status=excluded.status, conclusion=excluded.conclusion, url=excluded.url, '
-                    'job_id=excluded.job_id, seen_at=excluded.seen_at',
-                    (
-                        full_name,
-                        sha,
-                        r.get('name') or '',
-                        r.get('status') or '',
-                        r.get('conclusion') or '',
-                        r.get('url') or '',
-                        int(r.get('job_id') or 0),
-                        now,
-                    ),
-                )
-            self._db.commit()
+    # Check runs
 
-    def checks(self, full_name: str, sha: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            rows = self._db.execute(
-                'SELECT * FROM checks WHERE full_name=? AND sha=? ORDER BY name', (full_name, sha)
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    # ---- next jobs (spec 11.2): what the person asked to do once this chat's PRs are merged ----
-    def queue_add(self, sid: str, text: str) -> int:
-        with self._lock:
-            cur = self._db.execute(
-                'INSERT INTO queue (sid, text, created_at) VALUES (?,?,?)', (sid, text, time.time())
-            )
-            self._db.commit()
-            return int(cur.lastrowid)
-
-    def queue_list(self, sid: str, state: str = 'waiting') -> List[Dict[str, Any]]:
-        with self._lock:
-            rows = self._db.execute(
-                'SELECT * FROM queue WHERE sid=? AND state=? ORDER BY id', (sid, state)
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def queue_take(self, sid: str) -> Optional[Dict[str, Any]]:
-        """The oldest waiting job of a chat, marked started in the same transaction (never handed out twice)."""
-        with self._lock:
-            r = self._db.execute(
-                "SELECT * FROM queue WHERE sid=? AND state='waiting' ORDER BY id LIMIT 1", (sid,)
-            ).fetchone()
-            if not r:
-                return None
-            cur = self._db.execute(
-                "UPDATE queue SET state='started', started_at=? WHERE id=? AND state='waiting'",
-                (time.time(), r['id']),
-            )
-            self._db.commit()
-            return dict(r) if cur.rowcount == 1 else None
-
-    def queue_cancel(self, sid: str, qid: int) -> bool:
-        with self._lock:
-            cur = self._db.execute(
-                "UPDATE queue SET state='cancelled' WHERE sid=? AND id=? AND state='waiting'",
-                (sid, int(qid)),
-            )
-            self._db.commit()
-            return cur.rowcount == 1
-
-    # ---- metrics (G5) ----
-    def add_metric(self, **m) -> None:
-        with self._lock:
-            self._db.execute(
-                'INSERT INTO metrics (sid, full_name, engine, model, first_push_green, fix_rounds, review_findings, '
-                'seconds, outcome, at) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                (
-                    m.get('sid', ''),
-                    m.get('full_name', ''),
-                    m.get('engine', ''),
-                    m.get('model', ''),
-                    int(bool(m.get('first_push_green'))),
-                    int(m.get('fix_rounds') or 0),
-                    int(m.get('review_findings') or 0),
-                    float(m.get('seconds') or 0),
-                    m.get('outcome', ''),
-                    time.time(),
-                ),
-            )
-            self._db.commit()
-
-    def metrics(self, full_name: str = '') -> List[Dict[str, Any]]:
-        q = (
-            'SELECT * FROM metrics'
-            + (' WHERE lower(full_name)=lower(?)' if full_name else '')
-            + ' ORDER BY at DESC LIMIT 500'
+    def save_checks(self, full_name: str, sha: str, runs: list[Row]) -> None:
+        seen_at = time.time()
+        upsert = (
+            'INSERT INTO checks (full_name, sha, name, status, conclusion, url, job_id, seen_at)'
+            ' VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(full_name, sha, name) DO UPDATE SET'
+            ' status=excluded.status, conclusion=excluded.conclusion, url=excluded.url,'
+            ' job_id=excluded.job_id, seen_at=excluded.seen_at'
         )
         with self._lock:
-            rows = self._db.execute(q, (full_name,) if full_name else ()).fetchall()
-        return [dict(r) for r in rows]
+            for run in runs:
+                text_fields = tuple(
+                    run.get(field) or '' for field in ('name', 'status', 'conclusion', 'url')
+                )
+                params = (full_name, sha, *text_fields, int(run.get('job_id') or 0), seen_at)
+                self._db.execute(upsert, params)
+            self._db.commit()
+
+    def checks(self, full_name: str, sha: str) -> list[Row]:
+        records = self._all(
+            'SELECT * FROM checks WHERE full_name=? AND sha=? ORDER BY name', (full_name, sha)
+        )
+        return [dict(record) for record in records]
+
+    # Follow-up jobs (spec 11.2): what the person asked for once this chat's PRs are merged
+
+    def queue_add(self, sid: str, text: str) -> int:
+        cursor = self._write(
+            'INSERT INTO queue (sid, text, created_at) VALUES (?,?,?)', (sid, text, time.time())
+        )
+        return int(cursor.lastrowid)
+
+    def queue_list(self, sid: str, state: str = 'waiting') -> list[Row]:
+        records = self._all('SELECT * FROM queue WHERE sid=? AND state=? ORDER BY id', (sid, state))
+        return [dict(record) for record in records]
+
+    def queue_take(self, sid: str) -> Row | None:
+        """Oldest waiting job of a chat, flagged as started in the same transaction (never given twice)."""
+        with self._lock:
+            oldest = self._db.execute(
+                "SELECT * FROM queue WHERE sid=? AND state='waiting' ORDER BY id LIMIT 1", (sid,)
+            ).fetchone()
+            if oldest is None:
+                return None
+            claimed = self._db.execute(
+                "UPDATE queue SET state='started', started_at=? WHERE id=? AND state='waiting'",
+                (time.time(), oldest['id']),
+            )
+            self._db.commit()
+            if claimed.rowcount != 1:
+                return None
+            return dict(oldest)
+
+    def queue_cancel(self, sid: str, qid: int) -> bool:
+        cursor = self._write(
+            "UPDATE queue SET state='cancelled' WHERE sid=? AND id=? AND state='waiting'",
+            (sid, int(qid)),
+        )
+        return cursor.rowcount == 1
+
+    # Metrics (phase G5)
+
+    def add_metric(self, **m) -> None:
+        values = (
+            m.get('sid', ''),
+            m.get('full_name', ''),
+            m.get('engine', ''),
+            m.get('model', ''),
+            int(bool(m.get('first_push_green'))),
+            int(m.get('fix_rounds') or 0),
+            int(m.get('review_findings') or 0),
+            float(m.get('seconds') or 0),
+            m.get('outcome', ''),
+            time.time(),
+        )
+        self._write(
+            'INSERT INTO metrics (sid, full_name, engine, model, first_push_green, fix_rounds,'
+            ' review_findings, seconds, outcome, at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+            values,
+        )
+
+    def metrics(self, full_name: str = '') -> list[Row]:
+        if full_name:
+            sql = 'SELECT * FROM metrics WHERE lower(full_name)=lower(?) ORDER BY at DESC LIMIT 500'
+            params = (full_name,)
+        else:
+            sql, params = 'SELECT * FROM metrics ORDER BY at DESC LIMIT 500', ()
+        return [dict(record) for record in self._all(sql, params)]
 
 
-_STORE: Optional[Store] = None
+_STORE: Store | None = None
 _STORE_LOCK = threading.Lock()
 
 
@@ -411,57 +387,65 @@ def store() -> Store:
         return _STORE
 
 
-def waits_on_ci(r: Dict[str, Any]) -> bool:
-    """The row's commit still waits for a CI result. A merged PR waits for nothing: when it was merged while
-    Naota could not reach GitHub, its CI mark stays the "pending" it had, and that must not read as work going on."""
-    return r.get('ci') in ('pending', 'running') and r.get('integ') != 'merged'
+def waits_on_ci(r: Row) -> bool:
+    """Whether the row's commit is still waiting for CI.
 
-
-def icon(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The conversation's icon from its rows (spec 12.1). Worst state wins; running work shows with its count.
-
-    Returns {state, running, merged_warning}. state: "" (no GitHub work), working, ready, merged, broken.
-    Secondary marks ride along in `sub`: waiting_ci, waiting_review, stuck.
+    A merged PR waits for nothing: if it was merged while Naota could not reach GitHub, its CI mark
+    keeps the old "pending", and that must not look like work in progress.
     """
-    # A repo attached to the chat with nothing pushed and nothing going on says nothing about the chat's GitHub work.
-    # Without this, one merged repo next to an untouched one read as "working" forever.
-    rows = [
-        r
-        for r in rows
-        if r.get('head_sha')
-        or r['exec'] in ('running', 'stuck')
-        or waits_on_ci(r)
-        or r['integ'] not in ('', 'no_pr')
-    ]
-    if not rows:
+    return r.get('integ') != 'merged' and r.get('ci') in ('pending', 'running')
+
+
+def _matters(row: Row) -> bool:
+    """A repo attached to the chat but never pushed and idle says nothing about the chat's GitHub work.
+
+    Without this filter, one merged repo next to an untouched one read as "working" forever.
+    """
+    if row.get('head_sha') or row['exec'] in ('running', 'stuck'):
+        return True
+    return waits_on_ci(row) or row['integ'] not in ('', 'no_pr')
+
+
+def _overall_state(rows: list[Row], running: int, blocked: bool) -> str:
+    if blocked:
+        # A person must step in: never mask this as "ready" or "working".
+        return 'broken'
+    if running:
+        return 'working'
+    integrations = [row['integ'] for row in rows]
+    if all(state == 'merged' for state in integrations):
+        return 'merged'
+    if all(state in ('ready', 'merged') for state in integrations):
+        return 'ready'
+    return 'working' if any(row['head_sha'] for row in rows) else ''
+
+
+def icon(rows: list[Row]) -> Row:
+    """The conversation's icon from its rows (spec 12.1): the worst state wins, running work is counted.
+
+    Returns {state, running, sub, merged_warning}. state is "" (no GitHub work), working, ready,
+    merged or broken; `sub` adds waiting_ci, waiting_review or stuck.
+    """
+    relevant = [row for row in rows if _matters(row)]
+    if not relevant:
         return {'state': '', 'running': 0, 'sub': '', 'merged_warning': False}
-    running = sum(1 for r in rows if r['exec'] == 'running' or waits_on_ci(r))
-    broken = [r for r in rows if r['integ'] in ('conflict', 'merge_failed')]
-    stuck = [r for r in rows if r['exec'] == 'stuck']
-    if broken or stuck:
-        state = 'broken'  # a person is needed: never hide it behind "ready" or "working"
-    elif running:
-        state = 'working'
-    elif all(r['integ'] == 'merged' for r in rows):
-        state = 'merged'
-    elif rows and all(r['integ'] in ('ready', 'merged') for r in rows):
-        state = 'ready'
+    running = sum(1 for row in relevant if row['exec'] == 'running' or waits_on_ci(row))
+    has_stuck = any(row['exec'] == 'stuck' for row in relevant)
+    has_conflict = any(row['integ'] in ('conflict', 'merge_failed') for row in relevant)
+    if has_stuck:
+        sub = 'stuck'
+    elif any(waits_on_ci(row) for row in relevant):
+        sub = 'waiting_ci'
+    elif any(row['integ'] == 'ready' for row in relevant):
+        sub = 'waiting_review'
     else:
-        state = 'working' if any(r['head_sha'] for r in rows) else ''
-    sub = (
-        'stuck'
-        if stuck
-        else (
-            'waiting_ci'
-            if any(waits_on_ci(r) for r in rows)
-            else ('waiting_review' if any(r['integ'] == 'ready' for r in rows) else '')
-        )
+        sub = ''
+    merged_but_red = any(
+        row['integ'] == 'merged' and row.get('post_merge') == 'red' for row in relevant
     )
     return {
-        'state': state,
+        'state': _overall_state(relevant, running, has_conflict or has_stuck),
         'running': running,
         'sub': sub,
-        'merged_warning': any(
-            r['integ'] == 'merged' and r.get('post_merge') == 'red' for r in rows
-        ),
+        'merged_warning': merged_but_red,
     }

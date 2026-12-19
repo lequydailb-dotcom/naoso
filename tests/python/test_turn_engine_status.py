@@ -326,7 +326,7 @@ rt = ast.get_source_segment(src, fns['run_turn']) or ''
 check(
     'run_turn: đặt lại kết cục engine trước khi chạy lượt', '_engine_outcome_reset(conv_sid)' in rt
 )
-check('run_turn: ngoại lệ được ghi vào kết cục', '_engine_outcome_exception(conv_sid, e)' in rt)
+check('run_turn: ngoại lệ được ghi vào kết cục', '_engine_outcome_exception(conv_sid, failure)' in rt)
 check(
     'run_turn: huỷ được ghi vào kết cục lượt', '_engine_outcome_turn(conv_sid, "cancelled")' in rt
 )
@@ -338,7 +338,7 @@ check(
 cc = ast.get_source_segment(src, fns['_consume_claude']) or ''
 check(
     'nhánh Claude: ghi final và error vào kết cục engine',
-    'elif etype in ("final", "error"):' in cc and '_engine_outcome_note(conv_sid, event)' in cc,
+    'elif etype in ("final", "error"):' in cc and '_engine_outcome_note(t.sid, event)' in cc,
 )
 
 print(f"\n{'FAIL' if _fails else 'OK'}: {len(_fails)} lỗi")

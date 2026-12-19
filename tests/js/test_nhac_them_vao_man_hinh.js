@@ -58,7 +58,7 @@ const css = read('dashboard/style.css');
 // thì gỡ hẳn khoá khỏi mã cũng xanh.
 const VI = JSON.parse(read('dashboard/i18n/vi.json'));
 // Đọc khoá và soi luôn nội dung: goiKhoa() lo vế mã, cauLa() lo vế từ điển.
-const goiKhoa = (k) => nudge.indexOf('"' + k + '"') !== -1;
+const goiKhoa = (k) => nudge.indexOf('"' + k + '"') !== -1 || nudge.indexOf("'" + k + "'") !== -1;
 const cauLa = (k, chu) => (VI[k] || '').indexOf(chu) !== -1;
 const noiDung = (k, chu) => goiKhoa(k) && cauLa(k, chu);
 
@@ -71,21 +71,21 @@ function check(name, cond, extra) {
 }
 
 // ---- 1. Nhịp một ngày ----
-check('mốc một ngày tính bằng 24 giờ thật', /MOT_NGAY\s*=\s*24 \* 60 \* 60 \* 1000/.test(nudge));
+check('mốc một ngày tính bằng 24 giờ thật', /ONE_DAY_MS\s*=\s*24 \* 60 \* 60 \* 1000/.test(nudge));
 check('nhớ lần nhắc gần nhất trong localStorage', nudge.indexOf('naota.install.nhac_luc') !== -1);
-check('chỉ hiện lại khi đã qua đủ một ngày', /Date\.now\(\) - luc\) >= MOT_NGAY/.test(nudge));
+check('chỉ hiện lại khi đã qua đủ một ngày', /Date\.now\(\) - shownAt >= ONE_DAY_MS/.test(nudge));
 check(
   'CANARY: ghi mốc NGAY LÚC HIỆN, không đợi người dùng bấm nút nào',
-  /ghi\(KEY_LUC, String\(Date\.now\(\)\)\);/.test(nudge) &&
-    nudge.indexOf('ghi(KEY_LUC') < nudge.indexOf('querySelector("#inudSau")'),
+  /save\(LAST_SHOWN_KEY, String\(Date\.now\(\)\)\);/.test(nudge) &&
+    nudge.indexOf('save(LAST_SHOWN_KEY') < nudge.indexOf("querySelector('#inudSau')"),
 );
 
 // ---- 2. Lối ra vĩnh viễn ----
 check("có nút 'Đừng nhắc nữa'", noiDung('instl.tat', 'Đừng nhắc nữa'), VI['instl.tat']);
-check('tắt hẳn thì không bao giờ hiện lại', /doc\(KEY_TAT\) === "1"\) return false/.test(nudge));
+check('tắt hẳn thì không bao giờ hiện lại', /load\(OPTED_OUT_KEY\) === ["']1["']\) return false/.test(nudge));
 check(
   'cài xong rồi thì thôi nhắc, kể cả khi sau này mở lại bằng tab thường',
-  /addEventListener\("appinstalled"[\s\S]{0,80}ghi\(KEY_TAT, "1"\)/.test(nudge),
+  /addEventListener\(["']appinstalled["'][\s\S]{0,80}save\(OPTED_OUT_KEY, ["']1["']\)/.test(nudge),
 );
 
 // ---- 3. Chỉ nhắc đúng người: điện thoại, và CHƯA cài ----
@@ -99,19 +99,20 @@ check(
 );
 check(
   'CANARY: ba điều kiện đi cùng nhau trước khi vẽ',
-  /if \(!laDienThoai\(\) \|\| daLaApp\(\) \|\| !denHen\(\)\) return;/.test(nudge),
+  /function wanted\(\) \{\s*return isPhone\(\) && !runningAsApp\(\) && isDue\(\);/.test(nudge) &&
+    /function tryShow\(\) \{\s*if \(!wanted\(\)\) return;/.test(nudge),
 );
 // 17/11/2026 (chủ repo: "vừa mới đăng nhập đã hiện gây khó chịu, dùng một chút rồi hãng hiện ra"): không còn đếm giờ từ
 // lúc mở trang; chỉ cộng thời gian dùng thật, đủ 3 phút mới nhắc.
 check(
   'không bung ngay lúc mở trang: không còn hẹn giờ cố định từ lúc tải',
-  !/CHO_TRUOC_KHI_HIEN/.test(nudge) && !/setTimeout\(thu/.test(nudge),
+  !/CHO_TRUOC_KHI_HIEN/.test(nudge) && !/setTimeout\((thu|tryShow)/.test(nudge),
 );
 check(
   'chỉ nhắc khi đã dùng thật đủ 3 phút, cộng dồn và lưu lại qua các lần mở',
-  /CAN_DUNG_MS\s*=\s*3 \* 60 \* 1000/.test(nudge) &&
+  /NEEDED_USE_MS\s*=\s*3 \* 60 \* 1000/.test(nudge) &&
     nudge.indexOf('naota.install.da_dung_ms') !== -1 &&
-    /if \(daDung\(\) < CAN_DUNG_MS \|\| dangBiChe\(\) \|\| dangGo\(\)\) return;/.test(nudge),
+    /if \(usedMs\(\) < NEEDED_USE_MS\) return;\s*if \(isCovered\(\) \|\| isTyping\(\)\) return;/.test(nudge),
 );
 check(
   'CANARY: màn đăng nhập, bộ cài đặt lần đầu (.modal-overlay.open) hay ngăn kéo menu đang mở thì không đếm, không nhắc',
@@ -119,11 +120,11 @@ check(
 );
 check(
   'chỉ đếm khi trang đang hiện và người dùng vừa chạm hay gõ trong 1 phút',
-  /visibilityState !== "hidden"/.test(nudge) &&
-    /CON_DUNG_MS/.test(nudge) &&
-    /"pointerdown", "keydown", "touchstart"/.test(nudge),
+  /visibilityState !== ["']hidden["']/.test(nudge) &&
+    /ACTIVE_WINDOW_MS/.test(nudge) &&
+    /["']pointerdown["'], ["']keydown["'], ["']touchstart["']/.test(nudge),
 );
-check('không bung giữa lúc đang gõ', /function dangGo\(\)/.test(nudge) && /TEXTAREA/.test(nudge));
+check('không bung giữa lúc đang gõ', /function isTyping\(\)/.test(nudge) && /TEXTAREA/.test(nudge));
 
 // ---- 4. Hướng dẫn ĐÚNG cho từng trình duyệt ----
 check(
@@ -142,7 +143,7 @@ check(
 );
 check(
   'CANARY: iOS KHÔNG được vẽ nút Cài (Safari không có hộp cài nào để mở)',
-  /coNutCai && !ios \? .*inudCai/.test(nudge),
+  /canPrompt && !ios \? .*inudCai/.test(nudge),
 );
 check(
   'CANARY: iPadOS khai mình là Mac - phải soi maxTouchPoints mới nhận ra',
@@ -197,30 +198,30 @@ check('style.css đã bump ?v= (>= 72)', v('style.css') >= 72, v('style.css'));
 // Chủ repo 04/11/2026: muốn một nút cố định ở menu điện thoại, bấm là ra hướng dẫn, đã cài
 // thì không hiện. Lời nhắc tự bung mỗi ngày không thay được nút này: ai đã bấm "Đừng nhắc nữa"
 // hay lỡ đóng mất thì không còn đường nào mở lại hướng dẫn.
-const ganNut = (nudge.match(/function ganNutMenu\(\)[\s\S]*?\n  \}/) || [''])[0];
+const ganNut = (nudge.match(/function addMenuButton\(\)[\s\S]*?\n(?:\t| {2})\}/) || [''])[0];
 check('có hàm gắn nút vào chân menu', /\.rail-foot/.test(ganNut) && /rf-install/.test(ganNut));
 check(
   'nút chỉ gắn trên ĐIỆN THOẠI và khi CHƯA chạy dạng app',
-  /if \(!laDienThoai\(\) \|\| daLaApp\(\)\) return;/.test(ganNut),
+  /if \(!isPhone\(\) \|\| runningAsApp\(\)\) return;/.test(ganNut),
 );
 check(
   'nút KHÔNG đọc cờ Đừng nhắc nữa (cờ đó chỉ tắt lời nhắc tự bung)',
-  !/KEY_TAT|denHen/.test(ganNut),
+  !/OPTED_OUT_KEY|isDue|wanted/.test(ganNut),
 );
-check('bấm nút mở thẳng hướng dẫn, bỏ qua nhịp một ngày', /b\.onclick = moHuongDan;/.test(ganNut));
-const moHD = (nudge.match(/function moHuongDan\(\)[\s\S]*?\n  \}/) || [''])[0];
+check('bấm nút mở thẳng hướng dẫn, bỏ qua nhịp một ngày', /btn\.onclick = openGuide;/.test(ganNut));
+const moHD = (nudge.match(/function openGuide\(\)[\s\S]*?\n(?:\t| {2})\}/) || [''])[0];
 check(
   'moHuongDan vẽ popup ở chế độ tự mở (không có nút Đừng nhắc nữa)',
-  /ve\(true\)/.test(moHD) && /tuMenu \? ""/.test(nudge),
+  /showGuide\(true\)/.test(moHD) && /fromMenu \? ['"]{2}/.test(nudge),
 );
 check('moHuongDan đóng ngăn kéo menu trước khi mở', /nav-open/.test(moHD));
 check(
   'cài xong (appinstalled) thì gỡ nút',
-  /addEventListener\("appinstalled", function \(\) \{[^}]*goNutMenu\(\)/.test(nudge),
+  /addEventListener\(["']appinstalled["'], function \(\) \{[^}]*removeMenuButton\(\)/.test(nudge),
 );
 check(
   'nút được gắn ngay lúc trang nạp, không đợi đủ thời gian dùng như lời nhắc',
-  /function batDau\(\) \{\s*ganNutMenu\(\);/.test(nudge),
+  /function start\(\) \{\s*addMenuButton\(\);/.test(nudge),
 );
 check(
   'nút dùng khoá i18n instl.rail',
@@ -243,7 +244,7 @@ const wideRail = (css.match(
 ) || [''])[0];
 check(
   'computer-width rail: short label, star-sized, icon only when folded',
-  /rf-install-short">' \+ window\.t\("instl\.rail_short"\)/.test(nudge) &&
+  /rf-install-short">' \+\s*tr\(['"]instl\.rail_short['"]\)/.test(nudge) &&
     goiKhoa('instl.rail_short') &&
     cauLa('instl.rail_short', 'Cài app') &&
     css.includes('.rail-foot .rf-install .rf-install-short { display: none; }') &&

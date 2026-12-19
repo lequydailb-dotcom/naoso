@@ -1,128 +1,142 @@
-"""Ring the bell when a long chat turn finishes (the owner has usually left the screen by then).
+"""Tell the owner when a slow chat turn is over, since by then they have usually walked away.
 
-a long video render or edit started from the chat finished, and nothing told them,
-neither the chat nor the notifications. A background job Naota tracks already reports through `_notify_owner`, but the
-answer that matters comes after it: the turn that waited for Claude Code's background task, or the follow-up turn
-Naota opens when a tracked job ends (it adds the audio, checks the file, sends the link). Both are ordinary chat turns,
-whose answer lands in the chat only, so a phone in a pocket never hears of it.
+Why it exists: a video render or a long edit started from chat could finish in silence. Background
+jobs that Naota tracks already report via `_notify_owner`, yet the reply people actually wait for
+arrives one turn later, either the turn that sat waiting on a Claude Code background task or the
+follow-up turn Naota starts when a tracked job ends (add audio, check the file, send the link).
+Those are plain chat turns, so their reply only shows in the chat and a phone in a pocket stays quiet.
 
-So a dashboard chat turn that ran at least `threshold_s()` (NAOTA_LONG_TURN_NOTIFY_S, default 180 seconds, 0 turns it
-off), or that is a background job's follow-up, also leaves its answer in the bell, which sends the push notification.
-The push is skipped on a device where Naota is open and in front of the owner (dashboard/sw.js, `quiet_if_visible`).
+Rule: a dashboard turn lasting at least `threshold_s()` seconds (env NAOTA_LONG_TURN_NOTIFY_S,
+180 by default, 0 disables the timer), or any background follow-up, also drops its reply into the
+bell, and the bell sends the push. dashboard/sw.js (`quiet_if_visible`) skips the push on a device
+where Naota is open in front of the owner.
 
-The owner asked on 2026-11-17 for more: "after you answer, notify me, but only when I left for another app; still
-notify when I opened another chat in the dashboard". So with `push.turn_done` = "all" (the switch in the bell) EVERY
-dashboard turn rings, push only, no bell entry (a short answer is read in the chat, a copy in the bell would be
-clutter). And the quiet check now names the chat: the service worker stays quiet only when a tab in front of the
-owner shows THAT conversation (`session_id` in the push), so another chat open on screen still gets the notice.
+Since 2026-11-17 the owner can ask for more: with `push.turn_done` set to "all" (toggle in the bell)
+every dashboard turn pushes, without a bell entry because a short reply is read in the chat anyway.
+The push carries `session_id`, so the service worker only keeps quiet when the visible tab shows
+that very conversation; a different chat on screen still gets notified.
 
-Pure functions: main.py does the delivery (`_bao_luot_dai_xong`).
-"""
+Only pure helpers live here. Delivery is done by main.py (`_bao_luot_dai_xong`)."""
+
 from __future__ import annotations
 
 import os
 import re
 
-DEFAULT_THRESHOLD_S = 180
-# The first line of the message main.py opens a follow-up turn with when a tracked background job ends.
-FOLLOWUP_HEAD = "[Việc chạy nền đã xong]"
-MAX_BODY = 600
-PUSH_BODY = 180
+DEFAULT_THRESHOLD_S: int = 180
+# main.py starts the follow-up turn of a finished background job with this line.
+FOLLOWUP_HEAD = '[Việc chạy nền đã xong]'
+MAX_BODY: int = 600
+PUSH_BODY: int = 180
+PUSH_LINE: int = 120
+
+_ELLIPSIS = '...'
+_CODE_BLOCK_RE = re.compile(r'```.*?```', re.S)
+_IMAGE_RE = re.compile(r'!\[([^\]]*)\]\([^)]*\)')
+_WIKI_LINK_RE = re.compile(r'\[\[(?:[^\]|]*\|)?([^\]]+)\]\]')
+_MD_LINK_RE = re.compile(r'\[([^\]]+)\]\([^)]*\)')
+_LINE_PREFIX_RE = re.compile(r'(^|\s)(#{1,6}|>|[-*+]|\d+\.)\s+', re.M)
+_EMPHASIS_RE = re.compile(r'[*_`~]+')
+_HEADING_RE = re.compile(r'^\s*#{1,6}\s')
+_BLANK_RUN_RE = re.compile(r'\n{3,}')
+_WHITESPACE_RE = re.compile(r'\s+')
+
+
+def _clip(text: str, keep: int) -> str:
+    """Cut `text` to `keep` characters, trim the tail and mark the cut."""
+    return text[:keep].rstrip() + _ELLIPSIS
 
 
 def threshold_s() -> float:
-    """Seconds a turn must run before its answer rings the bell. 0 = only background follow-ups ring."""
-    raw = os.getenv("NAOTA_LONG_TURN_NOTIFY_S", "").strip()
-    if not raw:
-        return float(DEFAULT_THRESHOLD_S)
+    """How long (seconds) a turn has to run before the reply rings. 0 leaves only follow-ups."""
+    fallback = float(DEFAULT_THRESHOLD_S)
+    configured = os.getenv('NAOTA_LONG_TURN_NOTIFY_S', '').strip()
+    if not configured:
+        return fallback
     try:
-        return max(0.0, float(raw))
+        return max(0.0, float(configured))
     except ValueError:
-        return float(DEFAULT_THRESHOLD_S)
+        return fallback
 
 
-def is_followup(user_message: str) -> bool:
-    return str(user_message or "").lstrip().startswith(FOLLOWUP_HEAD)
+def is_followup(user_message: str | None) -> bool:
+    message = str(user_message or '')
+    return message.lstrip().startswith(FOLLOWUP_HEAD)
 
 
-def should_notify(elapsed_s: float, user_message: str, final_text: str) -> bool:
-    if not str(final_text or "").strip():
+def should_notify(
+    elapsed_s: float | None, user_message: str | None, final_text: str | None
+) -> bool:
+    if not str(final_text or '').strip():
         return False
-    if is_followup(user_message):
-        return True
-    thr = threshold_s()
-    return bool(thr) and float(elapsed_s or 0) >= thr
+    limit = threshold_s()
+    ran_long = bool(limit) and float(elapsed_s or 0) >= limit
+    return is_followup(user_message) or ran_long
 
 
-def notice_text(final_text: str) -> str:
-    """The answer itself, cut for the bell: its first line becomes the notification title."""
-    t = re.sub(r"\n{3,}", "\n\n", str(final_text or "").strip())
-    if len(t) > MAX_BODY:
-        t = t[:MAX_BODY].rstrip() + "..."
-    return t
+def notice_text(final_text: str | None) -> str:
+    """The reply trimmed for the bell; its first line ends up as the notification title."""
+    body = _BLANK_RUN_RE.sub('\n\n', str(final_text or '').strip())
+    return _clip(body, MAX_BODY) if len(body) > MAX_BODY else body
 
 
-def duration_text(elapsed_s: float) -> str:
+def duration_text(elapsed_s: float | None) -> str:
     import localefmt
-    g = max(0, int(elapsed_s or 0))
-    if g < 60:
-        return localefmt.chu(f"{g} giây", f"{g} s")
-    if g < 3600:
-        return localefmt.chu(f"{g // 60} phút", f"{g // 60} min")
-    return localefmt.chu(f"{g // 3600} giờ {(g % 3600) // 60} phút", f"{g // 3600} h {(g % 3600) // 60} min")
+
+    seconds = max(0, int(elapsed_s or 0))
+    if seconds < 60:
+        return localefmt.chu(f'{seconds} giây', f'{seconds} s')
+    minutes = seconds // 60
+    if seconds < 3600:
+        return localefmt.chu(f'{minutes} phút', f'{minutes} min')
+    hours, rest_min = seconds // 3600, minutes % 60
+    return localefmt.chu(f'{hours} giờ {rest_min} phút', f'{hours} h {rest_min} min')
 
 
-def label(elapsed_s: float, user_message: str = "") -> str:
+def label(elapsed_s: float | None, user_message: str | None = '') -> str:
     import localefmt
-    if is_followup(user_message):
-        return localefmt.chu("Việc chạy nền xong", "Background job done")
-    return localefmt.chu(f"Trả lời xong sau {duration_text(elapsed_s)}",
-                         f"Answered after {duration_text(elapsed_s)}")
+
+    background_done = is_followup(user_message)
+    if background_done:
+        return localefmt.chu('Việc chạy nền xong', 'Background job done')
+    took = duration_text(elapsed_s)
+    return localefmt.chu(f'Trả lời xong sau {took}', f'Answered after {took}')
 
 
-def every_turn(settings: dict) -> bool:
-    """The owner turned on "notify every answer" in the bell (push.turn_done = "all")."""
-    return str(((settings or {}).get("push") or {}).get("turn_done") or "") == "all"
+def every_turn(settings: dict | None) -> bool:
+    """True when the bell toggle "notify every answer" is on (push.turn_done == "all")."""
+    push_cfg = (settings or {}).get('push') or {}
+    return str(push_cfg.get('turn_done') or '') == 'all'
 
 
-_FENCE = re.compile(r"```.*?```", re.S)
-_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
-_WIKILINK = re.compile(r"\[\[(?:[^\]|]*\|)?([^\]]+)\]\]")
-_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
-_MARKS = re.compile(r"(^|\s)(#{1,6}|>|[-*+]|\d+\.)\s+", re.M)
-_INLINE = re.compile(r"[*_`~]+")
+def push_text(final_text: str | None, limit: int = PUSH_BODY) -> str:
+    """Flatten the reply into one plain line for a push: markdown and code blocks removed.
+
+    Hidden control blocks are already gone (the caller runs channel_context.strip_control_blocks).
+    """
+    text = _CODE_BLOCK_RE.sub(' ', str(final_text or ''))
+    for pattern in (_IMAGE_RE, _WIKI_LINK_RE, _MD_LINK_RE, _LINE_PREFIX_RE):
+        text = pattern.sub(r'\1', text)
+    text = _EMPHASIS_RE.sub('', text)
+    text = _WHITESPACE_RE.sub(' ', text).strip()
+    return _clip(text, limit - 3) if len(text) > limit else text
 
 
-def push_text(final_text: str, limit: int = PUSH_BODY) -> str:
-    """The answer as one plain line for a push body: no markdown, no code block. Hidden blocks are stripped by the
-    caller (channel_context.strip_control_blocks)."""
-    t = _FENCE.sub(" ", str(final_text or ""))
-    t = _IMAGE.sub(r"\1", t)
-    t = _WIKILINK.sub(r"\1", t)
-    t = _LINK.sub(r"\1", t)
-    t = _MARKS.sub(r"\1", t)
-    t = _INLINE.sub("", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    if len(t) > limit:
-        t = t[:limit - 3].rstrip() + "..."
-    return t
+def push_line(final_text: str | None, limit: int = PUSH_LINE) -> str:
+    """Second line of a chat-answer push: the first line of the reply that says something.
 
+    Headings, "let me check..." narration and lead-ins ending in a colon are passed over; the pick is
+    flattened and cut at `limit`. If nothing qualifies, fall back to `push_text` on the whole reply.
+    """
+    import notice_text as narration
 
-PUSH_LINE = 120
-_HEADING = re.compile(r"^\s*#{1,6}\s")
-
-
-def push_line(final_text: str, limit: int = PUSH_LINE) -> str:
-    """The second line of a chat-answer push. The answer's first
-    line that reports: no heading, no "Let me check..." narration, no lead-in ending with a colon; plain text, cut at
-    `limit`. Falls back to `push_text` when every line is skipped."""
-    import notice_text
-    body = _FENCE.sub("\n", str(final_text or ""))
-    for raw in body.splitlines():
-        if not raw.strip() or _HEADING.match(raw):
-            continue
-        line = push_text(raw, limit=10 ** 6)
-        if not line or line.endswith(":") or notice_text.is_narration(line):
-            continue
-        return line if len(line) <= limit else line[:limit - 3].rstrip() + "..."
-    return push_text(final_text, limit=limit)
+    without_code = _CODE_BLOCK_RE.sub('\n', str(final_text or ''))
+    candidates = (
+        push_text(row, limit=10**6)
+        for row in without_code.splitlines()
+        if row.strip() and not _HEADING_RE.match(row)
+    )
+    for flat in candidates:
+        if flat and not flat.endswith(':') and not narration.is_narration(flat):
+            return _clip(flat, limit - 3) if len(flat) > limit else flat
+    return push_text(final_text, limit)

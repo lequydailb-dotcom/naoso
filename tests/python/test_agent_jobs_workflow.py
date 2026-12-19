@@ -233,7 +233,7 @@ check(
 check('run history records slug and key', 'agent_slug=agent_slug, agent_key=agent_key' in main_src)
 check(
     "graph runner sends the step's agent slug",
-    '"agent": node.agent, "agent_slug": node.agent'
+    "'agent_slug': node.agent"
     in (SERVER / 'workflow_runtime.py').read_text(encoding='utf-8'),
 )
 check('Jobs routes pass the run store', main_src.count('runs=_workflow_runs_store()') == 2)

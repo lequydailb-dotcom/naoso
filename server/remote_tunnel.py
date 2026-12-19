@@ -1,39 +1,40 @@
-"""Remote access through a Cloudflare Tunnel that Naota runs itself.
+"""Open Naota to the outside world without a VPS: a tunnel Naota starts and looks after by itself.
 
-Goal: someone who runs Naota on a Windows or macOS computer should reach it from anywhere by
-filling in a form in Settings. No VPS, no open port, no router setup and no terminal. The Caddy wizard in
-routes/domain.py cannot do that: it needs a public IP with ports 80/443 open, which a home computer behind a router
-almost never has. A tunnel works the other way round: `cloudflared` dials out to Cloudflare, and Cloudflare forwards
-visitors back down that connection.
+Why this exists: a person running Naota on a home Windows or Mac machine has no public IP and no open ports, so the
+Caddy flow in routes/domain.py (which needs 80/443 reachable) is useless to them. A tunnel turns the connection
+around: the local `cloudflared` calls out to Cloudflare, and Cloudflare sends visitors back through that link. The
+owner only fills in a form in Settings.
 
-Three modes, picked in Settings:
-- quick: `cloudflared tunnel --url` hands out a random https://<words>.trycloudflare.com address. No account and no
-  domain needed, but the address changes every time the tunnel restarts.
-- token: a named tunnel the owner creates in Cloudflare Zero Trust. They paste its token (or the whole install command
-  Cloudflare shows, we pick the token out of it), and the public hostname they set there stays fixed.
-- tailscale: the owner installs Tailscale and signs in themselves; Naota asks the local tailscaled to proxy
-  https://<machine>.<tailnet>.ts.net to this server (`tailscale serve`). Only devices in the owner's tailnet can open
-  it, so nothing is exposed to the Internet at all.
+The Settings form offers three modes:
+- quick: `cloudflared tunnel --url` and Cloudflare hands back a random https://<words>.trycloudflare.com. Needs no
+  account or domain; the address is new after every restart.
+- token: a named tunnel the owner made in Cloudflare Zero Trust. They paste the token, or the whole install command
+  Cloudflare displays (the token is fished out of it), and the hostname configured there never changes.
+- tailscale: the owner installs Tailscale and signs in on their own; Naota then asks the local tailscaled to proxy
+  https://<machine>.<tailnet>.ts.net to this server (`tailscale serve`). Only the owner's tailnet devices can reach
+  it, so the Internet at large sees nothing.
 
-Naota downloads the right `cloudflared` build for the machine on first use (Windows x64/ARM, macOS Intel/Apple
-Silicon, Linux), keeps it in <state>/bin, starts it with the server and restarts it when it drops.
+For cloudflared, Naota fetches the build matching the OS and CPU (Windows x64/ARM, macOS Intel/Apple Silicon, Linux)
+the first time it is needed, stores it under <state>/bin, starts it alongside the server and restarts it after a drop.
 
-Safety rails, because a tunnel puts a dashboard that can run shell commands on the Internet:
-- The tunnel only starts while an admin password is set, and the supervisor kills it within seconds if the password
-  goes away (reset-auth). Without that, the first stranger to open the link would get the "create account" page.
-- While it is enabled, config.require_login() is True, so login cannot be switched off from the dashboard.
-- The token is stored encrypted (config._SECRET_PATHS) and handed to cloudflared through the TUNNEL_TOKEN environment
-  variable rather than argv, so it does not show up in the process list.
+The dashboard behind the tunnel can run shell commands, hence these guards:
+- No admin password, no tunnel. If the password vanishes later (reset-auth), the supervisor tears the tunnel down
+  within seconds; otherwise a stranger opening the link would land on "create account".
+- While the tunnel is on, config.require_login() returns True, so the dashboard cannot disable login.
+- The token is encrypted at rest (config._SECRET_PATHS) and passed to cloudflared in the TUNNEL_TOKEN environment
+  variable, never on the command line where any process listing would show it.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -48,101 +49,123 @@ import winproc
 
 SETTINGS_KEY = 'remote_tunnel'
 MODES = ('quick', 'token', 'tailscale')
-RELEASE_BASE = 'https://github.com/cloudflare/cloudflared/releases/latest/download/'
+DEFAULT_MODE = 'quick'
+DOWNLOAD_ROOT = 'https://github.com/cloudflare/cloudflared/releases/latest/download/'
 
-QUICK_URL_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com', re.I)
-# A tunnel token is base64 of a JSON object {"a": account, "t": tunnel id, "s": secret}, so it always starts "eyJ".
-TOKEN_RE = re.compile(r'eyJ[A-Za-z0-9+/_=-]{40,}')
-CONNECTED_MARKERS = ('Registered tunnel connection', 'Connection registered')
+TRYCLOUDFLARE_LINK = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com', re.I)
+# Tunnel tokens are base64-encoded JSON ({"a": account, "t": tunnel id, "s": secret}), hence the fixed "eyJ" prefix.
+TOKEN_CANDIDATE = re.compile(r'eyJ[A-Za-z0-9+/_=-]{40,}')
+CONNECTED_LOG_TEXT = ('Registered tunnel connection', 'Connection registered')
 
-# Seconds to wait before restarting after cloudflared exits. A run that lasted longer than STABLE_AFTER counts as
-# healthy, so the next drop starts from the short end again.
-BACKOFF = (3, 10, 30, 60)
-STABLE_AFTER = 120
+# Pause before relaunching cloudflared after it exits, growing with each failure in a row. A run that stayed up for
+# more than HEALTHY_RUN_SECONDS resets the streak.
+RESTART_DELAYS = (3, 10, 30, 60)
+HEALTHY_RUN_SECONDS = 120
 PASSWORD_CHECK_EVERY = 5
+
+# The Linux/Windows/macOS release asset per normalised CPU name.
+_ASSETS = {
+    'windows': {
+        'amd64': 'cloudflared-windows-amd64.exe',
+        'arm64': 'cloudflared-windows-arm64.exe',
+        '386': 'cloudflared-windows-386.exe',
+    },
+    'darwin': {
+        'amd64': 'cloudflared-darwin-amd64.tgz',
+        'arm64': 'cloudflared-darwin-arm64.tgz',
+    },
+    'linux': {
+        'amd64': 'cloudflared-linux-amd64',
+        'arm64': 'cloudflared-linux-arm64',
+        'arm': 'cloudflared-linux-arm',
+    },
+}
+_MIN_BINARY_BYTES = (
+    5 * 1024 * 1024
+)  # real builds are 30+ MB; anything this small is an HTML error page
+_LOOPBACK_NAMES = ('localhost', '127.0.0.1', '::1', '0.0.0.0')
 
 
 def section(cfg=None) -> dict:
-    """The remote_tunnel block of settings, always a dict."""
-    try:
-        cfg = cfg if cfg is not None else cfgmod.read_settings()
-    except Exception:
-        return {}
-    v = cfg.get(SETTINGS_KEY)
-    return v if isinstance(v, dict) else {}
+    """The remote_tunnel part of the settings; an empty dict when missing or unreadable."""
+    if cfg is None:
+        try:
+            cfg = cfgmod.read_settings()
+        except Exception:
+            return {}
+    block = cfg.get(SETTINGS_KEY)
+    if isinstance(block, dict):
+        return block
+    return {}
 
 
 def enabled(cfg=None) -> bool:
     return bool(section(cfg).get('enabled'))
 
 
-# ---------------------------------------------------------------- token
+def _mode_of(settings: dict) -> str:
+    chosen = settings.get('mode')
+    return chosen if chosen in MODES else DEFAULT_MODE
+
+
+# ---- tokens
+
+
+def _decode_token(text: str, decoder):
+    padded = text + '=' * (-len(text) % 4)
+    try:
+        return json.loads(decoder(padded).decode('utf-8'))
+    except Exception:
+        return None
 
 
 def token_info(token: str):
-    """{"account", "tunnel_id"} when `token` decodes as a Cloudflare tunnel token, else None."""
-    t = (token or '').strip()
-    if not t:
+    """Account and tunnel id from a Cloudflare tunnel token, or None when the text is not one."""
+    candidate = (token or '').strip()
+    if not candidate:
         return None
-    for dec in (base64.b64decode, base64.urlsafe_b64decode):
-        try:
-            d = json.loads(dec(t + '=' * (-len(t) % 4)).decode('utf-8'))
-        except Exception:
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        payload = _decode_token(candidate, decoder)
+        if not isinstance(payload, dict):
             continue
-        if isinstance(d, dict) and d.get('a') and d.get('t') and d.get('s'):
-            return {'account': str(d['a']), 'tunnel_id': str(d['t'])}
+        if all(payload.get(field) for field in ('a', 't', 's')):
+            return {'account': str(payload['a']), 'tunnel_id': str(payload['t'])}
     return None
 
 
 def extract_token(text: str) -> str:
-    """The tunnel token inside whatever the owner pasted.
+    """Pull the tunnel token out of whatever was pasted, or "" when there is none.
 
-    Cloudflare's "Install and run a connector" page shows a command, not a bare token, and people copy the whole line:
-    `cloudflared.exe service install eyJ...`, `sudo cloudflared service install eyJ...`, `brew install cloudflared &&
-    sudo cloudflared service install eyJ...`, `cloudflared tunnel run --token eyJ...` or a `docker run` line. Any of
-    these, or the bare token, works. Returns "" when nothing in the text decodes as a token.
+    The Cloudflare page for a new connector shows a full command, and owners usually copy all of it, e.g.
+    `cloudflared.exe service install eyJ...`, `sudo cloudflared service install eyJ...`, a `brew install ... &&`
+    chain, `cloudflared tunnel run --token eyJ...` or a `docker run` line. A bare token works just as well.
     """
-    for m in TOKEN_RE.finditer(text or ''):
-        cand = m.group(0)
-        if token_info(cand):
-            return cand
+    for found in TOKEN_CANDIDATE.finditer(text or ''):
+        if token_info(found.group(0)):
+            return found.group(0)
     return ''
 
 
-# ---------------------------------------------------------------- binary
+# ---- the cloudflared program
+
+
+def _normalise_cpu(machine: str) -> str:
+    if machine in ('arm64', 'aarch64', 'armv8', 'armv8l'):
+        return 'arm64'
+    if machine in ('x86_64', 'amd64', 'x64'):
+        return 'amd64'
+    if machine in ('i386', 'i686', 'x86'):
+        return '386'
+    if machine.startswith('arm'):
+        return 'arm'
+    return ''
 
 
 def asset_name(system: str = '', machine: str = '') -> str:
-    """The cloudflared release file for this OS and CPU, or "" when Cloudflare publishes none."""
-    system = (system or platform.system()).lower()
-    m = (machine or platform.machine()).lower()
-    if m in ('arm64', 'aarch64', 'armv8', 'armv8l'):
-        arch = 'arm64'
-    elif m in ('x86_64', 'amd64', 'x64'):
-        arch = 'amd64'
-    elif m in ('i386', 'i686', 'x86'):
-        arch = '386'
-    elif m.startswith('arm'):
-        arch = 'arm'
-    else:
-        arch = ''
-    table = {
-        'windows': {
-            'amd64': 'cloudflared-windows-amd64.exe',
-            'arm64': 'cloudflared-windows-arm64.exe',
-            '386': 'cloudflared-windows-386.exe',
-        },
-        'darwin': {
-            'amd64': 'cloudflared-darwin-amd64.tgz',
-            'arm64': 'cloudflared-darwin-arm64.tgz',
-        },
-        'linux': {
-            'amd64': 'cloudflared-linux-amd64',
-            'arm64': 'cloudflared-linux-arm64',
-            'arm': 'cloudflared-linux-arm',
-        },
-    }
-    return table.get(system, {}).get(arch, '')
+    """Name of the cloudflared release file for this OS and CPU; "" when Cloudflare ships none."""
+    os_name = (system or platform.system()).lower()
+    cpu = _normalise_cpu((machine or platform.machine()).lower())
+    return _ASSETS.get(os_name, {}).get(cpu, '')
 
 
 def bin_dir() -> Path:
@@ -150,96 +173,102 @@ def bin_dir() -> Path:
 
 
 def local_binary() -> Path:
-    return bin_dir() / ('cloudflared.exe' if os.name == 'nt' else 'cloudflared')
+    exe = 'cloudflared.exe' if os.name == 'nt' else 'cloudflared'
+    return bin_dir() / exe
 
 
 def find_binary() -> str:
-    """The copy Naota downloaded first (known to work), then one the owner installed (brew, winget, apt)."""
-    p = local_binary()
-    if p.is_file():
-        return str(p)
+    """Prefer the copy Naota fetched itself (known good), else one the owner installed via brew, winget or apt."""
+    ours = local_binary()
+    if ours.is_file():
+        return str(ours)
     return shutil.which('cloudflared') or ''
 
 
-def _version_of(path: str) -> str:
+def _cloudflared_version(path: str) -> str:
     try:
-        r = subprocess.run(
+        done = subprocess.run(
             [path, '--version'],
             capture_output=True,
             text=True,
             timeout=20,
             creationflags=winproc.no_window(),
         )
-        out = (r.stdout or '') + (r.stderr or '')
+        printed = (done.stdout or '') + (done.stderr or '')
     except Exception:
         return ''
-    return out.strip().splitlines()[0] if 'cloudflared' in out.lower() else ''
+    if 'cloudflared' not in printed.lower():
+        return ''
+    return printed.strip().splitlines()[0]
+
+
+def _unpack_from_tgz(archive: Path, target: Path, asset: str) -> None:
+    with tarfile.open(archive) as bundle:
+        wanted = None
+        for entry in bundle.getmembers():
+            if entry.isfile() and Path(entry.name).name == 'cloudflared':
+                wanted = entry
+                break
+        if wanted is None:
+            raise RuntimeError('cloudflared missing from ' + asset)
+        target.write_bytes(bundle.extractfile(wanted).read())
+
+
+def _discard(*paths: Path) -> None:
+    for leftover in paths:
+        with contextlib.suppress(OSError):
+            leftover.unlink()
 
 
 def install_binary() -> str:
-    """Download cloudflared into <state>/bin and return its path. Raises RuntimeError with a readable reason.
+    """Fetch cloudflared into <state>/bin and return where it landed; RuntimeError carries a readable reason.
 
-    httpx rather than urllib: the python.org build for macOS ships without system certificates until the owner runs
-    "Install Certificates.command", so urllib fails TLS there, while httpx carries certifi.
+    Uses httpx, not urllib: python.org's macOS build has no system CA store until the owner runs
+    "Install Certificates.command", so urllib's TLS fails there, whereas httpx brings certifi along.
     """
-    name = asset_name()
-    if not name:
+    asset = asset_name()
+    if not asset:
+        machine = f'{platform.system()} {platform.machine()}'
         raise RuntimeError(
             localefmt.chu(
-                f'Cloudflare chưa có bản cloudflared cho máy này ({platform.system()} {platform.machine()}).',
-                f'Cloudflare publishes no cloudflared build for this machine ({platform.system()} {platform.machine()}).',
+                f'Cloudflare chưa có bản cloudflared cho máy này ({machine}).',
+                f'Cloudflare publishes no cloudflared build for this machine ({machine}).',
             )
         )
     import httpx
 
-    dest = local_binary()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + '.part')
-    ready = dest.with_name(dest.name + '.new')
+    final_path = local_binary()
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    download_path = final_path.with_name(final_path.name + '.part')
+    staged_path = final_path.with_name(final_path.name + '.new')
     try:
-        with httpx.stream('GET', RELEASE_BASE + name, follow_redirects=True, timeout=60) as r:
-            r.raise_for_status()
-            with open(part, 'wb') as f:
-                for chunk in r.iter_bytes(1 << 16):
-                    f.write(chunk)
-        if name.endswith('.tgz'):
-            with tarfile.open(part) as tf:
-                member = next(
-                    (
-                        m
-                        for m in tf.getmembers()
-                        if m.isfile() and Path(m.name).name == 'cloudflared'
-                    ),
-                    None,
-                )
-                if member is None:
-                    raise RuntimeError('cloudflared missing from ' + name)
-                ready.write_bytes(tf.extractfile(member).read())
+        with httpx.stream('GET', DOWNLOAD_ROOT + asset, follow_redirects=True, timeout=60) as resp:
+            resp.raise_for_status()
+            with open(download_path, 'wb') as sink:
+                for block in resp.iter_bytes(1 << 16):
+                    sink.write(block)
+        if asset.endswith('.tgz'):
+            _unpack_from_tgz(download_path, staged_path, asset)
         else:
-            os.replace(part, ready)
-        # Anything under 5 MB is an error page, not a 30+ MB Go binary.
-        if ready.stat().st_size < 5 * 1024 * 1024:
+            os.replace(download_path, staged_path)
+        if staged_path.stat().st_size < _MIN_BINARY_BYTES:
             raise RuntimeError('download too small')
-        os.chmod(ready, 0o755)
-        if not _version_of(str(ready)):
+        os.chmod(staged_path, 0o755)
+        if not _cloudflared_version(str(staged_path)):
             raise RuntimeError('downloaded file does not run')
-        os.replace(ready, dest)
-    except Exception as e:
+        os.replace(staged_path, final_path)
+    except Exception as exc:
         raise RuntimeError(
             localefmt.chu(
-                f'Không tải được cloudflared: {e}', f'Could not download cloudflared: {e}'
+                f'Không tải được cloudflared: {exc}', f'Could not download cloudflared: {exc}'
             )
-        )
+        ) from exc
     finally:
-        for p in (part, ready):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    return str(dest)
+        _discard(download_path, staged_path)
+    return str(final_path)
 
 
-# ---------------------------------------------------------------- local target and log parsing
+# ---- where visitors go, and reading cloudflared's log
 
 
 def local_port() -> int:
@@ -250,171 +279,186 @@ def local_port() -> int:
 
 
 def local_target() -> str:
-    """Where cloudflared should send visitors: this server, by an address it actually listens on."""
+    """The URL cloudflared forwards to: this server, on an address it really listens on."""
     host = (os.getenv('NAOTA_HOST', '127.0.0.1') or '').strip()
     if host in ('', '0.0.0.0', '::', '[::]', 'localhost'):
         host = '127.0.0.1'
-    if ':' in host and not host.startswith('['):
-        host = '[' + host + ']'
+    elif ':' in host and not host.startswith('['):
+        host = f'[{host}]'
     return f'http://{host}:{local_port()}'
 
 
 def parse_quick_url(line: str) -> str:
-    m = QUICK_URL_RE.search(line or '')
-    # api.trycloudflare.com is the service cloudflared asks for an address, not the address itself.
-    if m and not m.group(0).lower().startswith('https://api.'):
-        return m.group(0)
-    return ''
+    found = TRYCLOUDFLARE_LINK.search(line or '')
+    if not found:
+        return ''
+    link = found.group(0)
+    # cloudflared requests its address from api.trycloudflare.com; that host is never the answer.
+    if link.lower().startswith('https://api.'):
+        return ''
+    return link
+
+
+_JSON_OBJECT = re.compile(r'\{[^{}]*\}')
+_HOSTNAME_FIELD = re.compile(r'"hostname"\s*:\s*"([^"]+)"')
+_SERVICE_FIELD = re.compile(r'"service"\s*:\s*"([^"]+)"')
 
 
 def parse_ingress(line: str):
-    """[(hostname, service)] from the "Updated to new configuration" line of a token tunnel, or None.
+    """List of (hostname, service) from a token tunnel's "Updated to new configuration" line, else None.
 
-    cloudflared logs the ingress rules the owner set in the Cloudflare dashboard as an escaped JSON string:
-    config="{\\"ingress\\":[{\\"hostname\\":\\"naota.example.com\\", \\"service\\":\\"http://localhost:7777\\"}, ...]}"
-    Reading them back lets Settings show the real address without asking the owner to type it a second time.
+    cloudflared prints the ingress rules set in the Cloudflare dashboard as escaped JSON, for example
+    config="{\\"ingress\\":[{\\"hostname\\":\\"naota.example.com\\", \\"service\\":\\"http://localhost:7777\\"}, ...]}".
+    Reading them lets Settings show the live address without making the owner type it again.
     """
     if 'Updated to new configuration' not in (line or ''):
         return None
-    raw = line.replace('\\"', '"')
-    rules = []
-    for obj in re.finditer(r'\{[^{}]*\}', raw):
-        h = re.search(r'"hostname"\s*:\s*"([^"]+)"', obj.group(0))
-        s = re.search(r'"service"\s*:\s*"([^"]+)"', obj.group(0))
-        if h:
-            rules.append((h.group(1).strip().lower(), s.group(1).strip() if s else ''))
-    return rules
+    unescaped = line.replace('\\"', '"')
+    pairs = []
+    for block in _JSON_OBJECT.finditer(unescaped):
+        body = block.group(0)
+        host = _HOSTNAME_FIELD.search(body)
+        if not host:
+            continue
+        service = _SERVICE_FIELD.search(body)
+        pairs.append((host.group(1).strip().lower(), service.group(1).strip() if service else ''))
+    return pairs
+
+
+_SERVICE_URL = re.compile(r'^https?://(\[[^\]]+\]|[^/:]+)(?::(\d+))?')
 
 
 def service_points_here(service: str) -> bool:
-    """Whether an ingress service such as http://localhost:7777 reaches this Naota."""
-    m = re.match(r'^https?://(\[[^\]]+\]|[^/:]+)(?::(\d+))?', (service or '').strip().lower())
-    if not m:
+    """True when an ingress service (say http://localhost:7777) lands on this Naota."""
+    parsed = _SERVICE_URL.match((service or '').strip().lower())
+    if not parsed:
         return False
-    host, port = m.group(1).strip('[]'), m.group(2)
-    if host not in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
-        own = (os.getenv('NAOTA_HOST', '') or '').strip().strip('[]').lower()
-        if host != own:
+    host = parsed.group(1).strip('[]')
+    if host not in _LOOPBACK_NAMES:
+        bound = (os.getenv('NAOTA_HOST', '') or '').strip().strip('[]').lower()
+        if host != bound:
             return False
-    return (int(port) if port else 80) == local_port()
+    port = int(parsed.group(2)) if parsed.group(2) else 80
+    return port == local_port()
 
 
-# ---------------------------------------------------------------- stray process from an earlier run
+# ---- a cloudflared orphaned by an earlier Naota
 
 
-def _pid_file() -> Path:
+def _pid_path() -> Path:
     return Path(cfgmod.STATE_DIR) / 'remote-tunnel.pid'
 
 
-def _looks_like_cloudflared(pid: int) -> bool:
+def _quiet_run(command, timeout):
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=winproc.no_window(),
+    )
+
+
+def _is_cloudflared_process(pid: int) -> bool:
     try:
         if os.name == 'nt':
-            r = subprocess.run(
-                ['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=winproc.no_window(),
-            )
-            return 'cloudflared' in (r.stdout or '').lower()
-        proc = Path(f'/proc/{pid}/cmdline')
-        if proc.exists():
-            return 'cloudflared' in proc.read_bytes().decode('utf-8', 'replace').lower()
-        r = subprocess.run(
-            ['ps', '-p', str(pid), '-o', 'command='],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            creationflags=winproc.no_window(),
-        )
-        return 'cloudflared' in (r.stdout or '').lower()
+            listing = _quiet_run(['tasklist', '/FI', f'PID eq {pid}', '/FO', 'CSV', '/NH'], 10)
+            return 'cloudflared' in (listing.stdout or '').lower()
+        cmdline = Path(f'/proc/{pid}/cmdline')
+        if cmdline.exists():
+            text = cmdline.read_bytes().decode('utf-8', 'replace')
+        else:
+            text = _quiet_run(['ps', '-p', str(pid), '-o', 'command='], 10).stdout or ''
+        return 'cloudflared' in text.lower()
     except Exception:
         return False
 
 
-def kill_stray() -> bool:
-    """Kill the cloudflared an earlier Naota left behind (crash, killed from Task Manager).
+def _terminate_pid(pid: int) -> bool:
+    if os.name == 'nt':
+        return winproc.kill_tree(pid)
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+        return True
+    return False
 
-    A child survives its parent on every OS, so without this a restart would leave two connectors running: the old
-    quick tunnel keeps a dead address alive, and the old named-tunnel connector keeps using a token the owner may
-    have just replaced.
+
+def kill_stray() -> bool:
+    """Stop a cloudflared left running by a previous Naota (after a crash or a Task Manager kill).
+
+    Children outlive their parent on every OS. Without this cleanup a restart ends up with two connectors: an old
+    quick tunnel keeping a dead link alive, or an old named connector still holding a token the owner replaced.
     """
-    f = _pid_file()
+    marker = _pid_path()
     try:
-        pid = int(f.read_text().strip())
+        pid = int(marker.read_text().strip())
     except (OSError, ValueError):
         return False
-    killed = False
-    if pid > 0 and pid != os.getpid() and _looks_like_cloudflared(pid):
-        if os.name == 'nt':
-            killed = winproc.kill_tree(pid)
-        else:
-            try:
-                import signal
-
-                os.kill(pid, signal.SIGTERM)
-                killed = True
-            except OSError:
-                pass
-    try:
-        f.unlink()
-    except OSError:
-        pass
-    return killed
+    stopped = False
+    if 0 < pid != os.getpid() and _is_cloudflared_process(pid):
+        stopped = _terminate_pid(pid)
+    _discard(marker)
+    return stopped
 
 
-# ---------------------------------------------------------------- Tailscale
-# Tailscale needs a system service and an account sign-in, so Naota never installs it; it only drives the CLI of an
-# install the owner made. `tailscale serve --bg` stores the proxy in tailscaled itself, so it keeps working while
-# Naota restarts and Naota has no process to supervise, only a config to switch on and off.
+# ---- Tailscale
+# Tailscale needs a system service plus an account login, so Naota never installs it; it only drives the CLI of the
+# owner's own install. `tailscale serve --bg` stores the proxy inside tailscaled, which keeps it alive across Naota
+# restarts: there is no child process to babysit, just a setting to turn on and off.
 
 TS_SERVE_TIMEOUT = 25
-TS_ENABLE_RE = re.compile(r'https://login\.tailscale\.com/\S+')
-TS_URL_RE = re.compile(r'https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net', re.I)
 TS_STATUS_TTL = 10.0
-# Seconds between attempts while Tailscale is missing, signed out or waiting for HTTPS to be enabled.
+# How often to try again while Tailscale is absent, signed out, or waiting for HTTPS to be switched on.
 TS_RETRY_EVERY = 15
+_TS_ENABLE_LINK = re.compile(r'https://login\.tailscale\.com/\S+')
+_TS_SITE_LINK = re.compile(r'https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net', re.I)
+_TS_HEALTH_EVERY = 30
 
 
-def _tailscale_candidates():
-    """Where the installers put the CLI when it is not on PATH."""
+def _tailscale_install_paths():
+    """Places the official installers drop the CLI when PATH does not have it."""
     if os.name == 'nt':
-        pf = os.environ.get('ProgramFiles', r'C:\Program Files')
-        return [os.path.join(pf, 'Tailscale', 'tailscale.exe')]
-    if sys.platform == 'darwin':
-        # The Mac App Store and standalone apps ship the CLI as the app binary itself.
-        return [
-            '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-            '/opt/homebrew/bin/tailscale',
-            '/usr/local/bin/tailscale',
-        ]
-    return []
+        program_files = os.environ.get('ProgramFiles', r'C:\Program Files')
+        return [os.path.join(program_files, 'Tailscale', 'tailscale.exe')]
+    if sys.platform != 'darwin':
+        return []
+    # The App Store and standalone Mac apps use the app executable itself as the CLI.
+    return [
+        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+        '/opt/homebrew/bin/tailscale',
+        '/usr/local/bin/tailscale',
+    ]
 
 
 def find_tailscale() -> str:
-    found = shutil.which('tailscale')
-    if found:
-        return found
-    for p in _tailscale_candidates():
-        if os.path.isfile(p):
-            return p
-    return ''
+    on_path = shutil.which('tailscale')
+    if on_path:
+        return on_path
+    return next((p for p in _tailscale_install_paths() if os.path.isfile(p)), '')
 
 
-def _ts_env() -> dict:
-    """Environment for every `tailscale` call.
+def _tailscale_env() -> dict:
+    """Environment given to every `tailscale` command.
 
-    On macOS the standalone app's binary (/Applications/Tailscale.app/Contents/MacOS/Tailscale) only acts as the CLI
-    when started from a terminal or with TAILSCALE_BE_CLI=1. Under launchd (Naota's LaunchAgent) it tries to open the
-    GUI instead, prints "The Tailscale GUI failed to start" and no JSON, so the card showed "not signed in" while
-    Tailscale was running. Every other tailscale binary ignores the variable."""
-    return {**os.environ, 'TAILSCALE_BE_CLI': '1'}
+    The macOS standalone app executable behaves as the CLI only from a terminal or when TAILSCALE_BE_CLI=1. Started by
+    launchd (Naota's LaunchAgent) without it, it tries to launch the GUI, prints "The Tailscale GUI failed to start"
+    and no JSON, and Settings wrongly reported "not signed in". Other tailscale builds simply ignore the variable.
+    """
+    cli_env = os.environ.copy()
+    cli_env['TAILSCALE_BE_CLI'] = '1'
+    return cli_env
 
 
-def _ts_run(binary: str, args, timeout: float = 15):
-    """(returncode, output). returncode is None when the command was still running at `timeout`."""
+def _as_text(chunk) -> str:
+    if isinstance(chunk, bytes):
+        return chunk.decode('utf-8', 'replace')
+    return chunk or ''
+
+
+def _tailscale(binary: str, args, timeout: float = 15):
+    """Run the CLI; returns (exit code, combined output), with exit code None if it hit `timeout`."""
     try:
-        r = subprocess.run(
+        done = subprocess.run(
             [binary, *args],
             capture_output=True,
             text=True,
@@ -422,92 +466,131 @@ def _ts_run(binary: str, args, timeout: float = 15):
             errors='replace',
             timeout=timeout,
             stdin=subprocess.DEVNULL,
-            env=_ts_env(),
+            env=_tailscale_env(),
             creationflags=winproc.no_window(),
         )
-        return r.returncode, (r.stdout or '') + (r.stderr or '')
-    except subprocess.TimeoutExpired as e:
-        # Partial output is always bytes here, whatever text= says.
-        parts = [
-            x.decode('utf-8', 'replace') if isinstance(x, bytes) else (x or '')
-            for x in (e.stdout, e.stderr)
-        ]
-        return None, ''.join(parts)
-    except Exception as e:
-        return -1, str(e)
+    except subprocess.TimeoutExpired as late:
+        # What was captured before the timeout comes back as bytes regardless of text=True.
+        return None, _as_text(late.stdout) + _as_text(late.stderr)
+    except Exception as exc:
+        return -1, str(exc)
+    return done.returncode, (done.stdout or '') + (done.stderr or '')
 
 
 def tailscale_info(binary: str = None) -> dict:
-    """{"installed", "backend" (Running, NeedsLogin, Stopped...), "dns_name", "ip"} from `tailscale status --json`."""
-    binary = find_tailscale() if binary is None else binary
+    """Installed flag, backend state (Running, NeedsLogin, Stopped...), DNS name and IP, via `tailscale status --json`."""
+    if binary is None:
+        binary = find_tailscale()
+    info = {'installed': bool(binary), 'backend': '', 'dns_name': '', 'ip': ''}
     if not binary:
-        return {'installed': False, 'backend': '', 'dns_name': '', 'ip': ''}
-    info = {'installed': True, 'backend': '', 'dns_name': '', 'ip': ''}
-    rc, out = _ts_run(binary, ['status', '--json'], timeout=10)
+        return info
+    _, printed = _tailscale(binary, ['status', '--json'], timeout=10)
     try:
-        d = json.loads(out[out.index('{') :])
+        status = json.loads(printed[printed.index('{') :])
     except ValueError:
-        # Not running at all: "failed to connect to local tailscaled" and no JSON.
+        # tailscaled is not running: "failed to connect to local tailscaled", no JSON at all.
         info['backend'] = 'Stopped'
         return info
-    me = d.get('Self') or {}
-    ips = me.get('TailscaleIPs') or []
-    info.update(
-        backend=str(d.get('BackendState') or ''),
-        dns_name=str(me.get('DNSName') or '').rstrip('.').lower(),
-        ip=str(ips[0]) if ips else '',
-    )
+    node = status.get('Self') or {}
+    addresses = node.get('TailscaleIPs') or []
+    info['backend'] = str(status.get('BackendState') or '')
+    info['dns_name'] = str(node.get('DNSName') or '').rstrip('.').lower()
+    info['ip'] = str(addresses[0]) if addresses else ''
     return info
 
 
 def tailscale_serve_on(binary: str, target: str) -> dict:
-    """Ask tailscaled to proxy https://<machine>.ts.net to `target`.
+    """Have tailscaled proxy https://<machine>.ts.net to `target`.
 
-    The first time on a tailnet, Tailscale has to switch HTTPS certificates on: the command then prints a
-    login.tailscale.com link and waits for the owner to click Enable. We return that link for Settings to show and
-    try again later, instead of hanging a request on it.
+    On a tailnet that never used HTTPS certificates, the command prints a login.tailscale.com link and blocks until
+    the owner clicks Enable there. The link is returned so Settings can show it and we retry later, rather than
+    leaving a request hanging.
     """
-    rc, out = _ts_run(binary, ['serve', '--bg', '--https=443', target], timeout=TS_SERVE_TIMEOUT)
-    enable = TS_ENABLE_RE.search(out)
-    url = TS_URL_RE.search(out)
+    code, printed = _tailscale(
+        binary, ['serve', '--bg', '--https=443', target], timeout=TS_SERVE_TIMEOUT
+    )
+    enable_link = _TS_ENABLE_LINK.search(printed)
+    site_link = _TS_SITE_LINK.search(printed)
     return {
-        'ok': rc == 0,
-        'url': url.group(0).lower() if url else '',
-        'enable_url': enable.group(0).rstrip('.,)') if enable else '',
-        'output': out.strip(),
+        'ok': code == 0,
+        'url': site_link.group(0).lower() if site_link else '',
+        'enable_url': enable_link.group(0).rstrip('.,)') if enable_link else '',
+        'output': printed.strip(),
     }
 
 
 def tailscale_serve_off(binary: str) -> bool:
-    """Remove only the :443 handler Naota added, never the owner's other serve or funnel entries (`serve reset` would)."""
-    rc, _ = _ts_run(binary, ['serve', '--https=443', 'off'], timeout=15)
-    return rc == 0
+    """Drop only Naota's :443 handler; `serve reset` would also wipe the owner's other serve and funnel entries."""
+    code, _ = _tailscale(binary, ['serve', '--https=443', 'off'], timeout=15)
+    return code == 0
 
 
-# ---------------------------------------------------------------- supervisor
+# ---- texts shown in Settings
+
+
+def _msg_need_password():
+    return localefmt.chu(
+        'Cần đặt mật khẩu đăng nhập trước khi mở Naota ra Internet.',
+        'Set a login password before opening Naota to the Internet.',
+    )
+
+
+def _msg_bad_token():
+    return localefmt.chu('Chưa có token Cloudflare hợp lệ.', 'No valid Cloudflare token saved.')
+
+
+def _msg_token_rejected():
+    return localefmt.chu(
+        'Cloudflare không nhận token này. Tạo tunnel mới hoặc dán lại token.',
+        'Cloudflare rejected this token. Paste it again or create a new tunnel.',
+    )
+
+
+def _msg_quick_refused():
+    return localefmt.chu(
+        'Cloudflare chưa cấp được link nhanh (mạng chặn hoặc Cloudflare bận), Naota sẽ thử lại.',
+        'Cloudflare could not hand out a quick link (network blocked or Cloudflare busy); '
+        'Naota will retry.',
+    )
+
+
+_TOKEN_REJECTED_TEXT = (
+    'unauthorized',
+    'invalid tunnel secret',
+    'provided tunnel token is not valid',
+)
+_QUICK_REFUSED_TEXT = ('failed to request quick tunnel', 'failed to unmarshal quick tunnel')
+
+
+def _restart_delay(failures: int) -> int:
+    return RESTART_DELAYS[min(failures, len(RESTART_DELAYS) - 1)]
+
+
+# ---- the supervisor
 
 
 class TunnelManager:
-    """Runs one cloudflared at a time in a background thread and keeps it alive while the setting is on.
+    """Keeps exactly one cloudflared alive on a background thread for as long as the setting stays on.
 
-    In tailscale mode the same thread switches `tailscale serve` on, watches the password and the Tailscale login,
-    and switches it off again."""
+    In tailscale mode the same thread turns `tailscale serve` on, keeps an eye on the password and the Tailscale
+    login, and turns it back off when it must."""
 
     def __init__(self, binary_finder=None, installer=None, tailscale_finder=None):
         self._find = binary_finder or find_binary
         self._install = installer or install_binary
         self._ts_find = tailscale_finder or find_tailscale
-        self._serving_bin = ''  # tailscale binary that currently has our serve entry on
+        self._ts_serving = ''  # the tailscale binary our :443 entry was switched on with
         self._ts_cache = (0.0, None)
-        self._lock = threading.RLock()
-        self._thread = None
-        self._stop = threading.Event()
+        self._guard = threading.RLock()
+        self._worker = None
+        self._stop_event = threading.Event()
         self._proc = None
         self.log = deque(maxlen=200)
-        self._reset_state('off')
+        self._clear('off')
 
-    def _reset_state(self, state: str):
-        self.state = state  # off | installing | starting | running | waiting | error
+    def _clear(self, state: str):
+        # state is one of: off, installing, starting, running, waiting, error
+        self.state = state
         self.error = ''
         self.url = ''
         self.ingress = []
@@ -515,33 +598,39 @@ class TunnelManager:
         self.since = 0.0
         self.enable_url = ''
 
-    # -- public
+    def _fail(self, message: str) -> None:
+        self.state = 'error'
+        self.error = message
+
+    # -- used by the routes and by main
 
     def start(self):
-        """(Re)start from the current settings. Safe to call while running: it restarts with the new settings."""
-        with self._lock:
+        """Launch from the current settings; when already running, restart with them."""
+        with self._guard:
             self.stop()
-            self._stop = threading.Event()
-            self._reset_state('starting')
-            self._thread = threading.Thread(
-                target=self._run, args=(self._stop,), name='remote-tunnel', daemon=True
+            self._stop_event = threading.Event()
+            self._clear('starting')
+            self._worker = threading.Thread(
+                target=self._supervisor_loop,
+                args=(self._stop_event,),
+                name='remote-tunnel',
+                daemon=True,
             )
-            self._thread.start()
+            self._worker.start()
 
     def stop(self, wait: float = 8.0, keep_serve: bool = False):
-        """Stop. keep_serve=True (server shutdown) leaves `tailscale serve` on: it lives in tailscaled, and the next
-        start re-applies it anyway, so a restart does not flap the owner's link."""
-        with self._lock:
-            self._stop.set()
-            self._kill_proc()
-            t = self._thread
-            self._thread = None
-        if t and t.is_alive() and t is not threading.current_thread():
-            t.join(wait)
-        if self._serving_bin and not keep_serve:
-            tailscale_serve_off(self._serving_bin)
-        self._serving_bin = ''
-        self._reset_state('off')
+        """Stop everything. With keep_serve=True (server shutting down) the `tailscale serve` entry stays: it lives in
+        tailscaled and the next start applies it again, so the owner's link does not blink during a restart."""
+        with self._guard:
+            self._stop_event.set()
+            self._end_child()
+            worker, self._worker = self._worker, None
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(wait)
+        if self._ts_serving and not keep_serve:
+            tailscale_serve_off(self._ts_serving)
+        self._ts_serving = ''
+        self._clear('off')
 
     def autostart(self):
         kill_stray()
@@ -552,31 +641,34 @@ class TunnelManager:
         return self._ts_find()
 
     def tailscale_status(self, fresh: bool = False) -> dict:
-        """tailscale_info, cached a few seconds: Settings polls status while something is starting."""
-        ts_at, cached = self._ts_cache
-        if fresh or cached is None or time.time() - ts_at > TS_STATUS_TTL:
-            cached = tailscale_info(self._ts_find())
-            self._ts_cache = (time.time(), cached)
-        return cached
+        """tailscale_info kept for a few seconds, since Settings polls status repeatedly while starting."""
+        checked_at, snapshot = self._ts_cache
+        stale = snapshot is None or time.time() - checked_at > TS_STATUS_TTL
+        if fresh or stale:
+            snapshot = tailscale_info(self._ts_find())
+            self._ts_cache = (time.time(), snapshot)
+        return snapshot
 
     def status(self) -> dict:
-        sec = section()
-        tok = str(sec.get('token') or '')
-        info = token_info(tok) if tok else None
-        hosts = [h for h, _ in self.ingress]
-        mismatch = [s for _, s in self.ingress if s and not service_points_here(s)]
-        url = self.url or (('https://' + hosts[0]) if hosts else '')
+        settings = section()
+        saved_token = str(settings.get('token') or '')
+        token = token_info(saved_token) if saved_token else None
+        hostnames = [host for host, _ in self.ingress]
+        elsewhere = [svc for _, svc in self.ingress if svc and not service_points_here(svc)]
+        public_url = self.url
+        if not public_url and hostnames:
+            public_url = 'https://' + hostnames[0]
         return {
-            'enabled': bool(sec.get('enabled')),
-            'mode': sec.get('mode') if sec.get('mode') in MODES else 'quick',
+            'enabled': bool(settings.get('enabled')),
+            'mode': _mode_of(settings),
             'state': self.state,
             'error': self.error,
-            'url': url,
-            'hostnames': hosts,
-            'service_mismatch': mismatch,
+            'url': public_url,
+            'hostnames': hostnames,
+            'service_mismatch': elsewhere,
             'target': local_target(),
-            'has_token': bool(info),
-            'tunnel_id': (info or {}).get('tunnel_id', '')[:8],
+            'has_token': bool(token),
+            'tunnel_id': (token or {}).get('tunnel_id', '')[:8],
             'binary': bool(self._find()),
             'can_download': bool(asset_name()),
             'password_set': cfgmod.auth_enabled(),
@@ -585,265 +677,262 @@ class TunnelManager:
             'enable_url': self.enable_url,
         }
 
-    # -- internals
+    # -- cloudflared
 
-    def _kill_proc(self):
-        p = self._proc
-        if not p or p.poll() is not None:
+    def _end_child(self):
+        child = self._proc
+        if child is None or child.poll() is not None:
             return
         try:
-            p.terminate()
-            p.wait(5)
+            child.terminate()
+            child.wait(5)
         except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):
+                child.kill()
 
-    def _note(self, line: str):
-        line = line.rstrip()
+    def _take_log_line(self, raw_line: str):
+        line = raw_line.rstrip()
         if not line:
             return
         self.log.append(line)
-        url = parse_quick_url(line)
-        if url and self.mode == 'quick':
-            self.url = url
-        rules = parse_ingress(line)
-        if rules is not None:
-            self.ingress = rules
-        if any(k in line for k in CONNECTED_MARKERS):
-            self.state = 'running'
-            self.error = ''
-            if not self.since:
-                self.since = time.time()
-        # Matched on the message, not on an ERR level: "failed to request quick Tunnel" is printed bare, without one.
-        low = line.lower()
-        if (
-            'unauthorized' in low
-            or 'invalid tunnel secret' in low
-            or 'provided tunnel token is not valid' in low
-        ):
-            self.error = localefmt.chu(
-                'Cloudflare không nhận token này. Tạo tunnel mới hoặc dán lại token.',
-                'Cloudflare rejected this token. Paste it again or create a new tunnel.',
-            )
-        elif 'failed to request quick tunnel' in low or 'failed to unmarshal quick tunnel' in low:
-            self.error = localefmt.chu(
-                'Cloudflare chưa cấp được link nhanh (mạng chặn hoặc Cloudflare bận), '
-                'Naota sẽ thử lại.',
-                'Cloudflare could not hand out a quick link (network blocked or Cloudflare '
-                'busy); Naota will retry.',
-            )
+        quick_link = parse_quick_url(line)
+        if quick_link and self.mode == 'quick':
+            self.url = quick_link
+        ingress = parse_ingress(line)
+        if ingress is not None:
+            self.ingress = ingress
+        if any(marker in line for marker in CONNECTED_LOG_TEXT):
+            self.state, self.error = 'running', ''
+            self.since = self.since or time.time()
+        # Look at the wording rather than an ERR level: the quick-tunnel failure is printed with no level at all.
+        lowered = line.lower()
+        if any(text in lowered for text in _TOKEN_REJECTED_TEXT):
+            self.error = _msg_token_rejected()
+        elif any(text in lowered for text in _QUICK_REFUSED_TEXT):
+            self.error = _msg_quick_refused()
 
-    def _command(self, binary: str, sec: dict):
-        env = dict(os.environ)
-        env.pop('TUNNEL_TOKEN', None)
-        if self.mode == 'token':
-            env['TUNNEL_TOKEN'] = str(sec.get('token') or '')
-            return [binary, 'tunnel', '--no-autoupdate', 'run'], env
-        return [binary, 'tunnel', '--no-autoupdate', '--url', local_target()], env
+    def _cloudflared_argv(self, program: str, settings: dict):
+        env = {name: value for name, value in os.environ.items() if name != 'TUNNEL_TOKEN'}
+        if self.mode != 'token':
+            return [program, 'tunnel', '--no-autoupdate', '--url', local_target()], env
+        env['TUNNEL_TOKEN'] = str(settings.get('token') or '')
+        return [program, 'tunnel', '--no-autoupdate', 'run'], env
 
-    def _wait(self, stop: threading.Event, seconds: float) -> bool:
-        """Sleep, waking early on stop. True when asked to stop."""
-        return stop.wait(seconds)
+    def _launch(self, command, env):
+        return subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
+            creationflags=winproc.no_window(),
+        )
 
-    def _run(self, stop: threading.Event):
-        fails = 0
-        while not stop.is_set():
-            sec = section()
-            if not sec.get('enabled'):
-                break
-            self.mode = sec.get('mode') if sec.get('mode') in MODES else 'quick'
-            if not cfgmod.auth_enabled():
-                self.state = 'error'
-                self.error = localefmt.chu(
-                    'Cần đặt mật khẩu đăng nhập trước khi mở Naota ra Internet.',
-                    'Set a login password before opening Naota to the Internet.',
-                )
+    def _supervise(self, child, stop: threading.Event) -> None:
+        """Wait while cloudflared runs; leave early on stop, or when the password or the setting goes away."""
+        checked_at = time.time()
+        while child.poll() is None and not stop.is_set():
+            if stop.wait(1):
                 return
+            if time.time() - checked_at < PASSWORD_CHECK_EVERY:
+                continue
+            checked_at = time.time()
+            if not (cfgmod.auth_enabled() and enabled()):
+                return
+
+    def _cloudflared_round(self, stop: threading.Event, settings: dict, failures: int):
+        """One launch of cloudflared from start to exit. Returns (go on looping?, failure streak)."""
+        program = self._find()
+        if not program:
+            self.state = 'installing'
+            try:
+                program = self._install()
+            except Exception as exc:
+                if stop.is_set():
+                    return False, failures
+                self._fail(str(exc))
+                failures += 1
+                return not stop.wait(_restart_delay(failures) * 2), failures
+        if stop.is_set():
+            return False, failures
+        command, env = self._cloudflared_argv(program, settings)
+        self.state, self.url, self.ingress, self.since = 'starting', '', [], 0.0
+        launched_at = time.time()
+        try:
+            child = self._launch(command, env)
+        except Exception as exc:
+            self._fail(
+                localefmt.chu(
+                    f'Không chạy được cloudflared: {exc}', f'Could not start cloudflared: {exc}'
+                )
+            )
+            failures += 1
+            return not stop.wait(_restart_delay(failures)), failures
+        self._proc = child
+        with contextlib.suppress(OSError):
+            _pid_path().write_text(str(child.pid))
+        log_reader = threading.Thread(
+            target=self._pump_log, args=(child,), name='remote-tunnel-log', daemon=True
+        )
+        log_reader.start()
+        self._supervise(child, stop)
+        self._end_child()
+        log_reader.join(3)
+        _discard(_pid_path())
+        if stop.is_set():
+            return False, failures
+        if not cfgmod.auth_enabled():
+            return True, failures  # the next pass reports the missing password and ends
+        if not enabled():
+            return False, failures
+        lasted = time.time() - launched_at
+        failures = 0 if lasted > HEALTHY_RUN_SECONDS else failures + 1
+        self.state = 'waiting'
+        if not self.error:
+            last_line = self.log[-1] if self.log else ''
+            self.error = localefmt.chu(
+                f'cloudflared dừng ({child.returncode}). {last_line}'.strip(),
+                f'cloudflared stopped ({child.returncode}). {last_line}'.strip(),
+            )
+        return not stop.wait(_restart_delay(failures)), failures
+
+    def _supervisor_loop(self, stop: threading.Event):
+        failures = 0
+        while not stop.is_set():
+            settings = section()
+            if not settings.get('enabled'):
+                break
+            self.mode = _mode_of(settings)
+            if not cfgmod.auth_enabled():
+                self._fail(_msg_need_password())
+                break
             if self.mode == 'tailscale':
-                self._run_tailscale(stop)
+                self._tailscale_loop(stop)
                 if stop.is_set() or not enabled():
                     break
-                continue  # password gone: the top of the loop reports it
-            if self.mode == 'token' and not token_info(str(sec.get('token') or '')):
-                self.state = 'error'
-                self.error = localefmt.chu(
-                    'Chưa có token Cloudflare hợp lệ.', 'No valid Cloudflare token saved.'
-                )
-                return
-            binary = self._find()
-            if not binary:
-                self.state = 'installing'
-                try:
-                    binary = self._install()
-                except Exception as e:
-                    if stop.is_set():
-                        break
-                    self.state, self.error = 'error', str(e)
-                    fails += 1
-                    if self._wait(stop, BACKOFF[min(fails, len(BACKOFF) - 1)] * 2):
-                        break
-                    continue
-            if stop.is_set():
+                continue  # it returned because the password went away; the next pass says so
+            if self.mode == 'token' and not token_info(str(settings.get('token') or '')):
+                self._fail(_msg_bad_token())
                 break
-            cmd, env = self._command(binary, sec)
-            self.state, self.url, self.ingress, self.since = 'starting', '', [], 0.0
-            started = time.time()
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding='utf-8',
-                    errors='replace',
-                    bufsize=1,
-                    creationflags=winproc.no_window(),
-                )
-            except Exception as e:
-                self.state = 'error'
-                self.error = localefmt.chu(
-                    f'Không chạy được cloudflared: {e}', f'Could not start cloudflared: {e}'
-                )
-                fails += 1
-                if self._wait(stop, BACKOFF[min(fails, len(BACKOFF) - 1)]):
-                    break
-                continue
-            self._proc = proc
-            try:
-                _pid_file().write_text(str(proc.pid))
-            except OSError:
-                pass
-            reader = threading.Thread(
-                target=self._read, args=(proc,), name='remote-tunnel-log', daemon=True
-            )
-            reader.start()
-            last_check = time.time()
-            while proc.poll() is None and not stop.is_set():
-                if self._wait(stop, 1):
-                    break
-                if time.time() - last_check >= PASSWORD_CHECK_EVERY:
-                    last_check = time.time()
-                    if not cfgmod.auth_enabled() or not enabled():
-                        break
-            self._kill_proc()
-            reader.join(3)
-            try:
-                _pid_file().unlink()
-            except OSError:
-                pass
-            if stop.is_set():
+            keep_going, failures = self._cloudflared_round(stop, settings, failures)
+            if not keep_going:
                 break
-            if not cfgmod.auth_enabled():
-                continue  # the top of the loop reports the missing password and stops
-            if not enabled():
-                break
-            fails = 0 if time.time() - started > STABLE_AFTER else fails + 1
-            self.state = 'waiting'
-            if not self.error:
-                tail = self.log[-1] if self.log else ''
-                self.error = localefmt.chu(
-                    f'cloudflared dừng ({proc.returncode}). {tail}'.strip(),
-                    f'cloudflared stopped ({proc.returncode}). {tail}'.strip(),
-                )
-            if self._wait(stop, BACKOFF[min(fails, len(BACKOFF) - 1)]):
-                break
-        # A thread that was replaced (Reconnect during a slow download) must not paint "off" over its successor.
-        if stop is self._stop and self.state != 'error':
+        # When a newer thread has taken over (Reconnect during a slow download), leave its state alone.
+        if stop is self._stop_event and self.state != 'error':
             self.state = 'off'
 
-    def _still_allowed(self) -> bool:
-        sec = section()
-        return bool(sec.get('enabled')) and sec.get('mode') == 'tailscale' and cfgmod.auth_enabled()
+    def _pump_log(self, child):
+        # Ends when cloudflared closes its output; a read error just ends it early.
+        with contextlib.suppress(Exception):
+            for chunk in child.stdout:
+                self._take_log_line(chunk)
 
-    def _run_tailscale(self, stop: threading.Event):
-        """Switch `tailscale serve` on and watch it. Returns on stop, or when it may no longer run (then it is off)."""
+    # -- tailscale
+
+    def _tailscale_still_wanted(self) -> bool:
+        settings = section()
+        if not settings.get('enabled') or settings.get('mode') != 'tailscale':
+            return False
+        return bool(cfgmod.auth_enabled())
+
+    def _give_up_after_pause(self, stop: threading.Event) -> bool:
+        """Wait before the next attempt; True when the loop should end instead."""
+        return stop.wait(TS_RETRY_EVERY) or not self._tailscale_still_wanted()
+
+    def _report_serve_failure(self, outcome: dict) -> None:
+        self.enable_url = outcome['enable_url']
+        if self.enable_url:
+            self.state = 'waiting'
+            self.error = localefmt.chu(
+                'Tailscale cần bật HTTPS cho mạng của bạn (làm một lần). Mở link bên dưới, bấm Enable, '
+                'Naota tự thử lại.',
+                'Tailscale needs HTTPS switched on for your network (once). Open the link below, '
+                'click Enable, and Naota retries on its own.',
+            )
+            return
+        printed = outcome['output']
+        last_line = printed.splitlines()[-1] if printed else ''
+        self._fail(
+            localefmt.chu(
+                f'Tailscale báo lỗi: {last_line}', f'Tailscale reported an error: {last_line}'
+            )
+        )
+
+    def _watch_serving(self, stop: threading.Event, binary: str) -> None:
+        """While serving: check the password and setting every few seconds and Tailscale's login every 30."""
+        checked_at = health_at = time.time()
         while not stop.is_set():
-            ts = self._ts_find()
-            if not ts:
-                self.state = 'error'
-                self.error = localefmt.chu(
-                    'Máy này chưa cài Tailscale.', 'Tailscale is not installed on this computer.'
-                )
-                if self._wait(stop, TS_RETRY_EVERY) or not self._still_allowed():
+            if stop.wait(1):
+                return
+            now = time.time()
+            if now - checked_at >= PASSWORD_CHECK_EVERY:
+                checked_at = now
+                if not self._tailscale_still_wanted():
+                    tailscale_serve_off(binary)
+                    self._ts_serving = ''
+                    self.url = ''
                     return
+            if now - health_at < _TS_HEALTH_EVERY:
                 continue
-            info = self.tailscale_status(fresh=True)
-            if info.get('backend') != 'Running':
+            health_at = now
+            online = self.tailscale_status(fresh=True).get('backend') == 'Running'
+            if self.state == 'running' and not online:
                 self.state = 'waiting'
                 self.error = localefmt.chu(
-                    'Tailscale trên máy này chưa đăng nhập hoặc đang tắt. Mở app Tailscale '
-                    'để đăng nhập, Naota tự thử lại.',
-                    'Tailscale on this computer is signed out or off. Open the Tailscale app '
-                    'to sign in; Naota retries on its own.',
+                    'Tailscale trên máy này vừa tắt hoặc đăng xuất.',
+                    'Tailscale on this computer was turned off or signed out.',
                 )
-                if self._wait(stop, TS_RETRY_EVERY) or not self._still_allowed():
+            elif self.state == 'waiting' and online:
+                self.state, self.error = 'running', ''
+
+    def _tailscale_loop(self, stop: threading.Event):
+        """Turn `tailscale serve` on and keep watch. Returns on stop, or once it is no longer allowed (left off)."""
+        while not stop.is_set():
+            binary = self._ts_find()
+            if not binary:
+                self._fail(
+                    localefmt.chu(
+                        'Máy này chưa cài Tailscale.',
+                        'Tailscale is not installed on this computer.',
+                    )
+                )
+                if self._give_up_after_pause(stop):
+                    return
+                continue
+            ts_state = self.tailscale_status(fresh=True)
+            if ts_state.get('backend') != 'Running':
+                self.state = 'waiting'
+                self.error = localefmt.chu(
+                    'Tailscale trên máy này chưa đăng nhập hoặc đang tắt. Mở app Tailscale để đăng nhập, '
+                    'Naota tự thử lại.',
+                    'Tailscale on this computer is signed out or off. Open the Tailscale app to sign in; '
+                    'Naota retries on its own.',
+                )
+                if self._give_up_after_pause(stop):
                     return
                 continue
             self.state, self.enable_url = 'starting', ''
-            res = tailscale_serve_on(ts, local_target())
+            outcome = tailscale_serve_on(binary, local_target())
             if stop.is_set():
-                # stop() may have run its serve-off while this call was still on its way: undo it here.
-                if res['ok']:
-                    tailscale_serve_off(ts)
+                # stop() may already have switched serve off while this call was in flight; undo our late "on".
+                if outcome['ok']:
+                    tailscale_serve_off(binary)
                 return
-            if not res['ok']:
-                self.enable_url = res['enable_url']
-                if self.enable_url:
-                    self.state = 'waiting'
-                    self.error = localefmt.chu(
-                        'Tailscale cần bật HTTPS cho mạng của bạn (làm một lần). Mở link '
-                        'bên dưới, bấm Enable, Naota tự thử lại.',
-                        'Tailscale needs HTTPS switched on for your network (once). Open the '
-                        'link below, click Enable, and Naota retries on its own.',
-                    )
-                else:
-                    tail = res['output'].splitlines()[-1] if res['output'] else ''
-                    self.state = 'error'
-                    self.error = localefmt.chu(
-                        f'Tailscale báo lỗi: {tail}', f'Tailscale reported an error: {tail}'
-                    )
-                if self._wait(stop, TS_RETRY_EVERY) or not self._still_allowed():
+            if not outcome['ok']:
+                self._report_serve_failure(outcome)
+                if self._give_up_after_pause(stop):
                     return
                 continue
-            self._serving_bin = ts
-            self.url = res['url'] or (
-                ('https://' + info['dns_name']) if info.get('dns_name') else ''
-            )
+            self._ts_serving = binary
+            dns_name = ts_state.get('dns_name')
+            self.url = outcome['url'] or (f'https://{dns_name}' if dns_name else '')
             self.state, self.error, self.since = 'running', '', time.time()
-            last_check = last_status = time.time()
-            while not stop.is_set():
-                if self._wait(stop, 1):
-                    return
-                now = time.time()
-                if now - last_check >= PASSWORD_CHECK_EVERY:
-                    last_check = now
-                    if not self._still_allowed():
-                        tailscale_serve_off(ts)
-                        self._serving_bin = ''
-                        self.url = ''
-                        return
-                if now - last_status >= 30:
-                    last_status = now
-                    up = self.tailscale_status(fresh=True).get('backend') == 'Running'
-                    if not up and self.state == 'running':
-                        self.state = 'waiting'
-                        self.error = localefmt.chu(
-                            'Tailscale trên máy này vừa tắt hoặc đăng xuất.',
-                            'Tailscale on this computer was turned off or signed out.',
-                        )
-                    elif up and self.state == 'waiting':
-                        self.state, self.error = 'running', ''
-
-    def _read(self, proc):
-        try:
-            for line in proc.stdout:
-                self._note(line)
-        except Exception:
-            pass
+            self._watch_serving(stop, binary)
+            return
 
 
 MANAGER = TunnelManager()

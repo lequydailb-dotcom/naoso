@@ -1,217 +1,348 @@
-/* push.js - đăng ký thông báo đẩy của trình duyệt (Web Push).
+/* push.js - browser Web Push sign-up for Naota.
 
-   Ba luật giữ cho phần này không thành phiền phức:
-
-   1. KHÔNG bao giờ tự hỏi quyền lúc tải trang. Trình duyệt tính một lời xin quyền không do
-      người dùng bấm là spam, và Chrome chặn vĩnh viễn miền đó sau vài lần bị từ chối - tức
-      là hỏng luôn cả những lần sau khi người ta THẬT SỰ muốn bật. Chỉ hỏi khi bấm nút.
-   2. Không có secure context thì ẩn hẳn nút, kèm lý do. Web Push đòi https (localhost được
-      tính là an toàn); Naota chạy trần bằng IP LAN qua http là không có cách nào lách.
-   3. Hụt push không bao giờ đồng nghĩa mất tin: nội dung nằm trong hòm thư ở server. Nút
-      này chỉ bật/tắt cái chuông cửa.
+   Ground rules:
+   - Permission is requested only from a click on the Turn on button, never on page load.
+     Browsers treat an unprompted request as spam and Chrome may block the site for good,
+     which would also break the later time the owner really wants it.
+   - Without a secure context (https, or localhost) the switch is hidden with the reason;
+     plain http over a LAN IP has no workaround.
+   - A missed push never loses a message: the inbox on the server holds it. This switch only
+     controls the doorbell.
 */
 (function () {
-  "use strict";
-  var reg = null;
+	'use strict';
 
-  function coHoTro() {
-    return ("serviceWorker" in navigator) && ("PushManager" in window) && ("Notification" in window);
-  }
-  function antoan() { return window.isSecureContext === true; }
+	var registration = null;
 
-  // Người dùng bấm Tắt trên trình duyệt này. Tắt chỉ huỷ đăng ký, quyền thông báo của trình duyệt vẫn là
-  // "granted" (trang web không tự thu lại quyền được), nên thiếu dấu này thì tuNoiLai thấy quyền còn và lặng lẽ bật lại ở
-  // lần tải trang sau. Lỗi đã gặp: tắt thông báo đẩy ở máy tính xong nó tự bật lên.
-  var KHOA_TAT = "naota.push.off";
-  function daTat() { try { return localStorage.getItem(KHOA_TAT) === "1"; } catch (e) { return false; } }
-  function nhoTat(tat) {
-    try { if (tat) localStorage.setItem(KHOA_TAT, "1"); else localStorage.removeItem(KHOA_TAT); } catch (e) {}
-  }
+	// Turning off only unsubscribes; the browser permission stays "granted" because a page
+	// cannot revoke it. Without this marker the silent reconnect at load time would switch push
+	// back on (seen in practice: "I turned push off on the computer and it came back").
+	var OFF_MARKER = 'naota.push.off';
 
-  function vichLyDo() {
-    if (!antoan()) return window.t("push.err_khong_https");
-    if (!coHoTro()) return window.t("push.err_khong_ho_tro");
-    if (Notification.permission === "denied") return window.t("push.err_bi_chan");
-    return "";
-  }
+	function supported() {
+		return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+	}
 
-  function b64ToU8(base64) {
-    var pad = "=".repeat((4 - (base64.length % 4)) % 4);
-    var raw = atob((base64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
-    var out = new Uint8Array(raw.length);
-    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-    return out;
-  }
+	function secure() {
+		return window.isSecureContext === true;
+	}
 
-  async function dangKySW() {
-    if (reg) return reg;
-    if (!coHoTro() || !antoan()) return null;
-    // scope "/" chạy được vì server trả /sw.js từ gốc site kèm Service-Worker-Allowed.
-    reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
-    await navigator.serviceWorker.ready;
-    return reg;
-  }
+	function usable() {
+		return supported() && secure();
+	}
 
-  async function dangBat() {
-    if (!coHoTro() || !antoan() || Notification.permission !== "granted") return false;
-    try {
-      var r = await dangKySW();
-      if (!r) return false;
-      return !!(await r.pushManager.getSubscription());
-    } catch (e) { return false; }
-  }
+	function turnedOffHere() {
+		try {
+			return localStorage.getItem(OFF_MARKER) === '1';
+		} catch (err) {
+			return false;
+		}
+	}
 
-  async function bat() {
-    var vi = vichLyDo();
-    if (vi) return { ok: false, error: vi };
-    try {
-      var quyen = await Notification.requestPermission();
-      if (quyen !== "granted") return { ok: false, error: window.t("push.err_chua_cho_phep") };
-      var r = await dangKySW();
-      if (!r) return { ok: false, error: window.t("push.err_service_worker") };
-      var key = (await (await fetch("/push/key")).json()).key;
-      if (!key) return { ok: false, error: window.t("push.err_thieu_vapid") };
-      var sub = await r.pushManager.getSubscription();
-      // Khoá server đổi (state bị xoá, dựng lại máy) thì đăng ký cũ vô dụng - huỷ rồi đăng
-      // ký lại thay vì im lặng giữ một cái không bao giờ nhận được gì.
-      if (sub) {
-        var cu = sub.options && sub.options.applicationServerKey;
-        var khop = cu && btoa(String.fromCharCode.apply(null, new Uint8Array(cu)))
-          .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "") === key;
-        if (!khop) { try { await sub.unsubscribe(); } catch (e) {} sub = null; }
-      }
-      if (!sub) {
-        sub = await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) });
-      }
-      var res = await fetch("/push/subscribe", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ subscription: sub.toJSON(), nhan: navigator.userAgent.slice(0, 110) }),
-      });
-      var d = await res.json();
-      if (d.ok) nhoTat(false);
-      return d.ok ? { ok: true } : { ok: false, error: d.error || window.t("push.err_may_chu_tu_choi") };
-    } catch (e) {
-      return { ok: false, error: (e && e.message) || String(e) };
-    }
-  }
+	function rememberOff(off) {
+		try {
+			if (off) localStorage.setItem(OFF_MARKER, '1');
+			else localStorage.removeItem(OFF_MARKER);
+		} catch (err) {
+			/* storage blocked: nothing to remember */
+		}
+	}
 
-  async function tat() {
-    nhoTat(true);      // nhớ TRƯỚC khi huỷ: huỷ hỏng giữa chừng thì lần tải sau cũng không tự bật lại
-    try {
-      var r = await dangKySW();
-      var sub = r && (await r.pushManager.getSubscription());
-      if (sub) {
-        await fetch("/push/unsubscribe", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ endpoint: sub.endpoint }),
-        });
-        await sub.unsubscribe();
-      }
-      return { ok: true };
-    } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
-  }
+	function failure(err) {
+		return { ok: false, error: (err && err.message) || String(err) };
+	}
 
-  // Trả về kết quả theo TỪNG thiết bị. Bản đầu chỉ hỏi "có gửi được không" nên máy tính
-  // nhận được là coi như xong, còn điện thoại hỏng thì im lặng - đúng lỗi đã gặp.
-  async function thu() {
-    try {
-      var d = await (await fetch("/push/test", { method: "POST" })).json();
-      var tb = d.devices || [];
-      if (!tb.length) return { ok: false, error: window.t("push.err_chua_co_thiet_bi") };
-      var hong = tb.filter(function (x) { return !x.ok; });
-      if (!hong.length) return { ok: true, so: tb.length };
-      var mot = hong[0];
-      return { ok: false, so: tb.length, soHong: hong.length,
-               error: window.t("push.err_dv_khong_nhan", { dv: mot.dich_vu })
-                 + (mot.ma ? " (HTTP " + mot.ma + ")" : "")
-                 + (mot.loi ? ": " + String(mot.loi).slice(0, 90) : "") };
-    } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
-  }
+	// Why push cannot be switched on here, or "" when nothing stands in the way.
+	function blocker() {
+		if (!secure()) return window.t('push.err_khong_https');
+		if (!supported()) return window.t('push.err_khong_ho_tro');
+		return Notification.permission === 'denied' ? window.t('push.err_bi_chan') : '';
+	}
 
-  // Danh sách thiết bị đang nhận (theo máy chủ), để màn hình nói được "2 thiết bị".
-  async function thietBi() {
-    try { return (await (await fetch("/push/key")).json()).devices || []; }
-    catch (e) { return []; }
-  }
+	// base64url text to bytes, as pushManager.subscribe expects for the VAPID key.
+	function keyBytes(text) {
+		var padded = text + '===='.slice(0, (4 - (text.length % 4)) % 4);
+		var binary = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+		var bytes = new Uint8Array(binary.length);
+		for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+		return bytes;
+	}
 
-  // Bấm vào thông báo khi Naota đang mở: service worker focus đúng tab này rồi nhắn sang.
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.addEventListener("message", function (ev) {
-      var d = ev.data || {};
-      if (d.type === "naota-which-session") {
-        // sw.js asks which chat this tab shows before a "Naota has answered" notice: same chat = no notice.
-        var sid = "";
-        try { sid = (window.NaotaSessions && window.NaotaSessions.current()) || ""; } catch (e) {}
-        try { if (ev.ports && ev.ports[0]) ev.ports[0].postMessage({ session_id: sid }); } catch (e) {}
-        return;
-      }
-      if (d.type !== "naota-open-inbox") return;
-      try { if (window.NaotaInbox) window.NaotaInbox.moTu(d.url || ""); } catch (e) {}
-    });
-  }
+	// Raw key bytes back to unpadded base64url, to compare with the server key.
+	function keyText(buffer) {
+		var binary = String.fromCharCode.apply(null, new Uint8Array(buffer));
+		return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+	}
 
-  // Presence (owner, 2026-11-23: "I read the answer on the computer and the phone still buzzes"). sw.js only sees the
-  // tabs of its own device, so every tab also tells the server which chat it shows and whether the owner is in front
-  // of it: visible, and the window focused or touched in the last two minutes (talking to Naota while looking at
-  // another window still counts). While a chat is read anywhere, an answer in it rings no device (push_presence.py).
-  // Sent on every change, then every 30 s while active; "inactive" goes out the moment the tab is hidden.
-  var TAB_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
-  var lastInput = Date.now(), lastSent = 0, lastKey = "";
-  function presenceState() {
-    var sid = "";
-    try { sid = (window.NaotaSessions && window.NaotaSessions.current()) || ""; } catch (e) {}
-    var visible = document.visibilityState === "visible";
-    var focused = false;
-    try { focused = document.hasFocus(); } catch (e) {}
-    return { session_id: String(sid), active: !!(sid && visible && (focused || Date.now() - lastInput < 120000)) };
-  }
-  function sendPresence(force) {
-    var st = presenceState(), key = st.session_id + "|" + st.active, now = Date.now();
-    if (!force && key === lastKey && (!st.active || now - lastSent < 30000)) return;
-    if (!lastKey && !st.active && !force) { lastKey = key; return; }   // nothing to retract on a tab never active
-    lastKey = key; lastSent = now;
-    var body = JSON.stringify({ tab: TAB_ID, session_id: st.session_id, active: st.active });
-    try {
-      if (!st.active && navigator.sendBeacon) {
-        navigator.sendBeacon("/push/presence", new Blob([body], { type: "application/json" }));
-        return;
-      }
-      fetch("/push/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: body,
-                                keepalive: true }).catch(function () {});
-    } catch (e) {}
-  }
-  function touched() { lastInput = Date.now(); sendPresence(false); }
-  function startPresence() {
-    ["pointerdown", "keydown", "wheel", "touchstart"].forEach(function (n) {
-      window.addEventListener(n, touched, { passive: true, capture: true });
-    });
-    document.addEventListener("visibilitychange", function () { sendPresence(false); });
-    window.addEventListener("focus", function () { sendPresence(false); });
-    window.addEventListener("blur", function () { setTimeout(function () { sendPresence(false); }, 50); });
-    window.addEventListener("pagehide", function () {
-      lastKey = "x"; lastInput = 0;
-      try {
-        navigator.sendBeacon && navigator.sendBeacon("/push/presence", new Blob([JSON.stringify(
-          { tab: TAB_ID, session_id: "", active: false })], { type: "application/json" }));
-      } catch (e) {}
-    });
-    // A chat switch has no single event to hang on: a cheap local check every 5 s, a request only on change or heartbeat.
-    setInterval(function () { sendPresence(false); }, 5000);
-  }
-  // A missing browser API (an old engine, a test harness) costs only the presence report, never the push switch.
-  try { startPresence(); } catch (e) {}
+	async function workerRegistration() {
+		if (registration) return registration;
+		if (!usable()) return null;
+		// Scope "/" is allowed because the server serves /sw.js at the root with Service-Worker-Allowed.
+		registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+		await navigator.serviceWorker.ready;
+		return registration;
+	}
 
-  // Đã cấp quyền từ lần trước thì lặng lẽ đăng ký lại lúc tải trang. Không hỏi gì cả - việc
-  // hỏi đã xong rồi; đây chỉ là dựng lại đăng ký sau khi xoá cache hoặc đổi khoá server.
-  // Trừ khi người dùng đã bấm Tắt ở trình duyệt này: khi đó chỉ nút Bật mới bật lại.
-  function tuNoiLai() {
-    if (!coHoTro() || !antoan() || Notification.permission !== "granted" || daTat()) return;
-    setTimeout(function () { bat(); }, 2500);
-  }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", tuNoiLai);
-  else tuNoiLai();
+	async function dangBat() {
+		if (!usable() || Notification.permission !== 'granted') return false;
+		try {
+			var reg = await workerRegistration();
+			return reg ? !!(await reg.pushManager.getSubscription()) : false;
+		} catch (err) {
+			return false;
+		}
+	}
 
-  window.NaotaPush = { batDuoc: function () { return coHoTro() && antoan(); },
-                       lyDo: vichLyDo, dangBat: dangBat, bat: bat, tat: tat, thu: thu,
-                       thietBi: thietBi };
+	function postJson(url, payload) {
+		return fetch(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload),
+		});
+	}
+
+	// An existing subscription made with an old server key (state wiped, machine rebuilt) never
+	// receives anything, so drop it and subscribe again rather than keep it silently.
+	async function currentSubscription(reg, serverKey) {
+		var existing = await reg.pushManager.getSubscription();
+		if (!existing) return null;
+		var oldKey = existing.options && existing.options.applicationServerKey;
+		if (oldKey && keyText(oldKey) === serverKey) return existing;
+		try {
+			await existing.unsubscribe();
+		} catch (err) {
+			/* already gone */
+		}
+		return null;
+	}
+
+	async function bat() {
+		var reason = blocker();
+		if (reason) return { ok: false, error: reason };
+		try {
+			var answer = await Notification.requestPermission();
+			if (answer !== 'granted') return { ok: false, error: window.t('push.err_chua_cho_phep') };
+			var reg = await workerRegistration();
+			if (!reg) return { ok: false, error: window.t('push.err_service_worker') };
+			var serverKey = (await (await fetch('/push/key')).json()).key;
+			if (!serverKey) return { ok: false, error: window.t('push.err_thieu_vapid') };
+			var subscription =
+				(await currentSubscription(reg, serverKey)) ||
+				(await reg.pushManager.subscribe({
+					userVisibleOnly: true,
+					applicationServerKey: keyBytes(serverKey),
+				}));
+			var reply = await (
+				await postJson('/push/subscribe', {
+					subscription: subscription.toJSON(),
+					nhan: navigator.userAgent.slice(0, 110),
+				})
+			).json();
+			if (!reply.ok)
+				return { ok: false, error: reply.error || window.t('push.err_may_chu_tu_choi') };
+			rememberOff(false);
+			return { ok: true };
+		} catch (err) {
+			return failure(err);
+		}
+	}
+
+	async function tat() {
+		// Remember first: if unsubscribing breaks halfway, the next load still stays off.
+		rememberOff(true);
+		try {
+			var reg = await workerRegistration();
+			var subscription = reg && (await reg.pushManager.getSubscription());
+			if (subscription) {
+				await postJson('/push/unsubscribe', { endpoint: subscription.endpoint });
+				await subscription.unsubscribe();
+			}
+			return { ok: true };
+		} catch (err) {
+			return failure(err);
+		}
+	}
+
+	// Results per device: an early version only asked "did anything arrive", so a working
+	// computer hid a broken phone.
+	async function thu() {
+		try {
+			var report = await (await fetch('/push/test', { method: 'POST' })).json();
+			var devices = report.devices || [];
+			if (!devices.length) return { ok: false, error: window.t('push.err_chua_co_thiet_bi') };
+			var failed = devices.filter(function (device) {
+				return !device.ok;
+			});
+			if (!failed.length) return { ok: true, so: devices.length };
+			var first = failed[0];
+			var message = window.t('push.err_dv_khong_nhan', { dv: first.dich_vu });
+			if (first.ma) message += ' (HTTP ' + first.ma + ')';
+			if (first.loi) message += ': ' + String(first.loi).slice(0, 90);
+			return { ok: false, so: devices.length, soHong: failed.length, error: message };
+		} catch (err) {
+			return failure(err);
+		}
+	}
+
+	// Devices the server pushes to, so the switch can say "2 devices".
+	async function thietBi() {
+		try {
+			var info = await (await fetch('/push/key')).json();
+			return info.devices || [];
+		} catch (err) {
+			return [];
+		}
+	}
+
+	function shownSession() {
+		try {
+			return (window.NaotaSessions && window.NaotaSessions.current()) || '';
+		} catch (err) {
+			return '';
+		}
+	}
+
+	// Messages from sw.js: which chat is on screen (no "answered" notice for the chat being
+	// read), and open the inbox after a notification tap focused this tab.
+	function onWorkerMessage(evt) {
+		var data = evt.data || {};
+		if (data.type === 'naota-which-session') {
+			var sid = shownSession();
+			try {
+				if (evt.ports && evt.ports[0]) evt.ports[0].postMessage({ session_id: sid });
+			} catch (err) {
+				/* port closed */
+			}
+			return;
+		}
+		if (data.type !== 'naota-open-inbox') return;
+		try {
+			if (window.NaotaInbox) window.NaotaInbox.moTu(data.url || '');
+		} catch (err) {
+			/* inbox not ready */
+		}
+	}
+	if ('serviceWorker' in navigator) {
+		navigator.serviceWorker.addEventListener('message', onWorkerMessage);
+	}
+
+	// Presence: sw.js only sees tabs on its own device, so each tab also tells the server which
+	// chat it shows and whether the owner is there (visible, and focused or touched within two
+	// minutes). An answer in a chat being read anywhere rings no device (push_presence.py).
+	// Sent on change and every 30 s while active; "inactive" goes out as soon as the tab hides.
+	var TAB_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+	var IDLE_AFTER_MS = 120000;
+	var HEARTBEAT_MS = 30000;
+	var presence = { lastInput: Date.now(), lastSent: 0, lastKey: '' };
+
+	function presenceNow() {
+		var sid = String(shownSession());
+		var focused = false;
+		try {
+			focused = document.hasFocus();
+		} catch (err) {
+			focused = false;
+		}
+		var recent = Date.now() - presence.lastInput < IDLE_AFTER_MS;
+		var visible = document.visibilityState === 'visible';
+		return { session_id: sid, active: Boolean(sid && visible && (focused || recent)) };
+	}
+
+	function beacon(body) {
+		navigator.sendBeacon('/push/presence', new Blob([body], { type: 'application/json' }));
+	}
+
+	function reportPresence(force) {
+		var state = presenceNow();
+		var key = state.session_id + '|' + state.active;
+		var stamp = Date.now();
+		if (!force) {
+			var unchanged = key === presence.lastKey;
+			if (unchanged && (!state.active || stamp - presence.lastSent < HEARTBEAT_MS)) return;
+			// A tab that was never active has nothing to take back.
+			if (!presence.lastKey && !state.active) {
+				presence.lastKey = key;
+				return;
+			}
+		}
+		presence.lastKey = key;
+		presence.lastSent = stamp;
+		var body = JSON.stringify({ tab: TAB_ID, session_id: state.session_id, active: state.active });
+		try {
+			if (!state.active && navigator.sendBeacon) {
+				beacon(body);
+				return;
+			}
+			fetch('/push/presence', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: body,
+				keepalive: true,
+			}).catch(function () {});
+		} catch (err) {
+			/* offline or unloading */
+		}
+	}
+
+	function refresh() {
+		reportPresence(false);
+	}
+
+	function onInput() {
+		presence.lastInput = Date.now();
+		refresh();
+	}
+
+	function watchPresence() {
+		var inputEvents = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
+		for (var i = 0; i < inputEvents.length; i += 1) {
+			window.addEventListener(inputEvents[i], onInput, { passive: true, capture: true });
+		}
+		document.addEventListener('visibilitychange', refresh);
+		window.addEventListener('focus', refresh);
+		window.addEventListener('blur', function () {
+			setTimeout(refresh, 50);
+		});
+		window.addEventListener('pagehide', function () {
+			presence.lastKey = 'x';
+			presence.lastInput = 0;
+			try {
+				if (navigator.sendBeacon) {
+					beacon(JSON.stringify({ tab: TAB_ID, session_id: '', active: false }));
+				}
+			} catch (err) {
+				/* page is going away anyway */
+			}
+		});
+		// Switching chats fires no single event: check locally every 5 s, send only on change or heartbeat.
+		setInterval(refresh, 5000);
+	}
+	// Missing browser APIs (old engines, test harnesses) cost only presence, never the push switch.
+	try {
+		watchPresence();
+	} catch (err) {
+		/* presence unavailable */
+	}
+
+	// With permission granted earlier, rebuild the subscription quietly on load (after a cache
+	// wipe or a server key change). No prompt here. Skipped when the owner turned push off on
+	// this browser: only the Turn on button brings it back.
+	function reconnect() {
+		if (!usable() || Notification.permission !== 'granted' || turnedOffHere()) return;
+		setTimeout(function () {
+			bat();
+		}, 2500);
+	}
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reconnect);
+	else reconnect();
+
+	window.NaotaPush = {
+		batDuoc: usable,
+		lyDo: blocker,
+		dangBat: dangBat,
+		bat: bat,
+		tat: tat,
+		thu: thu,
+		thietBi: thietBi,
+	};
 })();

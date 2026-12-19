@@ -1,19 +1,21 @@
-"""webhook_capture.py - turn real deliveries into masked fixtures and check a hook configuration against them (spec §16.6, §17).
+"""Masked fixtures from real webhook deliveries, and a rule check against them (spec §16.6, §17).
 
-    .venv/bin/python tools/webhook_capture.py export --state-dir <STATE_DIR> --event ev_... --expect run \
+    .venv/bin/python tools/webhook_capture.py export --state-dir <STATE_DIR> --event ev_... --expect run \\
         --out tests/fixtures/webhooks/captured/poscake-order.json
     .venv/bin/python tools/webhook_capture.py check --config hook.json tests/fixtures/webhooks/captured/*.json
 
-`export` reads one stored event (its body exactly as received and the headers Naota keeps) and writes a fixture with
-every customer field and credential replaced, keeping the shape and the types: the rules see the same paths, the same
-number / text / boolean types and the same array lengths. Run it on STAGING, read the file before committing it.
+`export` takes one stored event (the body byte for byte, plus the headers Naota keeps) and writes
+a fixture in which every customer field and every credential is replaced while the structure
+survives: the same paths, the same number/text/boolean types, the same array lengths, so rules see
+what they saw on the real delivery. Run it on STAGING and read the file before committing it.
 
-`check` evaluates each fixture with the rules of a hook configuration (`{"rules": {...}}`, the Advanced box of the
-dashboard) and compares the decision with the fixture's `expect` (run, filtered, invalid, duplicate). It writes
-nothing, sends nothing and calls no model. Exit code 0 when every fixture gets the decision it expects.
+`check` runs each fixture through the rules of a hook configuration (`{"rules": {...}}`, the
+Advanced box of the dashboard) and compares the decision with the fixture's `expect` (run,
+filtered, invalid, duplicate). It writes nothing, sends nothing and calls no model. Exit code 0
+when every fixture gets the decision it expects.
 
-What stays the owner's to do: capture the deliveries (staging-pilot-pack.md, part 0), set `expect` for each, and read
-every exported file before it goes into the repository.
+Left to the owner: capturing the deliveries (staging-pilot-pack.md, part 0), setting `expect` on
+each one, and reading every exported file before it enters the repository.
 """
 
 from __future__ import annotations
@@ -21,273 +23,337 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 from decimal import Decimal
+from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'server'))
 
 import webhook_rules  # noqa: E402
 
-_SECRET_HEADERS = (
-    'authorization',
-    'cookie',
-    'x-naota-token',
-    'x-hub-signature',
-    'x-hub-signature-256',
-    'x-shopify-hmac-sha256',
-    'stripe-signature',
-    'x-webhook-signature',
+# Header names whose value is a credential or a signature: always written as REDACTED.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        'authorization',
+        'cookie',
+        'x-naota-token',
+        'x-hub-signature',
+        'x-hub-signature-256',
+        'x-shopify-hmac-sha256',
+        'stripe-signature',
+        'x-webhook-signature',
+    }
 )
+_PLACEHOLDER_MAX = 12
+_DECISIONS = ('run', 'filtered', 'invalid', 'duplicate')
+_DEFAULT_TYPE = 'application/json'
 
 
-# Under these parents `name`, `title` and `sku` name a PRODUCT, not a person: kept, since filters read them.
-PRODUCT_PARENTS = (
-    'items',
-    'line_items',
-    'products',
-    'order_items',
-    'variations',
-    'products_info',
-    'lines',
-)
-PRODUCT_KEYS = ('name', 'title', 'sku', 'product_name', 'variation_name')
+def _triggers():
+    import webhook_triggers
+
+    return webhook_triggers
+
+
+def _show_capture(value):
+    """The value as a fixture may show it: Decimals as plain numbers, e-mails and phones masked.
+
+    Masking keeps the text's shape (digits become 0, `***` becomes `xxx`)."""
+    if isinstance(value, Decimal):
+        whole = value == value.to_integral_value()
+        return int(value) if whole else float(value)
+    if not isinstance(value, str):
+        return value
+    masked = _triggers()._show_view(value)
+    if masked == value:
+        return value
+    return masked.replace('•', '0').replace('***', 'xxx')
 
 
 def scrub(v, key: str = '', pii: bool = False, product: bool = False):
-    """Same shape and types, no customer data: the dashboard's allowlist (`webhook_triggers.keep_leaf`) decides what
-    stays (ids, statuses, product names, amounts, times); every other text becomes a placeholder of its length class,
-    every other number 0, every credential REDACTED."""
-    import webhook_triggers as wt
+    """Same shape and types, no customer data.
 
-    def hide(x, secret):
+    The dashboard's allowlist (`webhook_triggers.keep_leaf`) decides what survives: ids, statuses,
+    product names, amounts, times. Any other text becomes a placeholder of its length class, any
+    other number 0, and every credential REDACTED."""
+    triggers = _triggers()
+
+    def conceal(leaf, secret):
         if secret:
             return 'REDACTED'
-        if isinstance(x, str):
-            return 'x' * min(len(x), 12) if x else ''  # an empty text stays empty (`empty` rules)
-        if wt._is_num(x):
-            return 0
-        return x
+        if isinstance(leaf, str):
+            # An empty text stays empty, so `empty` rules still see it as empty.
+            return 'x' * min(len(leaf), _PLACEHOLDER_MAX) if leaf else ''
+        return 0 if triggers._is_num(leaf) else leaf
 
-    def show(x):
-        # A kept text still loses an e-mail or a phone inside it (digits become 0, the shape stays).
-        if isinstance(x, Decimal):
-            return int(x) if x == x.to_integral_value() else float(x)
-        if not isinstance(x, str):
-            return x
-        m = wt._show_view(x)
-        return m.replace('•', '0').replace('***', 'xxx') if m != x else x
+    return triggers._payload_walk(v, key, 0, pii, False, product, conceal, _show_capture)
 
-    return wt._payload_walk(v, key, 0, pii, False, product, hide, show)
+
+def _children(node):
+    if isinstance(node, dict):
+        return node.values()
+    if isinstance(node, list):
+        return node
+    return ()
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _collect_paths(node, found: list) -> None:
+    """Every `path` string, plus `business_paths`/`paths` lists, anywhere inside `node`."""
+    if isinstance(node, dict):
+        for name, child in node.items():
+            if name == 'path' and isinstance(child, str):
+                found.append(child)
+            elif name in ('business_paths', 'paths') and isinstance(child, list):
+                found.extend(item for item in child if isinstance(item, str))
+            else:
+                _collect_paths(child, found)
+        return
+    for child in _children(node):
+        _collect_paths(child, found)
+
+
+def _action_conditions(actions):
+    return [action.get('when') for action in actions or [] if isinstance(action, dict)]
 
 
 def rule_paths(rules: dict, actions: Optional[list] = None) -> list:
-    """The payload paths a hook's rules read: filter and `when` paths, schema fields, mapping sources, business key
-    parts. A fixture must keep those (else it no longer gets the decision the real event got)."""
-    out = []
+    """The payload paths a hook's rules read: filter and `when` paths, schema fields, mapping
+    sources and business key parts. A fixture must keep them, or it stops getting the decision
+    the real event got."""
+    config = _as_dict(rules)
+    found: list = []
+    _collect_paths(config.get('filter'), found)
+    _collect_paths(config.get('dedup') or config.get('business_key'), found)
+    fields = _as_dict(config.get('schema')).get('fields')
+    if isinstance(fields, dict):
+        found.extend(fields)
+    for source in _as_dict(config.get('mapping')).values():
+        if isinstance(source, str):
+            found.append(source)
+        elif isinstance(source, dict) and isinstance(source.get('path'), str):
+            found.append(source['path'])
+    correlation = config.get('correlation')
+    if isinstance(correlation, str):
+        found.append(correlation)
+    # An action's own `when` reads the payload as well.
+    for condition in _action_conditions(actions):
+        _collect_paths(condition, found)
+    return sorted(set(found))
 
-    def walk(x):
-        if isinstance(x, dict):
-            for k, v in x.items():
-                if k == 'path' and isinstance(v, str):
-                    out.append(v)
-                elif k in ('business_paths', 'paths') and isinstance(v, list):
-                    out.extend(p for p in v if isinstance(p, str))
-                else:
-                    walk(v)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
 
-    r = rules if isinstance(rules, dict) else {}
-    walk(r.get('filter'))
-    walk(r.get('dedup') or r.get('business_key'))
-    sch = r.get('schema') if isinstance(r.get('schema'), dict) else {}
-    out.extend(sch.get('fields', {}).keys() if isinstance(sch.get('fields'), dict) else [])
-    for v in (r.get('mapping') if isinstance(r.get('mapping'), dict) else {}).values():
-        if isinstance(v, str):
-            out.append(v)
-        elif isinstance(v, dict) and isinstance(v.get('path'), str):
-            out.append(v['path'])
-    if isinstance(r.get('correlation'), str):
-        out.append(r['correlation'])
-    for a in actions or []:
-        if isinstance(a, dict):
-            walk(a.get('when'))  # an action's own condition reads the payload too
-    return sorted(set(out))
+def _collect_conditions(node, by_path: dict) -> None:
+    if isinstance(node, dict) and isinstance(node.get('path'), str) and 'op' in node:
+        by_path.setdefault(node['path'], []).append(node)
+    for child in _children(node):
+        _collect_conditions(child, by_path)
 
 
 def rule_operands(rules: dict, actions: Optional[list] = None) -> dict:
-    """{path: [condition]} of the conditions in the filter and the actions' `when`: the constants the OWNER wrote."""
-    out: dict = {}
+    """{path: [condition, ...]} for the filter and every action `when`: the owner's own constants."""
+    by_path: dict = {}
+    top = (rules or {}).get('filter') if isinstance(rules, dict) else None
+    for node in [top, *_action_conditions(actions)]:
+        _collect_conditions(node, by_path)
+    return by_path
 
-    def walk(x):
-        if isinstance(x, dict):
-            if isinstance(x.get('path'), str) and 'op' in x:
-                out.setdefault(x['path'], []).append(x)
-            for v in x.values():
-                walk(v)
-        elif isinstance(x, list):
-            for v in x:
-                walk(v)
 
-    walk((rules or {}).get('filter') if isinstance(rules, dict) else None)
-    for a in actions or []:
-        if isinstance(a, dict):
-            walk(a.get('when'))
-    return out
+def _case_sensitive(condition) -> bool:
+    flag = condition.get('case_sensitive', condition.get('case', True))
+    if isinstance(flag, str):
+        return flag != 'insensitive'
+    return bool(flag)
+
+
+def _op_of(condition) -> str:
+    return str(condition.get('op') or 'eq')
 
 
 def _operand_text(raw: str, conds: list):
-    """A text the rules compare, written as the owner's own constants instead of the customer's text. A candidate is
-    accepted only if EVERY condition on that path gives the same answer on it as on the real value (case, starts_with,
-    ends_with, ne and several conditions included); the real value itself only when it is one of the owner's `eq`/`in`
-    constants and the e-mail and phone masking leaves it whole. Anything else: None (the path is not kept)."""
+    """A stand-in for a text the rules compare, built from the owner's constants, not the customer's.
 
-    def results(v):
-        out = []
-        for c in conds:
-            op = str(c.get('op') or 'eq')
-            cs = c.get('case_sensitive', c.get('case', True))
-            cs = bool(cs) if not isinstance(cs, str) else cs != 'insensitive'
-            out.append(webhook_rules._test_one(op, v, c.get('value'), cs))
-        return out
+    A candidate is taken only when EVERY condition on that path answers the same for it as for
+    the real value (case, starts_with, ends_with, ne and stacked conditions included). The real
+    value itself qualifies only when it is one of the owner's `eq`/`in` constants and survives
+    e-mail and phone masking unchanged. Nothing qualifying: None, and the path is not kept."""
 
-    want = results(raw)
-    consts = []
-    for c in conds:
-        vals = c.get('value') if isinstance(c.get('value'), list) else [c.get('value')]
-        consts += [(str(c.get('op') or 'eq'), v) for v in vals if isinstance(v, str) and v]
-    cands = []
-    if any(op in ('eq', 'in') and v == raw for op, v in consts) and _show_capture(raw) == raw:
-        cands.append(raw)
-    pre = [v for op, v in consts if op == 'starts_with']
-    mid = [v for op, v in consts if op == 'contains']
-    suf = [v for op, v in consts if op == 'ends_with']
-    cands += [v for _, v in consts]
-    cands.append(' '.join(pre[:1] + mid + suf[:1]))
-    cands.append(
-        'x' * min(max(len(raw), 1), 12)
-    )  # the scrub's own placeholder, when the rules do not match it
-    for cand in cands:
-        # Never a value the e-mail and phone masking would change, even one the owner listed (a customer's e-mail).
-        if cand and _show_capture(cand) == cand and results(cand) == want:
-            return cand
+    def answers(text):
+        return [
+            webhook_rules._test_one(_op_of(cond), text, cond.get('value'), _case_sensitive(cond))
+            for cond in conds
+        ]
+
+    expected = answers(raw)
+    constants = []
+    for cond in conds:
+        listed = cond.get('value')
+        values = listed if isinstance(listed, list) else [listed]
+        constants.extend((_op_of(cond), item) for item in values if isinstance(item, str) and item)
+
+    def of_op(name):
+        return [item for op, item in constants if op == name]
+
+    candidates = []
+    owner_listed = any(op in ('eq', 'in') and item == raw for op, item in constants)
+    if owner_listed and _show_capture(raw) == raw:
+        candidates.append(raw)
+    candidates.extend(item for _, item in constants)
+    candidates.append(
+        ' '.join(of_op('starts_with')[:1] + of_op('contains') + of_op('ends_with')[:1])
+    )
+    # Last resort: the scrub's own placeholder, in case the rules do not match it either way.
+    candidates.append('x' * min(max(len(raw), 1), _PLACEHOLDER_MAX))
+    for candidate in candidates:
+        # Never a value masking would alter, even one the owner listed (it could be an e-mail).
+        if not candidate or _show_capture(candidate) != candidate:
+            continue
+        if answers(candidate) == expected:
+            return candidate
     return None
 
 
-def restore_paths(scrubbed, raw, paths: list, operands: Optional[dict] = None) -> tuple:
-    """Put back, at each path the rules read, the value as received, so the fixture gets the real event's decision.
-    Only a single value (never a whole object or list: those keep their scrubbed shape), never under an identity
-    number, a customer block or a credential, never a link, and a kept text still loses any e-mail or phone inside it.
-    Returns (payload, kept, refused)."""
-    import webhook_triggers as wt
+class _Restorer:
+    """Writes real values back into a scrubbed payload, one rule path at a time."""
 
-    kept, refused = [], []
+    def __init__(self, triggers, raw):
+        self.t = triggers
+        self.raw = raw
+        self.operands = []  # the owner's conditions on the path being restored
+        self.complete = True  # False once some leaf of the current path could not be kept
 
-    def unsafe(segs):
-        product = False
-        for sg in segs:
-            if not isinstance(sg, str):
+    def _words(self, name):
+        return self.t._key_words(name)
+
+    def _names_products(self, name) -> bool:
+        return bool(self._words(name) & self.t._PRODUCT_PARENTS) or str(name).lower() in (
+            self.t._PRODUCT_PARENTS
+        )
+
+    def forbidden(self, segments) -> bool:
+        """Does the path cross an identity number, a customer block or a credential?"""
+        t = self.t
+        in_product = False
+        for segment in segments:
+            if not isinstance(segment, str):
                 continue
-            k = sg.lower()
-            words = wt._key_words(sg)
-            if any(x in k for x in wt._SECRET_KEYS) or wt.is_ident_key(sg):
+            lowered = segment.lower()
+            if t.is_ident_key(segment) or any(mark in lowered for mark in t._SECRET_KEYS):
                 return True
-            hits = [x for x in wt._PII_KEYS if any(x in f for f in wt._key_forms(sg))]
-            if wt.is_pii_key(sg) and not (
-                product and hits == ['name'] and not (words & {'tel', 'ten', 'by'})
-            ):
-                return True
-            product = product or bool(words & wt._PRODUCT_PARENTS) or k in wt._PRODUCT_PARENTS
+            if t.is_pii_key(segment):
+                forms = t._key_forms(segment)
+                matched = [mark for mark in t._PII_KEYS if any(mark in form for form in forms)]
+                # Inside a product, a plain `name` is the product's name, unless the key also
+                # says phone, Vietnamese "ten" or "by".
+                product_name = (
+                    in_product
+                    and matched == ['name']
+                    and not (self._words(segment) & {'tel', 'ten', 'by'})
+                )
+                if not product_name:
+                    return True
+            in_product = in_product or self._names_products(segment)
         return False
 
-    def leaf_ok(key, v, product):
+    def _leaf_allowed(self, key, value, in_product) -> bool:
+        if isinstance(value, (dict, list)) or self._words(key) & self.t._LINK_WORDS:
+            return False
+        if isinstance(value, str):
+            if value.startswith(('http://', 'https://')) and '?' in value:
+                return False
+            # Texts pass the same ALLOWLIST as the scrub: a denylist cannot know every key that
+            # holds a name (`ho_va_ten`, free text in `message`).
+            if not self.t.keep_leaf(key, value, False, False, in_product):
+                return False
+            # A text masking would change is not written altered (the fixture would get another
+            # decision while claiming to keep the path); the path is reported as not kept.
+            return _show_capture(value) == value
+        return True  # numbers and booleans the rules compare go back as they were
+
+    def _leaf(self, current, real, key, in_product):
+        if self._leaf_allowed(key, real, in_product):
+            return _show_capture(real)
+        stand_in = None
+        if isinstance(real, str) and self.operands and not (self._words(key) & self.t._LINK_WORDS):
+            stand_in = _operand_text(real, self.operands)
+        if stand_in is None:
+            self.complete = False
+            return current
+        return stand_in
+
+    def put(self, current, real, segments, key, in_product=False):
+        if not segments:
+            return self._leaf(current, real, key, in_product)
+        head, tail = segments[0], segments[1:]
+        both_lists = isinstance(real, list) and isinstance(current, list)
+        if head == webhook_rules.WILD:
+            if not both_lists:
+                return current
+            inner = in_product or self._names_products(key)
+            return [self.put(c, r, tail, key, inner) for c, r in zip(current, real)]
+        if isinstance(head, int):
+            inner = in_product or self._names_products(key)
+            if both_lists and head < len(real) and head < len(current):
+                current = list(current)
+                current[head] = self.put(current[head], real[head], tail, key, inner)
+            return current
         if (
-            isinstance(v, (dict, list))
-            or wt._key_words(key) & wt._LINK_WORDS
-            or (isinstance(v, str) and v.startswith(('http://', 'https://')) and '?' in v)
+            isinstance(real, dict)
+            and isinstance(current, dict)
+            and head in real
+            and head in current
         ):
-            return False
-        # Texts by the same ALLOWLIST as the scrub (a denylist cannot know every key that holds a name: `ho_va_ten`,
-        # free text in `message`); numbers and booleans the rules compare are restored.
-        if isinstance(v, str) and not wt.keep_leaf(key, v, False, False, product):
-            return False
-        # A text the e-mail and phone masking would change is not written altered (the fixture would then get another
-        # decision while saying it kept the path): the path is reported as not kept instead.
-        return not (isinstance(v, str) and _show_capture(v) != v)
-
-    def put(dst, src, segs, key, ok, product=False):
-        if not segs:
-            if not leaf_ok(key, src, product):
-                const = (
-                    _operand_text(src, cur_ops[0])
-                    if isinstance(src, str)
-                    and cur_ops[0]
-                    and not (wt._key_words(key) & wt._LINK_WORDS)
-                    else None
-                )
-                if const is None:
-                    ok[0] = False
-                    return dst
-                return const
-            return _show_capture(src)
-        sg, rest = segs[0], segs[1:]
-        if sg == webhook_rules.WILD or isinstance(sg, int):
-            inner = (
-                product
-                or bool(wt._key_words(key) & wt._PRODUCT_PARENTS)
-                or str(key).lower() in wt._PRODUCT_PARENTS
+            current = dict(current)
+            sub_part = in_product and (
+                not tail
+                or bool(self._words(head) & self.t._PRODUCT_SUB)
+                or head.lower() in self.t._PRODUCT_SUB
             )
-            if sg == webhook_rules.WILD:
-                if isinstance(src, list) and isinstance(dst, list):
-                    return [put(d, s, rest, key, ok, inner) for d, s in zip(dst, src)]
-                return dst
-            if isinstance(src, list) and isinstance(dst, list) and sg < len(src) and sg < len(dst):
-                dst = list(dst)
-                dst[sg] = put(dst[sg], src[sg], rest, key, ok, inner)
-            return dst
-        if isinstance(src, dict) and isinstance(dst, dict) and sg in src and sg in dst:
-            dst = dict(dst)
-            sub = product and (
-                not rest
-                or bool(wt._key_words(sg) & wt._PRODUCT_SUB)
-                or sg.lower() in wt._PRODUCT_SUB
-            )
-            dst[sg] = put(dst[sg], src[sg], rest, sg, ok, sub)
-        return dst
+            current[head] = self.put(current[head], real[head], tail, head, sub_part)
+        return current
 
-    out = scrubbed
-    cur_ops = [[]]
-    for p in paths:
+
+def restore_paths(scrubbed, raw, paths: list, operands: Optional[dict] = None) -> tuple:
+    """Write back, at each path the rules read, the value as received, so the fixture gets the
+    real event's decision.
+
+    Only single values go back (an object or a list keeps its scrubbed shape), never under an
+    identity number, a customer block or a credential, never a link, and a kept text still loses
+    any e-mail or phone inside it. Returns (payload, kept, refused)."""
+    restorer = _Restorer(_triggers(), raw)
+    conditions = operands or {}
+    payload, kept, refused = scrubbed, [], []
+    for path in paths:
         try:
-            segs = webhook_rules.parse_path(p)
+            segments = webhook_rules.parse_path(path)
         except webhook_rules.RuleError:
-            refused.append(p)
+            refused.append(path)
             continue
-        if unsafe(segs):
-            refused.append(p)
+        if restorer.forbidden(segments):
+            refused.append(path)
             continue
-        ok = [True]
-        cur_ops[0] = (operands or {}).get(p) or []
-        new = put(out, raw, segs, '', ok)
-        if ok[0]:
-            out = new
-            kept.append(p)
+        restorer.complete = True
+        restorer.operands = conditions.get(path) or []
+        attempt = restorer.put(payload, raw, segments, '')
+        if restorer.complete:
+            payload = attempt
+            kept.append(path)
         else:
-            refused.append(p)
-    return out, kept, refused
+            refused.append(path)
+    return payload, kept, refused
 
 
-def _show_capture(x):
-    import webhook_triggers as wt
+def _masked_headers(headers) -> dict:
+    return {
+        name: 'REDACTED' if name.lower() in _CREDENTIAL_HEADERS else value
+        for name, value in (headers or {}).items()
+    }
 
-    if isinstance(x, Decimal):
-        return int(x) if x == x.to_integral_value() else float(x)
-    if isinstance(x, str):
-        m = wt._show_view(x)
-        return m.replace('•', '0').replace('***', 'xxx') if m != x else x
-    return x
+
+def _read_json_file(path) -> object:
+    return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def export(
@@ -295,100 +361,104 @@ def export(
 ) -> dict:
     import webhook_store
 
-    st = webhook_store.Store(state_dir / 'webhook_events.sqlite3')
+    store = webhook_store.Store(state_dir / 'webhook_events.sqlite3')
     try:
-        ev = st.get(eid, True)
-        if ev is None:
+        event = store.get(eid, True)
+        if event is None:
             raise SystemExit(f'no event {eid} in {state_dir}')
-        body = bytes(ev.get('body') or b'')
-        doc, kind = webhook_rules.parse_payload(body, ev.get('content_type') or '')
+        content_type = event.get('content_type') or ''
+        document, kind = webhook_rules.parse_payload(bytes(event.get('body') or b''), content_type)
         if kind not in ('json', 'form'):
             raise SystemExit(f'event {eid} is {kind}: only JSON and form bodies are exported')
-        headers = {
-            k: ('REDACTED' if k.lower() in _SECRET_HEADERS else v)
-            for k, v in (ev.get('headers') or {}).items()
-        }
-        payload, kept, refused = scrub(doc), [], []
+        headers = _masked_headers(event.get('headers'))
+        payload, kept, refused = scrub(document), [], []
         if config:
+            rules, actions = config.get('rules') or {}, config.get('actions')
             payload, kept, refused = restore_paths(
-                payload,
-                doc,
-                rule_paths(config.get('rules') or {}, config.get('actions')),
-                rule_operands(config.get('rules') or {}, config.get('actions')),
+                payload, document, rule_paths(rules, actions), rule_operands(rules, actions)
             )
-        fx = {
-            'name': out.stem,
-            'origin': f'CAPTURED on staging from event {eid}, customer fields and credentials replaced',
-            'content_type': ev.get('content_type') or 'application/json',
-            'headers': headers,
-            'payload': payload,
-            'expect': expect,
-            'kept_for_rules': kept,
-            'not_kept': refused,
-        }
+        fixture = dict(
+            name=out.stem,
+            origin=f'CAPTURED on staging from event {eid}, customer fields and credentials replaced',
+            content_type=content_type or _DEFAULT_TYPE,
+            headers=headers,
+            payload=payload,
+            expect=expect,
+            kept_for_rules=kept,
+            not_kept=refused,
+        )
     finally:
-        st.close()
+        store.close()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(fx, ensure_ascii=False, indent=1, default=str) + '\n', encoding='utf-8'
-    )
-    return fx
+    text = json.dumps(fixture, ensure_ascii=False, indent=1, default=str)
+    out.write_text(text + '\n', encoding='utf-8')
+    return fixture
 
 
 def check(config: dict, fixtures: list) -> list:
     rules = webhook_rules.validate(config.get('rules') or {})
-    out = []
-    for p in fixtures:
-        fx = json.loads(Path(p).read_text(encoding='utf-8'))
-        body = json.dumps(fx['payload'], ensure_ascii=False).encode('utf-8')
-        res = webhook_rules.evaluate(rules, body, fx.get('content_type') or 'application/json')
-        out.append(
-            {
-                'fixture': str(p),
-                'expect': fx.get('expect'),
-                'decision': res['decision'],
-                'reason': res.get('reason', ''),
-                'ok': fx.get('expect') in (None, '', res['decision']),
-            }
+    report = []
+    for path in fixtures:
+        fixture = _read_json_file(path)
+        body = json.dumps(fixture['payload'], ensure_ascii=False).encode('utf-8')
+        content_type = fixture.get('content_type') or _DEFAULT_TYPE
+        verdict = webhook_rules.evaluate(rules, body, content_type)
+        expected = fixture.get('expect')
+        report.append(
+            dict(
+                fixture=str(path),
+                expect=expected,
+                decision=verdict['decision'],
+                reason=verdict.get('reason', ''),
+                ok=expected in (None, '', verdict['decision']),
+            )
         )
-    return out
+    return report
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
         description='Masked fixtures from real webhook deliveries, and rule checks on them.'
     )
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    e = sub.add_parser('export')
-    e.add_argument('--state-dir', required=True)
-    e.add_argument('--event', required=True)
-    e.add_argument('--expect', required=True, choices=('run', 'filtered', 'invalid', 'duplicate'))
-    e.add_argument('--out', required=True)
-    e.add_argument(
+    commands = parser.add_subparsers(dest='cmd', required=True)
+    exporting = commands.add_parser('export')
+    for flag in ('--state-dir', '--event'):
+        exporting.add_argument(flag, required=True)
+    exporting.add_argument('--expect', required=True, choices=_DECISIONS)
+    exporting.add_argument('--out', required=True)
+    exporting.add_argument(
         '--config',
         help='the hook\'s {"rules": ...}: the paths they read keep their value (never an '
         'identity, customer or credential path)',
     )
-    c = sub.add_parser('check')
-    c.add_argument('--config', required=True, help='a JSON file with the hook\'s {"rules": ...}')
-    c.add_argument('fixtures', nargs='+')
-    a = ap.parse_args(argv)
-    if a.cmd == 'export':
-        config = json.loads(Path(a.config).read_text(encoding='utf-8')) if a.config else None
-        fx = export(Path(a.state_dir), a.event, a.expect, Path(a.out), config)
+    checking = commands.add_parser('check')
+    checking.add_argument(
+        '--config', required=True, help='a JSON file with the hook\'s {"rules": ...}'
+    )
+    checking.add_argument('fixtures', nargs='+')
+    return parser
+
+
+def _report_line(row) -> str:
+    status = 'ok   ' if row['ok'] else 'FAIL '
+    why = f' ({row["reason"]})' if row['reason'] else ''
+    return f'{status}{row["fixture"]}: expected {row["expect"]}, got {row["decision"]}{why}'
+
+
+def main(argv=None) -> int:
+    args = _parser().parse_args(argv)
+    if args.cmd == 'export':
+        config = _read_json_file(args.config) if args.config else None
+        fixture = export(Path(args.state_dir), args.event, args.expect, Path(args.out), config)
         print(
-            f"written {a.out}: read it before committing (headers {sorted(fx['headers'])}; kept for the rules "
-            f"{fx['kept_for_rules']}; not kept {fx['not_kept']})"
+            f'written {args.out}: read it before committing (headers {sorted(fixture["headers"])};'
+            f' kept for the rules {fixture["kept_for_rules"]}; not kept {fixture["not_kept"]})'
         )
         return 0
-    res = check(json.loads(Path(a.config).read_text(encoding='utf-8')), a.fixtures)
-    for r in res:
-        print(
-            ('ok   ' if r['ok'] else 'FAIL ')
-            + f"{r['fixture']}: expected {r['expect']}, got {r['decision']}"
-            + (f" ({r['reason']})" if r['reason'] else '')
-        )
-    return 0 if all(r['ok'] for r in res) else 1
+    results = check(_read_json_file(args.config), args.fixtures)
+    for row in results:
+        print(_report_line(row))
+    return 0 if all(row['ok'] for row in results) else 1
 
 
 if __name__ == '__main__':

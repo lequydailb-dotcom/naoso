@@ -224,7 +224,7 @@ function duPhong(html) {
   );
   check(
     'file-editor.js lấy thư mục từ đường dẫn file đang mở',
-    /thuMuc\s*=\s*ceil\.indexOf\("\/"\)/.test(fsrc),
+    /folder\s*=\s*filePath\.indexOf\(['"]\/['"]\)/.test(fsrc) && /thuMuc: folder/.test(fsrc),
   );
 }
 

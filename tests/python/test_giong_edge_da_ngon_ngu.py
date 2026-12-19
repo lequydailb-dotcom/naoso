@@ -1,17 +1,16 @@
-"""Ô chọn giọng Edge: đúng tên Hoài My/Nam Minh và có đủ 5 giọng đa ngôn ngữ.
+"""Edge voice picker: the real names Hoài My / Nam Minh plus all five multilingual voices.
 
-Vì sao có test này: Edge chỉ có hai giọng tiếng Việt bản địa (HoaiMy,
-NamMinh), nhưng 5 giọng đa ngôn ngữ thế hệ mới (Ava, Emma, Andrew, Brian,
-William) tự nhận tiếng Việt và đọc mượt hơn. Chúng đi cùng đường /tts, không
-cần gì ở server, nên chỗ duy nhất có thể gãy là giao diện: mục chọn thiếu
-value, nhãn i18n thiếu ở một trong hai từ điển (chữ hiện ra là mã khoá), hay
-trang voice-test lệch danh sách. Nhãn giọng nữ mặc định phải là tên thật
-"Hoài My" (trước ghi "Minh Thư", theo yêu cầu sửa cho đúng).
+Why this exists: Edge ships only two native Vietnamese voices (HoaiMy, NamMinh). The five
+newer multilingual voices (Ava, Emma, Andrew, Brian, William) also speak Vietnamese and sound
+smoother. They use the same /tts route and need nothing on the server, so the only thing that
+can break is the UI: an option without a value, a label missing from one of the two
+dictionaries (the raw key shows up instead of text), or a voice-test page that no longer matches.
+The default female voice must be labelled with her real name "Hoài My" (it used to say
+"Minh Thư", which was corrected on request).
 
-bảy thẻ radio đổi thành một ô chọn (#voiceSel) vì bảy thẻ xếp dọc cao gần
-600px cho đúng một lựa chọn. Hợp đồng KHÔNG đổi - vẫn đủ bảy value, vẫn phải
-có nhãn ở cả hai từ điển - chỉ đổi chỗ đọc: <option value=...> thay cho
-<input type=radio>.
+The seven radio cards became a single select (#voiceSel), because seven stacked cards took
+almost 600px for one choice. The contract is unchanged: seven values, a label in both
+dictionaries. Only where it is read moved, from <input type=radio> to <option value=...>.
 """
 
 import json
@@ -20,24 +19,34 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-INDEX = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-VOICE_TEST = (ROOT / 'dashboard' / 'voice-test.html').read_text(encoding='utf-8')
-VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-EN = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
+DASHBOARD = ROOT / 'dashboard'
+
+
+def read_text(*parts):
+    return DASHBOARD.joinpath(*parts).read_text(encoding='utf-8')
+
+
+INDEX = read_text('index.html')
+VOICE_TEST = read_text('voice-test.html')
+VI = json.loads(read_text('i18n', 'vi.json'))
+EN = json.loads(read_text('i18n', 'en.json'))
 
 failures: list[str] = []
 
 
-def expect(name: str, condition: bool) -> None:
-    if condition:
-        print(f'PASS: {name}')
-    else:
-        print(f'FAIL: {name}')
-        failures.append(name)
+def check(label: str, passed: bool) -> None:
+    print(('PASS: ' if passed else 'FAIL: ') + label)
+    if not passed:
+        failures.append(label)
 
 
-GIONG_VIET = ['vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural']
-GIONG_DA_NGON_NGU = {
+def in_both_dictionaries(key):
+    return bool(VI.get(key)) and bool(EN.get(key))
+
+
+NATIVE_VOICES = ['vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural']
+# voice id -> (display name, i18n key of its option label)
+MULTILINGUAL_VOICES = {
     'en-US-AvaMultilingualNeural': ('Ava', 'qs.voice_opt_ava'),
     'en-US-EmmaMultilingualNeural': ('Emma', 'qs.voice_opt_emma'),
     'en-US-AndrewMultilingualNeural': ('Andrew', 'qs.voice_opt_andrew'),
@@ -45,56 +54,61 @@ GIONG_DA_NGON_NGU = {
     'en-AU-WilliamMultilingualNeural': ('William', 'qs.voice_opt_william'),
 }
 
-# Chỉ lấy các <option> BÊN TRONG ô chọn giọng, không quét cả trang.
-_sel = INDEX.split('id="voiceSel"', 1)[1].split('</select>', 1)[0]
-giong = re.findall(r'<option value="([^"]+)"', _sel)
-# an eighth entry "auto" (the voice follows the language being read,
-# voice-lang.js). It is not an Edge voice and must stay last, so the default
-# (first entry) does not change.
-expect("ô chọn giọng: mục cuối là 'auto' (tự động theo thứ tiếng)", giong[-1:] == ['auto'])
-giong = [g for g in giong if g != 'auto']
-expect('ô chọn giọng có đúng 7 giọng Edge, không trùng', len(giong) == 7 and len(set(giong)) == 7)
-expect('hai giọng Việt bản địa còn nguyên và đứng đầu', all(v in giong for v in GIONG_VIET))
-expect('đủ 5 giọng đa ngôn ngữ', set(GIONG_DA_NGON_NGU).issubset(giong))
-# Ô chọn không cần "checked": mục ĐẦU TIÊN là mặc định, và app.js cũng lùi
-# về mục đầu khi giọng đã lưu không còn trong danh sách.
-expect('giọng mặc định là Emma (mục đầu tiên)', giong[0] == 'en-US-EmmaMultilingualNeural')
-expect(
-    'nhãn giọng nữ là tên thật Hoài My, không còn Minh Thư',
+# Only the options inside the voice select count; the rest of the page is ignored.
+picker_html = INDEX.split('id="voiceSel"', 1)[1].split('</select>', 1)[0]
+option_values = re.findall(r'<option value="([^"]+)"', picker_html)
+
+# The eighth option "auto" lets the voice follow the language being read (voice-lang.js). It is
+# not an Edge voice and has to sit last, so the first option, the default, stays the same.
+check(
+    "voice picker: the last option is 'auto' (follows the language)", option_values[-1:] == ['auto']
+)
+edge_voices = [value for value in option_values if value != 'auto']
+check(
+    'voice picker lists exactly 7 Edge voices, no repeats',
+    len(edge_voices) == 7 and len(set(edge_voices)) == 7,
+)
+check('both native Vietnamese voices are still there', all(v in edge_voices for v in NATIVE_VOICES))
+check('all 5 multilingual voices are present', set(MULTILINGUAL_VOICES).issubset(edge_voices))
+# No "checked" attribute is needed: the first option is the default, and app.js falls back to it
+# when a saved voice has left the list.
+check('the default voice is Emma (first option)', edge_voices[0] == 'en-US-EmmaMultilingualNeural')
+check(
+    'the female voice is labelled Hoài My, Minh Thư is gone',
     'Hoài My' in VI.get('qs.voice_opt_hoaimy', '') and 'Minh Thư' not in INDEX,
 )
-expect('nhãn Nam Minh giữ nguyên', 'Nam Minh' in VI.get('qs.voice_opt_namminh', ''))
-for khoa in ('qs.voice_opt_hoaimy', 'qs.voice_opt_namminh'):
-    expect(f'{khoa} có ở CẢ vi.json và en.json', bool(VI.get(khoa)) and bool(EN.get(khoa)))
+check('the Nam Minh label is unchanged', 'Nam Minh' in VI.get('qs.voice_opt_namminh', ''))
+for native_key in ('qs.voice_opt_hoaimy', 'qs.voice_opt_namminh'):
+    check(f'{native_key} exists in BOTH vi.json and en.json', in_both_dictionaries(native_key))
 
-for code, (label, khoa) in GIONG_DA_NGON_NGU.items():
-    expect(
-        f'{label}: mục chọn gọi khoá {khoa}',
-        re.search(rf'value="{re.escape(code)}" data-i18n="{khoa}"', _sel) is not None,
+for voice_id, (name, label_key) in MULTILINGUAL_VOICES.items():
+    option_pattern = rf'value="{re.escape(voice_id)}" data-i18n="{label_key}"'
+    vi_label = VI.get(label_key, '')
+    check(
+        f'{name}: its option uses key {label_key}',
+        re.search(option_pattern, picker_html) is not None,
     )
-    expect(
-        f'{label}: khoá {khoa} có ở CẢ vi.json và en.json',
-        bool(VI.get(khoa)) and bool(EN.get(khoa)),
+    check(
+        f'{name}: key {label_key} exists in BOTH vi.json and en.json',
+        in_both_dictionaries(label_key),
     )
-    expect(
-        f'{label}: nhãn tiếng Việt có tên giọng và ghi rõ đa ngôn ngữ',
-        label in VI.get(khoa, '') and 'đa ngôn ngữ' in VI.get(khoa, ''),
+    check(
+        f'{name}: the Vietnamese label names the voice and says it is multilingual',
+        name in vi_label and 'đa ngôn ngữ' in vi_label,
     )
-    expect(f'{label}: có trong trang voice-test', f'<option value="{code}">' in VOICE_TEST)
+    check(f'{name}: listed on the voice-test page', f'<option value="{voice_id}">' in VOICE_TEST)
 
-expect(
-    'dòng ghi chú giọng đa ngôn ngữ có khoá i18n ở cả hai từ điển',
-    'data-i18n="qs.voice_ml_note"' in INDEX
-    and bool(VI.get('qs.voice_ml_note'))
-    and bool(EN.get('qs.voice_ml_note')),
+check(
+    'the multilingual note line has an i18n key in both dictionaries',
+    'data-i18n="qs.voice_ml_note"' in INDEX and in_both_dictionaries('qs.voice_ml_note'),
 )
-expect('voice-test cũng ghi Hoài My', 'Hoài My' in VOICE_TEST and 'Minh Thư' not in VOICE_TEST)
+check('voice-test says Hoài My as well', 'Hoài My' in VOICE_TEST and 'Minh Thư' not in VOICE_TEST)
 
-# Không có em dash trong chuỗi mới (luật chung của dự án).
-fresh = [VI[key] for key in VI if key.startswith('qs.voice_')] + [
-    EN[key] for key in EN if key.startswith('qs.voice_')
-]
-expect('chuỗi giọng đọc không chứa em dash', all('—' not in text for text in fresh))
+# Project rule: no em dash in any voice string.
+EM_DASH = '\u2014'
+voice_strings = [text for key, text in VI.items() if key.startswith('qs.voice_')]
+voice_strings += [text for key, text in EN.items() if key.startswith('qs.voice_')]
+check('voice strings contain no em dash', all(EM_DASH not in text for text in voice_strings))
 
 if failures:
     print(f'\n{len(failures)} FAIL')

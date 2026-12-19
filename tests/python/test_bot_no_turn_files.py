@@ -97,14 +97,16 @@ record(
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 core = src[src.index('async def _tg_answer_engine(') : src.index('async def _tg_help_text(')]
 
+# Four branch functions (Codex, Claude Code, the API engines, and Antigravity CLI with Grok Build) reply through one
+# helper, `_engine_reply`, which is the only place turn files are gathered.
 record(
-    'the engine core gathers turn files in five branches',
-    core.count('collect_turn_files(') == 5,
-    core.count('collect_turn_files('),
+    'the engine core gathers turn files in one shared reply helper used by every branch',
+    core.count('collect_turn_files(') == 1 and core.count('return _engine_reply(') == 4,
+    (core.count('collect_turn_files('), core.count('return _engine_reply(')),
 )
 record(
-    'CANARY: none of them runs for a full-access bot',
-    core.count('files = [] if _bot_full else channel_context.collect_turn_files(') == 5,
+    'CANARY: it never runs for a full-access bot',
+    'if turn.bot_full:\n        files = []\n    else:\n        files = channel_context.collect_turn_files(' in core,
 )
 
 import main  # noqa: E402

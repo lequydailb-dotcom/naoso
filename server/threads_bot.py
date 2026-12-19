@@ -1,28 +1,34 @@
-"""Threads (Meta) gateway: replies under the owner's Threads posts land in the inbox and the bot can
-answer them publicly. Same shape as `messenger_bot`: Threads POSTs every new reply to a webhook, Naota never polls.
+"""Threads (Meta) channel: replies under the owner's Threads posts reach the inbox, and the bot can
+answer them in public. Built like `messenger_bot`: Threads POSTs each new reply to a webhook, and
+Naota never polls.
 
-Two halves:
-  - `ThreadsBot`: the transport, same contract as `TelegramBot` (start/stop/send_text/send_file). `start()` opens no
-    connection; it checks the token, refreshes it when due and registers the bot under the Threads user id.
-  - `handle_webhook(payload)`: called by `/threads/webhook` in main.py once the signature has been checked. It hands
-    each `replies` notification to the bot registered for the account it is about.
+The two parts:
+  - `ThreadsBot` is the transport, with the `TelegramBot` contract (start/stop/send_text/send_file).
+    `start()` holds no connection open: it checks the token, refreshes it when due, and registers
+    the bot under its Threads user id.
+  - `handle_webhook(payload)` runs from `/threads/webhook` in main.py after the signature passed.
+    Each `replies` notification goes to the bot registered for the account it concerns.
 
-What the platform allows, and so what this does:
-  - Threads has NO private messages in its API. Only replies (comments) under the owner's posts are handled.
-  - Every top-level reply under a post is its own conversation, keyed by that reply's id; a reply under a reply joins
-    its parent's conversation. Naota answers with a reply to that id (create a TEXT container with `reply_to_id`,
-    then publish it). A reply holds 500 characters; longer answers are split.
-  - The bot's own replies come back on the webhook and are skipped, so it never answers itself.
-  - Moderation: a reply can be hidden (`/manage_reply`), not deleted (only the author can delete their reply).
-  - Tokens: the long-lived user token lasts 60 days and is refreshed (`th_refresh_token`) once it is a few weeks
-    old, from the bot's own hourly loop, so a connected account does not die after two months. Only the token in this
-    channel account is refreshed and stored: a token kept elsewhere for the same Threads profile (a posting script's
-    own store, say) is a separate token and is neither read nor written here.
+What the platform permits, and therefore what happens here:
+  - The Threads API has NO private messages, so only replies (comments) under the owner's posts are
+    handled.
+  - A top-level reply under a post is a conversation of its own, keyed by that reply's id; a reply
+    to a reply joins the conversation of its parent. Naota answers with a reply to that id (a TEXT
+    container with `reply_to_id`, then published). One reply holds 500 characters, so a longer
+    answer is split.
+  - The bot's own replies arrive on the webhook too and are skipped, so it never answers itself.
+  - Moderation: a reply can be hidden (`/manage_reply`) but not deleted, which only its author can
+    do.
+  - Tokens: the long-lived user token lasts 60 days. The bot's hourly loop refreshes it
+    (`th_refresh_token`) once it is a few weeks old, so a connected account keeps working past two
+    months. Only the token of this channel account is refreshed and saved; another token for the
+    same Threads profile (one a posting script keeps, say) is separate and never read or written
+    here.
 
-Credentials of one account, as the channel-account store keeps them: "<threads user id> <access token> <app secret>".
-The account meta carries `username`, `app_id`, `comments` ("off" / "inbox" / "reply") and `token_at` (when the token
-was last issued or refreshed).
-"""
+One account's credentials, as the channel-account store holds them:
+"<threads user id> <access token> <app secret>". Its meta carries `username`, `app_id`, `comments`
+("off" / "inbox" / "reply") and `token_at` (when the token was last issued or refreshed)."""
+
 from __future__ import annotations
 
 import asyncio
@@ -31,440 +37,579 @@ import re
 import sys
 import time
 from collections import deque
+from contextlib import suppress
 
 import httpx
 
 import localefmt
 from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
-from whatsapp_bot import verify_signature  # noqa: F401  - same Meta signature scheme, re-exported
+from whatsapp_bot import verify_signature  # noqa: F401 - Meta signs the same way; re-exported
 
-GRAPH_HOST = os.getenv("NAOTA_THREADS_GRAPH", "https://graph.threads.net")
-GRAPH = f"{GRAPH_HOST}/v1.0"
-MAX_REPLY = 490               # Threads takes 500 characters per post
+GRAPH_HOST = os.getenv('NAOTA_THREADS_GRAPH', 'https://graph.threads.net')
+GRAPH = f'{GRAPH_HOST}/v1.0'
+# Threads accepts 500 characters per post.
+MAX_REPLY = 490
 MAX_DEDUPE = 4000
-COMMENT_MODES = ("off", "inbox", "reply")
-COMMENT_MODE_DEFAULT = "inbox"
-REPLIES_FIELD = "replies"
-REFRESH_AFTER = 20 * 86400    # refresh a token once it is 20 days old (it lasts 60, Meta wants it at least a day old)
+COMMENT_MODES = ('off', 'inbox', 'reply')
+COMMENT_MODE_DEFAULT = 'inbox'
+REPLIES_FIELD = 'replies'
+# A token is refreshed at 20 days old: it lives 60, and Meta wants it at least a day old.
+REFRESH_AFTER = 20 * 86400
 
-# Threads user id -> ThreadsBot running for it.
-_REGISTRY: dict = {}
+_APP_SECRET_FORM = re.compile(r'[0-9a-fA-F]{32}')
+_SPACES = re.compile(r'\s+')
+_POST_CACHE_LIMIT = 500
+_TITLE_PREVIEW = 60
+_WAKE_EVERY_S = 3600
+
+# The ThreadsBot serving each Threads user id.
+_REGISTRY: dict[str, ThreadsBot] = {}
 
 
 def registered() -> dict:
-    return dict(_REGISTRY)
+    return _REGISTRY.copy()
 
 
-def split_credentials(raw) -> dict:
-    """"<user id> <access token> <app secret>" -> its parts. Tolerates extra spaces and any order of the last two
-    (the app secret is 32 hex characters, the token is longer)."""
-    parts = [p for p in re.split(r"\s+", str(raw or "").strip()) if p]
-    out = {"user_id": "", "access_token": "", "app_secret": ""}
-    for p in parts:
-        if p.isdigit() and not out["user_id"]:
-            out["user_id"] = p
-        elif re.fullmatch(r"[0-9a-fA-F]{32}", p) and not out["app_secret"]:
-            out["app_secret"] = p
-        elif not out["access_token"]:
-            out["access_token"] = p
-    return out
+def split_credentials(stored) -> dict:
+    """Split "<user id> <access token> <app secret>". Extra spaces are fine, and so is either order
+    of the last two (the app secret is 32 hex characters; the token is longer)."""
+    found = {'user_id': '', 'access_token': '', 'app_secret': ''}
+    pieces = [piece for piece in _SPACES.split(str(stored or '').strip()) if piece]
+    for piece in pieces:
+        if piece.isdigit() and not found['user_id']:
+            found['user_id'] = piece
+        elif _APP_SECRET_FORM.fullmatch(piece) and not found['app_secret']:
+            found['app_secret'] = piece
+        elif not found['access_token']:
+            found['access_token'] = piece
+    return found
 
 
-def join_credentials(user_id: str, token: str, app_secret: str) -> str:
-    return f"{user_id} {token} {app_secret}"
+def join_credentials(uid: str, access_token: str, secret: str) -> str:
+    return f'{uid} {access_token} {secret}'
 
 
-def md_to_plain(text: str) -> str:
-    import messenger_bot
-    return messenger_bot.md_to_plain(text)
+def md_to_plain(markdown: str) -> str:
+    # Messenger already flattens Markdown for a plain-text channel; Threads shares it.
+    from messenger_bot import md_to_plain as flatten
+
+    return flatten(markdown)
 
 
-def _chunks(text: str, size: int = MAX_REPLY) -> list:
-    text = str(text or "").strip()
-    out = []
-    while len(text) > size:
-        cut = text.rfind("\n", 0, size)
-        if cut < size // 2:
-            cut = text.rfind(" ", 0, size)
-        if cut < size // 2:
-            cut = size
-        out.append(text[:cut].strip())
-        text = text[cut:].strip()
-    if text:
-        out.append(text)
-    return out
+def _cut_point(text: str, size: int) -> int:
+    """Where to split text that is longer than size: a newline, else a space, else size."""
+    half = size // 2
+    for separator in ('\n', ' '):
+        position = text.rfind(separator, 0, size)
+        if position >= half:
+            return position
+    return size
 
 
-def comment_mode(account_id: str) -> str:
-    try:
+def _chunks(body: str, limit: int = MAX_REPLY) -> list:
+    rest = str(body or '').strip()
+    parts = []
+    while len(rest) > limit:
+        cut = _cut_point(rest, limit)
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        parts.append(rest)
+    return parts
+
+
+def comment_mode(account: str) -> str:
+    chosen = ''
+    with suppress(Exception):
         import channel_accounts
-        m = str(((channel_accounts.get_account(str(account_id or "")) or {}).get("meta") or {}).get("comments") or "")
-    except Exception:
-        m = ""
-    return m if m in COMMENT_MODES else COMMENT_MODE_DEFAULT
+
+        stored = channel_accounts.get_account(str(account or '')) or {}
+        chosen = str((stored.get('meta') or {}).get('comments') or '')
+    return chosen if chosen in COMMENT_MODES else COMMENT_MODE_DEFAULT
 
 
-def comment_note(post: str = "") -> str:
-    """What the model is told before answering: the reply is public. Model prompt, so Vietnamese only."""
-    post = str(post or "").strip()
-    return ("[Đây là BÌNH LUẬN CÔNG KHAI trên Threads, dưới một bài của tài khoản"
-            + (f' (bài: "{post[:300]}")' if post else "")
-            + ". Câu trả lời của bạn hiện công khai ngay dưới bình luận này, ai cũng đọc được, tối đa 500 ký tự: trả "
-              "lời ngắn gọn, lịch sự, không nêu số điện thoại, địa chỉ hay thông tin riêng của khách. Threads không có "
-              "tin nhắn riêng, cần trao đổi riêng thì mời khách nhắn qua kênh khác của shop.]")
+_NOTE_HEAD = '[Đây là BÌNH LUẬN CÔNG KHAI trên Threads, dưới một bài của tài khoản'
+_NOTE_TAIL = (
+    '. Câu trả lời của bạn hiện công khai ngay dưới bình luận này, ai cũng đọc được, tối đa 500'
+    ' ký tự: trả lời ngắn gọn, lịch sự, không nêu số điện thoại, địa chỉ hay thông tin riêng của'
+    ' khách. Threads không có tin nhắn riêng, cần trao đổi riêng thì mời khách nhắn qua kênh khác'
+    ' của shop.]'
+)
 
 
-def reply_event(value: dict, own_username: str = "", own_id: str = ""):
-    """One `replies` notification value -> the reply it carries, or None.
+def comment_note(post: str = '') -> str:
+    """The line the model reads before answering: its reply is public. It is a model prompt, so it
+    stays in Vietnamese only."""
+    excerpt = str(post or '').strip()
+    quoted = f' (bài: "{excerpt[:300]}")' if excerpt else ''
+    return _NOTE_HEAD + quoted + _NOTE_TAIL
 
-    Skips the account's own replies (every answer Naota sends comes back here). A top-level reply (its parent is the
-    root post) opens its own conversation; a reply under a reply joins its parent's."""
-    v = value or {}
-    rid = str(v.get("id") or "")
-    if not rid:
+
+def _nested_id(value: dict, key: str) -> str:
+    return str((value.get(key) or {}).get('id') or '')
+
+
+def _is_own(value: dict, author: str, own_username: str, own_id: str) -> bool:
+    same_name = bool(own_username and author) and author.lower() == str(own_username).lower()
+    return same_name or (bool(own_id) and _nested_id(value, 'from') == str(own_id))
+
+
+def reply_event(value: dict, own_username: str = '', own_id: str = ''):
+    """The reply one `replies` notification value carries, or None.
+
+    The account's own replies are skipped (every answer Naota sends comes back this way). A
+    top-level reply, whose parent is the root post, starts its own conversation; a reply to a
+    reply joins its parent's."""
+    body = value or {}
+    reply_id = str(body.get('id') or '')
+    author = str(body.get('username') or '')
+    if not reply_id or _is_own(body, author, own_username, own_id):
         return None
-    who = str(v.get("username") or "")
-    if own_username and who and who.lower() == str(own_username).lower():
-        return None
-    if own_id and str((v.get("from") or {}).get("id") or "") == str(own_id):
-        return None
-    root_post = str((v.get("root_post") or {}).get("id") or "")
-    parent = str((v.get("replied_to") or {}).get("id") or "")
-    thread = rid if (not parent or parent == root_post) else parent
-    return {"reply_id": rid, "thread_id": thread, "post_id": root_post, "username": who,
-            "text": str(v.get("text") or "").strip(), "permalink": str(v.get("permalink") or ""),
-            "media_type": str(v.get("media_type") or "")}
+    post_id = _nested_id(body, 'root_post')
+    parent = _nested_id(body, 'replied_to')
+    return dict(
+        reply_id=reply_id,
+        thread_id=parent if parent and parent != post_id else reply_id,
+        post_id=post_id,
+        username=author,
+        text=str(body.get('text') or '').strip(),
+        permalink=str(body.get('permalink') or ''),
+        media_type=str(body.get('media_type') or ''),
+    )
 
 
-def _notifications(payload: dict) -> list:
-    """Every (account id, field, value) a webhook payload carries. Threads sends one notification per request as
-    {"app_id", "topic", "target_id", "values": {"field", "value"}}; the `entry` / `changes` shape the other Meta
-    webhooks use is read too, so a change of envelope does not drop replies."""
-    out = []
-    p = payload or {}
-    vals = p.get("values")
-    for v in (vals if isinstance(vals, list) else [vals] if isinstance(vals, dict) else []):
-        val = (v or {}).get("value") or {}
-        target = str(p.get("target_id") or ((val.get("root_post") or {}).get("owner_id")) or "")
-        out.append((target, str((v or {}).get("field") or ""), val))
-    for entry in p.get("entry") or []:
-        for ch in (entry or {}).get("changes") or []:
-            out.append((str(entry.get("id") or ""), str((ch or {}).get("field") or ""), (ch or {}).get("value") or {}))
-    return out
+def _as_list(values) -> list:
+    if isinstance(values, list):
+        return values
+    if isinstance(values, dict):
+        return [values]
+    return []
 
 
-async def handle_webhook(payload: dict) -> int:
-    """Hand each new reply to the bot of the account it is about. Returns how many were handed over."""
-    n = 0
-    for target, field, value in _notifications(payload):
-        if field != REPLIES_FIELD:
-            continue
-        bot = _REGISTRY.get(target)
-        if not bot:
-            owner = str(((value or {}).get("root_post") or {}).get("owner_id") or "")
-            bot = _REGISTRY.get(owner)
-        if not bot:
-            print(f"[threads] reply for account {target} but no bot runs for it", file=sys.stderr)
-            continue
-        asyncio.create_task(bot._safe_reply(value))
-        n += 1
-    return n
+def _notifications(envelope: dict) -> list:
+    """Every (account id, field, value) in a webhook payload. Threads sends one notification per
+    request, shaped {"app_id", "topic", "target_id", "values": {"field", "value"}}. The `entry` /
+    `changes` shape of the other Meta webhooks is read as well, so a new envelope drops no
+    replies."""
+    body = envelope or {}
+    found = []
+    for item in _as_list(body.get('values')):
+        item = item or {}
+        inner = item.get('value') or {}
+        # The post owner is looked at only when the envelope names no target.
+        target = body.get('target_id') or (inner.get('root_post') or {}).get('owner_id')
+        found.append((str(target or ''), str(item.get('field') or ''), inner))
+    for entry in body.get('entry') or []:
+        for change in (entry or {}).get('changes') or []:
+            change = change or {}
+            found.append(
+                (
+                    str(entry.get('id') or ''),
+                    str(change.get('field') or ''),
+                    change.get('value') or {},
+                )
+            )
+    return found
 
 
-def _err(d: dict, fallback: str) -> str:
-    e = (d or {}).get("error") or {}
-    code = e.get("code")
-    msg = str(e.get("message") or fallback)
-    if str(code) == "190":
-        return localefmt.chu("token Threads hết hạn hoặc bị thu hồi, đăng nhập Threads lại ở thẻ Kết nối Meta (190)",
-                             "the Threads token expired or was revoked, log in to Threads again on the Meta card (190)")
-    if str(code) in ("10", "200"):
-        return localefmt.chu(f"app chưa có quyền này trên Threads ({code}): đăng nhập Threads lại và cấp đủ quyền",
-                             f"the app lacks this Threads permission ({code}): log in to Threads again and grant all")
-    return msg + (f" ({code})" if code else "")
+def _bot_for(account: str, value) -> ThreadsBot | None:
+    serving = _REGISTRY.get(account)
+    if not serving:
+        owner = str(((value or {}).get('root_post') or {}).get('owner_id') or '')
+        serving = _REGISTRY.get(owner)
+    return serving
 
 
-async def whoami(client, token: str) -> dict:
-    """{"ok", "id", "username", "name"} of the token's Threads account, or {"ok": False, "error"}."""
+async def handle_webhook(envelope: dict) -> int:
+    """Give each new reply to the bot of its account. Returns how many were given."""
+    handed = 0
+    for account, field, body in _notifications(envelope):
+        # Only replies are handled; mentions and other fields are ignored.
+        serving = _bot_for(account, body) if field == REPLIES_FIELD else None
+        if serving:
+            asyncio.create_task(serving._safe_reply(body))
+            handed += 1
+        elif field == REPLIES_FIELD:
+            print(f'[threads] reply for account {account} but no bot runs for it', file=sys.stderr)
+    return handed
+
+
+def _err(answer: dict, default: str) -> str:
+    problem = (answer or {}).get('error') or {}
+    code = problem.get('code')
+    text = str(problem.get('message') or default)
+    if str(code) == '190':
+        return localefmt.chu(
+            'token Threads hết hạn hoặc bị thu hồi, đăng nhập Threads lại ở thẻ Kết nối Meta (190)',
+            'the Threads token expired or was revoked, log in to Threads again on the Meta card (190)',
+        )
+    if str(code) in ('10', '200'):
+        return localefmt.chu(
+            f'app chưa có quyền này trên Threads ({code}): đăng nhập Threads lại và cấp đủ quyền',
+            f'the app lacks this Threads permission ({code}): log in to Threads again and grant all',
+        )
+    return f'{text} ({code})' if code else text
+
+
+async def whoami(http, access_token: str) -> dict:
+    """The Threads account behind a token: {"ok", "id", "username", "name"}, or {"ok": False,
+    "error"}."""
+    query = {'fields': 'id,username,name', 'access_token': access_token}
     try:
-        r = await client.get(f"{GRAPH}/me", params={"fields": "id,username,name", "access_token": token})
-        d = r.json() or {}
-    except Exception as e:
-        return {"ok": False, "error": localefmt.chu(f"Không nối được Threads: {e}", f"Could not reach Threads: {e}")}
-    if d.get("error") or not d.get("id"):
-        return {"ok": False, "error": _err(d, "invalid token")}
-    return {"ok": True, "id": str(d["id"]), "username": str(d.get("username") or ""), "name": str(d.get("name") or "")}
+        answer = (await http.get(f'{GRAPH}/me', params=query)).json() or {}
+    except Exception as error:
+        message = localefmt.chu(
+            f'Không nối được Threads: {error}', f'Could not reach Threads: {error}'
+        )
+        return {'ok': False, 'error': message}
+    if answer.get('error') or not answer.get('id'):
+        return {'ok': False, 'error': _err(answer, 'invalid token')}
+    return dict(
+        ok=True,
+        id=str(answer['id']),
+        username=str(answer.get('username') or ''),
+        name=str(answer.get('name') or ''),
+    )
 
 
-async def refresh_token(client, token: str) -> dict:
-    """A fresh 60-day token from a long-lived one. {"ok", "access_token", "expires_in"} or {"ok": False, "error"}."""
+async def refresh_token(http, current: str) -> dict:
+    """A new 60-day token for a long-lived one: {"ok", "access_token", "expires_in"} or
+    {"ok": False, "error"}."""
+    query = {'grant_type': 'th_refresh_token', 'access_token': current}
     try:
-        r = await client.get(f"{GRAPH_HOST}/refresh_access_token",
-                             params={"grant_type": "th_refresh_token", "access_token": token})
-        d = r.json() or {}
-    except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    if d.get("error") or not d.get("access_token"):
-        return {"ok": False, "error": _err(d, "refresh failed")}
-    return {"ok": True, "access_token": str(d["access_token"]), "expires_in": int(d.get("expires_in") or 0)}
+        answer = (await http.get(f'{GRAPH_HOST}/refresh_access_token', params=query)).json() or {}
+    except Exception as error:
+        return {'ok': False, 'error': f'{type(error).__name__}: {error}'}
+    if answer.get('error') or not answer.get('access_token'):
+        return {'ok': False, 'error': _err(answer, 'refresh failed')}
+    lifetime = int(answer.get('expires_in') or 0)
+    return {'ok': True, 'access_token': str(answer['access_token']), 'expires_in': lifetime}
+
+
+def _short_client(seconds: float):
+    return httpx.AsyncClient(timeout=httpx.Timeout(seconds))
+
+
+def _json_or_empty(response) -> dict:
+    body = {}
+    with suppress(Exception):
+        body = response.json() or {}
+    return body
+
+
+def _unpack(answer):
+    """(text, quiet) of what answer_fn returned: a plain answer, or a dict that may ask silence."""
+    if isinstance(answer, dict):
+        return answer.get('text') or '', bool(answer.get('im_lang'))
+    return answer, False
 
 
 class ThreadsBot(HangLuot):
-    def __init__(self, token, chat_id, answer_fn, command_fn=None, callback_fn=None,
-                 download_dir=None, commands=None, precheck_fn=None, event_fn=None,
-                 giau_trang_thai=False, stt_fn=None, **_ignored):
-        creds = split_credentials(token) if not isinstance(token, dict) else dict(token)
-        self.user_id = str(creds.get("user_id") or "")
-        self.token = str(creds.get("access_token") or "")
-        self.app_secret = str(creds.get("app_secret") or "")
-        self.giau_trang_thai = bool(giau_trang_thai)
-        self.chat_ids = parse_chat_ids(chat_id)
-        self.commands = list(commands or [])
-        self.answer_fn = answer_fn
-        self.command_fn = command_fn
+    def __init__(
+        self,
+        token,
+        chat_id,
+        answer_fn,
+        command_fn=None,
+        callback_fn=None,
+        download_dir=None,
+        commands=None,
+        precheck_fn=None,
+        event_fn=None,
+        giau_trang_thai=False,
+        stt_fn=None,
+        **_ignored,
+    ):
+        parts = dict(token) if isinstance(token, dict) else split_credentials(token)
+        self.user_id = str(parts.get('user_id') or '')
+        self.token = str(parts.get('access_token') or '')
+        self.app_secret = str(parts.get('app_secret') or '')
+        self.giau_trang_thai, self.chat_ids = bool(giau_trang_thai), parse_chat_ids(chat_id)
+        self.answer_fn, self.command_fn = answer_fn, command_fn
+        # Threads has no buttons, so there is never a callback.
         self.callback_fn = None
-        self.precheck_fn = precheck_fn
-        self.event_fn = event_fn
-        self.download_dir = download_dir
-        self._task = None
-        self._current = {}
-        self._cho = {}
-        self._stop = False
-        self.status = "off"
-        self.last_error = ""
-        self.bot_id = self.user_id
-        self.bot_username = ""
-        self.loi_danh_tinh = ""
-        self.doc_moi_tin_nhom = False
-        self.last_inbound = 0.0
-        self._seen = set()
-        self._seen_order = deque()
-        self._posts: dict = {}
-        self._client = None
-        self.account_id = ""
+        self.precheck_fn, self.event_fn = precheck_fn, event_fn
+        self.commands, self.download_dir = list(commands or []), download_dir
+        # Turn bookkeeping HangLuot expects: the running turn and the queued batch per chat.
+        self._task, self._current, self._cho, self._stop = None, {}, {}, False
+        self.status, self.last_error = 'off', ''
+        self.bot_id, self.bot_username = self.user_id, ''
+        self.loi_danh_tinh, self.doc_moi_tin_nhom, self.last_inbound = '', False, 0.0
+        self._handled = set()
+        self._handled_order = deque()
+        self._post_texts: dict = {}
+        self._client, self.account_id = None, ''
 
-    # ---- HTTP -------------------------------------------------------------------------
-    async def _post(self, client, path, params) -> dict:
+    def _has_login(self) -> bool:
+        return bool(self.token and self.user_id)
+
+    # ---- Graph calls ------------------------------------------------------------------------
+    async def _post(self, http, endpoint, fields) -> dict:
         try:
-            r = await client.post(f"{GRAPH}/{path}", params={**params, "access_token": self.token})
-            try:
-                d = r.json() or {}
-            except Exception:
-                d = {}
-            if r.status_code >= 300 or d.get("error"):
-                return {"ok": False, "code": ((d.get("error") or {}).get("code") or r.status_code),
-                        "error": _err(d, f"HTTP {r.status_code}")}
-            d["ok"] = True
-            return d
-        except Exception as e:
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            response = await http.post(
+                f'{GRAPH}/{endpoint}', params={**fields, 'access_token': self.token}
+            )
+            answer = _json_or_empty(response)
+            status = response.status_code
+            if status < 300 and not answer.get('error'):
+                answer['ok'] = True
+                return answer
+            code = (answer.get('error') or {}).get('code') or status
+            return {'ok': False, 'code': code, 'error': _err(answer, f'HTTP {status}')}
+        except Exception as error:
+            return {'ok': False, 'error': f'{type(error).__name__}: {error}'}
 
-    async def _reply(self, client, to, text) -> dict:
-        """Publish one TEXT reply under post or reply `to`: create the container, then publish it."""
-        c = await self._post(client, f"{self.user_id}/threads",
-                             {"media_type": "TEXT", "text": text, "reply_to_id": str(to)})
-        if not c.get("ok"):
-            return c
-        if not c.get("id"):
-            return {"ok": False, "error": localefmt.chu("Threads không trả mã bài", "Threads returned no container id")}
-        return await self._post(client, f"{self.user_id}/threads_publish", {"creation_id": str(c["id"])})
+    async def _reply(self, http, parent, body) -> dict:
+        """Publish one TEXT reply under the post or reply `parent`: make the container, then
+        publish it."""
+        draft = {'media_type': 'TEXT', 'text': body, 'reply_to_id': str(parent)}
+        container = await self._post(http, f'{self.user_id}/threads', draft)
+        if not container.get('ok'):
+            return container
+        if not container.get('id'):
+            missing = localefmt.chu('Threads không trả mã bài', 'Threads returned no container id')
+            return {'ok': False, 'error': missing}
+        publish = {'creation_id': str(container['id'])}
+        return await self._post(http, f'{self.user_id}/threads_publish', publish)
 
-    async def hide_reply(self, reply_id, hide: bool = True) -> dict:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            return await self._post(client, f"{reply_id}/manage_reply", {"hide": "true" if hide else "false"})
+    async def hide_reply(self, target, hide: bool = True) -> dict:
+        flag = 'true' if hide else 'false'
+        async with _short_client(30.0) as http:
+            return await self._post(http, f'{target}/manage_reply', {'hide': flag})
 
-    async def _send(self, client, chat, text, reply_markup=None):
-        if not str(text or "").strip() and self.giau_trang_thai:
+    async def _send(self, http, conversation, body, reply_markup=None):
+        if self.giau_trang_thai and not str(body or '').strip():
             return
-        text = md_to_plain(text or localefmt.chu("(không có nội dung)", "(no content)"))
-        for chunk in _chunks(text):
-            d = await self._reply(client, chat, chunk)
-            if not d.get("ok"):
-                self.last_error = d.get("error", "")
-                print(f"[threads send] {d.get('error')}", file=sys.stderr)
+        plain = md_to_plain(body or localefmt.chu('(không có nội dung)', '(no content)'))
+        for piece in _chunks(plain):
+            sent = await self._reply(http, conversation, piece)
+            if not sent.get('ok'):
+                self.last_error = sent.get('error', '')
+                print(f'[threads send] {sent.get("error")}', file=sys.stderr)
                 break
 
     async def send_text(self, chat, text):
-        text = md_to_plain(str(text or "").strip())
-        if not text:
-            return False, "empty message"
-        if not (self.token and self.user_id):
-            return False, localefmt.chu("thiếu tài khoản hoặc token Threads", "missing the Threads account or token")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            for chunk in _chunks(text):
-                d = await self._reply(client, chat, chunk)
-                if not d.get("ok"):
-                    return False, d.get("error", "")
-        return True, ""
+        plain = md_to_plain(str(text or '').strip())
+        if not plain:
+            return False, 'empty message'
+        if not self._has_login():
+            missing = localefmt.chu(
+                'thiếu tài khoản hoặc token Threads', 'missing the Threads account or token'
+            )
+            return False, missing
+        async with _short_client(30.0) as http:
+            for piece in _chunks(plain):
+                sent = await self._reply(http, chat, piece)
+                if not sent.get('ok'):
+                    return False, sent.get('error', '')
+        return True, ''
 
-    async def send_file(self, path, caption="", chat=None):
-        return False, localefmt.chu("Naota chỉ trả lời bình luận Threads bằng chữ", "Naota answers Threads replies with text only")
+    async def send_file(self, path, caption='', chat=None):
+        refusal = localefmt.chu(
+            'Naota chỉ trả lời bình luận Threads bằng chữ',
+            'Naota answers Threads replies with text only',
+        )
+        return False, refusal
 
-    async def _post_text(self, client, post_id) -> str:
-        """The first words of the post a reply sits under, for the inbox title and for the bot. Cached."""
-        if not post_id:
-            return ""
-        if post_id in self._posts:
-            return self._posts[post_id]
-        txt = ""
+    async def _fetch_post_text(self, http, post) -> str:
+        words = ''
+        with suppress(Exception):
+            query = {'fields': 'text', 'access_token': self.token}
+            response = await http.get(f'{GRAPH}/{post}', params=query)
+            words = _SPACES.sub(' ', str((response.json() or {}).get('text') or '')).strip()
+        return words
+
+    async def _post_text(self, http, post) -> str:
+        """The opening words of the post a reply belongs to, for the inbox title and the bot.
+        Cached."""
+        if post and post not in self._post_texts:
+            fetched = await self._fetch_post_text(http, post)
+            if len(self._post_texts) > _POST_CACHE_LIMIT:
+                self._post_texts.clear()
+            self._post_texts[post] = fetched
+        return self._post_texts[post] if post else ''
+
+    # ---- Incoming ---------------------------------------------------------------------------
+    def _seen_before(self, reply_id) -> bool:
+        key = str(reply_id or '')
+        repeat = bool(key) and key in self._handled
+        if key and not repeat:
+            self._handled.add(key)
+            self._handled_order.append(key)
+            while len(self._handled_order) > MAX_DEDUPE:
+                self._handled.discard(self._handled_order.popleft())
+        return repeat
+
+    async def _safe_reply(self, notification):
         try:
-            r = await client.get(f"{GRAPH}/{post_id}", params={"fields": "text", "access_token": self.token})
-            txt = re.sub(r"\s+", " ", str((r.json() or {}).get("text") or "")).strip()
-        except Exception:
-            txt = ""
-        if len(self._posts) > 500:
-            self._posts.clear()
-        self._posts[post_id] = txt
-        return txt
+            await self._on_reply(notification)
+        except Exception as error:
+            print(f'[threads reply] {type(error).__name__}: {error}', file=sys.stderr)
 
-    # ---- Inbound ----------------------------------------------------------------------
-    def _seen_before(self, rid) -> bool:
-        rid = str(rid or "")
-        if not rid:
-            return False
-        if rid in self._seen:
-            return True
-        self._seen.add(rid)
-        self._seen_order.append(rid)
-        while len(self._seen_order) > MAX_DEDUPE:
-            self._seen.discard(self._seen_order.popleft())
-        return False
+    def _conversation_meta(self, event, post) -> dict:
+        preview = post[:_TITLE_PREVIEW] + '...' if len(post) > _TITLE_PREVIEW else post
+        handle = event['username']
+        title = localefmt.chu('Bình luận Threads', 'Threads reply')
+        if preview:
+            title += f': {preview}'
+        return {
+            'platform': 'threads',
+            'chat_id': event['thread_id'],
+            'chat_type': 'private',
+            'chat_title': title,
+            'user_name': '@' + handle if handle else '',
+            'username': handle,
+            'user_id': handle or event['thread_id'],
+            'message_id': event['reply_id'],
+            'bot_username': self.bot_username,
+            'mentioned': False,
+            'reply_to_bot': False,
+            'comment': True,
+            'post_id': event['post_id'],
+            'ghi_chu_dau': comment_note(post),
+        }
 
-    async def _safe_reply(self, value):
-        try:
-            await self._on_reply(value)
-        except Exception as e:
-            print(f"[threads reply] {type(e).__name__}: {e}", file=sys.stderr)
-
-    async def _on_reply(self, value):
-        ev = reply_event(value, self.bot_username, self.user_id)
-        if not ev or self._stop or self._seen_before(ev["reply_id"]):
+    async def _on_reply(self, notification):
+        event = reply_event(notification, self.bot_username, self.user_id)
+        if not event or self._stop or self._seen_before(event['reply_id']):
             return
-        mode = comment_mode(self.account_id)
-        if mode == "off" or not ev["text"]:
+        setting = comment_mode(self.account_id)
+        if setting == 'off' or not event['text']:
             return
         self.last_inbound = time.time()
-        client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))
-        self._client = client
-        post = await self._post_text(client, ev["post_id"])
-        short = (post[:60] + "...") if len(post) > 60 else post
-        name = ("@" + ev["username"]) if ev["username"] else ""
-        meta = {
-            "platform": "threads", "chat_id": ev["thread_id"], "chat_type": "private",
-            "chat_title": localefmt.chu("Bình luận Threads", "Threads reply") + (f": {short}" if short else ""),
-            "user_name": name, "username": ev["username"], "user_id": ev["username"] or ev["thread_id"],
-            "message_id": ev["reply_id"], "bot_username": self.bot_username, "mentioned": False,
-            "reply_to_bot": False, "comment": True, "post_id": ev["post_id"],
-            "ghi_chu_dau": comment_note(post),
-        }
-        if mode == "inbox":
-            meta["log_only"] = True
-            await self.answer_fn(ev["text"], meta, None)
-            return
-        await self._dispatch(client, ev["thread_id"], ev["text"], meta)
+        if not self._client:
+            self._client = _short_client(60.0)
+        http = self._client
+        post = await self._post_text(http, event['post_id'])
+        meta = self._conversation_meta(event, post)
+        if setting == 'inbox':
+            meta['log_only'] = True
+            await self.answer_fn(event['text'], meta, None)
+        else:
+            await self._dispatch(http, event['thread_id'], event['text'], meta)
 
-    # ---- One turn ---------------------------------------------------------------------
-    async def _handle_turn(self, client, chat, text, meta=None):
-        tools = []
-        t0 = time.monotonic()
+    # ---- A turn -----------------------------------------------------------------------------
+    async def _handle_turn(self, http, conversation, prompt, context=None):
+        tools: list[str] = []
+        started = time.monotonic()
 
-        async def progress(txt):
-            name = ten_tool(txt)
-            if name and name not in tools:
-                tools.append(name)
+        async def progress(update):
+            tool = ten_tool(update)
+            if tool and tool not in tools:
+                tools.append(tool)
 
         try:
-            reply = await self.answer_fn(text, meta, progress)
+            reply = await self.answer_fn(prompt, context, progress)
         except asyncio.CancelledError:
             return
-        except Exception as e:
-            print(f"[threads turn failed] {type(e).__name__}: {e}", file=sys.stderr)
-            from telegram_bot import CAU_LOI_NGUOI_THAT
-            reply = (CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f"⚠ {type(e).__name__}: {e}")
-        silent = False
-        if isinstance(reply, dict):
-            silent = bool(reply.get("im_lang"))
-            reply = reply.get("text") or ""
-        if silent and not str(reply or "").strip():
+        except Exception as error:
+            print(f'[threads turn failed] {type(error).__name__}: {error}', file=sys.stderr)
+            import telegram_bot
+
+            hidden = self.giau_trang_thai
+            reply = (
+                telegram_bot.CAU_LOI_NGUOI_THAT if hidden else f'⚠ {type(error).__name__}: {error}'
+            )
+        reply, quiet = _unpack(reply)
+        if quiet and not str(reply or '').strip():
             return
         if not self.giau_trang_thai:
-            reply = with_trace(reply, tools, time.monotonic() - t0)
-        if str(reply or "").strip():
-            await self._send(client, chat, reply)
+            reply = with_trace(reply, tools, time.monotonic() - started)
+        if str(reply or '').strip():
+            await self._send(http, conversation, reply)
 
-    # ---- Lifecycle --------------------------------------------------------------------
-    async def _maybe_refresh(self, client) -> None:
-        """Refresh the 60-day token once it is REFRESH_AFTER old, and store the new one."""
+    # ---- Life cycle -------------------------------------------------------------------------
+    async def _maybe_refresh(self, http) -> None:
+        """Refresh the 60-day token once it is REFRESH_AFTER old, and save the new one."""
         try:
             import channel_accounts
-            a = channel_accounts.get_account(self.account_id) or {}
+
+            account = channel_accounts.get_account(self.account_id) or {}
         except Exception:
             return
-        meta = a.get("meta") or {}
-        if time.time() - float(meta.get("token_at") or 0) < REFRESH_AFTER:
+        meta = account.get('meta') or {}
+        if time.time() - float(meta.get('token_at') or 0) < REFRESH_AFTER:
             return
-        r = await refresh_token(client, self.token)
-        if not r.get("ok"):
-            print(f"[threads refresh] {r.get('error')}", file=sys.stderr)
-            return
-        self.token = r["access_token"]
-        channel_accounts.update_account(self.account_id, {
-            "token": join_credentials(self.user_id, self.token, self.app_secret),
-            "meta": {**meta, "token_at": time.time(), "token_expires": time.time() + (r.get("expires_in") or 0)}})
+        renewed = await refresh_token(http, self.token)
+        if renewed.get('ok'):
+            self.token = renewed['access_token']
+            saved_meta = {
+                **meta,
+                'token_at': time.time(),
+                'token_expires': time.time() + (renewed.get('expires_in') or 0),
+            }
+            credentials = join_credentials(self.user_id, self.token, self.app_secret)
+            update = {'token': credentials, 'meta': saved_meta}
+            channel_accounts.update_account(self.account_id, update)
+        else:
+            print(f'[threads refresh] {renewed.get("error")}', file=sys.stderr)
+
+    def _fail(self, reason: str) -> None:
+        self.status = 'error'
+        self.last_error = self.loi_danh_tinh = reason
+
+    def _take_over(self) -> None:
+        uid = self.user_id
+        previous = _REGISTRY.get(uid)
+        if previous is not None and previous is not self:
+            print(
+                f'[threads] account {uid} was served by another bot; the newest one takes over',
+                file=sys.stderr,
+            )
+        _REGISTRY[uid] = self
+
+    def _leave_registry(self) -> None:
+        uid = self.user_id
+        if _REGISTRY.get(uid) is self:
+            del _REGISTRY[uid]
+
+    async def _keep_fresh(self) -> None:
+        while not self._stop:
+            await asyncio.sleep(_WAKE_EVERY_S)
+            async with _short_client(20.0) as http:
+                await self._maybe_refresh(http)
 
     async def _watch(self):
-        """No connection to hold: Threads pushes. Check the token, then stay registered until stopped, refreshing the
-        token when it is due."""
-        if not (self.token and self.user_id):
-            self.status = "error"
-            self.last_error = self.loi_danh_tinh = localefmt.chu("thiếu token Threads", "missing the Threads token")
+        """There is no connection to hold, since Threads pushes. Check the token, then stay
+        registered until stopped, refreshing the token when it is due."""
+        if not self._has_login():
+            self._fail(localefmt.chu('thiếu token Threads', 'missing the Threads token'))
             return
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
-            await self._maybe_refresh(c)
-            info = await whoami(c, self.token)
-        if not info.get("ok"):
-            self.status = "error"
-            self.last_error = self.loi_danh_tinh = info.get("error", "")
+        async with _short_client(20.0) as http:
+            await self._maybe_refresh(http)
+            profile = await whoami(http, self.token)
+        if not profile.get('ok'):
+            self._fail(profile.get('error', ''))
             return
-        self.bot_username = info.get("username", "")
-        self.loi_danh_tinh = ""
-        old = _REGISTRY.get(self.user_id)
-        if old is not None and old is not self:
-            print(f"[threads] account {self.user_id} was served by another bot; the newest one takes over", file=sys.stderr)
-        _REGISTRY[self.user_id] = self
-        self.status = "polling"
-        self.last_error = ""
+        self.bot_username = profile.get('username', '')
+        self.loi_danh_tinh = ''
+        self._take_over()
+        self.status, self.last_error = 'polling', ''
         try:
-            while not self._stop:
-                await asyncio.sleep(3600)
-                async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
-                    await self._maybe_refresh(c)
+            await self._keep_fresh()
         finally:
-            if _REGISTRY.get(self.user_id) is self:
-                _REGISTRY.pop(self.user_id, None)
+            self._leave_registry()
 
     def start(self):
         self._stop = False
-        self.status = "starting"
-        if not self._task or self._task.done():
+        self.status = 'starting'
+        idle = self._task is None or self._task.done()
+        if idle:
             self._task = asyncio.create_task(self._watch())
 
     def stop(self):
         self._stop = True
-        self.status = "stopped"
-        if _REGISTRY.get(self.user_id) is self:
-            _REGISTRY.pop(self.user_id, None)
-        for t in list(self._current.values()):
-            if t and not t.done():
-                t.cancel()
+        self.status = 'stopped'
+        self._leave_registry()
+        for running in list(self._current.values()):
+            if running and not running.done():
+                running.cancel()
         self._current.clear()
         self._cho.clear()
-        if self._task:
-            self._task.cancel()
-            self._task = None
-        if self._client:
-            c, self._client = self._client, None
-            try:
-                asyncio.get_event_loop().create_task(c.aclose())
-            except Exception:
-                pass
+        task, self._task = self._task, None
+        if task:
+            task.cancel()
+        closing, self._client = self._client, None
+        if closing:
+            with suppress(Exception):
+                asyncio.get_event_loop().create_task(closing.aclose())

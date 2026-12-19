@@ -97,8 +97,8 @@ check(
 );
 
 // ---- 1. Chạy THẬT bustLogos ----
-const bust = bocHam(src, 'function bustLogos(rieng) {');
-const doi = bocHam(src, 'function doiFavicon(v) {');
+const bust = bocHam(src, 'function refreshLogos(custom) {');
+const doi = bocHam(src, 'function swapFavicon(href) {');
 check('bóc được bustLogos và doiFavicon khỏi branding.js', !!bust && !!doi);
 
 const head = taoHead([
@@ -117,13 +117,13 @@ try {
   new Function(
     'document',
     'window',
-    'function doiFavicon(v) {' +
+    'function swapFavicon(href) {' +
       doi.than +
       '}\n' +
-      'function bustLogos(rieng) {' +
+      'function refreshLogos(custom) {' +
       bust.than +
       '}\n' +
-      'bustLogos(true);',
+      'refreshLogos(true);',
   )(doc, {});
 } catch (e) {
   loi = e;

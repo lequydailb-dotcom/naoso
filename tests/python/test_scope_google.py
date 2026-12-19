@@ -185,8 +185,8 @@ check(
 health = (SERVER / 'connect_health.py').read_text(encoding='utf-8')
 check('vòng check sức khoẻ cũng soát scope', 'scope_report' in health)
 oa = (SERVER / 'oauth_mcp.py').read_text(encoding='utf-8')
-check('handle_callback LƯU scope thật được cấp', 'scopes=str(tk.get("scope")' in oa)
-check('refresh giữ scope mới nhất', 'ent["scopes"] = str(tk["scope"])' in oa)
+check('handle_callback LƯU scope thật được cấp', "scopes=str(token.get('scope')" in oa)
+check('refresh giữ scope mới nhất', "ent['scopes'] = str(token['scope'])" in oa)
 
 if _fails:
     print(f'\nFAIL - test_scope_google: {len(_fails)} lỗi: {_fails}')

@@ -1,119 +1,119 @@
-"""Đẩy I/O chặn (SQLite, file) ra luồng phụ để event loop không bao giờ bị giữ (review T1 R5, GOAL mục 10).
+"""Blocking I/O (SQLite, files) moved onto worker threads so the event loop is never held (review T1 R5, GOAL 10).
 
-`run_io` vốn nằm ở `team_runner` (T1). Tách ra đây (T3 hiệu năng) để bộ phán xử (`agent_judge`) và nhịp lớp 3 dùng chung
-mà không import chéo `team_runner`; `team_runner.run_io` vẫn là cùng hàm này.
+``run_io`` started life in ``team_runner`` (T1). It lives here since the T3 performance pass so the judge
+(``agent_judge``) and the layer-3 pulse can share it without importing ``team_runner``; ``team_runner.run_io`` is
+still this very function.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import threading
 from typing import Any, Callable, Optional
 
 
 async def run_io(fn: Callable, *args, undo: Optional[Callable[[Any], Any]] = None, **kwargs) -> Any:
-    """Chạy một đơn vị I/O chặn (SQLite, file) ở luồng phụ, không chặn event loop (review T1, R5).
+    """Run one blocking unit of I/O on a worker thread without blocking the event loop (review T1, R5).
 
-    Bị huỷ (kể cả huỷ lặp) khi luồng phụ còn đang ghi: KHÔNG bỏ đi giữa chừng. Chờ luồng phụ xong hẳn, chạy `undo(kết
-    quả)` nếu có (vd. hoàn lượt vừa giữ chỗ, nhả khoá vừa lấy), rồi mới ném CancelledError. Nhờ vậy không có ghi dở,
-    không nhả khoá trước khi việc ghi kết thúc, không có lượt giữ chỗ mồ côi."""
-    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
-    cancelled = False
-    while True:
+    A cancellation (repeated ones included) that arrives while the thread is still writing does NOT abandon it.
+    The call waits for the thread to finish, runs ``undo(result)`` when given (for example to hand back a slot just
+    reserved or release a lock just taken), and only then raises CancelledError. So nothing is left half written,
+    no lock is released before its write ends, and no reserved slot is orphaned."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    interrupted = False
+    while not work.done():
         try:
-            res = await asyncio.shield(fut)
-            break
+            await asyncio.shield(work)
         except asyncio.CancelledError:
-            if fut.cancelled():
-                # Chính tác vụ luồng phụ đã bị huỷ (event loop đang đóng huỷ MỌI tác vụ): không còn gì để chờ. Trước đây
-                # vòng lặp này quay mãi ở đó (shield một tương lai đã huỷ ném lại ngay).
+            if work.cancelled():
+                # The worker task itself was cancelled (a closing loop cancels every task), so there is nothing left
+                # to wait for. Shielding an already cancelled future raises at once, which used to spin here forever.
                 raise
-            if fut.done() and not fut.cancelled():
-                try:
-                    res = fut.result()
-                except BaseException:  # noqa: BLE001
-                    raise asyncio.CancelledError()
-                cancelled = True
-                break
-            cancelled = True
-        except BaseException:
-            if cancelled:
-                raise asyncio.CancelledError()
-            raise
-    if cancelled:
-        if undo is not None:
-            try:
-                await run_io(undo, res)
-            except asyncio.CancelledError:
-                pass
-            except Exception:  # noqa: BLE001
-                pass
+            interrupted = True
+        except BaseException:  # noqa: BLE001 - the work failed; work.result() below re-raises its error
+            break
+    if not interrupted:
+        return work.result()
+    # Cancelled while the thread ran: its outcome is only used to undo it, and the caller sees the cancel.
+    if work.exception() is not None:
         raise asyncio.CancelledError()
-    return res
+    if undo is not None:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await run_io(undo, work.result())
+    raise asyncio.CancelledError()
 
 
 async def run_io_quiet(fn: Callable, *args, **kwargs) -> Any:
-    """`run_io` cho bước dọn dẹp ở nhánh huỷ hay lỗi (hoàn lượt, chốt lượt): huỷ thêm lần nữa vẫn chờ ghi xong rồi nuốt
-    CancelledError để người gọi tự ném lại đúng lỗi gốc. Trả None khi bị huỷ."""
+    """``run_io`` for clean-up on a cancel or error path (handing back or settling a slot). A further cancel still
+    waits for the write, then swallows CancelledError so the caller re-raises its own original error. Returns None
+    when cancelled."""
     try:
         return await run_io(fn, *args, **kwargs)
     except asyncio.CancelledError:
         return None
 
 
-async def call_hook(fn: Callable, *args, **kwargs) -> Any:
-    """Gọi hàm móc của host (người gửi, bộ xử lý) mà không chặn event loop: coroutine function chạy trên loop; hàm
-    thường (thường làm I/O) chạy ở luồng phụ. Hàm thường trả coroutine thì coroutine đó được chờ trên loop."""
-    if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
+def _running_loop():
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _is_coroutine_callable(fn) -> bool:
+    return inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(
         getattr(fn, '__call__', None)
-    ):
+    )
+
+
+async def call_hook(fn: Callable, *args, **kwargs) -> Any:
+    """Call a host hook (a sender, a handler) without blocking the loop. Coroutine functions run on the loop; plain
+    functions, which usually do I/O, run on a worker thread, and a coroutine they hand back is awaited on the loop."""
+    if _is_coroutine_callable(fn):
         return await fn(*args, **kwargs)
-    got = await run_io(fn, *args, **kwargs)
-    if inspect.isawaitable(got):
-        got = await got
-    return got
+    value = await run_io(fn, *args, **kwargs)
+    return (await value) if inspect.isawaitable(value) else value
 
 
 class LoopMarker:
-    """Ghi một mốc (vd. `ledger.mark_engine`) từ hàm callback ĐỒNG BỘ do engine gọi ngay trước lời gọi model, mà không chặn
-    event loop: trên luồng của loop thì đẩy việc ghi ra luồng phụ và giữ tương lai; ở luồng khác thì ghi luôn. Người gọi
-    `await marker.wait()` trước khi chốt dòng sổ để thứ tự ghi (mốc rồi chốt) không đổi."""
+    """Records a mark (for example ``ledger.mark_engine``) from the SYNCHRONOUS callback an engine fires right before
+    calling the model, without blocking the event loop. On the loop's own thread the write goes to a worker thread
+    and its future is kept; on any other thread it is written straight away. Callers ``await marker.wait()`` before
+    settling the ledger row, so the mark is always written before the settle."""
 
     def __init__(self, write: Callable[[], Any]):
-        self._write = write
+        self._record = write
         self.marked = False
-        self._fut: Optional[asyncio.Future] = None
-        try:
-            self._loop = asyncio.get_running_loop()
-            self._loop_thread = threading.get_ident()
-        except RuntimeError:
-            self._loop, self._loop_thread = None, None
+        self._in_flight: Optional[asyncio.Future] = None
+        self._home_loop = _running_loop()
+        self._home_thread = threading.get_ident() if self._home_loop is not None else None
+
+    def _on_home_thread(self) -> bool:
+        return self._home_loop is not None and threading.get_ident() == self._home_thread
 
     def __call__(self) -> None:
-        if self.marked:
-            return
-        self.marked = True
-        if self._loop is not None and threading.get_ident() == self._loop_thread:
-            self._fut = self._loop.run_in_executor(None, self._write)
-        else:
-            self._write()
+        if not self.marked:
+            self.marked = True
+            if self._on_home_thread():
+                self._in_flight = self._home_loop.run_in_executor(None, self._record)
+            else:
+                self._record()
 
     async def wait(self) -> None:
-        fut = self._fut
-        if fut is None:
+        in_flight = self._in_flight
+        if in_flight is None:
             return
         try:
-            await asyncio.shield(fut)
+            await asyncio.shield(in_flight)
         except asyncio.CancelledError:
-            # Bị huỷ khi mốc đang ghi: chờ ghi xong (không bỏ dở) rồi ném lại huỷ.
-            while not fut.done():
-                try:
-                    await asyncio.shield(fut)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:  # noqa: BLE001
-                    break
+            # cancelled while the mark was being written: let the write end (a failure ends the wait), then pass on
+            # the cancel
+            with contextlib.suppress(Exception):
+                while not in_flight.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.shield(in_flight)
             raise
-        except Exception:  # noqa: BLE001 - ghi mốc lỗi không chặn việc chốt dòng sổ
-            pass
+        except Exception:  # noqa: BLE001 - a failed mark must not stop the ledger row from settling
+            return

@@ -256,7 +256,7 @@ function fakeFetch(status, body, seen) {
   check('không em dash hay en dash', !/[\u2013\u2014]/.test(src));
   check(
     'đăng ký phần judge với khung nhịp của phần P',
-    src.includes('window.NaotaPulseParts.push({ name: "judge", render: render })'),
+    src.includes("window.NaotaPulseParts.push({ name: 'judge', render: render })"),
   );
   const css = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.css'), 'utf8');
   check(

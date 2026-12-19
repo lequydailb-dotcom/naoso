@@ -1,4 +1,9 @@
-"""Private M0, ledger and trial records with observer seams; nothing native or provider-side."""
+"""Durable qualification records over real trial and call ledgers.
+
+The trial fixture is rebuilt inside a qualification Session, so the M0 anchor,
+the encrypted attempt links and the agent call rows are all genuine. Native
+engines and providers are never started.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -11,11 +16,22 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-import improvement_store as improvement_store_mod
+import improvement_store as IM
 from improvement_blobs import AssetUnavailable
 from resonance_store import Principal
-import test_improvement_qualification_session as store_mod
-import test_improvement_trials as task_mod
+import test_improvement_qualification_session as S
+import test_improvement_trials as T
+
+CAPABILITY = 'c' * 64
+WRONG_CAPABILITY = 'd' * 64
+NOT_PRODUCT = 'non_product_execution_domain'
+ATTEMPT_LINK_SQL = (
+    "SELECT result_json FROM improvement_events WHERE operation='native_qualification_attempt'"
+)
+
+
+def _session_clock():
+    return importlib.import_module('improvement_qualification_session').time
 
 
 class QualificationRecordsTests(unittest.TestCase):
@@ -25,197 +41,191 @@ class QualificationRecordsTests(unittest.TestCase):
             'durable domain owner missing',
         )
         self.records = importlib.import_module('improvement_qualification_records')
-        helper = store_mod.QualificationSessionTests()
-        helper.setUp()
-        self.addCleanup(helper.doCleanups)
-        self.session = helper.open(maximum_queries=1)
-        sess = self.session
+        session_suite = S.QualificationSessionTests()
+        session_suite.setUp()
+        self.addCleanup(session_suite.doCleanups)
+        self.session = session = session_suite.open(maximum_queries=1)
 
-        def private_cases(fixture):
-            fixture.root, fixture.rs, fixture.assets = (
-                sess.root,
-                sess.assets.store,
-                sess.assets,
-            )
-            fixture.cases = task_mod.fixtures.IC.CaseStore(fixture.assets)
-            fixture.owner = sess.principal
+        def cases_inside_session(fixture):
+            fixture.root = session.root
+            fixture.rs = session.assets.store
+            fixture.assets = session.assets
+            fixture.cases = T.fixtures.IC.CaseStore(session.assets)
+            fixture.owner = session.principal
             fixture.other = Principal('owner', 'owner', 'foreign-brain')
 
-        with patch.object(task_mod.fixtures.ImprovementCaseTests, 'setUp', private_cases):
-            fixture = task_mod.TrialStoreTests()
-            fixture.setUp()
-        self.fixture = fixture
-        fixture.request['engine_config'] = dict(sess._pin)
-        fixture.request['pins']['engine_config_hash'] = improvement_store_mod._hash(sess._pin)
-        # Durable records are tested with genuinely prepared inputs in the historical
-        # format. Neither baseline5 nor any native pipeline is qualified here.
+        with patch.object(T.fixtures.ImprovementCaseTests, 'setUp', cases_inside_session):
+            self.fixture = T.TrialStoreTests()
+            self.fixture.setUp()
+        request = self.fixture.request
+        request['engine_config'] = dict(session._pin)
+        request['pins']['engine_config_hash'] = IM._hash(session._pin)
+        # The inputs use the historical format 1 on purpose: this suite checks the
+        # durable records only and qualifies neither baseline5 nor a native pipeline.
         self.enterContext(patch('improvement_native_formats.input_version', return_value=1))
-        self.row, self.token = fixture.prepared()
+        self.row, self.token = self.fixture.prepared()
         self.identifier = self.row['trial_id']
-        self.owner, self.trials = sess.principal, fixture.trials
+        self.owner = session.principal
+        self.trials = self.fixture.trials
 
-    def bind(self, row=None, token=None, **changes):
-        row = row or self.row
+    @property
+    def store(self):
+        return self.session.assets.store
+
+    @property
+    def call_id(self):
+        return self.row['attempts'][0]['call_id']
+
+    def write_sql(self, sql, *params):
+        with self.store._Tx(self.store) as tx:
+            tx.execute(sql, params)
+
+    def bind(self, row=None, token=None, **overrides):
+        target = row or self.row
+        capability = overrides.pop('capability_hash', CAPABILITY)
         return self.session.bind_attempt(
             self.trials,
             self.owner,
-            row['trial_id'],
-            expected_generation=row['generation'],
+            target['trial_id'],
+            expected_generation=target['generation'],
             lease_token=token or self.token,
-            capability_hash=changes.pop('capability_hash', 'c' * 64),
-            **changes,
+            capability_hash=capability,
+            **overrides,
         )
 
-    def read(self, assets=None, **changes):
-        return self.records.read_attempt(
-            assets or self.session.assets,
-            self.owner,
-            **{
-                'kind': 'trial',
-                'subject_id': self.identifier,
-                'attempt': 1,
-                'capability_hash': 'c' * 64,
-                **changes,
-            },
-        )
+    def read(self, assets=None, **overrides):
+        query = {
+            'kind': 'trial',
+            'subject_id': self.identifier,
+            'attempt': 1,
+            'capability_hash': CAPABILITY,
+        }
+        query.update(overrides)
+        return self.records.read_attempt(assets or self.session.assets, self.owner, **query)
+
+    def attempt_links(self):
+        with closing(self.store._conn()) as db:
+            return [json.loads(text) for (text,) in db.execute(ATTEMPT_LINK_SQL)]
+
+    def link_blob_path(self, link):
+        return self.session.assets.blobs._path(self.owner.brain_id, link['blob_hash'])
 
     def second(self):
-        f = self.fixture
-        db_row = f.reserve('qualification-second-trial', repeat=2)
-        db_row = self.trials.claim(
-            self.owner, db_row['trial_id'], expected_generation=db_row['generation']
+        """Reserve, claim and prepare a second repeat of the same trial."""
+        trials = self.trials
+        reserved = self.fixture.reserve('qualification-second-trial', repeat=2)
+        trial_id = reserved['trial_id']
+        claimed = trials.claim(self.owner, trial_id, expected_generation=reserved['generation'])
+        token = claimed['lease_token']
+        lease = {'expected_generation': claimed['generation'], 'lease_token': token}
+        manifest = trials.materialize(
+            self.owner, trial_id, baseline_context=self.fixture.context, **lease
         )
-        secret = db_row['lease_token']
-        spec = self.trials.materialize(
-            self.owner,
-            db_row['trial_id'],
-            expected_generation=db_row['generation'],
-            lease_token=secret,
-            baseline_context=f.context,
-        )
-        ticket = self.trials.workspace.prepare(db_row['trial_id'], 1, spec)
-        db_row = self.trials.prepared(
-            self.owner,
-            db_row['trial_id'],
-            expected_generation=db_row['generation'],
-            lease_token=secret,
-            receipt=ticket,
-        )
-        return db_row, secret
+        receipt = trials.workspace.prepare(trial_id, 1, manifest)
+        return trials.prepared(self.owner, trial_id, receipt=receipt, **lease), token
 
-    def test_store_carries_readonly_expected_run_anchor_and_absent_root_may_not_downgrade(self):
-        self.assertEqual(self.session.assets.qualification_anchor, self.session.run_hash)
+    def test_store_carries_readonly_expected_run_anchor_and_missing_root_cannot_downgrade(self):
+        assets = self.session.assets
+        self.assertEqual(assets.qualification_anchor, self.session.run_hash)
         with self.assertRaises(AttributeError):
-            self.session.assets.qualification_anchor = None
-        with self.session.assets.store._Tx(self.session.assets.store) as conn:
-            conn.execute('DROP TRIGGER improvement_events_delete')
-            conn.execute(
+            assets.qualification_anchor = None
+        with self.store._Tx(self.store) as tx:
+            tx.execute('DROP TRIGGER improvement_events_delete')
+            tx.execute(
                 "DELETE FROM improvement_events WHERE operation='native_qualification_session'"
             )
         with self.assertRaises(AssetUnavailable):
-            self.records.read_run(self.session.assets, self.owner)
+            self.records.read_run(assets, self.owner)
 
-    def test_genuine_prepared_attempt_call_binding_is_encrypted_idempotent_and_fresh_readable(self):
-        initial = self.bind()
-        next_one = self.bind()
-        self.assertEqual(initial, next_one)
-        self.assertEqual(initial['run_hash'], self.session.run_hash)
-        self.assertEqual(initial['call_id'], self.row['attempts'][0]['call_id'])
-        self.assertEqual(initial['capability_hash'], 'c' * 64)
-        self.assertEqual(self.read(), initial)
-        with closing(self.session.assets.store._conn()) as conn:
-            db_rows = list(
-                conn.execute(
-                    "SELECT result_json FROM improvement_events WHERE operation='native_qualification_attempt'"
-                )
-            )
-        self.assertEqual(len(db_rows), 1)
-        wrapper = json.loads(db_rows[0][0])
-        unparsed = self.session.assets.blobs._path(
-            self.owner.brain_id, wrapper['blob_hash']
-        ).read_text()
-        self.assertTrue(unparsed.startswith('enc:'))
-        self.assertNotIn(self.identifier, unparsed)
+    def test_real_prepared_attempt_call_binding_is_encrypted_idempotent_and_cold_readable(self):
+        binding = self.bind()
+        replay = self.bind()
+        self.assertEqual(binding, replay)
+        self.assertEqual(binding['run_hash'], self.session.run_hash)
+        self.assertEqual(binding['call_id'], self.call_id)
+        self.assertEqual(binding['capability_hash'], CAPABILITY)
+        self.assertEqual(self.read(), binding)
+        links = self.attempt_links()
+        self.assertEqual(len(links), 1)
+        sealed = self.link_blob_path(links[0]).read_text()
+        self.assertTrue(sealed.startswith('enc:'))
+        self.assertNotIn(self.identifier, sealed)
+
         self.session.close()
-        archived, principal = self.session.open_forensic(
+        archive, archived_owner = self.session.open_forensic(
             self.session.root, expected_run_hash=self.session.run_hash
         )
-        self.assertEqual(principal, self.owner)
-        self.assertEqual(self.read(archived), initial)
+        self.assertEqual(archived_owner, self.owner)
+        self.assertEqual(self.read(archive), binding)
+        # The forensic copy is read only, and only opens for the right run hash.
         with (
-            closing(archived.store._conn()) as conn,
+            closing(archive.store._conn()) as db,
             self.assertRaises(sqlite3.OperationalError),
         ):
-            conn.execute('DELETE FROM agent_calls')
+            db.execute('DELETE FROM agent_calls')
         with self.assertRaises(AssetUnavailable):
             self.session.open_forensic(self.session.root, expected_run_hash='d' * 64)
         with self.assertRaises(PermissionError):
             self.bind()
 
-    def test_two_genuine_attempts_compete_atomically_for_one_budget_and_rerun_costs_no_more(self):
-        next_one, secret = self.second()
+    def test_two_real_attempts_compete_atomically_for_one_budget_and_replay_costs_no_more(self):
+        other_row, other_token = self.second()
+        contenders = ((self.row, self.token), (other_row, other_token))
 
-        def contender(item):
-            db_row, claim = item
+        def try_bind(pair):
+            row, token = pair
             try:
-                return self.bind(db_row, claim)
-            except PermissionError as failure:
-                return str(failure)
+                return self.bind(row, token)
+            except PermissionError as refusal:
+                return str(refusal)
 
-        with ThreadPoolExecutor(max_workers=2) as collection:
-            outcomes = list(collection.map(contender, ((self.row, self.token), (next_one, secret))))
-        self.assertEqual(len([x for x in outcomes if type(x) is dict]), 1, outcomes)
-        self.assertEqual(
-            [x for x in outcomes if type(x) is str], ['qualification_query_budget_exhausted']
-        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(try_bind, contenders))
+        bound = [item for item in outcomes if type(item) is dict]
+        refused = [item for item in outcomes if type(item) is str]
+        self.assertEqual(len(bound), 1, outcomes)
+        self.assertEqual(refused, ['qualification_query_budget_exhausted'])
         winner = 0 if type(outcomes[0]) is dict else 1
-        db_row, claim = ((self.row, self.token), (next_one, secret))[winner]
-        self.assertEqual(contender((db_row, claim)), outcomes[winner])
+        self.assertEqual(try_bind(contenders[winner]), outcomes[winner])
 
-    def test_absent_attempt_link_inside_anchored_store_never_becomes_product_domain(self):
+    def test_missing_attempt_link_inside_anchored_store_never_becomes_product_domain(self):
         with self.assertRaises(AssetUnavailable):
             self.read()
-        with self.assertRaisesRegex(PermissionError, 'non_product_execution_domain'):
+        with self.assertRaisesRegex(PermissionError, NOT_PRODUCT):
             self.records.require_product_store(self.session.assets, self.owner)
-        # A report without a marker still has no effect on this durable fence.
+        # A report without any domain marker does not loosen the durable fence.
         self.assertNotIn('execution_domain', {'verdict': 'pass'})
 
-    def test_alien_owner_pin_capability_and_ledger_binding_decline(self):
+    def test_foreign_owner_pin_capability_and_ledger_binding_refuse(self):
+        stranger = Principal('owner', 'owner', 'foreign')
         with self.assertRaises(PermissionError):
             self.session.bind_attempt(
                 self.trials,
-                Principal('owner', 'owner', 'foreign'),
+                stranger,
                 self.identifier,
                 expected_generation=self.row['generation'],
                 lease_token=self.token,
-                capability_hash='c' * 64,
+                capability_hash=CAPABILITY,
             )
-        with self.session.assets.store._Tx(self.session.assets.store) as conn:
-            conn.execute(
-                "UPDATE agent_calls SET mirror_ref='foreign' WHERE id=?",
-                (self.row['attempts'][0]['call_id'],),
-            )
-        with self.assertRaises(improvement_store_mod.ConflictError):
+        self.write_sql("UPDATE agent_calls SET mirror_ref='foreign' WHERE id=?", self.call_id)
+        with self.assertRaises(IM.ConflictError):
             self.bind()
-        with self.session.assets.store._Tx(self.session.assets.store) as conn:
-            conn.execute(
-                'UPDATE agent_calls SET mirror_ref=? WHERE id=?',
-                ('improvement_trial:' + self.identifier, self.row['attempts'][0]['call_id']),
-            )
+        self.write_sql(
+            'UPDATE agent_calls SET mirror_ref=? WHERE id=?',
+            'improvement_trial:' + self.identifier,
+            self.call_id,
+        )
         self.bind()
         with self.assertRaises(AssetUnavailable):
-            self.read(capability_hash='d' * 64)
-        with self.assertRaises(improvement_store_mod.ConflictError):
-            self.bind(capability_hash='d' * 64)
+            self.read(capability_hash=WRONG_CAPABILITY)
+        with self.assertRaises(IM.ConflictError):
+            self.bind(capability_hash=WRONG_CAPABILITY)
 
-    def test_live_bind_checks_lease_lapse_engine_state_and_session_lapse(self):
-        with self.assertRaises(improvement_store_mod.ConflictError):
+    def test_live_bind_checks_lease_expiry_engine_state_and_session_expiry(self):
+        with self.assertRaises(IM.ConflictError):
             self.bind(token='foreign-lease')
-        with patch.object(
-            importlib.import_module('improvement_qualification_session').time,
-            'time',
-            return_value=self.session.scope()['deadline_at'],
-        ):
+        deadline = self.session.scope()['deadline_at']
+        with patch.object(_session_clock(), 'time', return_value=deadline):
             with self.assertRaisesRegex(PermissionError, 'expired'):
                 self.bind()
         self.bind()
@@ -225,104 +235,96 @@ class QualificationRecordsTests(unittest.TestCase):
             expected_generation=self.row['generation'],
             lease_token=self.token,
         )
-        with self.assertRaises(improvement_store_mod.ConflictError):
+        with self.assertRaises(IM.ConflictError):
             self.bind()
         self.assertEqual(
             self.read()['run_hash'], self.session.run_hash, 'cold history ignores live lease/status'
         )
 
-    def test_fresh_read_authenticates_actual_call_and_encrypted_link_after_workspace_teardown(self):
+    def test_cold_read_authenticates_actual_call_and_encrypted_link_after_workspace_cleanup(self):
         self.bind()
         self.trials.workspace.cleanup(self.identifier, 1)
         self.assertEqual(self.read()['subject_id'], self.identifier)
-        with self.session.assets.store._Tx(self.session.assets.store) as conn:
-            conn.execute(
-                "UPDATE agent_calls SET reason_ref='foreign-call' WHERE id=?",
-                (self.row['attempts'][0]['call_id'],),
-            )
-        with self.assertRaises(improvement_store_mod.ConflictError):
+        self.write_sql("UPDATE agent_calls SET reason_ref='foreign-call' WHERE id=?", self.call_id)
+        with self.assertRaises(IM.ConflictError):
             self.read()
 
-    def test_unanchored_reopen_or_tampered_link_may_not_read_engineering_as_past_product(self):
+    def test_unanchored_reopen_or_corrupt_link_cannot_read_engineering_as_historical_product(self):
         self.bind()
-        regular = improvement_store_mod.ImprovementStore(
-            self.session.assets.store, self.session.assets.blobs
-        )
+        plain_store = IM.ImprovementStore(self.store, self.session.assets.blobs)
         with self.assertRaisesRegex(PermissionError, 'anchor_required'):
-            self.read(regular)
-        with closing(self.session.assets.store._conn()) as conn:
-            wrapper = json.loads(
-                conn.execute(
-                    "SELECT result_json FROM improvement_events WHERE operation='native_qualification_attempt'"
-                ).fetchone()[0]
-            )
-        self.session.assets.blobs._path(self.owner.brain_id, wrapper['blob_hash']).unlink()
+            self.read(plain_store)
+        self.link_blob_path(self.attempt_links()[0]).unlink()
         with self.assertRaises(AssetUnavailable):
             self.read()
 
-    def test_actual_default_trial_product_result_read_and_publication_decline_durable_domain_before_data(
+    def test_actual_default_trial_product_result_read_and_publication_refuse_durable_domain_before_data(
         self,
     ):
         from improvement_trial_results import TrialResults
         from improvement_trial_products import TrialProducts
 
-        outcomes = TrialResults(self.trials)
-        with closing(self.session.assets.store._conn()) as conn:
-            db_row = self.trials._row(conn, self.owner.brain_id, self.identifier)
-            actions = {
-                'cold_read': lambda: outcomes.read(self.owner, self.identifier, 1),
-                'publication': lambda: outcomes.finish(
+        results = TrialResults(self.trials)
+        with closing(self.store._conn()) as db:
+            trial_row = self.trials._row(db, self.owner.brain_id, self.identifier)
+
+            def cold_read():
+                return results.read(self.owner, self.identifier, 1)
+
+            def publication():
+                return results.finish(
                     self.owner,
                     self.identifier,
                     expected_generation=self.row['generation'],
                     lease_token=self.token,
-                    capability_hash='c' * 64,
+                    capability_hash=CAPABILITY,
                     live_guard=lambda: {},
                     checker_registry={},
-                ),
-                'products': lambda: TrialProducts(self.trials)._products(
-                    conn, db_row, principal=self.owner, capability_hash='c' * 64
-                ),
-            }
-            for label, step in actions.items():
-                with (
-                    self.subTest(path=label),
-                    self.assertRaisesRegex(PermissionError, 'non_product_execution_domain'),
-                ):
-                    step()
+                )
 
-    def test_valid_checksum_materialization_deviation_is_refused_before_binding(self):
-        with self.session.assets.store._Tx(self.session.assets.store) as conn:
-            conn.execute(
-                'UPDATE improvement_trial_attempts SET materialization_hash=? WHERE trial_id=?',
-                ('e' * 64, self.identifier),
-            )
-        with self.assertRaises(improvement_store_mod.ConflictError):
+            def products():
+                return TrialProducts(self.trials)._products(
+                    db, trial_row, principal=self.owner, capability_hash=CAPABILITY
+                )
+
+            for path in (cold_read, publication, products):
+                with (
+                    self.subTest(path=path.__name__),
+                    self.assertRaisesRegex(PermissionError, NOT_PRODUCT),
+                ):
+                    path()
+
+    def test_valid_digest_materialization_drift_is_refused_before_binding(self):
+        self.write_sql(
+            'UPDATE improvement_trial_attempts SET materialization_hash=? WHERE trial_id=?',
+            'e' * 64,
+            self.identifier,
+        )
+        with self.assertRaises(IM.ConflictError):
             self.bind()
 
-    def test_sluggish_exact_rerun_may_not_cross_run_deadline_or_closed_session(self):
+    def test_slow_exact_replay_cannot_cross_run_deadline_or_closed_session(self):
         self.bind()
-        pristine = self.session.assets.blobs.read
-        for delta in ('deadline', 'close'):
-            with self.subTest(change=delta):
-                clock = [self.session.scope()['created_at'] + 1]
+        real_read = self.session.assets.blobs.read
+        for change in ('deadline', 'close'):
+            with self.subTest(change=change):
+                now = [self.session.scope()['created_at'] + 1]
 
-                def delayed(*positional):
-                    unparsed = pristine(*positional)
-                    if b'"call_binding"' in unparsed:
-                        if delta == 'close':
+                def read_then_interfere(*args):
+                    payload = real_read(*args)
+                    if b'"call_binding"' in payload:
+                        # The binding blob is being replayed: end the run mid-read.
+                        if change == 'close':
                             self.session.close()
                         else:
-                            clock[0] = self.session.scope()['deadline_at']
-                    return unparsed
+                            now[0] = self.session.scope()['deadline_at']
+                    return payload
 
                 with (
+                    patch.object(_session_clock(), 'time', side_effect=lambda: now[0]),
                     patch.object(
-                        importlib.import_module('improvement_qualification_session').time,
-                        'time',
-                        side_effect=lambda: clock[0],
+                        self.session.assets.blobs, 'read', side_effect=read_then_interfere
                     ),
-                    patch.object(self.session.assets.blobs, 'read', side_effect=delayed),
                 ):
                     with self.assertRaises(PermissionError):
                         self.bind()

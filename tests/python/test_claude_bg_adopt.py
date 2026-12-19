@@ -200,7 +200,7 @@ check('a lingering process closes at its cap', closed and seconds < 2, seconds)
 claude_warm_src = read_server('claude_warm.py')
 check(
     'a turn that ends with tasks running lingers instead of closing',
-    'elif linger and handle.alive():' in claude_warm_src
+    'if turn.linger and handle.alive():' in claude_warm_src
     and '_linger(handle, completion)' in claude_warm_src,
 )
 
@@ -230,7 +230,7 @@ if T.POSIX:
 ENGINE_LAUNCH_LINES = [
     ('claude_cli.py', 'env=_mark_env(codex_env('),
     ('codex_steer.py', 'env = cc._mark_env(env, tag)'),
-    ('codex_steer.py', 'tien_trinh_nen.note_mark(cli.tag, tien_trinh_nen.mark_for(cli.tag))'),
+    ('codex_steer.py', 'tien_trinh_nen.note_mark(tag, tien_trinh_nen.mark_for(tag))'),
     ('grok_cli.py', 'env=_mark_env(_grok_env('),
     ('antigravity_cli.py', 'tien_trinh_nen.mark_env(base, self.tag)'),
 ]

@@ -97,12 +97,12 @@ check(
 # diff itself still runs there, so an assistant the partner made without a model still gets one picked.
 _main = (SERVER / 'main.py').read_text(encoding='utf-8')
 _diff_at = _main.find(
-    '_doi = await asyncio.to_thread(change_receipt.diff, _cap_snap, _brain_root(brain),'
+    'made = await asyncio.to_thread(change_receipt.diff, t.caps_before, _brain_root(t.brain),'
 )
-_pick_at = _main.find('_am = await asyncio.to_thread(_apply_auto_agent_model,', _diff_at)
+_pick_at = _main.find('picked = await asyncio.to_thread(_apply_auto_agent_model,', _diff_at)
 _push_at = _main.find(
-    'if _doi and not (_persona and _persona[0] == "agent"):\n'
-    '                        await push_to_chat(conv_sid, change_receipt.receipt_text(_doi),',
+    'if made and not t.agent_chat:\n'
+    '            await push_to_chat(t.sid, change_receipt.receipt_text(made),',
     _pick_at,
 )
 check("a partner's own chat gets no receipt line, other chats still do", _push_at > 0)

@@ -1,20 +1,23 @@
-"""Automatic learning from owner chat: skills, agents and workflows improve themselves from real mistakes.
+"""Self-improvement from the owner's own chats: skills, agents and workflows get better from real slips.
 
-Design: Naota learns while the owner talks to it, with nobody approving anything. The flow:
+Nobody signs off on anything here; Naota learns while it works. In three stages:
 
-1. Episodes. A chat turn that loaded a skill, an agent chat turn, or a finished workflow run is recorded. The owner's
-   next message in that chat is stored with it as the follow-up (a correction, a redo, a complaint).
-2. Judge. Later, a text-only call reads the episode and says `ok`, `mistake` or `unsure`. A mistake comes with what
-   went wrong, the right behaviour and one self-contained test case.
-3. Learning run. After enough mistakes on one target, Naota writes its own cases with grading criteria, runs the
-   loop (Harness² sequential recursion, baseline wins ties, sealed paired verdict, regression gate) with a
-   grader call, and applies the result only when the verdict is "helped". The old version is kept for undo.
+1. Record. Each chat turn that loaded a skill, each turn of an agent chat and each finished workflow
+   run the owner started becomes an episode. Whatever the owner writes next in that chat is kept as
+   its follow-up, because a correction, a redo or a complaint is the signal we learn from.
+2. Review. Later a text-only model call reads the episode and answers `ok`, `mistake` or `unsure`.
+   A mistake comes back with what went wrong, what the right behaviour was and one test case that
+   stands on its own.
+3. Improve. Once a target has gathered enough mistakes, Naota writes a test set with grading
+   criteria and runs the improvement loop (Harness² sequential recursion; ties go to the current
+   version; a sealed, paired verdict; a regression gate). The new text goes live only on a "helped"
+   verdict, and the previous text is kept so the owner can undo.
 
-Everything runs text-only (no tools, no MCP), so learning cannot send, buy or post anything. Hard caps keep the
-cost bounded: judgments and runs per day, a cool-down per target, a minimum number of mistakes.
+No step uses tools or MCP, so learning can never send, buy or publish anything. Daily caps on
+reviews and runs, a rest period per target and a minimum mistake count keep the spending small.
 
-Engines and file access come from the host (`Host`), so tests run on fakes and the product runs on the brain's
-selected engine.
+The server hands in engines and file access through `Host`; tests pass fakes, the product passes
+the brain's chosen engine.
 """
 
 from __future__ import annotations
@@ -33,129 +36,180 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import improvement_loop as L
+from improvement_store import ConflictError
 
+# Limits. Each one bounds how much model time learning may spend.
 JUDGE_PER_DAY = 40
 RUNS_PER_DAY = 1
 MIN_MISTAKES = 3
 COOL_DOWN_S = 3 * 86400
 SKIP_UNTESTABLE_S = 14 * 86400
-READY_AFTER_S = 2 * 3600  # judged without a follow-up after this long
-EXPIRE_AFTER_S = 7 * 86400  # never judged: dropped
+# An episode with no follow-up is reviewed once it is this old.
+READY_AFTER_S = 2 * 3600
+# An episode still unreviewed at this age is given up on.
+EXPIRE_AFTER_S = 7 * 86400
 MISTAKE_TTL_S = 30 * 86400
 JUDGE_BATCH = 3
 JUDGE_ATTEMPTS = 3
-MIN_CASES, MAX_CASES = 16, 24
-MIN_SEALED, MIN_TUNING = 10, 3
+MIN_CASES = 16
+MAX_CASES = 24
+MIN_SEALED = 10
+MIN_TUNING = 3
 TEXT_LIMIT = 6000
 KINDS = ('skill', 'agent', 'workflow')
 KEEP_EPISODES_S = 30 * 86400
-_PLACEHOLDER = re.compile(r'\{\{\s*\w+\s*\}\}')
-_NOT_OWNER_CHANNELS = ('team', 'teammate', 'bot', 'chatbot')
+
+_TEMPLATE_SLOT = re.compile(r'\{\{\s*\w+\s*\}\}')
+# Channels where the speaker is not the owner: nothing said there is a correction from the owner.
+_FOREIGN_CHANNELS = ('team', 'teammate', 'bot', 'chatbot')
+_SKILL_FILE = re.compile(r'(?:^|[\\/])skills[\\/]([^\\/]+)[\\/]SKILL\.md$', re.IGNORECASE)
+_EPISODE_INSERT = (
+    'INSERT INTO episodes(id, brain, kind, slug, session_id, answer_mid, request, answer, '
+    'follow_up, extra, created_at, state, verdict, judged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+)
+
+# The server installs a callback here: (brain root, session id, skill slug) -> None.
+SKILL_USE_HOOK = [None]
 
 
 class EngineError(Exception):
-    """A model call failed: the work stays queued for a later tick."""
+    """A model call failed; the episode stays in the queue and is tried again later."""
 
 
 def placeholders(text: str) -> set:
-    return set(_PLACEHOLDER.findall(text or ''))
+    return set(_TEMPLATE_SLOT.findall(text or ''))
 
 
 def check_candidate(kind: str, text: str, original: str) -> str:
-    """Every text Naota would put live is checked like an owner-applied procedure: no host markers, no wording that
-    overrides the owner, no settings lines; a workflow task keeps exactly the placeholders it had."""
+    """Screen any text before it can go live, the same way an owner-applied procedure is screened:
+    no host markers, nothing that overrules the owner, no settings lines. A workflow task must keep
+    exactly the placeholders it started with."""
     import improvement_agent
 
     if kind == 'agent':
         return improvement_agent.validate_procedure(text)
-    reason = improvement_agent.unsafe_reason(text, original)
-    if reason:
-        raise ValueError(reason)
+    problem = improvement_agent.unsafe_reason(text, original)
+    if problem:
+        raise ValueError(problem)
     if kind == 'workflow' and placeholders(text) != placeholders(original):
         raise ValueError('workflow_placeholders_changed')
     return text
 
 
-SKILL_USE_HOOK = [None]  # set by the host: (brain root, session id, slug) -> None
-
-
 def note_skill_use_hook(root, session_id: str, slug: str) -> None:
-    if SKILL_USE_HOOK[0] is not None:
-        SKILL_USE_HOOK[0](root, session_id, slug)
-
-
-_SKILL_PATH = re.compile(r'(?:^|[\\/])skills[\\/]([^\\/]+)[\\/]SKILL\.md$', re.IGNORECASE)
+    callback = SKILL_USE_HOOK[0]
+    if callback is not None:
+        callback(root, session_id, slug)
 
 
 def skill_from_tool(name: str, args: dict) -> str:
-    """The skill slug a native engine tool call loads, or "": Claude Code's `Skill` tool, a read of
-    `skills/<slug>/SKILL.md`, or the hub's `naota_use_skill` seen from the CLI side."""
+    """Which skill a native engine tool call loads, or "". Covers Claude Code's `Skill` tool and a
+    plain read of `skills/<slug>/SKILL.md`. The hub's own `naota_use_skill` is left out on purpose:
+    the hub records that one itself with a checked slug."""
     if not isinstance(args, dict):
         return ''
     if name == 'Skill':
-        return (
-            str(args.get('skill') or args.get('command') or args.get('name') or '')
-            .strip()
-            .lstrip('/')
-        )
+        chosen = args.get('skill') or args.get('command') or args.get('name') or ''
+        return str(chosen).strip().lstrip('/')
     if name.endswith('naota_use_skill'):
-        return ''  # the hub records it itself, with the verified slug
-    if name in ('Read', 'read_file', 'naota_read_file'):
-        match = _SKILL_PATH.search(str(args.get('file_path') or args.get('path') or ''))
-        return match.group(1) if match else ''
-    return ''
+        return ''
+    if name not in ('Read', 'read_file', 'naota_read_file'):
+        return ''
+    found = _SKILL_FILE.search(str(args.get('file_path') or args.get('path') or ''))
+    return found.group(1) if found else ''
 
 
-from improvement_store import ConflictError  # noqa: E402 - target changed since Naota wrote it, or nothing to undo
-
-
-def _today(clock) -> str:
+def _day_of(clock) -> str:
     return time.strftime('%Y-%m-%d', time.localtime(clock()))
 
 
-def _sha(text: str) -> str:
+def _digest(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def _cut(text, limit: int = TEXT_LIMIT) -> str:
+def _clip(text, limit: int = TEXT_LIMIT) -> str:
     text = str(text or '')
-    return text if len(text) <= limit else text[:limit] + '\n[...]'
+    if len(text) <= limit:
+        return text
+    return text[:limit] + '\n[...]'
 
 
 def parse_json(text: str):
-    """The first JSON object in a model answer (fenced or bare)."""
+    """Pull the first JSON object out of a model reply, fenced or not."""
     text = str(text or '')
-    start, end = text.find('{'), text.rfind('}')
-    if start < 0 or end <= start:
+    first = text.find('{')
+    last = text.rfind('}')
+    if first < 0 or last <= first:
         raise ValueError('no_json')
-    return json.loads(text[start : end + 1])
+    return json.loads(text[first : last + 1])
 
 
 def target_key(kind: str, slug: str, step: int = -1) -> str:
-    return f'{kind}:{slug}' + (f'#{step}' if kind == 'workflow' else '')
+    key = f'{kind}:{slug}'
+    if kind == 'workflow':
+        key += f'#{step}'
+    return key
 
 
-# -- storage -----------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------------------------
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS skill_uses(session_id TEXT, brain TEXT, slug TEXT, ts REAL,
-    PRIMARY KEY(session_id, brain, slug));
-CREATE TABLE IF NOT EXISTS episodes(id TEXT PRIMARY KEY, brain TEXT, kind TEXT, slug TEXT, session_id TEXT,
-    answer_mid INTEGER, request TEXT, answer TEXT, follow_up TEXT, extra TEXT, created_at REAL,
-    state TEXT, verdict TEXT, judged_at REAL, attempts INTEGER DEFAULT 0);
-CREATE INDEX IF NOT EXISTS episodes_state ON episodes(state, created_at);
-CREATE INDEX IF NOT EXISTS episodes_session ON episodes(session_id, state);
-CREATE TABLE IF NOT EXISTS mistakes(id TEXT PRIMARY KEY, brain TEXT, target TEXT, kind TEXT, slug TEXT, step INTEGER,
-    episode_id TEXT, what TEXT, right_way TEXT, case_prompt TEXT, criteria TEXT, created_at REAL, run_id TEXT);
-CREATE INDEX IF NOT EXISTS mistakes_target ON mistakes(brain, target, run_id);
-CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, brain TEXT, target TEXT, kind TEXT, slug TEXT, step INTEGER,
-    state TEXT, started_at REAL, finished_at REAL, verdict TEXT, report TEXT, applied INTEGER DEFAULT 0,
-    undo TEXT, new_hash TEXT, undone_at REAL, error TEXT, proposal TEXT, base_sha TEXT);
-CREATE INDEX IF NOT EXISTS runs_target ON runs(brain, target, started_at);
-CREATE TABLE IF NOT EXISTS counters(brain TEXT, day TEXT, judged INTEGER DEFAULT 0, runs INTEGER DEFAULT 0,
-    PRIMARY KEY(brain, day));
-CREATE TABLE IF NOT EXISTS skips(brain TEXT, target TEXT, until REAL, reason TEXT, PRIMARY KEY(brain, target));
-"""
+# Table name -> (columns, primary key). Column order matters: some inserts are positional.
+_TABLES = {
+    'skill_uses': (
+        'session_id TEXT, brain TEXT, slug TEXT, ts REAL',
+        'session_id, brain, slug',
+    ),
+    'episodes': (
+        'id TEXT PRIMARY KEY, brain TEXT, kind TEXT, slug TEXT, session_id TEXT, '
+        'answer_mid INTEGER, request TEXT, answer TEXT, follow_up TEXT, extra TEXT, '
+        'created_at REAL, state TEXT, verdict TEXT, judged_at REAL, attempts INTEGER DEFAULT 0',
+        '',
+    ),
+    'mistakes': (
+        'id TEXT PRIMARY KEY, brain TEXT, target TEXT, kind TEXT, slug TEXT, step INTEGER, '
+        'episode_id TEXT, what TEXT, right_way TEXT, case_prompt TEXT, criteria TEXT, '
+        'created_at REAL, run_id TEXT',
+        '',
+    ),
+    'runs': (
+        'id TEXT PRIMARY KEY, brain TEXT, target TEXT, kind TEXT, slug TEXT, step INTEGER, '
+        'state TEXT, started_at REAL, finished_at REAL, verdict TEXT, report TEXT, '
+        'applied INTEGER DEFAULT 0, undo TEXT, new_hash TEXT, undone_at REAL, error TEXT, '
+        'proposal TEXT, base_sha TEXT',
+        '',
+    ),
+    'counters': (
+        'brain TEXT, day TEXT, judged INTEGER DEFAULT 0, runs INTEGER DEFAULT 0',
+        'brain, day',
+    ),
+    'skips': ('brain TEXT, target TEXT, until REAL, reason TEXT', 'brain, target'),
+}
+_INDEXES = (
+    ('episodes_state', 'episodes', 'state, created_at'),
+    ('episodes_session', 'episodes', 'session_id, state'),
+    ('mistakes_target', 'mistakes', 'brain, target, run_id'),
+    ('runs_target', 'runs', 'brain, target, started_at'),
+)
+# Columns added after the first release; older databases get them on open.
+_ADDED_COLUMNS = (
+    ('episodes', 'attempts', 'INTEGER DEFAULT 0'),
+    ('runs', 'proposal', 'TEXT'),
+    ('runs', 'base_sha', 'TEXT'),
+)
+
+
+def _schema_sql() -> str:
+    statements = []
+    for table, (columns, key) in _TABLES.items():
+        body = columns + (f', PRIMARY KEY({key})' if key else '')
+        statements.append(f'CREATE TABLE IF NOT EXISTS {table}({body});')
+        # Each table's indexes right after it, so the database is laid out as it always was.
+        for name, indexed, columns in _INDEXES:
+            if indexed == table:
+                statements.append(f'CREATE INDEX IF NOT EXISTS {name} ON {table}({columns});')
+    return '\n'.join(statements)
 
 
 class Store:
@@ -163,15 +217,12 @@ class Store:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        with self._conn() as c:
-            c.executescript(_SCHEMA)
-            for table, column, kind in (
-                ('episodes', 'attempts', 'INTEGER DEFAULT 0'),
-                ('runs', 'proposal', 'TEXT'),
-                ('runs', 'base_sha', 'TEXT'),
-            ):
-                if column not in {r[1] for r in c.execute(f'PRAGMA table_info({table})')}:
-                    c.execute(f'ALTER TABLE {table} ADD COLUMN {column} {kind}')
+        with self._conn() as conn:
+            conn.executescript(_schema_sql())
+            for table, column, declaration in _ADDED_COLUMNS:
+                present = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+                if column not in present:
+                    conn.execute(f'ALTER TABLE {table} ADD COLUMN {column} {declaration}')
 
     def _conn(self):
         conn = sqlite3.connect(self.path, timeout=15)
@@ -179,45 +230,55 @@ class Store:
         return conn
 
     def write(self, fn):
-        with self._lock, closing(self._conn()) as c:
-            with c:
-                return fn(c)
+        """Run `fn(connection)` inside one transaction; writers take turns."""
+        with self._lock, closing(self._conn()) as conn:
+            with conn:
+                return fn(conn)
 
     def read(self, sql: str, args=()) -> list:
-        with closing(self._conn()) as c:
-            return [dict(r) for r in c.execute(sql, args).fetchall()]
+        with closing(self._conn()) as conn:
+            return [dict(row) for row in conn.execute(sql, args).fetchall()]
 
 
-# -- host --------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# What the server provides
+# ---------------------------------------------------------------------------------------------
 
 
 @dataclass
 class Host:
-    """Everything the learner needs from the server. All callables are synchronous; the learner runs in a worker
-    thread with no event loop."""
+    """The server side of the learner. Every callable is synchronous: the learner lives in a worker
+    thread that has no event loop."""
 
-    text_call: Callable[[str, str], str]  # (system, prompt) -> text, brain's engine, text only
-    engine_ready: Callable[[str], None]  # brain -> None, raises PermissionError when unusable
-    policy_on: Callable[[str], bool]  # brain -> learning allowed (improvement policy not "off")
-    skill_protected: Callable[[str, str], bool]  # (brain, slug) -> system/pack skill: never touched
-    workflows_dir: Callable[[str], Path]  # brain -> folder of workflow files
-    agent_text: Callable[[str, str], str]  # (brain, slug) -> agent file text ("" when missing)
-    agent_procedure: Callable[
-        [str, str], dict
-    ]  # (brain, slug) -> {"text", "overlay_id", "procedure_id", "generation"}
-    agent_apply: Callable[
-        [str, str, str, dict], dict
-    ]  # (brain, slug, text, overlay the run started from) -> undo info
-    agent_undo: Callable[[str, dict], None]  # (brain, undo info) -> None
-    reaction: Callable[[str, int], str] = (
-        lambda session_id, mid: ''
-    )  # owner's reaction on an answer, as text
+    # (system, prompt) -> text, on the brain's engine, text only
+    text_call: Callable[[str, str], str]
+    # brain -> None; raises PermissionError when the engine cannot be used
+    engine_ready: Callable[[str], None]
+    # brain -> whether learning is allowed (the improvement policy is not "off")
+    policy_on: Callable[[str], bool]
+    # (brain, slug) -> a system or pack skill, which learning never edits
+    skill_protected: Callable[[str, str], bool]
+    # brain -> folder holding the workflow files
+    workflows_dir: Callable[[str], Path]
+    # (brain, slug) -> the agent file's text, "" when there is none
+    agent_text: Callable[[str, str], str]
+    # (brain, slug) -> {"text", "overlay_id", "procedure_id", "generation"}
+    agent_procedure: Callable[[str, str], dict]
+    # (brain, slug, text, overlay the run started from) -> undo info
+    agent_apply: Callable[[str, str, str, dict], dict]
+    # (brain, undo info) -> None
+    agent_undo: Callable[[str, dict], None]
+    # (session id, message id) -> the owner's reaction to that answer, as text
+    reaction: Callable[[str, int], str] = lambda session_id, mid: ''
     workflow_run: Callable[[str], Optional[dict]] = lambda run_id: None
-    backups: Path = None  # folder for skill/workflow backups
-    # The background model the Models page sets for "tự học": judging, writing cases, grading and writing the
-    # revision run here; only doing the test work runs on text_call (the brain's own engine). None = text_call.
+    # Where skill and workflow backups go.
+    backups: Path = None
+    # The background model chosen for self-learning on the Models page. Reviewing, writing cases,
+    # grading and drafting revisions use it; only the test work itself runs on text_call, the
+    # brain's own engine. None means text_call does everything.
     background_call: Optional[Callable[[str, str], str]] = None
-    # The owner's "Tự học" page: on/off, write mode (dry-run | suggest | auto) and which kinds may learn.
+    # The owner's "Tự học" page: switched on or not, the write mode (dry-run | suggest | auto) and
+    # which kinds of target may learn.
     settings: Callable[[str], dict] = lambda brain: {
         'enabled': True,
         'mode': 'auto',
@@ -225,155 +286,223 @@ class Host:
     }
 
 
-# -- prompts -----------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------------------------
+
+_TARGET_DESCRIPTION = {
+    'skill': 'a skill (instructions the assistant loaded for this turn)',
+    'agent': 'an assistant persona with its learned procedure',
+    'workflow': 'a workflow (a chain of steps, each run by an assistant)',
+}
+
+_JUDGE_RULES = (
+    'You review one piece of work an AI assistant did for its owner and decide whether the target '
+    'below caused a mistake that better instructions would have avoided.\n'
+)
+_JUDGE_DEFINITION = (
+    'Say "mistake" only when the work was wrong or not what the owner wanted (the owner\'s '
+    "follow-up or reaction shows it, or the answer clearly breaks the request or the target's own "
+    'instructions) AND clearer or different instructions in the target would have prevented it. '
+    'A tool outage, missing data or the owner simply changing the subject is not a mistake of the '
+    'target. When unsure, say "unsure".\n'
+    'Important: the assistant following the target faithfully does NOT make the work right. When '
+    'the owner corrects the work with a rule or convention the target does not state (or states '
+    'wrongly), the target is missing that rule: that IS a mistake of the target.\n'
+    "For a mistake, write one test case that reproduces it WITHOUT tools: the prompt is the owner's "
+    'original request with every fact the assistant needs (prices, names, numbers), but NEVER the '
+    'rule, convention or correction the answer should follow: that is what the target must teach, '
+    'so it goes only into 2 to 5 short, checkable criteria a correct answer meets.\n'
+)
 
 
 def judge_prompt(kind: str, target_text: str, episode: dict, reaction: str) -> str:
-    what = {
-        'skill': 'a skill (instructions the assistant loaded for this turn)',
-        'agent': 'an assistant persona with its learned procedure',
-        'workflow': 'a workflow (a chain of steps, each run by an assistant)',
-    }[kind]
-    return (
-        'You review one piece of work an AI assistant did for its owner and decide whether the target below caused '
-        'a mistake that better instructions would have avoided.\n'
-        f'The target is {what}.\n\n'
-        'Say "mistake" only when the work was wrong or not what the owner wanted (the owner\'s follow-up or reaction '
-        "shows it, or the answer clearly breaks the request or the target's own instructions) AND clearer or "
-        'different instructions in the target would have prevented it. A tool outage, missing data or the owner '
-        'simply changing the subject is not a mistake of the target. When unsure, say "unsure".\n'
-        'Important: the assistant following the target faithfully does NOT make the work right. When the owner '
-        'corrects the work with a rule or convention the target does not state (or states wrongly), the target is '
-        'missing that rule: that IS a mistake of the target.\n'
-        "For a mistake, write one test case that reproduces it WITHOUT tools: the prompt is the owner's original "
-        'request with every fact the assistant needs (prices, names, numbers), but NEVER the rule, convention or '
-        'correction the answer should follow: that is what the target must teach, so it goes only into 2 to 5 short, '
-        'checkable criteria a correct answer meets.\n'
-        + (
-            'For a workflow, also give the index of the step at fault (0-based).\n'
-            if kind == 'workflow'
-            else ''
-        )
-        + 'Return ONLY JSON: {"verdict": "ok|mistake|unsure", "what": "...", "right": "...", '
+    workflow = kind == 'workflow'
+    shape = (
+        '{"verdict": "ok|mistake|unsure", "what": "...", "right": "...", '
         '"case": {"prompt": "...", "criteria": ["..."]}'
-        + (', "step": 0' if kind == 'workflow' else '')
-        + "}\n\n"
-        f"## Target\n{_cut(target_text)}\n\n## Owner's request\n{_cut(episode.get('request'), 3000)}\n\n"
-        f"## Assistant's work\n{_cut(episode.get('answer'))}\n\n"
-        f"## Owner's next message\n{_cut(episode.get('follow_up') or '(none yet)', 2000)}\n\n"
-        f"## Owner's reaction\n{reaction or '(none)'}\n"
     )
+    if workflow:
+        shape += ', "step": 0'
+    parts = [
+        _JUDGE_RULES,
+        f'The target is {_TARGET_DESCRIPTION[kind]}.\n\n',
+        _JUDGE_DEFINITION,
+        'For a workflow, also give the index of the step at fault (0-based).\n' if workflow else '',
+        'Return ONLY JSON: ' + shape + '}\n\n',
+        f'## Target\n{_clip(target_text)}\n\n',
+        f"## Owner's request\n{_clip(episode.get('request'), 3000)}\n\n",
+        f"## Assistant's work\n{_clip(episode.get('answer'))}\n\n",
+        f"## Owner's next message\n{_clip(episode.get('follow_up') or '(none yet)', 2000)}\n\n",
+        f"## Owner's reaction\n{reaction or '(none)'}\n",
+    ]
+    return ''.join(parts)
+
+
+def _mistake_listing(mistakes: list) -> str:
+    blocks = []
+    for number, item in enumerate(mistakes, start=1):
+        blocks.append(
+            f'### Mistake {number}\n'
+            f"What went wrong: {item['what']}\n"
+            f"Right behaviour: {item['right_way']}\n"
+            f"Test prompt:\n{item['case_prompt']}\n"
+            f"Criteria: {json.loads(item['criteria'])}"
+        )
+    return '\n\n'.join(blocks)
+
+
+def _good_turns(oks: list) -> str:
+    blocks = [
+        f'### Good turn {number}\n'
+        f"Request: {_clip(turn['request'], 800)}\n"
+        f"Answer: {_clip(turn['answer'], 800)}"
+        for number, turn in enumerate(oks, start=1)
+    ]
+    return '\n\n'.join(blocks) or '(none)'
 
 
 def writer_prompt(kind: str, target_text: str, mistakes: list, oks: list) -> str:
-    listing = '\n\n'.join(
-        f"### Mistake {i + 1}\nWhat went wrong: {m['what']}\nRight behaviour: {m['right_way']}\n"
-        f"Test prompt:\n{m['case_prompt']}\nCriteria: {json.loads(m['criteria'])}"
-        for i, m in enumerate(mistakes)
+    intro = (
+        f'You write a test set to check whether a revised {kind} fixes real mistakes without '
+        'breaking what works.\n'
+        'Every case must be answerable WITHOUT tools or outside data: put all needed facts '
+        '(prices, names, numbers) into the prompt. A prompt is a realistic request as the owner '
+        'or a customer would write it and NEVER states the rules, conventions or corrections '
+        'below: those are what the target must know, so they appear only in the criteria. If '
+        'this kind of work cannot be tested that way, return {"testable": false}.\n'
     )
-    good = (
-        '\n\n'.join(
-            f"### Good turn {i + 1}\nRequest: {_cut(o['request'], 800)}\nAnswer: {_cut(o['answer'], 800)}"
-            for i, o in enumerate(oks)
-        )
-        or '(none)'
-    )
-    return (
-        f'You write a test set to check whether a revised {kind} fixes real mistakes without breaking what works.\n'
-        'Every case must be answerable WITHOUT tools or outside data: put all needed facts (prices, names, numbers) '
-        'into the prompt. A prompt is a realistic request as the owner or a customer would write it and NEVER states '
-        'the rules, conventions or corrections below: those are what the target must know, so they appear only in '
-        'the criteria. If this kind of work cannot be tested that way, return {"testable": false}.\n'
-        f'Write {MIN_CASES} to {MAX_CASES} cases. Each has a unique short family name, a prompt, 2 to 5 short '
-        'checkable criteria, and a type:\n'
+    recipe = (
+        f'Write {MIN_CASES} to {MAX_CASES} cases. Each has a unique short family name, a prompt, '
+        '2 to 5 short checkable criteria, and a type:\n'
         '- "mistake": one per mistake below, close to its test prompt;\n'
-        '- "variant": 2 or 3 per mistake, the same trap in different situations (new facts, new wording);\n'
-        '- "keep": at least 6 ordinary cases of this work the current version should keep getting right.\n'
-        "Every criterion of every case, keep cases included, must agree with the owner's corrections below: where a "
-        'correction applies to a keep case, its criteria follow the correction too; never write a case that expects '
-        'the behaviour the owner corrected.\n'
-        'Return ONLY JSON: {"testable": true, "cases": [{"family": "...", "type": "mistake|variant|keep", '
-        '"prompt": "...", "criteria": ["..."]}]}\n\n'
-        f'## Current {kind}\n{_cut(target_text)}\n\n## Mistakes seen in real use\n{listing}\n\n'
-        f'## Turns that went well\n{good}\n'
+        '- "variant": 2 or 3 per mistake, the same trap in different situations (new facts, new '
+        'wording);\n'
+        '- "keep": at least 6 ordinary cases of this work the current version should keep getting '
+        'right.\n'
+        "Every criterion of every case, keep cases included, must agree with the owner's "
+        'corrections below: where a correction applies to a keep case, its criteria follow the '
+        'correction too; never write a case that expects the behaviour the owner corrected.\n'
+        'Return ONLY JSON: {"testable": true, "cases": [{"family": "...", "type": '
+        '"mistake|variant|keep", "prompt": "...", "criteria": ["..."]}]}\n\n'
     )
+    material = (
+        f'## Current {kind}\n{_clip(target_text)}\n\n'
+        f'## Mistakes seen in real use\n{_mistake_listing(mistakes)}\n\n'
+        f'## Turns that went well\n{_good_turns(oks)}\n'
+    )
+    return intro + recipe + material
 
 
 GRADER_SYSTEM = (
-    "You grade an AI assistant's answer against a list of criteria. Be strict and literal: an answer "
-    'passes only if it meets every criterion. Return ONLY JSON: {"pass": true|false, '
-    '"score": <fraction of criteria met, 0 to 1>, "feedback": "one sentence naming what is missing"}'
+    "You grade an AI assistant's answer against a list of criteria. Be strict and literal: an "
+    'answer passes only if it meets every criterion. Return ONLY JSON: {"pass": true|false, '
+    '"score": <fraction of criteria met, 0 to 1>, "feedback": "one sentence naming what is '
+    'missing"}'
 )
 
 
 def grader_prompt(case_prompt: str, criteria: list, output: str) -> str:
-    items = '\n'.join(f'- {c}' for c in criteria)
-    return f'## Task\n{_cut(case_prompt, 3000)}\n\n## Criteria\n{items}\n\n## Answer\n{_cut(output, 4000)}\n'
+    bullet_list = '\n'.join('- ' + str(item) for item in criteria)
+    return (
+        f'## Task\n{_clip(case_prompt, 3000)}\n\n'
+        f'## Criteria\n{bullet_list}\n\n'
+        f'## Answer\n{_clip(output, 4000)}\n'
+    )
+
+
+def _clean_case(row, families: set):
+    """One writer row as (family, type, prompt, criteria), or None when it is unusable."""
+    if not isinstance(row, dict):
+        return None
+    family = str(row.get('family') or '').strip()[:80]
+    case_type = row.get('type')
+    prompt = str(row.get('prompt') or '').strip()
+    criteria = []
+    for item in row.get('criteria') or []:
+        if str(item).strip():
+            criteria.append(str(item).strip()[:300])
+    criteria = criteria[:5]
+    if not family or family in families:
+        return None
+    if case_type not in ('mistake', 'variant', 'keep'):
+        return None
+    if not 10 <= len(prompt) <= 6000 or not criteria:
+        return None
+    return family, case_type, prompt, criteria
 
 
 def build_cases(raw) -> list:
-    """Writer output -> loop cases. Mistakes and a third of the keep cases tune; variants and the rest are sealed,
-    so the verdict is about the same traps in situations the improver never saw."""
+    """Turn the writer's output into loop cases. The mistakes and a third of the keep cases are
+    used for tuning; the variants and the remaining keep cases stay sealed, so the verdict measures
+    the same traps in situations the improver never saw."""
     if not isinstance(raw, dict) or raw.get('testable') is False:
         raise ValueError('untestable')
-    items, seen = [], set()
-    for row in raw.get('cases') or []:
-        if not isinstance(row, dict):
-            continue
-        family, kind, prompt = (
-            str(row.get('family') or '').strip()[:80],
-            row.get('type'),
-            str(row.get('prompt') or '').strip(),
-        )
-        criteria = [str(c).strip()[:300] for c in row.get('criteria') or [] if str(c).strip()][:5]
-        if (
-            not family
-            or family in seen
-            or kind not in ('mistake', 'variant', 'keep')
-            or not 10 <= len(prompt) <= 6000
-            or len(criteria) < 1
-        ):
-            continue
-        seen.add(family)
-        items.append((family, kind, prompt, criteria))
-    items = items[:MAX_CASES]
-    keep = [i for i in items if i[1] == 'keep']
-    keep_tuning = {i[0] for i in sorted(keep, key=lambda i: _sha(i[0]))[: max(1, len(keep) // 3)]}
-    tuning = [i for i in items if i[1] == 'mistake' or i[0] in keep_tuning]
-    sealed = [i for i in items if i not in tuning]
-    if len(items) < MIN_CASES or len(tuning) < MIN_TUNING or len(sealed) < MIN_SEALED:
+    rows, families = [], set()
+    for entry in raw.get('cases') or []:
+        cleaned = _clean_case(entry, families)
+        if cleaned is not None:
+            families.add(cleaned[0])
+            rows.append(cleaned)
+    rows = rows[:MAX_CASES]
+    keeps = [row for row in rows if row[1] == 'keep']
+    # A stable pick (by hash of the family name) so the same set splits the same way every time.
+    tuned_keeps = sorted(keeps, key=lambda row: _digest(row[0]))[: max(1, len(keeps) // 3)]
+    tuned_families = {row[0] for row in tuned_keeps}
+    tuning = [row for row in rows if row[1] == 'mistake' or row[0] in tuned_families]
+    sealed = [row for row in rows if row not in tuning]
+    if len(rows) < MIN_CASES or len(tuning) < MIN_TUNING or len(sealed) < MIN_SEALED:
         raise ValueError('cases_count')
-    return [
-        L.Case(f't{n + 1:02d}', f, 'tuning', p, c) for n, (f, _k, p, c) in enumerate(tuning)
-    ] + [
-        L.Case(f'q{n + 1:02d}', f, 'qualification', p, c) for n, (f, _k, p, c) in enumerate(sealed)
-    ]
+    cases = []
+    for number, (family, _type, prompt, criteria) in enumerate(tuning, start=1):
+        cases.append(L.Case(f't{number:02d}', family, 'tuning', prompt, criteria))
+    for number, (family, _type, prompt, criteria) in enumerate(sealed, start=1):
+        cases.append(L.Case(f'q{number:02d}', family, 'qualification', prompt, criteria))
+    return cases
 
 
-# -- targets -----------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# The things that learn
+# ---------------------------------------------------------------------------------------------
 
 
 def split_frontmatter(text: str) -> tuple:
-    text = text.lstrip('﻿').replace('\r\n', '\n')
-    if text.startswith('---\n'):
-        end = text.find('\n---\n', 4)
-        if end > 0:
-            return text[: end + 5], text[end + 5 :]
-    return '', text
+    text = text.lstrip('\ufeff').replace('\r\n', '\n')
+    if not text.startswith('---\n'):
+        return '', text
+    close = text.find('\n---\n', 4)
+    if close <= 0:
+        return '', text
+    return text[: close + 5], text[close + 5 :]
 
 
 def workflow_steps(text: str) -> list:
-    """The `steps` list of a workflow file (steps format only), [] otherwise."""
+    """The `steps` list of a workflow written in the steps format; [] for anything else."""
     import fastyaml
     import yaml
 
-    front, _body = split_frontmatter(text or '')
+    front = split_frontmatter(text or '')[0]
     try:
         meta = fastyaml.safe_load(front[4:-5]) if front else None
     except yaml.YAMLError:
         return []
     steps = meta.get('steps') if isinstance(meta, dict) else None
-    return steps if isinstance(steps, list) and all(isinstance(s, dict) for s in steps) else []
+    if not isinstance(steps, list):
+        return []
+    return steps if all(isinstance(step, dict) for step in steps) else []
+
+
+def _valid_step(step, count) -> bool:
+    """`count` is a number or a function giving it; a function is only called for a real int step."""
+    if not isinstance(step, int) or isinstance(step, bool):
+        return False
+    return 0 <= step < (count() if callable(count) else count)
+
+
+def _write_atomically(path: Path, data: bytes, suffix: str) -> None:
+    temporary = path.with_name(path.name + suffix)
+    temporary.write_bytes(data)
+    os.replace(temporary, path)
 
 
 @dataclass
@@ -381,8 +510,10 @@ class Target:
     kind: str
     slug: str
     step: int
-    text: str  # the part the learner improves
-    system: Callable[[str], str]  # version text -> system prompt of the assistant doing the work
+    # The text the learner rewrites.
+    text: str
+    # A version of that text -> the system prompt of the assistant doing the work.
+    system: Callable[[str], str]
     prompt: Callable[[str, str], str] = lambda version, case_prompt: case_prompt
     meta: dict = field(default_factory=dict)
 
@@ -392,9 +523,10 @@ class Targets:
         self.host = host
 
     def read(self, brain: str, kind: str, slug: str, step: int = -1) -> Optional[Target]:
-        return getattr(self, '_read_' + kind)(brain, slug, step)
+        loader = getattr(self, f'_load_{kind}')
+        return loader(brain, slug, step)
 
-    def _read_skill(self, brain, slug, step):
+    def _load_skill(self, brain, slug, step):
         import skill_router as SR
 
         if self.host.skill_protected(brain, slug):
@@ -403,108 +535,77 @@ class Targets:
         if asset is None:
             return None
         front, body = split_frontmatter(asset.content.decode('utf-8'))
-        return Target(
-            'skill',
-            slug,
-            -1,
-            body.strip(),
-            lambda v: (
-                'You are a Naota assistant. Follow the skill below.\n\n<skill>\n' + v + '\n</skill>'
-            ),
-            meta={'hash': asset.content_hash, 'front': front, 'path': asset.relative_path},
-        )
 
-    def _read_agent(self, brain, slug, step):
-        agent = self.host.agent_text(brain, slug)
-        if not agent:
+        def system(version):
+            return (
+                'You are a Naota assistant. Follow the skill below.\n\n<skill>\n'
+                + version
+                + '\n</skill>'
+            )
+
+        meta = {'hash': asset.content_hash, 'front': front, 'path': asset.relative_path}
+        return Target('skill', slug, -1, body.strip(), system, meta=meta)
+
+    def _load_agent(self, brain, slug, step):
+        agent_file = self.host.agent_text(brain, slug)
+        if not agent_file:
             return None
-        _front, body = split_frontmatter(agent)
+        persona = split_frontmatter(agent_file)[1].strip()
         current = self.host.agent_procedure(brain, slug) or {}
+
+        def system(version):
+            if not version.strip():
+                return persona
+            return persona + '\n\n# Learned procedure\n' + version
+
         return Target(
-            'agent',
-            slug,
-            -1,
-            str(current.get('text') or ''),
-            lambda v: (body.strip() + ('\n\n# Learned procedure\n' + v if v.strip() else '')),
-            meta={'current': current},
+            'agent', slug, -1, str(current.get('text') or ''), system, meta={'current': current}
         )
 
-    def _read_workflow(self, brain, slug, step):
-        import yaml
-
+    def _load_workflow(self, brain, slug, step):
         path = Path(self.host.workflows_dir(brain)) / f'{slug}.md'
         if not path.is_file():
             return None
         raw = path.read_bytes()
         steps = workflow_steps(raw.decode('utf-8'))
-        if not isinstance(step, int) or isinstance(step, bool) or not 0 <= step < len(steps):
+        if not _valid_step(step, len(steps)):
             return None
-        agent_slug = str(steps[step].get('agent') or '')
-        persona = (
-            split_frontmatter(self.host.agent_text(brain, agent_slug) or '')[1].strip()
-            if agent_slug
-            else ''
-        )
+        helper = str(steps[step].get('agent') or '')
+        persona = ''
+        if helper:
+            persona = split_frontmatter(self.host.agent_text(brain, helper) or '')[1].strip()
 
-        def prompt(
-            version, material
-        ):  # what the runner sends: placeholders replaced, nothing added; step 0 has no prev
-            return version.replace('{{input}}', material).replace(
-                '{{prev}}', material if step > 0 else ''
-            )
+        def system(version):
+            return persona or 'You are a Naota assistant doing one step of a workflow.'
 
+        # Exactly what the workflow runner sends: the placeholders filled in and nothing added.
+        # The first step has no previous output.
+        def prompt(version, material):
+            previous = material if step > 0 else ''
+            return version.replace('{{input}}', material).replace('{{prev}}', previous)
+
+        meta = {'hash': hashlib.sha256(raw).hexdigest(), 'path': str(path)}
         return Target(
-            'workflow',
-            slug,
-            step,
-            str(steps[step].get('task') or ''),
-            lambda v: (persona or 'You are a Naota assistant doing one step of a workflow.'),
-            prompt,
-            meta={'hash': hashlib.sha256(raw).hexdigest(), 'path': str(path)},
+            'workflow', slug, step, str(steps[step].get('task') or ''), system, prompt, meta
         )
 
-    # apply returns undo info; undo restores it
     def apply(self, brain: str, target: Target, new_text: str, run_id: str) -> dict:
+        """Put `new_text` live and return what `undo` needs to put the old text back."""
         new_text = check_candidate(target.kind, new_text, target.text)
         if target.kind == 'agent':
-            return {
-                'kind': 'agent',
-                **self.host.agent_apply(
-                    brain, target.slug, new_text, target.meta.get('current') or {}
-                ),
-            }
+            started_from = target.meta.get('current') or {}
+            undo_info = self.host.agent_apply(brain, target.slug, new_text, started_from)
+            return {'kind': 'agent', **undo_info}
         backups = Path(self.host.backups)
         backups.mkdir(parents=True, exist_ok=True)
         if target.kind == 'skill':
-            import skill_router as SR
-
-            asset = SR.read_skill_asset(Path(brain), target.slug)
-            if asset is None or asset.content_hash != target.meta['hash']:
-                raise ConflictError('target_changed')
-            path = Path(brain) / asset.relative_path
-            old = path.read_bytes()
-            new = (target.meta['front'] + new_text.rstrip() + '\n').encode('utf-8')
+            path, old, new = self._new_skill_file(brain, target, new_text)
         else:
-            import fastyaml
-            import yaml
-
-            path = Path(target.meta['path'])
-            old = path.read_bytes()
-            if hashlib.sha256(old).hexdigest() != target.meta['hash']:
-                raise ConflictError('target_changed')
-            front, body = split_frontmatter(old.decode('utf-8'))
-            meta = fastyaml.safe_load(front[4:-5])
-            meta['steps'][target.step]['task'] = new_text.strip()
-            new = (
-                '---\n' + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + '---\n' + body
-            ).encode('utf-8')
-        backup = (
-            backups / f"{target.kind}-{re.sub(r'[^A-Za-z0-9_.-]', '_', target.slug)}-{run_id}.bak"
-        )
+            path, old, new = self._new_workflow_file(target, new_text)
+        safe_slug = re.sub(r'[^A-Za-z0-9_.-]', '_', target.slug)
+        backup = backups / f'{target.kind}-{safe_slug}-{run_id}.bak'
         backup.write_bytes(old)
-        temp = path.with_name(path.name + f'.auto-{run_id}.tmp')
-        temp.write_bytes(new)
-        os.replace(temp, path)
+        _write_atomically(path, new, f'.auto-{run_id}.tmp')
         return {
             'kind': target.kind,
             'path': str(path),
@@ -512,67 +613,144 @@ class Targets:
             'new_hash': hashlib.sha256(new).hexdigest(),
         }
 
+    @staticmethod
+    def _new_skill_file(brain, target: Target, new_text: str):
+        import skill_router as SR
+
+        asset = SR.read_skill_asset(Path(brain), target.slug)
+        if asset is None or asset.content_hash != target.meta['hash']:
+            raise ConflictError('target_changed')
+        path = Path(brain) / asset.relative_path
+        old = path.read_bytes()
+        new = (target.meta['front'] + new_text.rstrip() + '\n').encode('utf-8')
+        return path, old, new
+
+    @staticmethod
+    def _new_workflow_file(target: Target, new_text: str):
+        import fastyaml
+        import yaml
+
+        path = Path(target.meta['path'])
+        old = path.read_bytes()
+        if hashlib.sha256(old).hexdigest() != target.meta['hash']:
+            raise ConflictError('target_changed')
+        front, body = split_frontmatter(old.decode('utf-8'))
+        meta = fastyaml.safe_load(front[4:-5])
+        meta['steps'][target.step]['task'] = new_text.strip()
+        header = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+        return path, old, ('---\n' + header + '---\n' + body).encode('utf-8')
+
     def undo(self, brain: str, info: dict) -> None:
         if info.get('kind') == 'agent':
             self.host.agent_undo(brain, info)
             return
-        path, backup = Path(info['path']), Path(info['backup'])
+        path = Path(info['path'])
+        backup = Path(info['backup'])
+        # If the owner or anything else edited the file after we did, leave their edit alone.
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != info['new_hash']:
-            raise ConflictError(
-                'changed_since'
-            )  # the owner or another change touched it: never overwrite that
-        temp = path.with_name(path.name + '.undo.tmp')
-        temp.write_bytes(backup.read_bytes())
-        os.replace(temp, path)
+            raise ConflictError('changed_since')
+        _write_atomically(path, backup.read_bytes(), '.undo.tmp')
 
 
-# -- the learner -------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------
+# The learner
+# ---------------------------------------------------------------------------------------------
+
+
+def _episode_row(episode_id, brain, kind, slug, session_id, mid, request, answer, extra, now):
+    return (
+        episode_id,
+        brain,
+        kind,
+        slug,
+        session_id,
+        mid,
+        _clip(request, 4000),
+        _clip(answer, 8000),
+        None,
+        extra,
+        now,
+        'pending',
+        None,
+        None,
+    )
+
+
+def _numbered_work(steps: list) -> str:
+    return '\n\n'.join(
+        f"### Step {item.get('i')} ({item.get('agent')})\n"
+        f"Task: {_clip(item.get('task'), 800)}\n"
+        f"Output: {_clip(item.get('output') or item.get('error'), 1500)}"
+        for item in steps
+    )
+
+
+def _grade_from(reply: dict) -> dict:
+    score = max(0.0, min(1.0, float(reply.get('score', 0))))
+    return {
+        'pass': bool(reply.get('pass')) and score >= 0.999,
+        'score': score,
+        'feedback': str(reply.get('feedback') or '')[:300],
+    }
+
+
+_SUMMARY_FIELDS = (
+    'outcomes',
+    'p_value',
+    'base_pass_rate',
+    'candidate_pass_rate',
+    'regressions',
+    'case_count',
+)
 
 
 class AutoLearner:
     def __init__(
         self, store: Store, host: Host, *, clock: Callable[[], float] = time.time, width: int = 3
     ):
-        self.store, self.host, self.clock, self.width = store, host, clock, width
+        self.store = store
+        self.host = host
+        self.clock = clock
+        self.width = width
         self.targets = Targets(host)
         self.background = host.background_call or host.text_call
-        # One process runs the learner: a run still "running" at start was cut off by a restart.
+        # Only one process runs the learner, so a run still marked running now was killed by a restart.
+        stamp = self.clock()
         self.store.write(
-            lambda c: c.execute(
-                "UPDATE runs SET state='failed', error='interrupted', finished_at=? "
-                "WHERE state='running'",
-                (self.clock(),),
+            lambda conn: conn.execute(
+                "UPDATE runs SET state='failed', error='interrupted', finished_at=? WHERE state='running'",
+                (stamp,),
             )
         )
 
     def _allowed(self, brain: str, kind: str) -> bool:
-        """Learning for this kind is switched on on the "Tự học" page and the brain's improvement policy is not off."""
+        """True when this kind may learn: switched on on the "Tự học" page and the brain's improvement
+        policy is not off."""
         try:
-            cfg = self.host.settings(brain) or {}
-        except Exception:  # noqa: BLE001 - unknown settings: do not learn
+            config = self.host.settings(brain) or {}
+        except Exception:  # noqa: BLE001 - settings we cannot read mean no learning
             return False
         return (
-            bool(cfg.get('enabled'))
-            and kind in set(cfg.get('kinds') or ())
+            bool(config.get('enabled'))
+            and kind in set(config.get('kinds') or ())
             and self.host.policy_on(brain)
         )
 
     def _mode(self, brain: str) -> str:
         try:
-            return str((self.host.settings(brain) or {}).get('mode') or 'auto')
-        except Exception:  # noqa: BLE001
+            config = self.host.settings(brain) or {}
+            return str(config.get('mode') or 'auto')
+        except Exception:  # noqa: BLE001 - settings we cannot read mean a dry run
             return 'dry-run'
 
-    # recording (cheap, no model call; safe to call from request handlers)
+    # -- recording: no model calls, cheap enough for a request handler ------------------------
 
     def note_skill_use(self, brain: str, session_id: str, slug: str) -> None:
         if not session_id or not slug:
             return
+        row = (session_id, brain, slug, self.clock())
         self.store.write(
-            lambda c: c.execute(
-                'INSERT OR REPLACE INTO skill_uses VALUES(?,?,?,?)',
-                (session_id, brain, slug, self.clock()),
-            )
+            lambda conn: conn.execute('INSERT OR REPLACE INTO skill_uses VALUES(?,?,?,?)', row)
         )
 
     def observe_turn(
@@ -585,67 +763,57 @@ class AutoLearner:
         answer_mid,
         turn_started: float = 0,
     ) -> list:
-        """Close a chat turn: the new request is the follow-up of this chat's open episodes from EARLIER turns;
-        skills used in this turn and agent chats become episodes. Returns the new episode ids."""
-        if not session_id or str(channel or '').startswith(_NOT_OWNER_CHANNELS):
+        """Close one chat turn. Its request becomes the follow-up of this chat's open episodes from
+        EARLIER turns, and the skills used in it (plus the agent, in an agent chat) become new
+        episodes. Returns the ids of the new episodes."""
+        channel_name = str(channel or '')
+        if not session_id or channel_name.startswith(_FOREIGN_CHANNELS):
             return []
-        now, created = self.clock(), []
-        before = (
-            turn_started or now - 5
-        )  # a workflow run this very turn started is not its own follow-up
-
-        def tx(c):
-            c.execute(
-                "UPDATE episodes SET follow_up=? WHERE session_id=? AND brain=? AND state='pending' "
-                'AND follow_up IS NULL AND created_at<?',
-                (_cut(request, 4000), session_id, brain, before),
-            )
-            slugs = [
-                r[0]
-                for r in c.execute(
-                    'SELECT slug FROM skill_uses WHERE session_id=? AND brain=?',
-                    (session_id, brain),
-                )
-            ]
-            c.execute('DELETE FROM skill_uses WHERE session_id=? AND brain=?', (session_id, brain))
-            targets = [('skill', s) for s in sorted(set(slugs))]
-            if str(channel or '').startswith('agent:'):
-                targets.append(('agent', str(channel).split(':', 1)[1]))
-            targets = [t for t in targets if t[0] in allowed]
-            for kind, slug in targets:
-                episode_id = 'ep_' + secrets.token_hex(8)
-                c.execute(
-                    'INSERT INTO episodes(id, brain, kind, slug, session_id, answer_mid, request, answer, follow_up, extra, '
-                    'created_at, state, verdict, judged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (
-                        episode_id,
-                        brain,
-                        kind,
-                        slug,
-                        session_id,
-                        int(answer_mid or 0),
-                        _cut(request, 4000),
-                        _cut(answer, 8000),
-                        None,
-                        '{}',
-                        now,
-                        'pending',
-                        None,
-                        None,
-                    ),
-                )
-                created.append(episode_id)
-
-        allowed = {k for k in KINDS if self._allowed(brain, k)}
+        now = self.clock()
+        new_ids = []
+        # A workflow run started during this very turn must not take the turn as its own follow-up.
+        cutoff = turn_started or now - 5
+        allowed = {kind for kind in KINDS if self._allowed(brain, kind)}
+        forget_uses = 'DELETE FROM skill_uses WHERE session_id=? AND brain=?'
         if not allowed:
-            self.store.write(
-                lambda c: c.execute(
-                    'DELETE FROM skill_uses WHERE session_id=? AND brain=?', (session_id, brain)
-                )
-            )
+            self.store.write(lambda conn: conn.execute(forget_uses, (session_id, brain)))
             return []
-        self.store.write(tx)
-        return created
+
+        def record(conn):
+            conn.execute(
+                'UPDATE episodes SET follow_up=? WHERE session_id=? AND brain=? '
+                "AND state='pending' AND follow_up IS NULL AND created_at<?",
+                (_clip(request, 4000), session_id, brain, cutoff),
+            )
+            used = conn.execute(
+                'SELECT slug FROM skill_uses WHERE session_id=? AND brain=?', (session_id, brain)
+            )
+            slugs = sorted({row[0] for row in used})
+            conn.execute(forget_uses, (session_id, brain))
+            subjects = [('skill', slug) for slug in slugs]
+            if channel_name.startswith('agent:'):
+                subjects.append(('agent', channel_name.split(':', 1)[1]))
+            for kind, slug in subjects:
+                if kind not in allowed:
+                    continue
+                episode_id = 'ep_' + secrets.token_hex(8)
+                row = _episode_row(
+                    episode_id,
+                    brain,
+                    kind,
+                    slug,
+                    session_id,
+                    int(answer_mid or 0),
+                    request,
+                    answer,
+                    '{}',
+                    now,
+                )
+                conn.execute(_EPISODE_INSERT, row)
+                new_ids.append(episode_id)
+
+        self.store.write(record)
+        return new_ids
 
     def observe_workflow(
         self,
@@ -657,92 +825,85 @@ class AutoLearner:
         session_id: str = '',
         source: str = 'web',
     ) -> str:
-        """Only runs the owner started in person (Studio or a workflow chat): unattended runs have nobody to react,
-        and a busy loop would eat the day's judgments."""
+        """Record a workflow run, but only one the owner started in person (Studio or a workflow chat).
+        Unattended runs have nobody to react to them, and a busy loop would use up the day's reviews."""
         if source != 'web' or not session_id or not self._allowed(brain, 'workflow'):
             return ''
         episode_id = 'ep_' + secrets.token_hex(8)
-        self.store.write(
-            lambda c: c.execute(
-                'INSERT INTO episodes(id, brain, kind, slug, session_id, answer_mid, request, answer, follow_up, extra, '
-                'created_at, state, verdict, judged_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    episode_id,
-                    brain,
-                    'workflow',
-                    slug,
-                    session_id or '',
-                    0,
-                    _cut(request, 4000),
-                    _cut(output, 8000),
-                    None,
-                    json.dumps({'run_id': run_id}),
-                    self.clock(),
-                    'pending',
-                    None,
-                    None,
-                ),
-            )
+        extra = json.dumps({'run_id': run_id})
+        row = _episode_row(
+            episode_id, brain, 'workflow', slug, session_id, 0, request, output, extra, self.clock()
         )
+        self.store.write(lambda conn: conn.execute(_EPISODE_INSERT, row))
         return episode_id
 
-    # background work: one unit per call, run in a worker thread
+    # -- background work: one unit per call, from a worker thread ------------------------------
 
     def _count(self, brain: str, column: str) -> int:
-        rows = self.store.read(
-            f'SELECT {column} FROM counters WHERE brain=? AND day=?', (brain, _today(self.clock))
+        found = self.store.read(
+            f'SELECT {column} FROM counters WHERE brain=? AND day=?', (brain, _day_of(self.clock))
         )
-        return int(rows[0][column]) if rows else 0
+        return int(found[0][column]) if found else 0
 
     def _bump(self, brain: str, column: str) -> None:
-        day = _today(self.clock)
-        self.store.write(
-            lambda c: (
-                c.execute('INSERT OR IGNORE INTO counters(brain, day) VALUES(?,?)', (brain, day)),
-                c.execute(
-                    f'UPDATE counters SET {column}={column}+1 WHERE brain=? AND day=?', (brain, day)
-                ),
+        day = _day_of(self.clock)
+
+        def add_one(conn):
+            conn.execute('INSERT OR IGNORE INTO counters(brain, day) VALUES(?,?)', (brain, day))
+            conn.execute(
+                f'UPDATE counters SET {column}={column}+1 WHERE brain=? AND day=?', (brain, day)
             )
-        )
+
+        self.store.write(add_one)
+
+    def _tidy(self, now: float) -> None:
+        def sweep(conn):
+            conn.execute(
+                "UPDATE episodes SET state='expired' WHERE state='pending' AND created_at<?",
+                (now - EXPIRE_AFTER_S,),
+            )
+            conn.execute(
+                'DELETE FROM mistakes WHERE run_id IS NULL AND created_at<?', (now - MISTAKE_TTL_S,)
+            )
+            conn.execute('DELETE FROM skill_uses WHERE ts<?', (now - 86400,))
+            conn.execute(
+                "DELETE FROM episodes WHERE state!='pending' AND created_at<?",
+                (now - KEEP_EPISODES_S,),
+            )
+
+        self.store.write(sweep)
 
     def step(self) -> dict:
-        """Judge a few ready episodes, or else run one learning run. Returns what it did."""
-        now = self.clock()
-        self.store.write(
-            lambda c: (
-                c.execute(
-                    "UPDATE episodes SET state='expired' WHERE state='pending' AND created_at<?",
-                    (now - EXPIRE_AFTER_S,),
-                ),
-                c.execute(
-                    'DELETE FROM mistakes WHERE run_id IS NULL AND created_at<?',
-                    (now - MISTAKE_TTL_S,),
-                ),
-                c.execute('DELETE FROM skill_uses WHERE ts<?', (now - 86400,)),
-                c.execute(
-                    "DELETE FROM episodes WHERE state!='pending' AND created_at<?",
-                    (now - KEEP_EPISODES_S,),
-                ),
-            )
-        )
-        judged = self.judge_ready()
-        if judged:
-            return {'judged': judged}
-        target = self.next_target()
-        if target is None:
+        """Review a few ready episodes; when there are none, do one learning run. Says what it did."""
+        self._tidy(self.clock())
+        reviewed = self.judge_ready()
+        if reviewed:
+            return {'judged': reviewed}
+        chosen = self.next_target()
+        if chosen is None:
             return {}
-        return {'run': self.learn(*target)}
+        return {'run': self.learn(*chosen)}
+
+    def _engine_usable(self, brain: str, cache: dict) -> bool:
+        # An engine that cannot even start is not any one episode's fault, so nothing is closed for it.
+        if brain not in cache:
+            try:
+                self.host.engine_ready(brain)
+                cache[brain] = True
+            except Exception:  # noqa: BLE001 - any failure means the engine is not usable now
+                cache[brain] = False
+        return cache[brain]
 
     def judge_ready(self) -> int:
-        now, done = self.clock(), 0
-        rows = self.store.read(
+        cutoff = self.clock() - READY_AFTER_S
+        waiting = self.store.read(
             "SELECT * FROM episodes WHERE state='pending' AND (follow_up IS NOT NULL OR created_at<?) "
             'ORDER BY attempts, created_at LIMIT 50',
-            (now - READY_AFTER_S,),
+            (cutoff,),
         )
-        engines = {}
-        for episode in rows:
-            if done >= JUDGE_BATCH:
+        usable, reviewed = {}, 0
+        for episode in waiting:
+            if reviewed >= JUDGE_BATCH:
                 break
             brain = episode['brain']
             if not self._allowed(brain, episode['kind']):
@@ -750,181 +911,179 @@ class AutoLearner:
                 continue
             if self._count(brain, 'judged') >= JUDGE_PER_DAY:
                 continue
-            if brain not in engines:  # an engine that cannot be built is nobody's episode's fault
-                try:
-                    self.host.engine_ready(brain)
-                    engines[brain] = True
-                except Exception:  # noqa: BLE001
-                    engines[brain] = False
-            if not engines[brain]:
+            if not self._engine_usable(brain, usable):
                 continue
             try:
                 self.judge(episode)
-            except (
-                EngineError
-            ) as error:  # a failed call: retried later, given up on after a few tries
-                print(f'[auto-learning judge] {error}', flush=True)
-                tries = int(episode.get('attempts') or 0) + 1
+            except EngineError as problem:
+                # The model call failed: try again on a later tick, and give up after a few tries.
+                print(f'[auto-learning judge] {problem}', flush=True)
+                attempts = int(episode.get('attempts') or 0) + 1
                 self.store.write(
-                    lambda c: c.execute(
-                        'UPDATE episodes SET attempts=? WHERE id=?', (tries, episode['id'])
+                    lambda conn: conn.execute(
+                        'UPDATE episodes SET attempts=? WHERE id=?', (attempts, episode['id'])
                     )
                 )
-                if tries >= JUDGE_ATTEMPTS:
+                if attempts >= JUDGE_ATTEMPTS:
                     self._close(episode['id'], 'skipped', 'engine_failed')
-                return done
-            except Exception as error:  # noqa: BLE001 - this episode cannot be judged; never block the others
-                self._close(episode['id'], 'skipped', f'error: {type(error).__name__}'[:60])
-            done += 1
-        return done
+                return reviewed
+            except Exception as problem:  # noqa: BLE001 - one broken episode must not hold up the rest
+                self._close(episode['id'], 'skipped', f'error: {type(problem).__name__}'[:60])
+            reviewed += 1
+        return reviewed
 
     def _close(self, episode_id: str, state: str, verdict: str) -> None:
+        values = (state, verdict, self.clock(), episode_id)
         self.store.write(
-            lambda c: c.execute(
-                'UPDATE episodes SET state=?, verdict=?, judged_at=? WHERE id=?',
-                (state, verdict, self.clock(), episode_id),
+            lambda conn: conn.execute(
+                'UPDATE episodes SET state=?, verdict=?, judged_at=? WHERE id=?', values
             )
         )
 
+    def _save_mistake(self, brain, kind, slug, step, episode_id, reply, case, criteria) -> None:
+        row = (
+            'mk_' + secrets.token_hex(8),
+            brain,
+            target_key(kind, slug, step),
+            kind,
+            slug,
+            step,
+            episode_id,
+            str(reply.get('what') or '')[:600],
+            str(reply.get('right') or '')[:600],
+            str(case['prompt'])[:6000],
+            json.dumps(criteria, ensure_ascii=False),
+            self.clock(),
+            None,
+        )
+        self.store.write(
+            lambda conn: conn.execute('INSERT INTO mistakes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
+        )
+
     def judge(self, episode: dict) -> str:
-        brain, kind, slug = episode['brain'], episode['kind'], episode['slug']
+        brain = episode['brain']
+        kind = episode['kind']
+        slug = episode['slug']
         extra = json.loads(episode.get('extra') or '{}')
         if kind == 'workflow':
             run = self.host.workflow_run(extra.get('run_id', '')) or {}
-            steps = run.get('steps') or []
-            target_text = self._workflow_text(brain, slug)
-            work = '\n\n'.join(
-                f"### Step {s.get('i')} ({s.get('agent')})\nTask: {_cut(s.get('task'), 800)}\n"
-                f"Output: {_cut(s.get('output') or s.get('error'), 1500)}"
-                for s in steps
-            )
-            episode = {
-                **episode,
-                'answer': (work + '\n\n### Final\n' + str(episode.get('answer') or '')).strip(),
-            }
-            target = None
+            reviewed_text = self._workflow_text(brain, slug)
+            work = _numbered_work(run.get('steps') or [])
+            final = (work + '\n\n### Final\n' + str(episode.get('answer') or '')).strip()
+            episode = {**episode, 'answer': final}
         else:
             target = self.targets.read(brain, kind, slug)
             if target is None:
                 self._close(episode['id'], 'skipped', 'target_unavailable')
                 return 'skipped'
-            target_text = target.text if kind == 'skill' else target.system(target.text)
-        if target_text is None:
+            reviewed_text = target.text if kind == 'skill' else target.system(target.text)
+        if reviewed_text is None:
             self._close(episode['id'], 'skipped', 'target_unavailable')
             return 'skipped'
-        reaction = (
-            self.host.reaction(episode['session_id'], episode['answer_mid'])
-            if episode['answer_mid']
-            else ''
-        )
+        reaction = ''
+        if episode['answer_mid']:
+            reaction = self.host.reaction(episode['session_id'], episode['answer_mid'])
         try:
-            raw = self.background(
+            answer = self.background(
                 'You are a careful reviewer. Answer with JSON only.',
-                judge_prompt(kind, target_text, episode, reaction),
+                judge_prompt(kind, reviewed_text, episode, reaction),
             )
-        except Exception as error:  # noqa: BLE001
-            raise EngineError(f'{type(error).__name__}: {error}') from error
+        except Exception as problem:  # noqa: BLE001 - every failure of the call is an engine failure
+            raise EngineError(f'{type(problem).__name__}: {problem}') from problem
         self._bump(brain, 'judged')
         try:
-            data = parse_json(raw)
+            reply = parse_json(answer)
         except ValueError:
             self._close(episode['id'], 'judged', 'unsure')
             return 'unsure'
-        verdict = (
-            data.get('verdict') if data.get('verdict') in ('ok', 'mistake', 'unsure') else 'unsure'
+        verdict = reply.get('verdict')
+        if verdict not in ('ok', 'mistake', 'unsure'):
+            verdict = 'unsure'
+        case = reply.get('case')
+        if not isinstance(case, dict):
+            case = {}
+        criteria = [str(item).strip() for item in case.get('criteria') or [] if str(item).strip()][
+            :5
+        ]
+        step = reply.get('step') if kind == 'workflow' else -1
+        step_missing = kind == 'workflow' and not _valid_step(
+            step, lambda: len(workflow_steps(reviewed_text))
         )
-        case = data.get('case') if isinstance(data.get('case'), dict) else {}
-        criteria = [str(c).strip() for c in case.get('criteria') or [] if str(c).strip()][:5]
-        step = data.get('step') if kind == 'workflow' else -1
-        bad_step = kind == 'workflow' and not (
-            isinstance(step, int)
-            and not isinstance(step, bool)
-            and 0 <= step < len(workflow_steps(target_text))
-        )
-        if verdict == 'mistake' and (
-            not str(case.get('prompt') or '').strip() or not criteria or bad_step
-        ):
-            verdict = 'unsure'  # a mistake Naota cannot turn into a test teaches nothing
+        has_case = bool(str(case.get('prompt') or '').strip()) and bool(criteria)
+        if verdict == 'mistake' and (not has_case or step_missing):
+            # A mistake that cannot become a test case has nothing to teach.
+            verdict = 'unsure'
         if verdict == 'mistake':
             step = int(step) if kind == 'workflow' else -1
-            self.store.write(
-                lambda c: c.execute(
-                    'INSERT INTO mistakes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    (
-                        'mk_' + secrets.token_hex(8),
-                        brain,
-                        target_key(kind, slug, step),
-                        kind,
-                        slug,
-                        step,
-                        episode['id'],
-                        str(data.get('what') or '')[:600],
-                        str(data.get('right') or '')[:600],
-                        str(case['prompt'])[:6000],
-                        json.dumps(criteria, ensure_ascii=False),
-                        self.clock(),
-                        None,
-                    ),
-                )
-            )
+            self._save_mistake(brain, kind, slug, step, episode['id'], reply, case, criteria)
         self._close(episode['id'], 'judged', verdict)
         return verdict
 
     def _workflow_text(self, brain, slug):
         path = Path(self.host.workflows_dir(brain)) / f'{slug}.md'
-        return path.read_bytes().decode('utf-8') if path.is_file() else None
+        if not path.is_file():
+            return None
+        return path.read_bytes().decode('utf-8')
+
+    def _resting(self, brain: str, key: str, now: float) -> bool:
+        skipped = self.store.read(
+            'SELECT 1 FROM skips WHERE brain=? AND target=? AND until>?', (brain, key, now)
+        )
+        if skipped:
+            return True
+        latest = self.store.read(
+            'SELECT MAX(started_at) AS t FROM runs WHERE brain=? AND target=?', (brain, key)
+        )
+        return bool(latest and latest[0]['t'] and now - latest[0]['t'] < COOL_DOWN_S)
 
     def next_target(self) -> Optional[tuple]:
         now = self.clock()
-        rows = self.store.read(
+        groups = self.store.read(
             'SELECT brain, target, kind, slug, step, COUNT(*) AS n FROM mistakes WHERE run_id IS NULL '
             'GROUP BY brain, target HAVING n>=? ORDER BY MIN(created_at)',
             (MIN_MISTAKES,),
         )
-        for row in rows:
-            brain, target = row['brain'], row['target']
-            if not self._allowed(brain, row['kind']) or self._mode(brain) == 'dry-run':
-                continue  # "Chạy thử" only judges and records what it would learn
+        for group in groups:
+            brain = group['brain']
+            # In "Chạy thử" Naota only reviews and records what it would learn.
+            if not self._allowed(brain, group['kind']) or self._mode(brain) == 'dry-run':
+                continue
             if self._count(brain, 'runs') >= RUNS_PER_DAY:
                 continue
-            if self.store.read(
-                'SELECT 1 FROM skips WHERE brain=? AND target=? AND until>?', (brain, target, now)
-            ):
+            if self._resting(brain, group['target'], now):
                 continue
-            last = self.store.read(
-                'SELECT MAX(started_at) AS t FROM runs WHERE brain=? AND target=?', (brain, target)
-            )
-            if last and last[0]['t'] and now - last[0]['t'] < COOL_DOWN_S:
-                continue
-            return brain, row['kind'], row['slug'], row['step']
+            return brain, group['kind'], group['slug'], group['step']
         return None
 
     def learn(self, brain: str, kind: str, slug: str, step: int = -1) -> dict:
-        key, run_id, now = target_key(kind, slug, step), 'alr_' + secrets.token_hex(8), self.clock()
+        key = target_key(kind, slug, step)
+        run_id = 'alr_' + secrets.token_hex(8)
+        started = (run_id, brain, key, kind, slug, step, 'running', self.clock())
         self.store.write(
-            lambda c: c.execute(
+            lambda conn: conn.execute(
                 'INSERT INTO runs(id, brain, target, kind, slug, step, state, started_at) '
                 'VALUES(?,?,?,?,?,?,?,?)',
-                (run_id, brain, key, kind, slug, step, 'running', now),
+                started,
             )
         )
 
         def finish(state, verdict='', report=None, error='', applied=None):
+            values = (
+                state,
+                self.clock(),
+                verdict,
+                json.dumps(report or {}, ensure_ascii=False),
+                error,
+                1 if applied else 0,
+                json.dumps(applied) if applied else None,
+                (applied or {}).get('new_hash'),
+                run_id,
+            )
             self.store.write(
-                lambda c: c.execute(
-                    'UPDATE runs SET state=?, finished_at=?, verdict=?, report=?, error=?, applied=?, undo=?, new_hash=? '
-                    'WHERE id=?',
-                    (
-                        state,
-                        self.clock(),
-                        verdict,
-                        json.dumps(report or {}, ensure_ascii=False),
-                        error,
-                        1 if applied else 0,
-                        json.dumps(applied) if applied else None,
-                        (applied or {}).get('new_hash'),
-                        run_id,
-                    ),
+                lambda conn: conn.execute(
+                    'UPDATE runs SET state=?, finished_at=?, verdict=?, report=?, error=?, applied=?, '
+                    'undo=?, new_hash=? WHERE id=?',
+                    values,
                 )
             )
             return {
@@ -936,229 +1095,211 @@ class AutoLearner:
             }
 
         try:
-            self.host.engine_ready(brain)
-            mistakes = self.store.read(
-                'SELECT * FROM mistakes WHERE brain=? AND target=? AND run_id IS NULL '
-                'ORDER BY created_at DESC LIMIT 8',
-                (brain, key),
-            )
-            target = self.targets.read(brain, kind, slug, step)
-            if target is None or (kind == 'workflow' and not placeholders(target.text)):
-                # Gone, protected, or a step that never sees its input: these mistakes cannot teach this target.
-                self.store.write(
-                    lambda c: c.execute(
-                        'UPDATE mistakes SET run_id=? WHERE brain=? AND target=? '
-                        'AND run_id IS NULL',
-                        (run_id, brain, key),
-                    )
-                )
-                return finish(
-                    'skipped', error='target_unavailable' if target is None else 'untestable'
-                )
-            self._bump(brain, 'runs')
-            oks = self.store.read(
-                'SELECT request, answer FROM episodes WHERE brain=? AND kind=? AND slug=? '
-                "AND verdict='ok' ORDER BY judged_at DESC LIMIT 6",
-                (brain, kind, slug),
-            )
-            shown = {
-                'skill': target.text,
-                'agent': target.system(target.text),
-                'workflow': f'Step task:\n{target.text}\n\nAssistant doing the step:\n{target.system(target.text)}\n'
-                '(each test prompt is the material the step receives)',
-            }[kind]
-            try:
-                cases = build_cases(
-                    parse_json(
-                        self.background(
-                            'You write test sets. Answer with JSON only.',
-                            writer_prompt(kind, shown, mistakes, oks),
-                        )
-                    )
-                )
-            except ValueError as error:
-                if str(error) == 'untestable':
-                    self.store.write(
-                        lambda c: c.execute(
-                            'INSERT OR REPLACE INTO skips VALUES(?,?,?,?)',
-                            (brain, key, self.clock() + SKIP_UNTESTABLE_S, 'untestable'),
-                        )
-                    )
-                return finish('skipped', error=str(error)[:200])
+            return self._run(brain, kind, slug, step, key, run_id, finish)
+        except L.EngineUnavailable as problem:
+            return finish('failed', error=f'engine_unavailable: {problem}'[:300])
+        except Exception as problem:  # noqa: BLE001 - a run must never be left marked running
+            return finish('failed', error=f'{type(problem).__name__}: {problem}'[:300])
 
-            def solve(version, case_prompt):
-                return self.host.text_call(
-                    target.system(version), target.prompt(version, case_prompt)
-                )
+    def _shown_target(self, kind: str, target: Target) -> str:
+        if kind == 'skill':
+            return target.text
+        if kind == 'agent':
+            return target.system(target.text)
+        return (
+            f'Step task:\n{target.text}\n\nAssistant doing the step:\n{target.system(target.text)}\n'
+            '(each test prompt is the material the step receives)'
+        )
 
-            def improve(instructions):
-                answer = self.background(
-                    f'You improve the instructions of a Naota {kind}. Keep their language '
-                    'and style.'
-                    + (
-                        ' Keep every {{placeholder}} exactly as it is.'
-                        if kind == 'workflow'
-                        else ''
-                    ),
-                    instructions,
-                )
-                check_candidate(
-                    kind, L.extract_skill(answer), target.text
-                )  # unsafe text never enters the run
-                return answer
-
-            def check(case, output):
-                data = parse_json(
-                    self.background(GRADER_SYSTEM, grader_prompt(case.prompt, case.answer, output))
-                )
-                score = max(0.0, min(1.0, float(data.get('score', 0))))
-                return {
-                    'pass': bool(data.get('pass')) and score >= 0.999,
-                    'score': score,
-                    'feedback': str(data.get('feedback') or '')[:300],
-                }
-
-            said = '\n'.join(
-                f"- What went wrong: {m['what']} Right behaviour: {m['right_way']}"
-                for m in mistakes
-            )
-            loop = L.Loop(
-                cases, solve=solve, improve=improve, check=check, width=self.width, context=said
-            )
-            result = loop.run(target.text, k=1, qualification_repeats=2, early_stop=True)
-            report = {
-                **result.report,
-                'chosen': result.chosen,
-                'tuning': result.tuning,
-                'case_count': len(cases),
-                'case_list': [
-                    {
-                        'id': c.id,
-                        'family': c.family,
-                        'split': c.split,
-                        'prompt': _cut(c.prompt, 600),
-                        'criteria': c.answer,
-                    }
-                    for c in cases
-                ],
-            }
-            lost = set(result.report.get('regressions') or []) | {
-                c['case'] for c in result.report.get('cases') or [] if c.get('outcome') == 'loss'
-            }
-            report['lost_outputs'] = [
-                {
-                    'case': r.case_id,
-                    'version': r.version,
-                    'repeat': r.repeat,
-                    'output': _cut(r.output, 1200),
-                    'feedback': r.feedback,
-                }
-                for r in result.qualification
-                if r.case_id in lost
-            ][:12]
-            used = [m['id'] for m in mistakes]
+    def _run(self, brain, kind, slug, step, key, run_id, finish) -> dict:
+        self.host.engine_ready(brain)
+        mistakes = self.store.read(
+            'SELECT * FROM mistakes WHERE brain=? AND target=? AND run_id IS NULL '
+            'ORDER BY created_at DESC LIMIT 8',
+            (brain, key),
+        )
+        target = self.targets.read(brain, kind, slug, step)
+        if target is None or (kind == 'workflow' and not placeholders(target.text)):
+            # Removed, protected, or a step that never sees its input: these mistakes cannot teach it.
             self.store.write(
-                lambda c: c.executemany(
-                    'UPDATE mistakes SET run_id=? WHERE id=?', [(run_id, m) for m in used]
+                lambda conn: conn.execute(
+                    'UPDATE mistakes SET run_id=? WHERE brain=? AND target=? AND run_id IS NULL',
+                    (run_id, brain, key),
                 )
             )
-            if result.report.get('verdict') != 'helped' or result.report.get('regressions'):
-                return finish('done', result.report.get('verdict', 'keep_base'), report)
-            if not self._allowed(brain, kind):  # the owner switched learning off while this ran
-                return finish('done', 'helped', {**report, 'not_applied': 'learning_off'})
-            chosen = check_candidate(kind, result.versions[result.chosen], target.text)
-            if (
-                self._mode(brain) != 'auto'
-            ):  # "Đề xuất": everything is ready, the owner presses Apply
+            return finish('skipped', error='target_unavailable' if target is None else 'untestable')
+        self._bump(brain, 'runs')
+        oks = self.store.read(
+            'SELECT request, answer FROM episodes WHERE brain=? AND kind=? AND slug=? '
+            "AND verdict='ok' ORDER BY judged_at DESC LIMIT 6",
+            (brain, kind, slug),
+        )
+        shown = self._shown_target(kind, target)
+        try:
+            written = self.background(
+                'You write test sets. Answer with JSON only.',
+                writer_prompt(kind, shown, mistakes, oks),
+            )
+            cases = build_cases(parse_json(written))
+        except ValueError as problem:
+            if str(problem) == 'untestable':
+                skip = (brain, key, self.clock() + SKIP_UNTESTABLE_S, 'untestable')
                 self.store.write(
-                    lambda c: c.execute(
-                        'UPDATE runs SET proposal=?, base_sha=? WHERE id=?',
-                        (chosen, _sha(target.text), run_id),
-                    )
+                    lambda conn: conn.execute('INSERT OR REPLACE INTO skips VALUES(?,?,?,?)', skip)
                 )
-                return finish('done', 'helped', {**report, 'not_applied': 'suggest_mode'})
-            applied = self.targets.apply(brain, target, chosen, run_id)
-            return finish('done', 'helped', report, applied=applied)
-        except L.EngineUnavailable as error:
-            return finish('failed', error=f'engine_unavailable: {error}'[:300])
-        except Exception as error:  # noqa: BLE001 - a run never stays "running"
-            return finish('failed', error=f'{type(error).__name__}: {error}'[:300])
+            return finish('skipped', error=str(problem)[:200])
 
-    # owner view
+        improver_system = (
+            f'You improve the instructions of a Naota {kind}. Keep their language and style.'
+        )
+        if kind == 'workflow':
+            improver_system += ' Keep every {{placeholder}} exactly as it is.'
+
+        def solve(version, case_prompt):
+            return self.host.text_call(target.system(version), target.prompt(version, case_prompt))
+
+        def improve(instructions):
+            draft = self.background(improver_system, instructions)
+            # Unsafe text is refused here, before it can take part in the run at all.
+            check_candidate(kind, L.extract_skill(draft), target.text)
+            return draft
+
+        def check(case, output):
+            graded = self.background(GRADER_SYSTEM, grader_prompt(case.prompt, case.answer, output))
+            return _grade_from(parse_json(graded))
+
+        lessons = '\n'.join(
+            f"- What went wrong: {item['what']} Right behaviour: {item['right_way']}"
+            for item in mistakes
+        )
+        loop = L.Loop(
+            cases, solve=solve, improve=improve, check=check, width=self.width, context=lessons
+        )
+        result = loop.run(target.text, k=1, qualification_repeats=2, early_stop=True)
+        report = self._report(result, cases)
+        consumed = [(run_id, item['id']) for item in mistakes]
+        self.store.write(
+            lambda conn: conn.executemany('UPDATE mistakes SET run_id=? WHERE id=?', consumed)
+        )
+        outcome = result.report.get('verdict')
+        if outcome != 'helped' or result.report.get('regressions'):
+            return finish('done', result.report.get('verdict', 'keep_base'), report)
+        if not self._allowed(brain, kind):
+            # The owner switched learning off while the run was going.
+            return finish('done', 'helped', {**report, 'not_applied': 'learning_off'})
+        winner = check_candidate(kind, result.versions[result.chosen], target.text)
+        if self._mode(brain) != 'auto':
+            # "Đề xuất": everything is prepared and the owner presses Apply.
+            proposal = (winner, _digest(target.text), run_id)
+            self.store.write(
+                lambda conn: conn.execute(
+                    'UPDATE runs SET proposal=?, base_sha=? WHERE id=?', proposal
+                )
+            )
+            return finish('done', 'helped', {**report, 'not_applied': 'suggest_mode'})
+        applied = self.targets.apply(brain, target, winner, run_id)
+        return finish('done', 'helped', report, applied=applied)
+
+    @staticmethod
+    def _report(result, cases) -> dict:
+        report = dict(result.report)
+        report['chosen'] = result.chosen
+        report['tuning'] = result.tuning
+        report['case_count'] = len(cases)
+        report['case_list'] = [
+            {
+                'id': case.id,
+                'family': case.family,
+                'split': case.split,
+                'prompt': _clip(case.prompt, 600),
+                'criteria': case.answer,
+            }
+            for case in cases
+        ]
+        lost = set(result.report.get('regressions') or [])
+        for row in result.report.get('cases') or []:
+            if row.get('outcome') == 'loss':
+                lost.add(row['case'])
+        losing = [attempt for attempt in result.qualification if attempt.case_id in lost]
+        report['lost_outputs'] = [
+            {
+                'case': attempt.case_id,
+                'version': attempt.version,
+                'repeat': attempt.repeat,
+                'output': _clip(attempt.output, 1200),
+                'feedback': attempt.feedback,
+            }
+            for attempt in losing[:12]
+        ]
+        return report
+
+    # -- what the owner sees and can do -------------------------------------------------------
 
     def history(self, brain: str, limit: int = 20) -> list:
-        rows = self.store.read(
+        runs = self.store.read(
             'SELECT id, target, kind, slug, step, state, verdict, started_at, finished_at, applied, '
             'undone_at, error, report, proposal FROM runs WHERE brain=? ORDER BY started_at DESC LIMIT ?',
             (brain, limit),
         )
-        for row in rows:
-            row['proposed'] = bool(row.pop('proposal')) and not row['applied']
-            report = json.loads(row.pop('report') or '{}')
-            row['summary'] = {
-                k: report.get(k)
-                for k in (
-                    'outcomes',
-                    'p_value',
-                    'base_pass_rate',
-                    'candidate_pass_rate',
-                    'regressions',
-                    'case_count',
-                )
-            }
-        return rows
+        for run in runs:
+            has_proposal = bool(run.pop('proposal'))
+            run['proposed'] = has_proposal and not run['applied']
+            report = json.loads(run.pop('report') or '{}')
+            run['summary'] = {name: report.get(name) for name in _SUMMARY_FIELDS}
+        return runs
 
     def stats(self, brain: str) -> dict:
         pending = self.store.read(
             "SELECT COUNT(*) AS n FROM episodes WHERE brain=? AND state='pending'", (brain,)
         )[0]['n']
-        open_mistakes = self.store.read(
-            'SELECT target, COUNT(*) AS n FROM mistakes WHERE brain=? AND run_id IS NULL '
-            'GROUP BY target',
+        open_counts = self.store.read(
+            'SELECT target, COUNT(*) AS n FROM mistakes WHERE brain=? AND run_id IS NULL GROUP BY target',
             (brain,),
         )
         return {
             'pending': pending,
-            'mistakes': {r['target']: r['n'] for r in open_mistakes},
+            'mistakes': {row['target']: row['n'] for row in open_counts},
             'judged_today': self._count(brain, 'judged'),
             'runs_today': self._count(brain, 'runs'),
         }
 
-    def apply_proposal(self, brain: str, run_id: str) -> dict:
-        """ "Đề xuất" mode: the owner applies a helped result; only over the exact text the run started from."""
-        rows = self.store.read('SELECT * FROM runs WHERE id=? AND brain=?', (run_id, brain))
-        if not rows:
+    def _owned_run(self, brain: str, run_id: str) -> dict:
+        found = self.store.read('SELECT * FROM runs WHERE id=? AND brain=?', (run_id, brain))
+        if not found:
             raise ValueError('run_not_found')
-        run = rows[0]
+        return found[0]
+
+    def apply_proposal(self, brain: str, run_id: str) -> dict:
+        """In "Đề xuất" mode the owner applies a helped result, and only over the exact text the run
+        started from."""
+        run = self._owned_run(brain, run_id)
         if run['applied']:
-            return {'run_id': run_id, 'applied': True}  # a retry after a lost response
+            # A retry after the first answer got lost.
+            return {'run_id': run_id, 'applied': True}
         if not run['proposal']:
             raise ConflictError('nothing_to_apply')
         if not self.host.policy_on(brain):
             raise PermissionError('improvement_disabled')
         target = self.targets.read(brain, run['kind'], run['slug'], run['step'])
-        if target is None or _sha(target.text) != run['base_sha']:
+        if target is None or _digest(target.text) != run['base_sha']:
             raise ConflictError('changed_since')
         applied = self.targets.apply(brain, target, run['proposal'], run_id)
+        values = (json.dumps(applied), applied.get('new_hash'), run_id)
         self.store.write(
-            lambda c: c.execute(
-                'UPDATE runs SET applied=1, undo=?, new_hash=? WHERE id=?',
-                (json.dumps(applied), applied.get('new_hash'), run_id),
+            lambda conn: conn.execute(
+                'UPDATE runs SET applied=1, undo=?, new_hash=? WHERE id=?', values
             )
         )
         return {'run_id': run_id, 'applied': True}
 
     def undo(self, brain: str, run_id: str) -> dict:
-        rows = self.store.read('SELECT * FROM runs WHERE id=? AND brain=?', (run_id, brain))
-        if not rows:
-            raise ValueError('run_not_found')
-        run = rows[0]
+        run = self._owned_run(brain, run_id)
         if run['undone_at']:
-            return {'run_id': run_id, 'undone': True}  # a retry after a lost response
+            # A retry after the first answer got lost.
+            return {'run_id': run_id, 'undone': True}
         if not run['applied']:
             raise ConflictError('nothing_to_undo')
         self.targets.undo(brain, json.loads(run['undo']))
-        self.store.write(
-            lambda c: c.execute('UPDATE runs SET undone_at=? WHERE id=?', (self.clock(), run_id))
-        )
+        stamp = (self.clock(), run_id)
+        self.store.write(lambda conn: conn.execute('UPDATE runs SET undone_at=? WHERE id=?', stamp))
         return {'run_id': run_id, 'undone': True}

@@ -108,17 +108,18 @@ check(
 steer = (ROOT / 'server' / 'codex_steer.py').read_text(encoding='utf-8')
 check(
     "app-server: an error then a 'completed' turn with no answer reports the error",
-    'if status == "completed" and not messages and error_msg:' in steer,
+    "if self.status == 'completed' and not self.messages and self.error_text:" in steer,
 )
 check(
     'app-server: gone before the turn ended reports it, whatever the exit code',
-    'elif started:' in steer and 'stopped before answering and reported no error' in steer,
+    'if code is not None and code > 0:' in steer
+    and 'stopped before answering and reported no error' in steer,
 )
 
 main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'chat: a ChatGPT turn with no text asks once more in the same thread',
-    'await _consume_codex(EMPTY_ANSWER_NUDGE)' in main_src,
+    'await _codex_run_once(t, codex, instructions, model, EMPTY_ANSWER_NUDGE, errors)' in main_src,
 )
 check(
     'chat: still nothing, the owner gets a reason and what to do, not an empty bubble',

@@ -1,9 +1,9 @@
-"""Fast Path Canary Phase 5.
+"""Fast path canary (phase 5): prepare ONE plain chat model call, or say why not.
 
-Module này chỉ chuẩn bị một model call chat-thuần. Nó không discover tool, không chạy tool,
-không đọc memory/history và không tự replay. Mọi quyết định được pin theo task; thiếu bằng
-chứng an toàn hoặc hard quota thì fallback legacy trước model call.
-"""
+This module discovers no tools, runs none, reads no memory or history and never replays on its
+own. Every decision is pinned to the task. Without proof that the turn is safe, or without a
+known hard quota, the turn goes back to the legacy path before any model call is made."""
+
 from __future__ import annotations
 
 import fnmatch
@@ -22,257 +22,340 @@ import lang_registry
 import lexicon
 import localefmt
 
-
-CANARY_POLICY_VERSION = "fast-path-canary-v1"
+CANARY_POLICY_VERSION = 'fast-path-canary-v1'
 
 
 def _norm(value: str) -> str:
-    # NFKD KHÔNG phân rã "đ" (U+0111) nên phải map tay, nếu không mọi deny-pattern
-    # ASCII chứa "d" ("dinh kem", "dat lich", "dang bai"...) im lặng không bao giờ khớp
-    # với tiếng Việt thật - lỗ hổng classifier đã kiểm chứng bằng test.
-    raw = str(value or "").replace("đ", "d").replace("Đ", "D")
-    raw = unicodedata.normalize("NFKD", raw.casefold())
-    return " ".join("".join(c for c in raw if not unicodedata.combining(c)).split())
+    """Casefold, strip diacritics and squeeze whitespace. NFKD leaves "đ" (U+0111) whole, so it is
+    mapped by hand: otherwise no ASCII deny pattern with a "d" ("dinh kem", "dat lich", "dang
+    bai") would ever match real Vietnamese, a classifier hole a test once proved."""
+    plain = str(value or '').replace('đ', 'd').replace('Đ', 'D')
+    decomposed = unicodedata.normalize('NFKD', plain.casefold())
+    stripped = ''.join(char for char in decomposed if not unicodedata.combining(char))
+    return ' '.join(stripped.split())
 
 
 def stable_bucket(session_id: str, salt: str, buckets: int = 10_000) -> int:
-    digest = hashlib.sha256(
-        (str(salt or CANARY_POLICY_VERSION) + "|" + str(session_id or "")).encode(
-            "utf-8", errors="replace"
-        )
-    ).digest()
-    return int.from_bytes(digest[:8], "big") % max(1, int(buckets or 10_000))
+    """Deterministic bucket of a session in [0, buckets) for the canary allocation."""
+    seed = f'{salt or CANARY_POLICY_VERSION}|{session_id or ""}'
+    digest = hashlib.sha256(seed.encode('utf-8', errors='replace')).digest()
+    return int.from_bytes(digest[:8], 'big') % max(1, int(buckets or 10_000))
 
 
-# pure small talk ("chào em", "cảm ơn em nhé", "hi Naota") takes the fast path on every
-# engine, whatever the saving level. On Claude Code the full path costs ~48k tokens for a greeting;
-# the lean fast path costs a few hundred. The match is deliberately strict: EVERY word must be a
-# greeting, a thanks, or an address/particle word, so "chào em, doanh thu hôm nay?" or "ok làm đi"
-# never qualifies. "ok" is left out on purpose: it is how people say "go ahead".
-_ST_GREET = r"xin chao|chao|hello|helo|hi|hey|alo|good morning|good afternoon|good evening"
-_ST_THANK = r"cam on|thanks|thank you|thank u|thank|thx|tks|many thanks"
-_ST_FILL = (r"em|anh|chi|ban|minh|naota|a|nhe|nha|nhieu|lam|oi|ha|ca nha|rat|very much|so much|"
-            r"buoi sang|buoi chieu|buoi toi")
-_ST_FULL = re.compile(rf"^(?:(?:{_ST_GREET}|{_ST_THANK}|{_ST_FILL})\b\s*)+$")
-_ST_CORE = re.compile(rf"\b(?:{_ST_GREET}|{_ST_THANK})\b")
+# Pure small talk ("chào em", "cảm ơn em nhé", "hi Naota") takes the fast path on every engine at
+# every saving level: a greeting costs ~48k tokens on Claude Code's full path and a few hundred
+# here. The match is strict: EVERY word must be a greeting, a thanks or an address or particle
+# word, so "chào em, doanh thu hôm nay?" or "ok làm đi" never qualifies. "ok" is left out because
+# people use it to say "go ahead".
+_GREETINGS = r'xin chao|chao|hello|helo|hi|hey|alo|good morning|good afternoon|good evening'
+_THANKS = r'cam on|thanks|thank you|thank u|thank|thx|tks|many thanks'
+_FILLERS = (
+    r'em|anh|chi|ban|minh|naota|a|nhe|nha|nhieu|lam|oi|ha|ca nha|rat|very much|so much|'
+    r'buoi sang|buoi chieu|buoi toi'
+)
+_ONLY_SMALL_TALK = re.compile(rf'^(?:(?:{_GREETINGS}|{_THANKS}|{_FILLERS})\b\s*)+$')
+_HAS_GREETING_OR_THANKS = re.compile(rf'\b(?:{_GREETINGS}|{_THANKS})\b')
 SMALL_TALK_MAX_CHARS = 60
 
 
 def is_small_talk(text: str) -> bool:
     """True when the whole message is a greeting or a thanks and nothing else."""
-    raw = str(text or "").strip()
-    if not raw or len(raw) > SMALL_TALK_MAX_CHARS:
+    message = str(text or '').strip()
+    if not message or len(message) > SMALL_TALK_MAX_CHARS:
         return False
-    words = " ".join(re.sub(r"[^a-z0-9\s]", " ", _norm(raw)).split())
-    return bool(words) and bool(_ST_FULL.match(words)) and bool(_ST_CORE.search(words))
+    words = ' '.join(re.sub(r'[^a-z0-9\s]', ' ', _norm(message)).split())
+    if not words:
+        return False
+    return bool(_ONLY_SMALL_TALK.match(words) and _HAS_GREETING_OR_THANKS.search(words))
 
 
 @dataclass(frozen=True)
 class IntentDecision:
-    eligible: bool
-    intent_class: str
-    reason: str
-    confidence: float
+    eligible: bool  # True only when the message may take the fast path
+    intent_class: str  # which pattern family decided, or a fixed label such as "empty"
+    reason: str  # short machine code recorded in the trace
+    confidence: float  # how sure the gate is, from 0 to 1
 
 
 class FastIntentClassifier:
-    """Gate cố ý bảo thủ: false-negative đi legacy, false-positive mới là nguy hiểm."""
+    """Deliberately conservative gate: a false negative only costs the legacy path, a false
+    positive is the dangerous kind.
 
-    # Mẫu DENY/ALLOW ĐÃ DỜI sang `server/lexicon/<mã>.py`, một bộ cho mỗi ngôn ngữ.
-    # Cố ý KHÔNG để lại bản sao ở đây: hai bản của cùng một luật an toàn thì sớm muộn
-    # cũng trôi lệch, và bản bị quên là bản im lặng cho lọt.
+    The DENY and ALLOW patterns live in `server/lexicon/<code>.py`, one set per language. No copy
+    is kept here: two copies of one safety rule drift apart, and the forgotten one lets things
+    through without a sound."""
 
-    def classify(self, objective: str, has_attachments: bool = False,
-                 max_chars: int = 12_000, lang: str = "") -> IntentDecision:
-        text = str(objective or "").strip()
-        if not text:
-            return IntentDecision(False, "empty", "empty_objective", 1.0)
+    def classify(
+        self, objective: str, has_attachments: bool = False, max_chars: int = 12_000, lang: str = ''
+    ) -> IntentDecision:
+        message = str(objective or '').strip()
+        if not message:
+            return IntentDecision(False, 'empty', 'empty_objective', 1.0)
         if has_attachments:
-            return IntentDecision(False, "attachment", "attachment_present", 1.0)
-        if len(text) > max(1, int(max_chars or 12_000)):
-            return IntentDecision(False, "oversized", "objective_too_large", 1.0)
+            return IntentDecision(False, 'attachment', 'attachment_present', 1.0)
+        if len(message) > max(1, int(max_chars or 12_000)):
+            return IntentDecision(False, 'oversized', 'objective_too_large', 1.0)
+        # The lexicon of the language the user WRITES in, not the one Naota answers in: this gate
+        # reads the question. A `lang` from the caller (who knows the session) beats detection.
+        code = lang_registry.chuan_hoa(lang) or lang_mod.detect(message)[0]
+        words = lexicon.get(code)
+        folded = _norm(message)
+        if words is None:
+            return self._unknown_language(folded, code)
+        denied = next(((label, rx) for label, rx in words.DENY if rx.search(folded)), None)
+        if denied:
+            return IntentDecision(False, denied[0], f'requires_{denied[0]}', 0.98)
+        allowed = next((label for label, rx in words.ALLOW if rx.search(folded)), None)
+        if allowed:
+            return IntentDecision(True, allowed, 'self_contained_chat', 0.92)
+        return IntentDecision(False, 'uncertain', 'intent_uncertain', 0.65)
 
-        # Bộ từ vựng theo ĐÚNG ngôn ngữ người dùng đang viết, không phải ngôn ngữ Naota được
-        # lệnh trả lời: cổng này đọc câu HỎI, nên nó phải hiểu ngôn ngữ của câu hỏi.
-        # `lang` do nơi gọi truyền xuống (đã có ngữ cảnh phiên) được tin hơn là tự dò.
-        ma = lang_registry.chuan_hoa(lang) or lang_mod.detect(text)[0]
-        lex = lexicon.get(ma)
-        normalized = _norm(text)
+    @staticmethod
+    def _unknown_language(folded: str, code: str) -> IntentDecision:
+        """No lexicon for this text: a language without one ("สรุปยอดขายวันนี้"), or text too
+        short to detect ("summarize my orders" has no stopword).
 
-        if lex is None:
-            # Chưa biết chắc ngôn ngữ. Hai lý do dẫn tới đây và cả hai đều có thật: người dùng
-            # viết thứ tiếng ta chưa có bộ từ vựng ("สรุปยอดขายวันนี้"), hoặc câu quá ngắn để
-            # dò ("summarize my orders" không chứa hư từ nào).
-            #
-            # Vẫn chạy DENY của MỌI bộ từ vựng đang có. DENY là hướng AN TOÀN: bắt nhầm thì
-            # chỉ tốn token đi đường đầy đủ, còn bỏ sót thì model bịa số liệu. Chạy hợp của
-            # vài chục mẫu regex đã biên dịch sẵn là chuyện micro giây, rẻ hơn nhiều so với
-            # một lượt trả lời sai.
-            #
-            # Nhưng KHÔNG chạy ALLOW: cho một câu đi tắt đòi phải HIỂU nó tự chứa, mà chưa
-            # biết ngôn ngữ thì không thể tự nhận là hiểu.
-            for ma_lex in lexicon.ma_list():
-                mod = lexicon.get(ma_lex)
-                for intent_class, pattern in (mod.DENY if mod else ()):
-                    if pattern.search(normalized):
-                        return IntentDecision(False, intent_class,
-                                              f"requires_{intent_class}_via_{ma_lex}", 0.95)
-            return IntentDecision(False, "lang_unknown",
-                                  f"no_lexicon_for_{ma or 'undetected'}", 0.9)
-
-        for intent_class, pattern in lex.DENY:
-            if pattern.search(normalized):
-                return IntentDecision(False, intent_class, f"requires_{intent_class}", 0.98)
-        for intent_class, pattern in lex.ALLOW:
-            if pattern.search(normalized):
-                return IntentDecision(True, intent_class, "self_contained_chat", 0.92)
-        return IntentDecision(False, "uncertain", "intent_uncertain", 0.65)
+        Every lexicon's DENY still runs, since DENY is the safe direction: a false hit costs a full
+        turn, a miss lets the model invent numbers, and a few dozen compiled patterns take
+        microseconds. ALLOW never runs: letting a message through claims it is understood, which
+        cannot be true while its language is unknown."""
+        for lexicon_code in lexicon.ma_list():
+            module = lexicon.get(lexicon_code)
+            for label, rx in module.DENY if module else ():
+                if rx.search(folded):
+                    return IntentDecision(
+                        False, label, f'requires_{label}_via_{lexicon_code}', 0.95
+                    )
+        return IntentDecision(False, 'lang_unknown', f'no_lexicon_for_{code or "undetected"}', 0.9)
 
 
 @dataclass(frozen=True)
 class QuotaRule:
-    provider: str
-    model_pattern: str
-    rolling_tpm: int
-    hard_max_input_tokens: int
-    reserved_output_tokens: int
-    window_seconds: int
-    priority: int
-    rule_id: str
+    provider: str  # lowercase provider id, or "*" for the built-in rules
+    model_pattern: str  # fnmatch pattern, matched casefolded
+    rolling_tpm: int  # tokens allowed inside one rolling window
+    hard_max_input_tokens: int  # input ceiling the capsule must fit under
+    reserved_output_tokens: int  # output held back from the window for the answer
+    window_seconds: int  # length of the rolling window, 1 to 3600
+    priority: int  # higher wins when several rules match
+    rule_id: str  # name shown in traces
 
 
-# Budget for a small-talk capsule when the engine has no quota rule of its own (a subscription with
-# no `subscription_context`). Generous on purpose: the capsule is about 1k tokens, and this only
-# keeps the compiler's preflight honest, it never rejects a greeting.
+# Budget of a small-talk capsule when the engine has no quota rule (a subscription without
+# `subscription_context`). Generous on purpose: the capsule is about 1k tokens and the rule only
+# keeps the compiler's preflight honest; it never turns a greeting away.
 SMALL_TALK_RULE = QuotaRule(
-    provider="*", model_pattern="*", rolling_tpm=1_000_000, hard_max_input_tokens=32_000,
-    reserved_output_tokens=1_024, window_seconds=60, priority=-2, rule_id="small-talk",
+    provider='*',
+    model_pattern='*',
+    rolling_tpm=1_000_000,
+    hard_max_input_tokens=32_000,
+    reserved_output_tokens=1_024,
+    window_seconds=60,
+    priority=-2,
+    rule_id='small-talk',
 )
+
+
+def _clamp(value, low, high):
+    return max(low, min(value, high))
+
+
+def _input_ceiling(entry: dict, reserved: int) -> int:
+    """`max_input_tokens`, else the context window minus the reserved output when that is larger."""
+    ceiling = int(entry.get('max_input_tokens') or 0)
+    window = int(entry.get('context_window') or 0)
+    if ceiling <= 0 and window > reserved:
+        return window - reserved
+    return ceiling
+
+
+def _quota_rule_from(entry: dict, index: int) -> Optional[QuotaRule]:
+    """One `quota_profiles` entry as a rule, None when it is malformed or incomplete."""
+    try:
+        reserved = max(1, int(entry.get('reserved_output_tokens') or 0))
+        ceiling = _input_ceiling(entry, reserved)
+        rolling = int(entry.get('rolling_tpm') or 0)
+    except (TypeError, ValueError):
+        return None
+    provider = str(entry.get('provider') or '').strip().lower()
+    pattern = str(entry.get('model_pattern') or entry.get('model') or '').strip()
+    if not (provider and pattern) or rolling <= 0 or ceiling <= 0:
+        return None
+    return QuotaRule(
+        provider=provider,
+        model_pattern=pattern,
+        rolling_tpm=rolling,
+        hard_max_input_tokens=ceiling,
+        reserved_output_tokens=reserved,
+        window_seconds=_clamp(int(entry.get('window_seconds') or 60), 1, 3600),
+        priority=int(entry.get('priority') or 0),
+        rule_id=str(entry.get('id') or f'quota-rule-{index + 1}')[:120],
+    )
 
 
 @dataclass(frozen=True)
 class CanaryPolicy:
-    mode: str
-    allocation_basis_points: int
-    salt: str
-    channels: tuple[str, ...]
-    provider_kinds: tuple[str, ...]
-    registry_max_age_seconds: int
-    estimator_safety_factor: float
-    max_objective_chars: int
-    min_resolver_score: float
-    rules: tuple[QuotaRule, ...]
-    version: str
+    mode: str  # "canary" or "on" open the gates; anything else keeps them shut
+    allocation_basis_points: int  # share of sessions let in, out of 10 000
+    salt: str  # mixed into the session hash that picks the bucket
+    channels: tuple[str, ...]  # channels allowed on the fast path
+    provider_kinds: tuple[str, ...]  # engine kinds allowed ("api", "cli", "oauth")
+    registry_max_age_seconds: int  # an older tool inventory sends the turn to legacy
+    estimator_safety_factor: float  # multiplier on the token estimate, 1 to 3
+    max_objective_chars: int  # longer messages never go fast
+    min_resolver_score: float  # a capability scoring this high means the turn may need tools
+    rules: tuple[QuotaRule, ...]  # quota rules from `quota_profiles`
+    version: str  # policy version pinned into the trace
 
     @classmethod
-    def from_settings(cls, settings: dict) -> "CanaryPolicy":
-        runtime = (settings or {}).get("context_runtime") or {}
-        raw = runtime.get("canary") if isinstance(runtime.get("canary"), dict) else {}
-        bps = raw.get("allocation_basis_points")
-        if bps is None:
+    def from_settings(cls, settings: dict) -> 'CanaryPolicy':
+        runtime = (settings or {}).get('context_runtime') or {}
+        canary = runtime.get('canary')
+        if not isinstance(canary, dict):
+            canary = {}
+        basis_points = canary.get('allocation_basis_points')
+        if basis_points is None:
             try:
-                bps = round(float(raw.get("percent") or 0) * 100)
+                basis_points = round(float(canary.get('percent') or 0) * 100)
             except (TypeError, ValueError):
-                bps = 0
-        rules = []
-        for index, item in enumerate(raw.get("quota_profiles") or []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                reserved = max(1, int(item.get("reserved_output_tokens") or 0))
-                hard_input = int(item.get("max_input_tokens") or 0)
-                context_window = int(item.get("context_window") or 0)
-                if hard_input <= 0 and context_window > reserved:
-                    hard_input = context_window - reserved
-                rolling = int(item.get("rolling_tpm") or 0)
-            except (TypeError, ValueError):
-                continue
-            provider = str(item.get("provider") or "").strip().lower()
-            pattern = str(item.get("model_pattern") or item.get("model") or "").strip()
-            if not provider or not pattern or rolling <= 0 or hard_input <= 0:
-                continue
-            rule_id = str(item.get("id") or f"quota-rule-{index + 1}")[:120]
-            rules.append(QuotaRule(
-                provider=provider, model_pattern=pattern, rolling_tpm=rolling,
-                hard_max_input_tokens=hard_input, reserved_output_tokens=reserved,
-                window_seconds=max(1, min(int(item.get("window_seconds") or 60), 3600)),
-                priority=int(item.get("priority") or 0), rule_id=rule_id,
-            ))
+                basis_points = 0
+        parsed = []
+        for index, entry in enumerate(canary.get('quota_profiles') or []):
+            if isinstance(entry, dict):
+                rule = _quota_rule_from(entry, index)
+                if rule is not None:
+                    parsed.append(rule)
+        safety = float(canary.get('estimator_safety_factor') or 1.35)
+        min_score = float(canary.get('min_resolver_score') or 0.45)
         return cls(
-            mode=str(runtime.get("mode") or "off").lower(),
-            allocation_basis_points=max(0, min(int(bps or 0), 10_000)),
-            salt=str(raw.get("salt") or CANARY_POLICY_VERSION),
-            channels=tuple(str(x) for x in (raw.get("channels") or ["dashboard"])),
-            provider_kinds=tuple(str(x) for x in (raw.get("provider_kinds") or ["api"])),
-            registry_max_age_seconds=max(1, int(raw.get("registry_max_age_seconds") or 900)),
-            estimator_safety_factor=max(1.0, min(float(raw.get("estimator_safety_factor") or 1.35), 3.0)),
-            max_objective_chars=max(100, int(raw.get("max_objective_chars") or 12_000)),
-            min_resolver_score=max(0.0, min(float(raw.get("min_resolver_score") or 0.45), 1.0)),
-            rules=tuple(rules), version=str(raw.get("policy_version") or CANARY_POLICY_VERSION),
+            mode=str(runtime.get('mode') or 'off').lower(),
+            allocation_basis_points=_clamp(int(basis_points or 0), 0, 10_000),
+            salt=str(canary.get('salt') or CANARY_POLICY_VERSION),
+            channels=tuple(map(str, canary.get('channels') or ['dashboard'])),
+            provider_kinds=tuple(map(str, canary.get('provider_kinds') or ['api'])),
+            registry_max_age_seconds=max(1, int(canary.get('registry_max_age_seconds') or 900)),
+            estimator_safety_factor=_clamp(safety, 1.0, 3.0),
+            max_objective_chars=max(100, int(canary.get('max_objective_chars') or 12_000)),
+            min_resolver_score=_clamp(min_score, 0.0, 1.0),
+            rules=tuple(parsed),
+            version=str(canary.get('policy_version') or CANARY_POLICY_VERSION),
         )
 
     @staticmethod
-    def _rule_thue_bao(settings: dict) -> Optional[QuotaRule]:
-        """Ngân sách biên soạn cho engine gói thuê bao, đọc từ `subscription_context`.
+    def _subscription_rule(settings: dict) -> Optional[QuotaRule]:
+        """Compile budget for subscription engines, read from `subscription_context`.
 
-        Cùng lý do với Phase 8: gói thuê bao không công bố hạn mức token nên `quota_rule`
-        luôn trả None cho chúng, và đường tắt fail-closed vĩnh viễn. Đó là lý do mức "Siêu
-        tiết kiệm" trước nay chỉ là cái tên với người dùng gói ChatGPT.
-
-        Con số này KHÔNG phải hạn mức thương mại, chỉ là trần ngữ cảnh người vận hành tự
-        khai. Đường tắt vốn không dùng nó để từ chối lượt chat: vượt trần thì compiler trả
-        về không-fast và lượt rơi về đường thường.
-        """
-        raw = ((settings or {}).get("context_runtime") or {}).get("subscription_context")
-        if not isinstance(raw, dict):
+        Plans publish no token quota, so `quota_rule` is always None for them and the fast path
+        would stay closed for good; that is why the top saving level was only a name for ChatGPT
+        plan users. The number is a context ceiling the operator states, not a commercial quota,
+        and nothing is refused with it: over the ceiling the compiler answers not-fast and the
+        turn takes the normal path."""
+        declared = ((settings or {}).get('context_runtime') or {}).get('subscription_context')
+        if not isinstance(declared, dict):
             return None
         try:
-            reserved = max(1, int(raw.get("reserved_output_tokens") or 0))
-            window = int(raw.get("context_window") or 0)
-            hard_input = int(raw.get("max_input_tokens") or 0)
+            reserved = max(1, int(declared.get('reserved_output_tokens') or 0))
+            window = int(declared.get('context_window') or 0)
+            ceiling = int(declared.get('max_input_tokens') or 0)
         except (TypeError, ValueError):
             return None
-        if hard_input <= 0 and window > reserved:
-            hard_input = window - reserved
-        if hard_input <= 0:
+        if ceiling <= 0 and window > reserved:
+            ceiling = window - reserved
+        if ceiling <= 0:
             return None
         return QuotaRule(
-            provider="*", model_pattern="*", rolling_tpm=hard_input + reserved,
-            hard_max_input_tokens=hard_input, reserved_output_tokens=reserved,
-            window_seconds=60, priority=-1, rule_id="subscription-context",
+            provider='*',
+            model_pattern='*',
+            rolling_tpm=ceiling + reserved,
+            hard_max_input_tokens=ceiling,
+            reserved_output_tokens=reserved,
+            window_seconds=60,
+            priority=-1,
+            rule_id='subscription-context',
         )
 
     def quota_rule(self, provider: str, model: str) -> Optional[QuotaRule]:
-        # Casefold cả model lẫn pattern: "LLAMA-3" phải khớp rule "llama-*" thay vì
-        # rơi nhầm vào rule "*" catch-all có quota khác.
-        matches = [rule for rule in self.rules if rule.provider == str(provider or "").lower()
-                   and fnmatch.fnmatchcase(str(model or "").casefold(),
-                                           rule.model_pattern.casefold())]
-        if not matches:
+        # Both sides casefolded: "LLAMA-3" must hit a "llama-*" rule, not fall to a "*" catch-all
+        # with a different quota.
+        wanted_provider = str(provider or '').lower()
+        model_name = str(model or '').casefold()
+        fitting = [
+            rule
+            for rule in self.rules
+            if rule.provider == wanted_provider
+            and fnmatch.fnmatchcase(model_name, rule.model_pattern.casefold())
+        ]
+        if not fitting:
             return None
-        return sorted(matches, key=lambda r: (-r.priority, -len(r.model_pattern), r.rule_id))[0]
+        return min(
+            fitting, key=lambda rule: (-rule.priority, -len(rule.model_pattern), rule.rule_id)
+        )
 
 
 @dataclass(frozen=True)
 class FastPathPlan:
-    action: str
-    reason: str
-    execution_path: str
-    bucket: Optional[int] = None
-    messages: tuple[dict, ...] = ()
-    reservation_id: str = ""
-    capsule_hash: str = ""
-    estimated_input_tokens: int = 0
-    reserved_input_tokens: int = 0
-    reserved_output_tokens: int = 0
-    policy_version: str = CANARY_POLICY_VERSION
-    rejection_message: str = ""
+    action: str  # "execute", "legacy" or "reject"
+    reason: str  # machine code of the decision
+    execution_path: str  # path pinned on the task: "fast" or "legacy"
+    bucket: Optional[int] = None  # canary bucket of the session, when known
+    messages: tuple[dict, ...] = ()  # the capsule's messages, only for "execute"
+    reservation_id: str = ''  # quota reservation to settle after the call
+    capsule_hash: str = ''  # identity of the compiled capsule
+    estimated_input_tokens: int = 0  # compiler's estimate
+    reserved_input_tokens: int = 0  # the estimate after the safety factor
+    reserved_output_tokens: int = 0  # output held back by the quota rule
+    policy_version: str = CANARY_POLICY_VERSION  # policy that made the decision
+    rejection_message: str = ''  # what the user sees on "reject", in their language
+
+
+_OVER_CONTEXT = (
+    'Request này vượt ngân sách context đã xác minh của model hiện tại. '
+    'Naota chưa gửi request; bạn hãy rút gọn nội dung hoặc đổi model/provider.',
+    'This request exceeds the verified context budget of the current model. '
+    'Naota did not send it; shorten the content or switch model/provider.',
+)
+_NEAR_LIMIT = (
+    'Request này quá sát hard limit của model sau khi cộng biên an toàn. '
+    'Naota chưa gửi request; bạn hãy rút gọn nội dung hoặc đổi model/provider.',
+    "This request is too close to the model's hard limit once the safety margin is added. "
+    'Naota did not send it; shorten the content or switch model/provider.',
+)
+_QUOTA_SPENT = (
+    'Model hiện tại đã hết ngân sách token trong cửa sổ quota. '
+    'Naota chưa gửi request; bạn chờ hết cửa sổ hoặc đổi model/provider.',
+    'The current model has used up its token budget for this quota window. '
+    'Naota did not send the request; wait for the window to reset or switch model/provider.',
+)
+
+_GATED_MODES = ('canary', 'on')
+_PLAN_KINDS = ('cli', 'oauth')
+
+
+def _float_or_zero(value) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _top_score(ranked) -> float:
+    """Highest score among the ranked candidates, 0.0 when none or when a score is unreadable."""
+    try:
+        return max((float(item.get('score') or 0.0) for item in ranked), default=0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class FastPathCanary:
-    def __init__(self, registry, resolver, compiler, runtime,
-                 settings_reader: Callable[[], dict],
-                 classifier: FastIntentClassifier | None = None):
+    def __init__(
+        self,
+        registry,
+        resolver,
+        compiler,
+        runtime,
+        settings_reader: Callable[[], dict],
+        classifier: FastIntentClassifier | None = None,
+    ):
         self.registry = registry
         self.resolver = resolver
         self.compiler = compiler
@@ -280,233 +363,301 @@ class FastPathCanary:
         self.settings_reader = settings_reader
         self.classifier = classifier or FastIntentClassifier()
 
-    def _legacy(self, trace: context_runtime.TurnTrace | None, policy: CanaryPolicy,
-                bucket: Optional[int], reason: str) -> FastPathPlan:
-        pinned = self.runtime.pin_execution_path(
-            trace, "legacy", bucket, policy.version, reason
-        ) if trace else "legacy"
-        return FastPathPlan("legacy", reason, pinned, bucket=bucket,
-                            policy_version=policy.version)
+    def _legacy(
+        self,
+        trace: context_runtime.TurnTrace | None,
+        policy: CanaryPolicy,
+        bucket: Optional[int],
+        reason: str,
+    ) -> FastPathPlan:
+        path = 'legacy'
+        if trace:
+            path = self.runtime.pin_execution_path(trace, 'legacy', bucket, policy.version, reason)
+        return FastPathPlan('legacy', reason, path, bucket=bucket, policy_version=policy.version)
 
-    def prepare(self, trace: context_runtime.TurnTrace | None, objective: str, brain: str,
-                # `lang`        = ngôn ngữ của CÂU HỎI, dùng để chọn bộ từ vựng cho cổng.
-                # `lang_tra_loi` = ngôn ngữ Naota phải TRẢ LỜI, đi vào hợp đồng đầu ra.
-                # Hai cái này KHÁC nhau khi user ghim ngôn ngữ trả lời, và lẫn chúng chính là
-                # con bệnh đã đo được: cổng chấm câu tiếng Việt bằng bộ từ vựng tiếng Anh.
-                channel: str, provider: str, model: str, provider_kind: str,
-                has_attachments: bool = False, lang: str = "",
-                lang_tra_loi: str = "") -> FastPathPlan:
+    def _policy(self) -> CanaryPolicy:
         try:
-            policy = CanaryPolicy.from_settings(self.settings_reader() or {})
+            return CanaryPolicy.from_settings(self.settings_reader() or {})
         except Exception:
-            policy = CanaryPolicy.from_settings({})
+            return CanaryPolicy.from_settings({})
+
+    @staticmethod
+    def _gate_refusal(policy: CanaryPolicy, bucket: int, channel: str, provider_kind: str) -> str:
+        """Why the saving-level gates keep this turn off the fast path, "" when they let it on."""
+        gates = (
+            (policy.mode in _GATED_MODES, 'mode_not_canary'),
+            (bucket < policy.allocation_basis_points, 'outside_allocation'),
+            (channel in policy.channels, 'channel_not_allowed'),
+            (provider_kind in policy.provider_kinds, 'provider_kind_not_allowed'),
+        )
+        return next((reason for opened, reason in gates if not opened), '')
+
+    def _rule_for(self, policy, provider, model, provider_kind, small_talk) -> Optional[QuotaRule]:
+        found = policy.quota_rule(provider, model)
+        if found is None and str(provider_kind or '') in _PLAN_KINDS:
+            found = policy._subscription_rule(self.settings_reader() or {})
+        if found is None and small_talk:
+            return SMALL_TALK_RULE
+        return found
+
+    def prepare(
+        self,
+        trace: context_runtime.TurnTrace | None,
+        objective: str,
+        brain: str,
+        channel: str,
+        provider: str,
+        model: str,
+        provider_kind: str,
+        has_attachments: bool = False,
+        lang: str = '',
+        lang_tra_loi: str = '',
+    ) -> FastPathPlan:
+        """Plan one turn. `lang` is the language of the QUESTION (it picks the gate's lexicon);
+        `lang_tra_loi` is the language Naota must ANSWER in (it goes into the output contract).
+        They differ when the user pins a reply language, and mixing them up was a measured bug:
+        a Vietnamese question scored with the English lexicon."""
+        policy = self._policy()
         if not trace:
-            return FastPathPlan("legacy", "trace_unavailable", "legacy")
+            return FastPathPlan('legacy', 'trace_unavailable', 'legacy')
         bucket = stable_bucket(trace.session_id, policy.salt)
-        # Small talk skips the saving-level gates (mode, allocation, channel, engine kind), the
-        # language-dependent intent classifier (a 7-character greeting is too short to detect its
-        # language) and the capability resolver (a greeting needs no tool). Quota and the compiler's
-        # preflight below still apply.
-        small_talk = not has_attachments and is_small_talk(objective)
+        # Small talk skips the saving-level gates, the language-based intent classifier (a short
+        # greeting is too short to detect) and the capability resolver (a greeting needs no tool).
+        # The quota and the compiler's preflight still apply.
+        small_talk = is_small_talk(objective) and not has_attachments
         if not small_talk:
-            if policy.mode not in ("canary", "on"):
-                return self._legacy(trace, policy, bucket, "mode_not_canary")
-            if policy.allocation_basis_points <= bucket:
-                return self._legacy(trace, policy, bucket, "outside_allocation")
-            if channel not in policy.channels:
-                return self._legacy(trace, policy, bucket, "channel_not_allowed")
-            if provider_kind not in policy.provider_kinds:
-                return self._legacy(trace, policy, bucket, "provider_kind_not_allowed")
-        rule = policy.quota_rule(provider, model)
-        if rule is None and str(provider_kind or "") in ("cli", "oauth"):
-            rule = policy._rule_thue_bao(self.settings_reader() or {})
-        if rule is None and small_talk:
-            rule = SMALL_TALK_RULE
-        if rule is None:
-            return self._legacy(trace, policy, bucket, "hard_quota_unknown")
+            refusal = self._gate_refusal(policy, bucket, channel, provider_kind)
+            if refusal:
+                return self._legacy(trace, policy, bucket, refusal)
+        quota = self._rule_for(policy, provider, model, provider_kind, small_talk)
+        if quota is None:
+            return self._legacy(trace, policy, bucket, 'hard_quota_unknown')
+        turn = _Turn(
+            trace,
+            policy,
+            bucket,
+            quota,
+            objective,
+            brain,
+            channel,
+            provider,
+            model,
+            provider_kind,
+            lang_tra_loi,
+        )
         if small_talk:
-            self.runtime.record_runtime_event(trace, "fast_path.small_talk", {"chars": len(objective)})
-            return self._compile_and_admit(
-                trace, policy, bucket, rule, objective, brain, channel, provider, model,
-                provider_kind, lang_tra_loi,
-                {"ranked": [], "selected": [], "selected_count": 0, "candidate_count": 0},
+            self.runtime.record_runtime_event(
+                trace, 'fast_path.small_talk', {'chars': len(objective)}
             )
+            return self._admit_capsule(turn, dict(_NO_CAPABILITY))
 
-        intent = self.classifier.classify(
-            objective, has_attachments=has_attachments,
-            max_chars=policy.max_objective_chars, lang=lang,
+        limit = policy.max_objective_chars
+        verdict = self.classifier.classify(
+            objective, has_attachments=has_attachments, max_chars=limit, lang=lang
         )
-        if not intent.eligible:
-            return self._legacy(trace, policy, bucket, intent.reason)
+        if not verdict.eligible:
+            return self._legacy(trace, policy, bucket, verdict.reason)
+        stale = self._registry_refusal(trace, policy, brain)
+        if stale:
+            return self._legacy(trace, policy, bucket, stale)
+        actor = capability_resolver.ActorPolicy(mode='full', channel=channel)
+        matches = self.resolver.resolve(objective, brain, actor)
+        refusal = self._capability_refusal(trace, policy, matches, verdict)
+        if refusal:
+            return self._legacy(trace, policy, bucket, refusal)
+        return self._admit_capsule(turn, matches)
 
-        inventory = self.registry.inventory_status(brain)
-        age = inventory.get("age_seconds")
-        if not inventory.get("ready") or age is None or age > policy.registry_max_age_seconds:
-            return self._legacy(trace, policy, bucket, "registry_stale")
-        if inventory.get("revision") != trace.registry_revision:
-            return self._legacy(trace, policy, bucket, "registry_revision_changed")
+    def _registry_refusal(self, trace, policy: CanaryPolicy, brain: str) -> str:
+        status = self.registry.inventory_status(brain)
+        age = status.get('age_seconds')
+        if not status.get('ready') or age is None or age > policy.registry_max_age_seconds:
+            return 'registry_stale'
+        if status.get('revision') != trace.registry_revision:
+            return 'registry_revision_changed'
+        return ''
 
-        resolution = self.resolver.resolve(
-            objective, brain,
-            capability_resolver.ActorPolicy(mode="full", channel=channel),
+    def _capability_refusal(self, trace, policy: CanaryPolicy, matches: dict, verdict) -> str:
+        """Why the resolver's answer sends the turn to the full path, "" when it may go fast.
+
+        The test is the HIGHEST SCORE after ranking and filtering, not `candidate_count`. That count
+        is text hits before scoring and permission filters; with a few hundred MCP tools (Gmail,
+        Drive, Calendar, ads...) nearly every Vietnamese sentence hits one through a common word,
+        so the top saving level never ran the more sources were connected (it never once showed
+        "Tức thì"), while dev machines with empty tool stores stayed green. A near miss yields to
+        the full path; a stray word hit is no reason to. Filtered capabilities are ignored too: the
+        full path could not call them either.
+
+        Skills and workflows are not tool schemas, so the resolver drops them from `ranked` by KIND;
+        their best such score is checked separately, or naming one's own workflow ("dùng workflow
+        viết bài chuyên sâu") went fast, where neither the skill router nor the workflow runner
+        exists. Other block reasons (permission, health, side effect) are left out on purpose."""
+        best = _top_score(matches.get('ranked') or [])
+        kind_blocked = _float_or_zero((matches.get('blocked_best') or {}).get('capability_kind'))
+        event = {
+            'policy_version': matches.get('policy_version') or '',
+            'registry_revision': matches.get('registry_revision') or '',
+            'candidate_count': matches.get('candidate_count', 0),
+            'selected_count': matches.get('selected_count', 0),
+            'top_score': round(best, 6),
+            'blocked_kind_score': round(kind_blocked, 6),
+            'min_resolver_score': policy.min_resolver_score,
+            'miss_class': matches.get('miss_class') or '',
+            'intent_class': verdict.intent_class,
+            'intent_confidence': verdict.confidence,
+        }
+        self.runtime.record_runtime_event(trace, 'resolver.canary', event)
+        if int(matches.get('selected_count') or 0) > 0:
+            return 'capability_selected'
+        if best >= policy.min_resolver_score:
+            return 'capability_ambiguous'
+        if kind_blocked >= policy.min_resolver_score:
+            return 'capability_kind_blocked'
+        return ''
+
+    def _compile(self, turn: '_Turn', matches: dict):
+        quota = turn.quota
+        request = context_compiler.CompileRequest(
+            lang=turn.reply_lang,
+            task_id=turn.trace.task_id,
+            step_id=turn.trace.step_id,
+            objective=turn.objective,
+            brain=turn.brain,
+            channel=turn.channel,
+            provider=turn.provider,
+            model=turn.model,
+            model_kind=turn.provider_kind,
+            rolling_tpm_remaining=quota.rolling_tpm,
+            hard_max_input_tokens=quota.hard_max_input_tokens,
+            reserved_output_tokens=quota.reserved_output_tokens,
+            execution_mode='canary',
+            # #1349: the capsule replaces the whole regular prompt, so the owner's profile rides
+            # along. Only owner lanes get here; a customer-facing bot never reaches the fast path.
+            profile=context_compiler.owner_profile(),
         )
-        # Điểm CAO NHẤT sau khi chấm và lọc, không phải số lần dò trúng chữ. Xem lý do ngay
-        # dưới - đây là chỗ mức Siêu tiết kiệm chết lặng suốt mấy bản liền.
-        _ranked = resolution.get("ranked") or []
-        diem_cao = 0.0
-        try:
-            diem_cao = max(float(x.get("score") or 0.0) for x in _ranked) if _ranked else 0.0
-        except (TypeError, ValueError):
-            diem_cao = 0.0
-        # Điểm cao nhất của thứ khớp NHƯNG bị hard filter vì KIND. Skill và workflow không
-        # phải tool schema nên resolver loại chúng khỏi `ranked`; hệ quả là gọi đúng tên một
-        # workflow của chính mình ("dùng workflow viết bài chuyên sâu") không hề làm điểm
-        # trên nhúc nhích, và lượt đó đi tắt - nơi không có skill router lẫn workflow runner.
-        # Các lý do chặn khác (quyền, health, side_effect) cố ý KHÔNG xét: đường đầy đủ cũng
-        # không gọi được chúng, chặn đường tắt chẳng cứu được ai mà chỉ tốn token.
-        _blocked = resolution.get("blocked_best") or {}
-        try:
-            diem_chan_kind = float(_blocked.get("capability_kind") or 0.0)
-        except (TypeError, ValueError):
-            diem_chan_kind = 0.0
-        self.runtime.record_runtime_event(trace, "resolver.canary", {
-            "policy_version": resolution.get("policy_version") or "",
-            "registry_revision": resolution.get("registry_revision") or "",
-            "candidate_count": resolution.get("candidate_count", 0),
-            "selected_count": resolution.get("selected_count", 0),
-            "top_score": round(diem_cao, 6),
-            "blocked_kind_score": round(diem_chan_kind, 6),
-            "min_resolver_score": policy.min_resolver_score,
-            "miss_class": resolution.get("miss_class") or "",
-            "intent_class": intent.intent_class,
-            "intent_confidence": intent.confidence,
-        })
-        if int(resolution.get("selected_count") or 0) > 0:
-            return self._legacy(trace, policy, bucket, "capability_selected")
-        # VÌ SAO KHÔNG CÒN XÉT `candidate_count`. Nó là số ứng viên dò được bằng CHỮ, tính
-        # trước khi chấm điểm và trước khi lọc quyền. Trên máy có vài trăm tool MCP (Gmail,
-        # Drive, Lịch, quảng cáo...), gần như câu tiếng Việt nào cũng dò trúng ít nhất một
-        # tool qua một từ chung, nên `candidate_count > 0` đúng với MỌI lượt. Kết quả là mức
-        # Siêu tiết kiệm càng đấu nhiều nguồn càng không bao giờ chạy - ngược hẳn với thứ nó
-        # hứa. Triệu chứng đúng như vậy: chưa lần nào thấy chữ "Tức thì".
-        #
-        # Trên máy dev thì không lộ, vì kho tool ở đó gần như rỗng và mọi test đều xanh.
-        #
-        # Nay xét ĐIỂM cao nhất sau khi chấm. Resolver đã tự nói "không chọn cái nào"
-        # (selected_count = 0) ở trên; điểm ở đây trả lời tiếp câu "có cái nào SUÝT trúng
-        # không". Suýt trúng thì nhường đường thường cho chắc, còn dò trúng một từ vu vơ thì
-        # không phải lý do để bỏ đường tắt. `filtered` cũng thôi được xét: capability đã bị
-        # chặn quyền thì đi đường thường cũng không gọi được, chặn đường tắt chẳng cứu ai.
-        if diem_cao >= policy.min_resolver_score:
-            return self._legacy(trace, policy, bucket, "capability_ambiguous")
-        if diem_chan_kind >= policy.min_resolver_score:
-            return self._legacy(trace, policy, bucket, "capability_kind_blocked")
+        # A resolver miss of "index_or_alias" means no capability matched, not that a plain chat
+        # failed; the conservative classifier above is what decides on the fast path.
+        return self.compiler.compile_canary(request, {**matches, 'miss_class': ''})
 
-        return self._compile_and_admit(
-            trace, policy, bucket, rule, objective, brain, channel, provider, model,
-            provider_kind, lang_tra_loi, resolution,
-        )
+    def _admit_capsule(self, turn: '_Turn', matches: dict) -> FastPathPlan:
+        """Compile the capsule, then check it against the quota rule and reserve its tokens."""
+        trace, policy, bucket, quota = turn.trace, turn.policy, turn.bucket, turn.quota
+        built = self._compile(turn, matches)
+        facts = built.trace_report
+        self.runtime.record_runtime_event(trace, 'compiler.canary', _compiler_event(facts, built))
+        if built.status != 'compiled' or built.capsule is None:
+            self.runtime.pin_execution_path(
+                trace, 'fast', bucket, policy.version, 'compile_rejected'
+            )
+            return turn.reject('compile_rejected', _OVER_CONTEXT)
+        if facts.get('path') != 'fast' or facts.get('preflight_decision') != 'would_allow':
+            return self._legacy(trace, policy, bucket, 'compiler_not_fast')
 
-    def _compile_and_admit(self, trace, policy: CanaryPolicy, bucket: Optional[int],
-                           rule: QuotaRule, objective: str, brain: str, channel: str,
-                           provider: str, model: str, provider_kind: str, lang_tra_loi: str,
-                           resolution: dict) -> FastPathPlan:
-        compile_resolution = dict(resolution)
-        # Resolver miss "index_or_alias" nghĩa là không tìm thấy capability, không đồng nghĩa
-        # chat-thuần bị lỗi. Classifier bảo thủ ở trên là authority để chọn path fast.
-        compile_resolution["miss_class"] = ""
-        compiled = self.compiler.compile_canary(
-            context_compiler.CompileRequest(
-                lang=lang_tra_loi,
-                task_id=trace.task_id, step_id=trace.step_id, objective=objective,
-                brain=brain, channel=channel, provider=provider, model=model,
-                model_kind=provider_kind, rolling_tpm_remaining=rule.rolling_tpm,
-                hard_max_input_tokens=rule.hard_max_input_tokens,
-                reserved_output_tokens=rule.reserved_output_tokens,
-                execution_mode="canary",
-                # #1349: this capsule replaces the whole regular prompt, so the person's profile must ride along.
-                # Every caller is an owner lane; a bot that talks to customers never reaches the fast path.
-                profile=context_compiler.owner_profile(),
-            ),
-            compile_resolution,
+        estimated = max(1, int(facts.get('estimated_input_tokens') or 0))
+        input_reserve = int(math.ceil(estimated * policy.estimator_safety_factor))
+        sizes = {
+            'estimated_input_tokens': estimated,
+            'reserved_input_tokens': input_reserve,
+            'reserved_output_tokens': quota.reserved_output_tokens,
+        }
+        claimed = self.runtime.pin_execution_path(
+            trace, 'fast', bucket, policy.version, 'admission_candidate'
         )
-        report = compiled.trace_report
-        self.runtime.record_runtime_event(trace, "compiler.canary", {
-            "status": report.get("status") or compiled.status,
-            "path": report.get("path") or "",
-            "policy_version": report.get("policy_version") or "",
-            "capsule_hash": report.get("capsule_hash") or "",
-            "estimated_input_tokens": report.get("estimated_input_tokens", 0),
-            "max_input_tokens": report.get("max_input_tokens", 0),
-            "reserved_output_tokens": report.get("reserved_output_tokens", 0),
-            "hard_context_known": bool(report.get("hard_context_known", False)),
-            "preflight_decision": report.get("preflight_decision") or "",
-            "quota_known": bool(report.get("quota_known", False)),
-        })
-        if compiled.status != "compiled" or compiled.capsule is None:
-            self.runtime.pin_execution_path(trace, "fast", bucket, policy.version, "compile_rejected")
+        if claimed != 'fast':
             return FastPathPlan(
-                "reject", "compile_rejected", "fast", bucket=bucket,
+                'legacy',
+                'task_already_pinned',
+                claimed,
+                bucket=bucket,
                 policy_version=policy.version,
-                rejection_message=localefmt.chu(
-                    "Request này vượt ngân sách context đã xác minh của model hiện tại. "
-                    "Naota chưa gửi request; bạn hãy rút gọn nội dung hoặc đổi model/provider.",
-                    "This request exceeds the verified context budget of the current model. "
-                    "Naota did not send it; shorten the content or switch model/provider."
-                ),
             )
-        if report.get("path") != "fast" or report.get("preflight_decision") != "would_allow":
-            return self._legacy(trace, policy, bucket, "compiler_not_fast")
-
-        estimate = max(1, int(report.get("estimated_input_tokens") or 0))
-        reserved_input = int(math.ceil(estimate * policy.estimator_safety_factor))
-        pinned = self.runtime.pin_execution_path(
-            trace, "fast", bucket, policy.version, "admission_candidate"
+        if input_reserve > quota.hard_max_input_tokens:
+            over = {
+                'reason': 'input_safety_margin',
+                'requested_tokens': input_reserve,
+                'limit_tokens': quota.hard_max_input_tokens,
+            }
+            self.runtime.record_runtime_event(trace, 'quota.rejected', over)
+            return turn.reject('input_safety_margin', _NEAR_LIMIT, **sizes)
+        grant = self.runtime.admit_quota(
+            trace,
+            turn.provider,
+            turn.model,
+            input_reserve,
+            quota.reserved_output_tokens,
+            quota.rolling_tpm,
+            quota.window_seconds,
         )
-        if pinned != "fast":
-            return FastPathPlan("legacy", "task_already_pinned", pinned, bucket=bucket,
-                                policy_version=policy.version)
-        if reserved_input > rule.hard_max_input_tokens:
-            self.runtime.record_runtime_event(trace, "quota.rejected", {
-                "reason": "input_safety_margin", "requested_tokens": reserved_input,
-                "limit_tokens": rule.hard_max_input_tokens,
-            })
-            return FastPathPlan(
-                "reject", "input_safety_margin", "fast", bucket=bucket,
-                estimated_input_tokens=estimate, reserved_input_tokens=reserved_input,
-                reserved_output_tokens=rule.reserved_output_tokens,
-                policy_version=policy.version,
-                rejection_message=localefmt.chu(
-                    "Request này quá sát hard limit của model sau khi cộng biên an toàn. "
-                    "Naota chưa gửi request; bạn hãy rút gọn nội dung hoặc đổi model/provider.",
-                    "This request is too close to the model's hard limit once the safety margin is added. "
-                    "Naota did not send it; shorten the content or switch model/provider."
-                ),
-            )
-        admission = self.runtime.admit_quota(
-            trace, provider, model, reserved_input, rule.reserved_output_tokens,
-            rule.rolling_tpm, rule.window_seconds,
-        )
-        if not admission.allowed:
-            return FastPathPlan(
-                "reject", admission.reason, "fast", bucket=bucket,
-                estimated_input_tokens=estimate, reserved_input_tokens=reserved_input,
-                reserved_output_tokens=rule.reserved_output_tokens,
-                policy_version=policy.version,
-                rejection_message=localefmt.chu(
-                    "Model hiện tại đã hết ngân sách token trong cửa sổ quota. "
-                    "Naota chưa gửi request; bạn chờ hết cửa sổ hoặc đổi model/provider.",
-                    "The current model has used up its token budget for this quota window. "
-                    "Naota did not send the request; wait for the window to reset or switch model/provider."
-                ),
-            )
-        rendered = compiled.capsule.rendered_request
-        messages = tuple(rendered.get("messages") or [])
+        if not grant.allowed:
+            return turn.reject(grant.reason, _QUOTA_SPENT, **sizes)
         return FastPathPlan(
-            "execute", "admitted", "fast", bucket=bucket, messages=messages,
-            reservation_id=admission.reservation_id,
-            capsule_hash=compiled.capsule.capsule_hash,
-            estimated_input_tokens=estimate, reserved_input_tokens=reserved_input,
-            reserved_output_tokens=rule.reserved_output_tokens,
+            'execute',
+            'admitted',
+            'fast',
+            bucket=bucket,
+            messages=tuple(built.capsule.rendered_request.get('messages') or []),
+            reservation_id=grant.reservation_id,
+            capsule_hash=built.capsule.capsule_hash,
             policy_version=policy.version,
+            **sizes,
+        )
+
+
+# What the compiler sees for small talk: the resolver was skipped, so nothing matched.
+_NO_CAPABILITY = {'ranked': [], 'selected': [], 'selected_count': 0, 'candidate_count': 0}
+
+# Fields of the `compiler.canary` event in order, with how a missing one is filled: text becomes
+# "", a count keeps the report's value or 0, a flag becomes a bool.
+_COMPILER_EVENT_FIELDS = (
+    ('path', 'text'),
+    ('policy_version', 'text'),
+    ('capsule_hash', 'text'),
+    ('estimated_input_tokens', 'count'),
+    ('max_input_tokens', 'count'),
+    ('reserved_output_tokens', 'count'),
+    ('hard_context_known', 'flag'),
+    ('preflight_decision', 'text'),
+    ('quota_known', 'flag'),
+)
+
+
+def _compiler_event(facts: dict, built) -> dict:
+    """The `compiler.canary` trace event: the compiler's report, with its status falling back to
+    the compile result's own."""
+    event = {'status': facts.get('status') or built.status}
+    for field, kind in _COMPILER_EVENT_FIELDS:
+        if kind == 'text':
+            event[field] = facts.get(field) or ''
+        elif kind == 'count':
+            event[field] = facts.get(field, 0)
+        else:
+            event[field] = bool(facts.get(field, False))
+    return event
+
+
+@dataclass(frozen=True)
+class _Turn:
+    """Everything about one turn that the admission steps share."""
+
+    trace: context_runtime.TurnTrace
+    policy: CanaryPolicy
+    bucket: int
+    quota: QuotaRule
+    objective: str
+    brain: str
+    channel: str
+    provider: str
+    model: str
+    provider_kind: str
+    reply_lang: str
+
+    def reject(self, reason: str, message: tuple, **sizes) -> FastPathPlan:
+        """A refusal on the fast path, with the user-facing message in their language."""
+        return FastPathPlan(
+            'reject',
+            reason,
+            'fast',
+            bucket=self.bucket,
+            policy_version=self.policy.version,
+            rejection_message=localefmt.chu(*message),
+            **sizes,
         )

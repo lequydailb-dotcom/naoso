@@ -490,8 +490,8 @@ check(
 const ICONS = D('icons.js');
 check(
   'có dấu hiệu kênh vẽ sẵn cho cả hai nền tảng',
-  /telegram:\s*\{/.test(ICONS) &&
-    /zalo:\s*\{/.test(ICONS) &&
+  /telegram:\s*channel\(/.test(ICONS) &&
+    /zalo:\s*channel\(/.test(ICONS) &&
     /function kenh\(id, opts\)/.test(ICONS),
 );
 check(
@@ -505,13 +505,13 @@ check(
 // The hand-drawn Z bubble read as Messenger. The mark cut out of its white ground, no white tile.
 check(
   'Zalo là logo thật cắt nền (logos/zalo-mark.png), không ô trắng, không còn chữ Z vẽ tay',
-  /zalo:[\s\S]{0,200}mau: "#0068FF",\s*than: '<image href="\/static\/logos\/zalo-mark\.png"/.test(
+  /zalo: channel\(\s*'Zalo',\s*'#0068FF',\s*'<image href="\/static\/logos\/zalo-mark\.png"/.test(
     ICONS,
   ) &&
     !/M8\.5 7\.9h7\.05/.test(ICONS) &&
     !/zalo:[\s\S]{0,400}rx="6" fill="#fff"/.test(ICONS),
 );
-check('kênh lạ trả rỗng chứ không vẽ dấu hỏi', /if \(!k\) return "";/.test(ICONS));
+check('kênh lạ trả rỗng chứ không vẽ dấu hỏi', /var mark = CHANNELS\[channelKey\(id\)\];\s*if \(!mark\) return '';/.test(ICONS));
 
 // bot TRỎ tới tài khoản kênh (một bot trực được nhiều tài khoản), kênh không còn là
 // một trường của bot. Thẻ hiện một chip cho MỖI tài khoản; huy hiệu ở icon chỉ khi có đúng một.

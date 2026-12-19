@@ -193,27 +193,31 @@ function fresh() {
 
   // ───────── the iOS keyboard trap (source checks: needs a real phone to run) ─────────
   const comp = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
-  const startFn = comp.slice(comp.indexOf('function start()'), comp.indexOf('function stop()'));
+  const startFn = comp.slice(
+    comp.indexOf('function startRecording()'),
+    comp.indexOf('function stopRecording()'),
+  );
   check(
     'start lets go of the text box focus on a touch screen',
-    /letGo\(inp\)/.test(startFn) &&
-      /function letGo\(inp\) \{\n    if \(inp && touch\(\) && document\.activeElement === inp\) \{ try \{ inp\.blur\(\); \}/.test(
+    /releaseFocus\(box\)/.test(startFn) &&
+      /function releaseFocus\(box\) \{\n\t\tif \(!box \|\| !isTouch\(\) \|\| document\.activeElement !== box\) return;\n\t\ttry \{\n\t\t\tbox\.blur\(\);/.test(
         comp,
       ),
   );
   check(
     'the box cannot take focus back while recording',
-    /addEventListener\("focus", function \(\) \{ if \(S\.state !== "idle"\) letGo\(inp\); \}\)/.test(
+    /addEventListener\('focus', \(\) => \{\n\t+if \(state\.phase !== 'idle'\) releaseFocus\(box\);/.test(
       comp,
     ),
   );
   const finishedFn = comp.slice(
-    comp.indexOf('function finished()'),
-    comp.indexOf('function start()'),
+    comp.indexOf('function onFinished()'),
+    comp.indexOf('function errorKey('),
   );
   check(
     'stop does not pop the keyboard on a touch screen',
-    /if \(touch\(\)\) return;\n    try \{ inp\.focus\(\);/.test(finishedFn),
+    /if \(!isTouch\(\)\) placeCaretAtEnd\(box\);/.test(finishedFn) &&
+      /function placeCaretAtEnd\(box\) \{\n\t\ttry \{\n\t\t\tbox\.focus\(\);/.test(comp),
   );
   const css = fs.readFileSync(path.join(ROOT, 'dashboard/style.css'), 'utf8');
   check(

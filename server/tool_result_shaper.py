@@ -1,25 +1,25 @@
-"""Shape what a connected source returns before any model reads it.
+"""Turn a connected source's result into what a model actually reads.
 
-Measured on a real install (2026-11-10): ten shop orders are 99,000 to 183,000 characters, ten
-website posts 242,000. About a third of the bytes are indentation, two thirds of the rest are
-repeated key names, a third are empty fields. API engines cut every result at 8,000 characters and
-kept the head and the tail, so the model saw a total ("2,738 orders") and not one whole order. CLI
-engines received everything and paid for it in context.
+Background, measured on a real install on 2026-11-10: ten shop orders arrived as 99,000 to
+183,000 characters, ten website posts as 242,000. About a third of that was indentation. Of what
+remained, two thirds were key names repeated in every record and one third empty fields. The API
+engines cut each result to 8,000 characters (head plus tail), so a model read a total like
+"2,738 orders" without one whole order, while the CLI engines received everything and paid for
+it in context.
 
-This module is the one place that decides what leaves the hub, for every engine:
+All engines share this module. It tries the cheapest step that works:
 
-  1. An error is returned word for word.
-  2. A small result is returned word for word.
-  3. JSON that fits is re-serialised without indentation and nothing else: every field survives.
-  4. A result that is still large is stored in full (`tool_result_store`). If its records fit once
-     their key names are written a single time (a table), ALL of them are shown that way. Otherwise
-     it is replaced by a view: the envelope (totals, paging markers), the field names, as many
-     WHOLE records as fit, and a reference. Nothing is cut in the middle of a record, and
-     `naota_query` reads the rest.
-  5. Large text that is not JSON gets whole first and last lines plus the same reference.
+  1. An error is passed on word for word.
+  2. A small result is passed on word for word.
+  3. JSON that fits without its indentation is sent that way, nothing dropped.
+  4. Bigger JSON is saved in full (`tool_result_store`). If its records fit once every key name is
+     written a single time (a table), all of them go out like that. If not, the model gets a view:
+     the envelope (totals, paging markers), the field names, as many WHOLE records as the budget
+     holds, and a reference that `naota_query` can follow for the rest. A record is never split.
+  5. Big plain text keeps whole lines from the start and the end, plus the same reference.
 
-Every step fails open: anything unexpected returns the original text, and the caller behaves as it
-did before this module existed.
+Whenever something unexpected happens the original text is returned, which is exactly how results
+were handled before this module existed.
 """
 
 from __future__ import annotations
@@ -27,30 +27,56 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import re
+import sys
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import tool_result_store
 
-INLINE_MAX_DEFAULT = (
-    8000  # the API engines' own cap for a connection result (engine._clip_tool_result)
-)
+# Same cap the API engines apply to a connection result (engine._clip_tool_result).
+INLINE_MAX_DEFAULT = 8000
 PREVIEW_BUDGET_DEFAULT = 6000
-MIN_SHAPE_CHARS = 1200  # below this nothing is touched: the saving is not worth any risk
+# Results below this size are left alone; the gain would not justify any risk.
+MIN_SHAPE_CHARS = 1200
 MAX_PARSE_CHARS = 30_000_000
-_PREFIX_MAX = 240  # "HTTP 200 OK\n---\n" style headers some servers put before the JSON
-_FIELD_NAMES_MAX = 120
-_FIELD_NAMES_CHARS = 1500
-_ENVELOPE_CHARS = 1200
 QUERY_TOOL = 'naota_query'
+SOFT_LINE_CHARS = 1200
+TABLE_FORMAT = (
+    'table: `columns` once, then one row per record, values in column order. A dotted column is a '
+    'nested field. null = empty or absent in that record.'
+)
 
-# Who reads the result of the tool call running in this context:
-#   ""       an internal caller (a workflow runner, a dashboard widget): untouched, as before
-#   "model"  a model's tool loop: shaped
-#   "raw"    naota_query reading whole pages for itself, inside a model's turn: untouched
-_audience = contextvars.ContextVar('naota_tool_result_audience', default='')
+# Some servers put a short header ("HTTP 200 OK\n---\n") in front of the JSON. The opening
+# bracket is searched for within this many characters, and a view repeats at most this much of it.
+_HEADER_LIMIT = 240
+_MAX_JSON_VALUES = 5000
+_FIELD_LIST_COUNT = 120
+_FIELD_LIST_CHARS = 1500
+_ENVELOPE_LIMIT = 1200
+_TABLE_COLUMN_LIMIT = 160
+# A table is used only if it is at least 15% smaller than the records it replaces.
+_TABLE_SHRINK = 0.85
+# Past this many inline caps a result is not even tried as one complete table.
+_WHOLE_TABLE_FACTOR = 12
+# How many records a view looks at (field names, the table check, the records shown).
+_VIEW_SAMPLE = 500
+_SETTINGS_TTL = 5
+_WHITESPACE = re.compile(r'[ \t\r\n]*')
+_BRACKET = re.compile(r'[{\[]')
+# Words NAOTA_TOOL_RESULT_SHAPING understands, and what each one means.
+_SWITCH_WORDS = {
+    **dict.fromkeys(('1', 'true', 'on', 'yes'), True),
+    **dict.fromkeys(('0', 'false', 'off', 'no'), False),
+}
+_OUTLINE_STEPS = ((3, 200), (2, 160), (1, 100), (0, 60))
+
+# Who reads the result of a tool call made in the current context:
+#   ''       internal code (workflow runner, dashboard widget): the tool's output as it is
+#   'model'  a model's tool loop: shaped
+#   'raw'    naota_query paging through whole results during a model turn: untouched
+_READER = contextvars.ContextVar('naota_tool_result_audience', default='')
 _settings_cache = {
     'ts': 0.0,
     'on': True,
@@ -59,46 +85,48 @@ _settings_cache = {
 }
 
 
-@contextmanager
+class _read_by:
+    """Context manager that sets who reads tool results until the block ends."""
+
+    def __init__(self, reader):
+        self._reader = reader
+        self._marker = None
+
+    def __enter__(self):
+        self._marker = _READER.set(self._reader)
+
+    def __exit__(self, exc_type, exc, tb):
+        _READER.reset(self._marker)
+
+
 def for_model():
-    """Inside this block a connection tool's result is shaped for a model to read."""
-    token = _audience.set('model')
-    try:
-        yield
-    finally:
-        _audience.reset(token)
+    """Inside this block, connection tool results are shaped for a model."""
+    return _read_by('model')
 
 
-@contextmanager
 def raw_results():
-    """Inside this block the hub returns results untouched (naota_query reads whole pages itself)."""
-    token = _audience.set('raw')
-    try:
-        yield
-    finally:
-        _audience.reset(token)
+    """Inside this block the hub returns results untouched (naota_query reads whole pages)."""
+    return _read_by('raw')
 
 
-@contextmanager
 def internal_results():
-    """Inside this block the caller is internal again, even within a model's turn: a plugin's own `ctx.call_tool`
-    gets the tool's real result, never a view for a model or a send receipt meant for one."""
-    token = _audience.set('')
-    try:
-        yield
-    finally:
-        _audience.reset(token)
+    """Inside this block the caller is internal again, even in the middle of a model turn, so a
+    plugin's own `ctx.call_tool` gets the tool's real output, never a model view or a send
+    receipt meant for a model."""
+    return _read_by('')
 
 
-def audience() -> str:
-    return _audience.get()
+def audience():
+    return _READER.get()
 
 
 @dataclass(frozen=True)
 class Shaped:
+    """What shape() decided: the text to send, the original size, and which rule applied."""
+
     text: str
     raw_chars: int
-    # internal | raw | error | off | small | same | compact | table | preview | text_preview
+    # internal, raw, error, off, small, same, compact, table, preview or text_preview
     kind: str
     ref: str = ''
 
@@ -107,354 +135,389 @@ class Shaped:
         return len(self.text)
 
 
-CHANGED_KINDS = frozenset(
-    {'compact', 'table', 'preview', 'text_preview'}
-)  # the text differs from the tool's own
-MODEL_KINDS = (
-    frozenset({'error', 'off', 'small', 'same'}) | CHANGED_KINDS
-)  # a model read this result
+# Kinds whose text is not what the tool itself returned.
+CHANGED_KINDS = frozenset(('compact', 'table', 'preview', 'text_preview'))
+# Kinds that mean the result went to a model.
+MODEL_KINDS = CHANGED_KINDS.union(('error', 'off', 'small', 'same'))
 
 
 @dataclass(frozen=True)
 class Parsed:
+    """A result read as JSON: text before it, the value (or values), and whether it was several."""
+
     prefix: str
     data: Any
     multi: bool = False
 
 
-def _env_flag(name: str) -> Optional[bool]:
-    v = (os.getenv(name) or '').strip().lower()
-    if v in ('1', 'true', 'on', 'yes'):
-        return True
-    if v in ('0', 'false', 'off', 'no'):
-        return False
-    return None
+# Settings
 
 
-def _env_int(name: str, default: int, low: int, high: int) -> int:
+def _env_switch(name):
+    """True or False when the variable spells one of the known words, otherwise None."""
+    return _SWITCH_WORDS.get((os.getenv(name) or '').strip().lower())
+
+
+def _env_bounded(name, default, low, high):
     try:
-        return max(low, min(high, int(os.getenv(name, '') or default)))
+        number = int(os.getenv(name, '') or default)
     except (TypeError, ValueError):
         return default
+    return min(high, max(low, number))
 
 
-def settings(force: bool = False) -> dict:
-    """{'on', 'inline', 'budget'}, re-read at most every few seconds.
+def _shaping_wanted(cfg) -> bool:
+    choice = (cfg.get('mcp') or {}).get('result_shaping', 'auto')
+    word = str(choice).strip().lower()
+    forced_off = choice is False or word in ('false', 'off', '0', 'never')
+    forced_on = choice is True or word in ('true', 'on', '1', 'always')
+    if forced_off or forced_on:
+        return not forced_off
+    # "auto": on, unless the owner personally picked the Off saving level.
+    picked = (cfg.get('context_runtime') or {}).get('preset_choice') or {}
+    by_owner = str(picked.get('source') or '') == 'user'
+    return not (by_owner and str(picked.get('level') or '') == 'off')
 
-    `mcp.result_shaping`: "auto" (default) | true | false. Auto is on unless the owner chose the Off
-    saving level themselves ("Full mode: send everything"). NAOTA_TOOL_RESULT_SHAPING=0|1 wins."""
-    now = time.time()
-    if not force and now - _settings_cache['ts'] < 5:
-        return _settings_cache
-    on = True
+
+def _configured_on():
+    """The owner's setting `mcp.result_shaping`: "auto" (default), true or false. Auto means on
+    unless the owner chose the Off saving level ("Full mode: send everything") themselves. A
+    configuration that cannot be read leaves shaping on."""
     try:
         import config
 
-        cfg = config.read_settings()
-        mcp = cfg.get('mcp') or {}
-        v = mcp.get('result_shaping', 'auto')
-        s = str(v).strip().lower()
-        if v is False or s in ('false', 'off', '0', 'never'):
-            on = False
-        elif v is True or s in ('true', 'on', '1', 'always'):
-            on = True
-        else:
-            choice = (cfg.get('context_runtime') or {}).get('preset_choice') or {}
-            on = not (
-                str(choice.get('source') or '') == 'user'
-                and str(choice.get('level') or '') == 'off'
-            )
-    except Exception:  # noqa: BLE001 - unreadable settings: keep the default
-        pass
-    env = _env_flag('NAOTA_TOOL_RESULT_SHAPING')
-    if env is not None:
-        on = env
-    inline = _env_int('NAOTA_TOOL_RESULT_INLINE_CHARS', INLINE_MAX_DEFAULT, 2000, 200_000)
-    budget = min(
-        _env_int('NAOTA_TOOL_RESULT_PREVIEW_CHARS', PREVIEW_BUDGET_DEFAULT, 1500, 100_000),
-        inline - 500,
-    )
-    _settings_cache.update(ts=now, on=on, inline=inline, budget=budget)
+        wanted = _shaping_wanted(config.read_settings())
+    except Exception:  # noqa: BLE001
+        wanted = True
+    return wanted
+
+
+def settings(force=False):
+    """{'on', 'inline', 'budget'}, refreshed at most once every few seconds. The environment
+    variable NAOTA_TOOL_RESULT_SHAPING=0|1 wins over the configured choice."""
+    stamp = time.time()
+    if force or stamp - _settings_cache['ts'] >= _SETTINGS_TTL:
+        enabled = _configured_on()
+        override = _env_switch('NAOTA_TOOL_RESULT_SHAPING')
+        if override is not None:
+            enabled = override
+        inline = _env_bounded('NAOTA_TOOL_RESULT_INLINE_CHARS', INLINE_MAX_DEFAULT, 2000, 200_000)
+        view = _env_bounded(
+            'NAOTA_TOOL_RESULT_PREVIEW_CHARS', PREVIEW_BUDGET_DEFAULT, 1500, 100_000
+        )
+        _settings_cache.update(ts=stamp, on=enabled, inline=inline, budget=min(view, inline - 500))
     return _settings_cache
 
 
-def _dumps(value: Any) -> str:
+# Reading JSON
+
+
+def _dumps(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
 
 
-def parse_document(text: str) -> Optional[Parsed]:
-    """The text as ONE JSON value (optionally after a short header), or as several JSON values in a
-    row (some servers print one object per item). None when it is anything else."""
-    if not isinstance(text, str) or len(text) > MAX_PARSE_CHARS:
-        return None
-    start = -1
-    for i, ch in enumerate(text[:_PREFIX_MAX]):
-        if ch in '{[':
-            start = i
-            break
-    if start < 0:
-        return None
-    decoder = json.JSONDecoder()
-    values = []
-    pos = start
-    n = len(text)
+def _opening_bracket(text):
+    hit = _BRACKET.search(text, 0, _HEADER_LIMIT)
+    return -1 if hit is None else hit.start()
+
+
+def _decode_all(text, start):
+    """All JSON values from `start` to the end of `text`; None if anything else sits between
+    them or there are too many."""
+    raw_decode = json.JSONDecoder().raw_decode
+    decoded = []
+    at = start
+    end = len(text)
     try:
-        while pos < n:
-            value, end = decoder.raw_decode(text, pos)
-            values.append(value)
-            pos = end
-            while pos < n and text[pos] in ' \t\r\n':
-                pos += 1
-            if len(values) > 5000:
-                return None
+        while at < end and len(decoded) <= _MAX_JSON_VALUES:
+            item, at = raw_decode(text, at)
+            decoded.append(item)
+            at = _WHITESPACE.match(text, at).end()
     except (ValueError, RecursionError):
         return None
-    if not values or not all(isinstance(v, (dict, list)) for v in values):
-        return None
-    if len(values) == 1:
-        return Parsed(text[:start], values[0], False)
-    return Parsed(text[:start], values, True)
+    return decoded if len(decoded) <= _MAX_JSON_VALUES else None
 
 
-def lean_copy(value: Any, inside_list: bool = False) -> Any:
-    """Copy without empty fields INSIDE records (anything reached through a list).
+def parse_document(text):
+    """Read the text as ONE JSON value (a short header in front is allowed) or as a run of JSON
+    values (some servers print one object per item). None when it is neither."""
+    decoded = None
+    if isinstance(text, str) and len(text) <= MAX_PARSE_CHARS:
+        start = _opening_bracket(text)
+        if start >= 0:
+            decoded = _decode_all(text, start)
+    if decoded and all(isinstance(item, (dict, list)) for item in decoded):
+        several = len(decoded) > 1
+        return Parsed(text[:start], decoded if several else decoded[0], several)
+    return None
 
-    The envelope (keys reached without crossing a list) keeps its empty values: `"data": []` is an
-    answer, not noise. List items themselves are never removed, so row and cell positions hold."""
-    if isinstance(value, dict):
-        out = {}
-        for k, v in value.items():
-            y = lean_copy(v, inside_list)
-            if inside_list and (y is None or (isinstance(y, (str, list, dict)) and len(y) == 0)):
-                continue
-            out[k] = y
-        return out
+
+def _is_blank(value):
+    return value is None or (isinstance(value, (str, list, dict)) and not value)
+
+
+def lean_copy(value, inside_list=False):
+    """Copy `value` leaving out empty fields INSIDE records (anything reached through a list).
+
+    The envelope, reached without passing a list, keeps its empty values: `"data": []` is an
+    answer, not noise. List items themselves are never removed, so rows and cells stay put."""
     if isinstance(value, list):
-        return [lean_copy(v, True) for v in value]
-    return value
+        return [lean_copy(item, True) for item in value]
+    if not isinstance(value, dict):
+        return value
+    copy = {}
+    for name, child in value.items():
+        cleaned = lean_copy(child, inside_list)
+        if not (inside_list and _is_blank(cleaned)):
+            copy[name] = cleaned
+    return copy
 
 
-def find_records(data: Any, max_depth: int = 4):
-    """(json_pointer, list) of the largest list of records (objects or rows), or None.
-
-    Only object keys are followed, never list items, so the pointer is always usable as is."""
-    best = _find_records_sized(data, max_depth)
-    return None if best is None else (best[1], best[2])
-
-
-def _estimate_chars(items: list) -> int:
-    """Serialised size of a list, from a sample: exact for a short list, proportional for a long one. A result of
-    megabytes must not be serialised once per candidate list just to learn which list is the big one."""
-    n = len(items)
+def _approx_size(items):
+    """Serialised length of a list: measured when short, estimated from 16 spread-out items when
+    long, so a result of several megabytes is not serialised once per candidate list."""
+    total = len(items)
     try:
-        if n <= 24:
-            return len(_dumps(items))
-        step = max(1, n // 16)
-        sample = items[::step][:16]
-        return int(len(_dumps(sample)) * n / len(sample))
+        if total > 24:
+            picked = items[:: max(1, total // 16)][:16]
+            return int(len(_dumps(picked)) * total / len(picked))
+        return len(_dumps(items))
     except (TypeError, ValueError, RecursionError):
         return 0
 
 
-def _find_records_sized(data: Any, max_depth: int = 4):
-    """(estimated size, json_pointer, list) of the largest list of records, or None."""
-    best = None
-    stack = [('', data, 0)]
-    while stack:
-        pointer, node, depth = stack.pop()
-        if isinstance(node, list):
-            head = node[:200]
-            if node and sum(1 for x in head if isinstance(x, (dict, list))) >= max(
-                1, int(len(head) * 0.8)
-            ):
-                size = _estimate_chars(node)
-                if best is None or size > best[0]:
-                    best = (size, pointer, node)
-            continue
-        if isinstance(node, dict) and depth < max_depth:
-            for k, v in node.items():
-                if isinstance(v, (dict, list)):
-                    stack.append(
-                        (pointer + '/' + str(k).replace('~', '~0').replace('/', '~1'), v, depth + 1)
-                    )
-    return best
+def _escape_segment(key):
+    return str(key).replace('~', '~0').replace('/', '~1')
 
 
-def resolve_pointer(data: Any, pointer: str):
-    """Value at an RFC 6901 pointer; raises KeyError/IndexError/ValueError when it does not exist."""
-    node = data
+def _unescape_segment(segment):
+    return segment.replace('~1', '/').replace('~0', '~')
+
+
+def _mostly_records(items):
+    """At least 80% of the first 200 items are objects or lists (and the list is not empty)."""
+    window = items[:200]
+    containers = len([item for item in window if isinstance(item, (dict, list))])
+    return len(items) > 0 and containers >= max(1, int(len(window) * 0.8))
+
+
+def _largest_record_list(data, max_depth=4):
+    """(estimated size, json_pointer, list) for the biggest record list, or None.
+
+    Only object keys are followed, never list items, depth first; between two lists of the same
+    size, the one met first is kept."""
+    leader = None
+    todo = [(data, '', 0)]
+    while todo:
+        node, pointer, depth = todo.pop()
+        if isinstance(node, dict):
+            if depth < max_depth:
+                todo.extend(
+                    (child, f'{pointer}/{_escape_segment(name)}', depth + 1)
+                    for name, child in node.items()
+                    if isinstance(child, (dict, list))
+                )
+        elif isinstance(node, list) and _mostly_records(node):
+            estimate = _approx_size(node)
+            if leader is None or estimate > leader[0]:
+                leader = (estimate, pointer, node)
+    return leader
+
+
+def find_records(data, max_depth=4):
+    """(json_pointer, list) for the biggest list of records (objects or rows), or None. Only
+    object keys are walked, never list items, so the pointer can be used as it is."""
+    best = _largest_record_list(data, max_depth)
+    return best[1:] if best else None
+
+
+def _descend(node, segment):
+    name = _unescape_segment(segment)
+    if isinstance(node, dict):
+        return node[name]
+    if not isinstance(node, list):
+        raise KeyError(name)
+    return node[int(name)]
+
+
+def resolve_pointer(data, pointer):
+    """The value an RFC 6901 pointer names; KeyError, IndexError or ValueError if there is none."""
     if not pointer:
-        return node
+        return data
     if not pointer.startswith('/'):
         raise ValueError('pointer must start with /')
-    for part in pointer.split('/')[1:]:
-        key = part.replace('~1', '/').replace('~0', '~')
-        if isinstance(node, list):
-            node = node[int(key)]
-        elif isinstance(node, dict):
-            node = node[key]
-        else:
-            raise KeyError(key)
-    return node
+    target = data
+    for segment in pointer.split('/')[1:]:
+        target = _descend(target, segment)
+    return target
 
 
-def outline(value: Any, depth: int = 0, max_depth: int = 2, text_max: int = 160) -> Any:
-    """A record with the same keys but long values summarised. Used when one record is too large to
-    show whole: the model still sees every field name and every short value."""
-    if isinstance(value, str):
-        if len(value) > text_max:
-            keep = max(20, text_max * 3 // 4)
-            return f'{value[:keep]}... (+{len(value) - keep} chars)'
-        return value
+# Summaries
+
+
+def _short_scalar_list(items):
+    try:
+        serialised = _dumps(items)
+    except (TypeError, ValueError):
+        return False
+    return len(serialised) <= 200
+
+
+def _outline_list(items, level, max_level, text_max):
+    if not any(isinstance(item, (dict, list)) for item in items):
+        return items if _short_scalar_list(items) else f'<list, {len(items)} values>'
+    if level >= max_level:
+        return f'<list, {len(items)} items>'
+    first = outline(items[0], level + 1, max_level, text_max)
+    rest = len(items) - 1
+    return [first, f'<+{rest} more items>'] if rest else [first]
+
+
+def outline(value, depth=0, max_depth=2, text_max=160):
+    """Same keys, long values summarised: for a record too big to show in full, the model still
+    sees every field name and every short value."""
     if isinstance(value, dict):
-        if depth >= max_depth:
-            return f'<object, {len(value)} keys>'
-        return {k: outline(v, depth + 1, max_depth, text_max) for k, v in value.items()}
-    if isinstance(value, list):
-        if not value:
-            return value
-        if all(not isinstance(x, (dict, list)) for x in value):
-            try:
-                if len(_dumps(value)) <= 200:
-                    return value
-            except (TypeError, ValueError):
-                pass
-            return f'<list, {len(value)} values>'
-        if depth >= max_depth:
-            return f'<list, {len(value)} items>'
-        first = outline(value[0], depth + 1, max_depth, text_max)
-        return [first] if len(value) == 1 else [first, f'<+{len(value) - 1} more items>']
-    return value
+        if depth < max_depth:
+            return {
+                key: outline(item, depth + 1, max_depth, text_max) for key, item in value.items()
+            }
+        return f'<object, {len(value)} keys>'
+    if isinstance(value, list) and value:
+        return _outline_list(value, depth, max_depth, text_max)
+    if not isinstance(value, str) or len(value) <= text_max:
+        return value
+    head_len = max(20, text_max * 3 // 4)
+    return f'{value[:head_len]}... (+{len(value) - head_len} chars)'
 
 
-def field_names(records: list) -> tuple:
-    """(key names of object records in first-seen order, how many more were left out)."""
-    seen, out, used = set(), [], 0
-    for rec in records[:500]:
-        if not isinstance(rec, dict):
-            continue
-        for k in rec:
-            if k in seen:
-                continue
-            seen.add(k)
-            if len(out) < _FIELD_NAMES_MAX and used + len(str(k)) + 3 <= _FIELD_NAMES_CHARS:
-                out.append(k)
-                used += len(str(k)) + 3
-    return out, max(0, len(seen) - len(out))
+def field_names(records):
+    """(key names of the object records in the order first seen, how many did not fit)."""
+    distinct = {}
+    listed = []
+    used = 0
+    for record in (item for item in records[:_VIEW_SAMPLE] if isinstance(item, dict)):
+        for name in (key for key in record if key not in distinct):
+            distinct[name] = True
+            price = len(str(name)) + 3
+            if len(listed) < _FIELD_LIST_COUNT and used + price <= _FIELD_LIST_CHARS:
+                listed.append(name)
+                used += price
+    return listed, max(0, len(distinct) - len(listed))
 
 
-def _envelope(data: Any, pointer: str) -> Any:
-    """Everything around the record list (totals, paging), summarised and bounded."""
-    if not isinstance(data, dict) or not pointer:
+def _surroundings(data, pointer):
+    """What sits next to the record list (totals, paging), summarised and kept small."""
+    if not pointer or not isinstance(data, dict):
         return None
-    first = pointer.split('/')[1].replace('~1', '/').replace('~0', '~')
-    rest = {k: v for k, v in data.items() if k != first}
-    if pointer.count('/') > 1 and isinstance(data.get(first), dict):
-        # records live deeper: keep the siblings on the way down, they often hold the paging block
-        inner = _envelope(data[first], '/' + pointer.split('/', 2)[2])
-        if inner:
-            rest[first] = inner
-    if not rest:
-        return None
-    env = outline(rest, 0, 2, 200)
-    if len(_dumps(env)) <= _ENVELOPE_CHARS:
-        return env
-    env = {k: v for k, v in outline(rest, 0, 0, 80).items()}
-    if len(_dumps(env)) <= _ENVELOPE_CHARS:
-        return env
-    return {'keys': list(rest)[:60]}
+    parts = pointer.split('/')
+    first = _unescape_segment(parts[1])
+    beside = {name: child for name, child in data.items() if name != first}
+    inner = data.get(first)
+    if len(parts) > 2 and isinstance(inner, dict):
+        # Records further down: siblings passed on the way there often carry the paging block.
+        nested = _surroundings(inner, '/' + pointer.split('/', 2)[2])
+        if nested:
+            beside[first] = nested
+    summary = outline(beside, 0, 2, 200) if beside else None
+    if summary is None or len(_dumps(summary)) <= _ENVELOPE_LIMIT:
+        return summary
+    # At max_depth 0 outline() returns a one-line string for a dict, so asking it for `.items()`
+    # fails here and shape() falls back to the original text. Left that way on purpose: fixing it
+    # would change what models have been receiving.
+    collapsed = outline(beside, 0, 0, 80)
+    smaller = dict(collapsed.items())
+    if len(_dumps(smaller)) <= _ENVELOPE_LIMIT:
+        return smaller
+    return {'keys': list(beside)[:60]}
 
 
-def _how_to(ref: str) -> str:
+def _read_more_note(ref):
     return (
-        f'Partial view. The FULL result is stored as ref {ref}. Read more with {QUERY_TOOL}(ref="{ref}", '
-        'fields=[...], offset=N, limit=N) or compute over ALL records with '
-        f'{QUERY_TOOL}(ref="{ref}", sql="SELECT ..."). Do not call the source tool again for the same '
-        'data. Empty fields are omitted.'
+        f'Partial view. The FULL result is stored as ref {ref}. '
+        f'Read more with {QUERY_TOOL}(ref="{ref}", fields=[...], offset=N, limit=N) '
+        f'or compute over ALL records with {QUERY_TOOL}(ref="{ref}", sql="SELECT ..."). '
+        'Do not call the source tool again for the same data. Empty fields are omitted.'
     )
 
 
-TABLE_FORMAT = (
-    'table: `columns` once, then one row per record, values in column order. A dotted column is a '
-    'nested field. null = empty or absent in that record.'
-)
-_TABLE_MAX_COLUMNS = 160
-_TABLE_GAIN = (
-    0.85  # use the table form only when it is at least 15% smaller than the records as objects
-)
-_TABLE_TRY_FACTOR = (
-    12  # a result more than this many times the inline cap is never tried as a whole table
-)
+# Tables
 
 
-def _flat_record(rec: dict, prefix: str, depth: int, out: dict) -> bool:
-    """Flatten into `out`. False when two different fields would land on the same dotted name (a key that itself
-    contains a dot next to a nested object): a table could not tell them apart, so none is made."""
-    for k, v in rec.items():
-        key = prefix + str(k)
-        if isinstance(v, dict) and v and depth < 2:
-            if not _flat_record(v, key + '.', depth + 1, out):
-                return False
-        elif key in out:
-            return False
+class _NotTabular(Exception):
+    """The records cannot become one table (clashing dotted names, or too many columns)."""
+
+
+def _flatten_into(record, prefix, depth, flat):
+    """Write `record` into `flat` under dotted names. Raises _NotTabular when two different
+    fields would end up with the same dotted name (a key that contains a dot next to a nested
+    object): a table could not keep them apart."""
+    for name, child in record.items():
+        column = f'{prefix}{name}'
+        if isinstance(child, dict) and child and depth < 2:
+            _flatten_into(child, column + '.', depth + 1, flat)
+        elif column in flat:
+            raise _NotTabular(column)
         else:
-            out[key] = v
-    return True
+            flat[column] = child
 
 
-def to_table(records: list) -> Optional[tuple]:
-    """(columns, rows) for a list of object records, or None when a table would not help.
+def to_table(records):
+    """Object records as (columns, rows); None when a table would not help.
 
-    Key names are two thirds of a compact record (measured). Written once as column names, the same data is
-    much smaller, so far more WHOLE records fit in what a model is shown. Nothing is dropped: a nested object
-    becomes dotted columns, a list stays a list inside its cell."""
-    if not records or not all(isinstance(r, dict) for r in records):
+    Key names are two thirds of a compact record (measured). Writing them once as column names
+    makes the same data much smaller, so far more WHOLE records fit in what a model sees. Nothing
+    is lost: nested objects become dotted columns and a list stays a list in its cell."""
+    if not records or not all(isinstance(record, dict) for record in records):
         return None
-    columns, flats = {}, []
-    for rec in records:
-        flat = {}
-        if not _flat_record(rec, '', 0, flat):
-            return None
-        flats.append(flat)
-        for k in flat:
-            if k not in columns:
-                columns[k] = None
-                if len(columns) > _TABLE_MAX_COLUMNS:
-                    return None
-    names = list(columns)
-    return names, [[flat.get(c) for c in names] for flat in flats]
+    order: dict = {}
+    flattened = []
+    try:
+        for record in records:
+            flat: dict = {}
+            _flatten_into(record, '', 0, flat)
+            order.update(dict.fromkeys(flat))
+            if len(order) > _TABLE_COLUMN_LIMIT:
+                raise _NotTabular('too many columns')
+            flattened.append(flat)
+    except _NotTabular:
+        return None
+    names = list(order)
+    return names, [[flat.get(name) for name in names] for flat in flattened]
 
 
-def _swap_at(data: Any, pointer: str, value: Any) -> Any:
-    """Shallow copy of `data` with the node at `pointer` replaced (only object keys are on the way)."""
+def _replace_at(data, pointer, value):
+    """Shallow copy of `data` with the node at `pointer` replaced by `value` (the path crosses
+    object keys only)."""
     if not pointer:
         return value
-    parts = [p.replace('~1', '/').replace('~0', '~') for p in pointer.split('/')[1:]]
-    root = dict(data)
-    node = root
-    for part in parts[:-1]:
-        node[part] = dict(node[part])
-        node = node[part]
-    node[parts[-1]] = value
-    return root
+    *path, leaf = [_unescape_segment(segment) for segment in pointer.split('/')[1:]]
+    top = dict(data)
+    parent = top
+    for name in path:
+        child = dict(parent[name])
+        parent[name] = child
+        parent = child
+    parent[leaf] = value
+    return top
 
 
-def build_table(lean: Any, ref: str, raw_chars: int, limit: int, prefix: str = '') -> Optional[str]:
-    """The WHOLE result with its record list as a table, or None when that is not smaller or does not fit.
+def _header_text(prefix):
+    return prefix.strip()[:_HEADER_LIMIT]
 
-    This is the step between "compact JSON fits" and "show a partial view": every record is still there, so
-    the model needs no second call."""
-    found = find_records(lean)
-    if not found:
+
+def build_table(lean, ref, raw_chars, limit, prefix=''):
+    """The WHOLE result with its record list rewritten as a table; None when that is not smaller
+    or still too big.
+
+    This step sits between "compact JSON fits" and "send a partial view": every record is still
+    present, so the model needs no extra call."""
+    located = find_records(lean)
+    tabled = to_table(located[1]) if located else None
+    if tabled is None:
         return None
-    pointer, records = found
-    table = to_table(records)
-    if table is None:
-        return None
-    columns, rows = table
-    as_objects = len(_dumps(records))
-    as_table = len(_dumps(columns)) + len(_dumps(rows))
-    if as_table > as_objects * _TABLE_GAIN:
+    pointer, records = located
+    names, values = tabled
+    if len(_dumps(names)) + len(_dumps(values)) > _TABLE_SHRINK * len(_dumps(records)):
         return None
     head = {
         'ref': ref,
@@ -463,240 +526,282 @@ def build_table(lean: Any, ref: str, raw_chars: int, limit: int, prefix: str = '
         'records_at': pointer or '/',
         'records_in_result': len(records),
         'format': TABLE_FORMAT,
-        'note': f'All records are shown. To compute over them use {QUERY_TOOL}(ref="{ref}", sql="SELECT ...").',
+        'note': f'All records are shown. To compute over them use {QUERY_TOOL}'
+        f'(ref="{ref}", sql="SELECT ...").',
     }
-    if prefix.strip():
-        head['text_before_result'] = prefix.strip()[:_PREFIX_MAX]
-    body = _swap_at(lean, pointer, {'columns': columns, 'rows': rows})
-    doc = {'naota_stored_result': head, 'result': body}
-    text = _dumps(doc)
-    return text if len(text) <= limit else None
+    header = _header_text(prefix)
+    if header:
+        head['text_before_result'] = header
+    body = _replace_at(lean, pointer, {'columns': names, 'rows': values})
+    rendered = _dumps({'naota_stored_result': head, 'result': body})
+    return rendered if len(rendered) <= limit else None
 
 
-_PREVIEW_SAMPLE = (
-    500  # records looked at to build a view: field names, the table test, the rows shown
-)
+# Partial views
 
 
-def build_preview(
-    parsed: Parsed, data: Any, ref: str, raw_chars: int, budget: int, total_size: int = 0
-) -> str:
-    """The view a model reads in place of a large JSON result. Always valid JSON.
-
-    `data` is the parsed result as it came. Only the first records are cleaned and looked at: the cost of a view
-    must not grow with a result that is megabytes long. total_size: its compact size, when the caller has it."""
-    head = {'ref': ref, 'original_chars': raw_chars, 'note': _how_to(ref)}
-    if parsed.prefix.strip():
-        head['text_before_result'] = parsed.prefix.strip()[:_PREFIX_MAX]
-    sized = _find_records_sized(data)
-    total_size = total_size or len(_dumps(data))
-    lean = None
-    if sized and sized[0] * 2 >= total_size:
-        pointer, all_records = sized[1], sized[2]
-        records = lean_copy(all_records[:_PREVIEW_SAMPLE], True)
-        lean = data
-        names, more = field_names(records)
-        head.update({'records_at': pointer or '/', 'records_in_result': len(all_records)})
-        if names:
-            head['fields'] = names
-            if more:
-                head['fields_not_listed'] = more
-        doc = {'naota_stored_result': head}
-        env = _envelope(lean, pointer)
-        if env:
-            doc['envelope'] = env
-        doc['records'] = []
-        room = budget - len(_dumps(doc)) - 40
-        sizes = [len(_dumps(r)) for r in records[:50]]
-        avg = sum(sizes) / max(1, len(sizes))
-        shown, mode = [], 'full'
-        table = to_table(records)
-        if table is not None and avg * 2 <= room:
-            columns, rows = table
-            sample = min(len(rows), 50)
-            if (len(_dumps(columns)) + len(_dumps(rows[:sample]))) <= sum(
-                sizes[:sample]
-            ) * _TABLE_GAIN:
-                # Dense, regular records: as a table many more whole rows fit in the same space.
-                left = room - len(_dumps(columns)) - 60 - len(TABLE_FORMAT)
-                kept = []
-                for row in rows:
-                    size = len(_dumps(row)) + 1
-                    if size > left:
-                        break
-                    kept.append(row)
-                    left -= size
-                if len(kept) >= 2:
-                    head.pop('fields', None)
-                    head.pop('fields_not_listed', None)
-                    head['shown_records'] = len(kept)
-                    head['shown_as'] = 'table'
-                    head['format'] = TABLE_FORMAT
-                    doc.pop('records')
-                    doc['columns'] = columns
-                    doc['rows'] = kept
-                    return _dumps(doc)
-        if avg * 2 <= room:
-            for rec in records:
-                size = len(_dumps(rec)) + 1
-                if size > room:
-                    break
-                shown.append(rec)
-                room -= size
-        if not shown:
-            mode = 'outline'
-            for rec in records:
-                o = outline(rec)
-                size = len(_dumps(o)) + 1
-                if size > room and not shown:
-                    o = outline(rec, 0, 0, 80)
-                    size = len(_dumps(o)) + 1
-                if size > room and not shown and isinstance(rec, dict):
-                    o = {'keys': list(rec)[:80]}
-                    size = len(_dumps(o)) + 1
-                if size > room:
-                    break
-                shown.append(o)
-                room -= size
-        head['shown_records'] = len(shown)
-        head['shown_as'] = mode
-        doc['records'] = shown
-        return _dumps(doc)
-    # No dominant record list: show the shape of the whole document.
-    lean = lean_copy(data)
-    for depth, text_max in ((3, 200), (2, 160), (1, 100), (0, 60)):
-        doc = {
-            'naota_stored_result': dict(head, shown_as='outline'),
-            'document': outline(lean, 0, depth, text_max),
-        }
-        text = _dumps(doc)
-        if len(text) <= budget:
-            return text
-    keys = list(lean)[:100] if isinstance(lean, dict) else f'<list, {len(lean)} items>'
-    return _dumps({'naota_stored_result': dict(head, shown_as='keys'), 'document': keys})
+def _take_while_fits(items, room, measure):
+    """The leading items whose `measure` sizes add up to no more than `room`, and the room left."""
+    count = 0
+    while count < len(items) and (cost := measure(items[count])) <= room:
+        room -= cost
+        count += 1
+    return items[:count], room
 
 
-SOFT_LINE_CHARS = 1200
+def _line_size(value):
+    return 1 + len(_dumps(value))
 
 
-def soft_lines(text: str, width: int = SOFT_LINE_CHARS) -> list:
-    """Lines of `text`, with any line longer than `width` split at a space near the limit.
-
-    The preview and naota_query both number lines this way, so a result that is one enormous line (minified
-    HTML, a JSON-less export) can still be read from start to end by line number."""
-    out = []
-    for line in text.splitlines():
-        while len(line) > width:
-            cut = line.rfind(' ', width // 2, width)
-            cut = cut + 1 if cut > 0 else width
-            out.append(line[:cut])
-            line = line[cut:]
-        out.append(line)
-    return out
+def _squeezed(record, room):
+    """Outline of the first record, made flatter and then reduced to its keys until it fits."""
+    summary = outline(record)
+    if _line_size(summary) <= room:
+        return summary
+    summary = outline(record, 0, 0, 80)
+    if _line_size(summary) > room and isinstance(record, dict):
+        summary = {'keys': list(record)[:80]}
+    return summary
 
 
-def build_text_preview(text: str, ref: str, budget: int) -> str:
-    """Whole first and last lines of a large non-JSON result, plus the reference."""
-    lines = soft_lines(text)
-    header = (
-        f'[naota_stored_result ref={ref} original_chars={len(text)} lines={len(lines)}] Partial view. '
-        f'The FULL text is stored. Read more with {QUERY_TOOL}(ref="{ref}", search="words") or '
-        f'{QUERY_TOOL}(ref="{ref}", offset=LINE, limit=N). Do not call the source tool again for the '
-        'same data.'
-    )
-    room = max(400, budget - len(header) - 80)
-    head_room, tail_room = int(room * 0.7), int(room * 0.3)
-    head, used, i = [], 0, 0
-    while i < len(lines) and used + len(lines[i]) + 1 <= head_room:
-        head.append(lines[i])
-        used += len(lines[i]) + 1
-        i += 1
-    if not head:  # cannot happen with soft lines; kept as a guard
-        return (
-            header + '\n--- start ---\n' + text[:head_room] + '\n--- end ---\n' + text[-tail_room:]
+def _outline_records(records, room):
+    """Records in outline form while they fit. Rather than leave the view empty, the first one
+    is squeezed further (a flatter outline, then only its keys)."""
+    shown = []
+    for record in records:
+        summary = _squeezed(record, room) if not shown else outline(record)
+        cost = _line_size(summary)
+        if cost > room:
+            break
+        room -= cost
+        shown.append(summary)
+    return shown
+
+
+def _table_view(view, head, records, sizes, room):
+    """The view with its records written as a table, when dense regular records make it pay."""
+    tabled = to_table(records)
+    if tabled is None:
+        return None
+    names, values = tabled
+    probe = min(50, len(values))
+    header_chars = len(_dumps(names))
+    pays_off = header_chars + len(_dumps(values[:probe])) <= _TABLE_SHRINK * sum(sizes[:probe])
+    usable = room - header_chars - 60 - len(TABLE_FORMAT)
+    fitting = _take_while_fits(values, usable, _line_size)[0] if pays_off else []
+    if len(fitting) < 2:
+        return None
+    for unused in ('fields', 'fields_not_listed'):
+        head.pop(unused, None)
+    head.update(shown_records=len(fitting), shown_as='table', format=TABLE_FORMAT)
+    view.pop('records')
+    view.update(columns=names, rows=fitting)
+    return _dumps(view)
+
+
+def _records_view(head, data, pointer, all_records, budget):
+    sample = lean_copy(all_records[:_VIEW_SAMPLE], True)
+    listed, unlisted = field_names(sample)
+    head.update(records_at=pointer or '/', records_in_result=len(all_records))
+    if listed:
+        head['fields'] = listed
+        if unlisted:
+            head['fields_not_listed'] = unlisted
+    view = {'naota_stored_result': head}
+    envelope = _surroundings(data, pointer)
+    if envelope:
+        view['envelope'] = envelope
+    # Reserve the key now so its cost is part of the room; it is filled in at the end.
+    view['records'] = []
+    room = budget - len(_dumps(view)) - 40
+    sizes = [len(_dumps(record)) for record in sample[:50]]
+    roomy = 2 * (sum(sizes) / max(1, len(sizes))) <= room
+    if roomy:
+        tabled = _table_view(view, head, sample, sizes, room)
+        if tabled is not None:
+            return tabled
+    shown = _take_while_fits(sample, room, _line_size)[0] if roomy else []
+    style = 'full' if shown else 'outline'
+    if style == 'outline':
+        shown = _outline_records(sample, room)
+    head.update(shown_records=len(shown), shown_as=style)
+    view['records'] = shown
+    return _dumps(view)
+
+
+def _document_view(head, data, budget):
+    """No single record list dominates: show the shape of the whole document, coarser each time
+    until it fits, and in the end only its top-level keys."""
+    trimmed = lean_copy(data)
+    outline_head = dict(head, shown_as='outline')
+    for depth, text_max in _OUTLINE_STEPS:
+        shape_text = _dumps(
+            {'naota_stored_result': outline_head, 'document': outline(trimmed, 0, depth, text_max)}
         )
-    tail, used, j = [], 0, len(lines) - 1
-    while j >= i and used + len(lines[j]) + 1 <= tail_room:
-        tail.append(lines[j])
-        used += len(lines[j]) + 1
-        j -= 1
-    tail.reverse()
-    hidden = j - i + 1
-    out = [header, f'--- lines 1-{len(head)} ---', *head]
-    if hidden > 0:
-        out.append(f'--- {hidden} lines not shown ---')
-    if tail:
-        out += [f'--- lines {j + 2}-{len(lines)} ---', *tail]
+        if len(shape_text) <= budget:
+            return shape_text
+    top = list(trimmed)[:100] if isinstance(trimmed, dict) else f'<list, {len(trimmed)} items>'
+    return _dumps({'naota_stored_result': dict(head, shown_as='keys'), 'document': top})
+
+
+def build_preview(parsed, data, ref, raw_chars, budget, total_size=0):
+    """The view a model reads instead of a big JSON result; always valid JSON.
+
+    `data` is the parsed result as it arrived. Only the first records are cleaned and examined,
+    so building a view costs the same however many megabytes the result has. `total_size` is the
+    compact size when the caller already measured it."""
+    head = dict(ref=ref, original_chars=raw_chars, note=_read_more_note(ref))
+    header = _header_text(parsed.prefix)
+    if header:
+        head['text_before_result'] = header
+    biggest = _largest_record_list(data)
+    overall = total_size or len(_dumps(data))
+    if not biggest or biggest[0] * 2 < overall:
+        return _document_view(head, data, budget)
+    return _records_view(head, data, biggest[1], biggest[2], budget)
+
+
+def _break_long(line, width):
+    rest = line
+    while len(rest) > width:
+        gap = rest.rfind(' ', width // 2, width)
+        cut = gap + 1 if gap > 0 else width
+        yield rest[:cut]
+        rest = rest[cut:]
+    yield rest
+
+
+def soft_lines(text, width=SOFT_LINE_CHARS):
+    """Lines of `text`; a line longer than `width` is broken at a space near the limit.
+
+    The preview and naota_query count lines the same way, so even a result that is one enormous
+    line (minified HTML, a non-JSON export) can be read from start to end by line number."""
+    pieces = []
+    for raw_line in text.splitlines():
+        pieces.extend(_break_long(raw_line, width))
+    return pieces
+
+
+def _text_banner(text, ref, line_count):
+    return (
+        f'[naota_stored_result ref={ref} original_chars={len(text)} lines={line_count}] '
+        'Partial view. The FULL text is stored. '
+        f'Read more with {QUERY_TOOL}(ref="{ref}", search="words") or '
+        f'{QUERY_TOOL}(ref="{ref}", offset=LINE, limit=N). '
+        'Do not call the source tool again for the same data.'
+    )
+
+
+def build_text_preview(text, ref, budget):
+    """Whole lines from the start and the end of a big non-JSON result, plus the reference."""
+    numbered = soft_lines(text)
+    banner = _text_banner(text, ref, len(numbered))
+    space = max(400, budget - len(banner) - 80)
+    head_room, tail_room = int(space * 0.7), int(space * 0.3)
+
+    def cost(line):
+        return len(line) + 1
+
+    opening = _take_while_fits(numbered, head_room, cost)[0]
+    if not opening:
+        # Cannot happen once lines are softened; kept only as a guard.
+        return '\n'.join(
+            [banner, '--- start ---', text[:head_room], '--- end ---', text[-tail_room:]]
+        )
+    shown_head = len(opening)
+    closing = _take_while_fits(numbered[shown_head:][::-1], tail_room, cost)[0][::-1]
+    tail_start = len(numbered) - len(closing)
+    out = [banner, f'--- lines 1-{shown_head} ---']
+    out.extend(opening)
+    skipped = tail_start - shown_head
+    if skipped > 0:
+        out.append(f'--- {skipped} lines not shown ---')
+    if closing:
+        out.append(f'--- lines {tail_start + 1}-{len(numbered)} ---')
+        out.extend(closing)
     return '\n'.join(out)
 
 
-def _has_error(data: Any) -> bool:
+def _reports_error(data):
     try:
-        from tool_result_view import _has_error as has
+        from tool_result_view import _has_error
 
-        return bool(has(data))
+        failed = bool(_has_error(data))
     except Exception:  # noqa: BLE001
-        return False
+        failed = False
+    return failed
 
 
-def shape(
-    result: Any, *, tool: str = '', conn_id: str = '', scope: str = '', can_read_back: bool = True
-) -> Shaped:
-    """What the hub hands to the model for one tool result. Never raises.
+# Entry point
 
-    can_read_back=False (the caller has no naota_query in its tool list): the result is compacted
-    but never replaced by a view, because a reference nobody can follow is a dead end."""
-    text = result if isinstance(result, str) else str(result)
-    raw_chars = len(text)
-    try:
-        if text.lstrip()[:6] == 'ERROR:':
-            return Shaped(text, raw_chars, 'error')
-        who = _audience.get()
-        if who != 'model':
-            return Shaped(text, raw_chars, 'raw' if who == 'raw' else 'internal')
-        cfg = settings()
-        if not cfg['on']:
-            return Shaped(text, raw_chars, 'off')
-        if raw_chars < MIN_SHAPE_CHARS:
-            return Shaped(text, raw_chars, 'small')
-        inline, budget = int(cfg['inline']), int(cfg['budget'])
-        parsed = parse_document(text)
-        if parsed is None:
-            if raw_chars <= inline or not can_read_back:
-                return Shaped(text, raw_chars, 'same')
-            ref = tool_result_store.put(text, scope=scope, tool=tool, conn_id=conn_id, kind='text')
-            if not ref:
-                return Shaped(text, raw_chars, 'same')
-            return Shaped(build_text_preview(text, ref, budget), raw_chars, 'text_preview', ref)
-        if raw_chars <= inline and _has_error(
-            parsed.data
-        ):  # only a result that fits is ever walked for this
-            return Shaped(text, raw_chars, 'error')
-        # A result that fits is only re-serialised without indentation: every field, empty or not, is still
-        # there, so a document the model reads, edits and writes back (a workflow, a config) loses nothing.
-        compact = parsed.prefix + _dumps(parsed.data)
-        if len(compact) >= raw_chars:
-            compact = text
-        if len(compact) <= inline or not can_read_back:
-            return Shaped(compact, raw_chars, 'compact' if compact is not text else 'same')
-        ref = tool_result_store.put(text, scope=scope, tool=tool, conn_id=conn_id, kind='json')
-        if not ref:
-            return Shaped(compact, raw_chars, 'compact')
-        # Views (a table or a partial view) drop empty fields inside records and say so; the stored copy has them.
-        # A table cannot shrink a result more than about tenfold, so a much larger one goes straight to a view.
-        if len(compact) <= inline * _TABLE_TRY_FACTOR:
-            whole = build_table(lean_copy(parsed.data), ref, raw_chars, inline, parsed.prefix)
-            if whole is not None:
-                return Shaped(whole, raw_chars, 'table', ref)
-        preview = build_preview(parsed, parsed.data, ref, raw_chars, budget, len(compact))
-        if len(preview) > inline:  # should not happen; never trade a cut for a cut
-            tool_result_store.delete(ref)
-            return Shaped(compact, raw_chars, 'compact')
-        return Shaped(preview, raw_chars, 'preview', ref)
-    except Exception as e:  # noqa: BLE001 - shaping is an optimisation: on any surprise, hand back the original
-        import sys
 
-        print(
-            f'[tool results] shaping skipped for {tool}: {type(e).__name__}: {e}', file=sys.stderr
-        )
+def _shape_text(text, raw_chars, inline, budget, can_read_back, saved):
+    """A result that is not JSON: as it is when it fits, otherwise its first and last lines."""
+    if not can_read_back or raw_chars <= inline:
         return Shaped(text, raw_chars, 'same')
+    saved_ref = tool_result_store.put(text, kind='text', **saved)
+    if not saved_ref:
+        return Shaped(text, raw_chars, 'same')
+    return Shaped(build_text_preview(text, saved_ref, budget), raw_chars, 'text_preview', saved_ref)
+
+
+def _shape_for_model(text, raw_chars, current, tool, conn_id, scope, can_read_back):
+    inline = int(current['inline'])
+    budget = int(current['budget'])
+    saved = {'scope': scope, 'tool': tool, 'conn_id': conn_id}
+    document = parse_document(text)
+    if document is None:
+        return _shape_text(text, raw_chars, inline, budget, can_read_back, saved)
+    # Only a result small enough to send whole is searched for an error.
+    if raw_chars <= inline and _reports_error(document.data):
+        return Shaped(text, raw_chars, 'error')
+    # A fitting result only loses its indentation, empty fields stay, so a document the model
+    # reads, edits and saves back (a workflow, a config) comes through complete.
+    dense = document.prefix + _dumps(document.data)
+    unchanged = len(dense) >= raw_chars
+    if unchanged:
+        dense = text
+    if not can_read_back or len(dense) <= inline:
+        return Shaped(dense, raw_chars, 'same' if unchanged else 'compact')
+    saved_ref = tool_result_store.put(text, kind='json', **saved)
+    if not saved_ref:
+        return Shaped(dense, raw_chars, 'compact')
+    # Tables and views leave out empty fields inside records and say so; the saved copy keeps
+    # them. A table shrinks a result at most about ten times, so a much larger one goes to a view.
+    if len(dense) <= _WHOLE_TABLE_FACTOR * inline:
+        table = build_table(lean_copy(document.data), saved_ref, raw_chars, inline, document.prefix)
+        if table is not None:
+            return Shaped(table, raw_chars, 'table', saved_ref)
+    view = build_preview(document, document.data, saved_ref, raw_chars, budget, len(dense))
+    if len(view) <= inline:
+        return Shaped(view, raw_chars, 'preview', saved_ref)
+    # Not expected; trading one cut-off for another would be no better.
+    tool_result_store.delete(saved_ref)
+    return Shaped(dense, raw_chars, 'compact')
+
+
+def shape(result, *, tool='', conn_id='', scope='', can_read_back=True):
+    """What the hub hands the model for one tool result. Never raises.
+
+    With can_read_back=False (the caller has no naota_query) the result may be compacted but is
+    never replaced by a view, since nobody could follow the reference."""
+    body = result if isinstance(result, str) else str(result)
+    size = len(body)
+    try:
+        if body.lstrip()[:6] == 'ERROR:':
+            return Shaped(body, size, 'error')
+        reader = _READER.get()
+        if reader != 'model':
+            return Shaped(body, size, 'raw' if reader == 'raw' else 'internal')
+        current = settings()
+        if not current['on']:
+            return Shaped(body, size, 'off')
+        if size < MIN_SHAPE_CHARS:
+            return Shaped(body, size, 'small')
+        return _shape_for_model(body, size, current, tool, conn_id, scope, can_read_back)
+    except Exception as exc:  # noqa: BLE001 - shaping is only an optimisation
+        print(
+            f'[tool results] shaping skipped for {tool}: {type(exc).__name__}: {exc}',
+            file=sys.stderr,
+        )
+        return Shaped(body, size, 'same')

@@ -1,20 +1,18 @@
-"""Share a whole team as one file, and add it in another brain.
+"""Pack a whole team into one shareable file, and read such a file back in another brain.
 
-Idea borrowed from OpenMausBot's "Share team": the unit people want to pass on is the TEAM, not one
-partner at a time. A team file is an ordinary `naota-bundle` zip (share_bundle.py) holding the
-members' partner files and their skills, plus one more entry, `naota-team.json`:
+People pass on a TEAM, not one partner at a time (the idea comes from OpenMausBot's "Share team").
+The file is a normal `naota-bundle` zip from share_bundle.py, with the members' partner files and
+skills inside, plus one extra entry named `naota-team.json`:
 
-    {"format": "naota-team", "version": 1, "name", "description", "tags", "leader", "members": [slugs],
-     "instructions": [pinned team messages, as text]}
+    {"format": "naota-team", "version": 1, "name", "description", "tags", "leader",
+     "members": [slugs], "instructions": [the team's pinned messages as plain text]}
 
-Older Naota versions open the same file as a plain bundle (they ignore the extra entry and import
-the partners), so a team file never breaks an old install.
+An older Naota skips that entry and just imports the partners, so the file still works there.
 
-What NEVER travels: chat history, keys and passwords, model choices, Auto switches, memory. Text that
-looks like a secret (API keys, bearer tokens, JWTs, bot tokens, `password: ...` lines) is replaced
-before it is written. A partner file arrives with its model fields and Auto switch removed, so the
-person who adds the team picks those themselves.
-"""
+Never shared: chat history, keys or passwords, model choices, Auto switches, memory. Anything that
+looks like a secret (API keys, bearer tokens, JWTs, bot tokens, `password: ...` lines) is masked
+before writing, and partner files lose their model fields and Auto switch so the receiver sets
+those for their own machine."""
 
 from __future__ import annotations
 
@@ -22,14 +20,13 @@ import io
 import json
 import re
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
 
 import fastyaml
 
 TEAM_ENTRY = 'naota-team.json'
 MAX_INSTRUCTIONS = 20
 INSTRUCTION_CHARS = 1500
-# Partner frontmatter keys that describe the sender's machine or switch work on: never shared.
+# Frontmatter keys tied to the sender's setup or to switching work on; stripped before sharing.
 DROP_KEYS = (
     'model',
     'model_provider',
@@ -43,152 +40,191 @@ DROP_KEYS = (
     'workspace',
 )
 
-_SECRET_PATTERNS = [
+_MAX_MEMBERS = 30
+_NAME_CHARS = 120
+
+_KEY_PREFIXES = '|'.join(
+    (
+        '(?:sk|gsk|rk|xai)[_-]',
+        'xox[baprs]-',
+        'gh[pousr]_',
+        'github_pat_',
+        'hf_',
+        'tvly-',
+        'AKIA[0-9A-Z]{16}',
+        'AIza[0-9A-Za-z_-]{30,}',
+        r'ya29\.',
+    )
+)
+_JWT_PART = '[A-Za-z0-9_-]{8,}'
+_URL_SECRET_PARAMS = 'token|access_token|api_?key|key|secret|signature|sig|auth'
+_LABELLED_SECRETS = r'mật\s*khẩu|password|passwd|api[_\s-]?key|secret|token'
+
+# (pattern, replacement), applied in this order.
+_MASKS = (
     (re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}'), 'Bearer [REDACTED]'),
-    (
-        re.compile(
-            r'\b(?:(?:sk|gsk|rk|xai)[_-]|xox[baprs]-|gh[pousr]_|github_pat_|hf_|tvly-|AKIA[0-9A-Z]{16}|'
-            r'AIza[0-9A-Za-z_-]{30,}|ya29\.)[A-Za-z0-9_-]*'
-        ),
-        '[REDACTED_KEY]',
-    ),
-    (
-        re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b'),
-        '[REDACTED_JWT]',
-    ),
+    (re.compile(rf'\b(?:{_KEY_PREFIXES})[A-Za-z0-9_-]*'), '[REDACTED_KEY]'),
+    (re.compile(rf'\beyJ{_JWT_PART}\.{_JWT_PART}\.{_JWT_PART}\b'), '[REDACTED_JWT]'),
     (re.compile(r'\b\d{8,}:[-A-Za-z0-9_]{30,}\b'), '[REDACTED_BOT_TOKEN]'),
     (
-        re.compile(
-            r"(?i)([?&](?:token|access_token|api_?key|key|secret|signature|sig|auth)=)[^&\s\"']{8,}"
-        ),
+        re.compile(rf'(?i)([?&](?:{_URL_SECRET_PARAMS})=)' + r"""[^&\s"']{8,}"""),
         r'\1[REDACTED]',
     ),
-    (
-        re.compile(
-            r'(?i)((?:mật\s*khẩu|password|passwd|api[_\s-]?key|secret|token)\s*[:=]\s*)\S{6,}'
-        ),
-        r'\1[REDACTED]',
-    ),
-]
+    (re.compile(rf'(?i)((?:{_LABELLED_SECRETS})\s*[:=]\s*)\S{{6,}}'), r'\1[REDACTED]'),
+)
 
 
 def scrub(text: str) -> str:
-    out = str(text or '')
-    for pat, rep in _SECRET_PATTERNS:
-        out = pat.sub(rep, out)
-    return out
+    """Mask every secret-looking token in the text."""
+    masked = str(text or '')
+    for pattern, replacement in _MASKS:
+        masked = pattern.sub(replacement, masked)
+    return masked
+
+
+def _yaml_text(meta: dict) -> str:
+    from yaml import safe_dump
+
+    return safe_dump(meta, sort_keys=False, allow_unicode=True)
+
+
+def _parsed_frontmatter(header: str) -> dict | None:
+    """The frontmatter as a dict (empty when blank); None when it is broken or not a mapping."""
+    try:
+        loaded = fastyaml.safe_load(header) or {}
+    except Exception:
+        loaded = None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def clean_partner_file(text: str) -> str:
-    """Drop machine-specific keys from a partner file's frontmatter and scrub secrets from all of it."""
-    parts = fastyaml.split_frontmatter(text or '')
-    if not parts:
-        return scrub(text)
-    try:
-        meta = fastyaml.safe_load(parts[0]) or {}
-    except Exception:
-        return scrub(text)
-    if not isinstance(meta, dict):
-        return scrub(text)
-    for k in DROP_KEYS:
-        meta.pop(k, None)
-    head = _dump(meta)
-    return scrub('---\n' + head.strip() + '\n---\n' + parts[1].lstrip('\n'))
+    """Partner file minus the machine-specific frontmatter keys, with secrets masked throughout."""
+    split = fastyaml.split_frontmatter(text or '')
+    meta = _parsed_frontmatter(split[0]) if split else None
+    cleaned = text
+    if meta is not None:
+        for key in DROP_KEYS:
+            meta.pop(key, None)
+        header = _yaml_text(meta).strip()
+        body = split[1].lstrip('\n')
+        cleaned = f'---\n{header}\n---\n{body}'
+    return scrub(cleaned)
 
 
-def _dump(meta: dict) -> str:
-    import yaml
-
-    return yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)
+def _texts(values) -> list:
+    return [str(value) for value in values]
 
 
-def team_manifest(team: dict, members: List[str], leader: str, instructions: List[str]) -> dict:
-    return {
-        'format': 'naota-team',
-        'version': 1,
-        'name': scrub(str(team.get('name') or ''))[:120],
-        'description': scrub(str(team.get('description') or ''))[:2000],
-        'tags': [str(t)[:40] for t in (team.get('tags') or [])][:10],
-        'leader': leader if leader in members else '',
-        'members': list(dict.fromkeys(members)),
-        'instructions': [
-            scrub(str(t))[:INSTRUCTION_CHARS] for t in instructions if str(t or '').strip()
-        ][:MAX_INSTRUCTIONS],
-    }
+def team_manifest(team: dict, members: list[str], leader: str, instructions: list[str]) -> dict:
+    """The `naota-team.json` content, with every free text field masked and trimmed."""
+    kept_notes = [note for note in instructions if str(note or '').strip()]
+    return dict(
+        format='naota-team',
+        version=1,
+        name=scrub(str(team.get('name') or ''))[:_NAME_CHARS],
+        description=scrub(str(team.get('description') or ''))[:2000],
+        tags=[tag[:40] for tag in _texts(team.get('tags') or [])][:10],
+        leader=leader if leader in members else '',
+        members=list(dict.fromkeys(members)),
+        instructions=[
+            scrub(str(note))[:INSTRUCTION_CHARS] for note in kept_notes[:MAX_INSTRUCTIONS]
+        ],
+    )
+
+
+def _cleaned_entry(name: str, data: bytes) -> bytes:
+    """Partner files lose machine keys and secrets, skill files lose secrets, the rest is as is."""
+    if not name.endswith('.md'):
+        return data
+    if name.startswith('agents/'):
+        cleaner = clean_partner_file
+    elif name.startswith('skills/'):
+        cleaner = scrub
+    else:
+        return data
+    return cleaner(data.decode('utf-8', 'replace')).encode('utf-8')
 
 
 def add_team_entry(zip_bytes: bytes, manifest: dict) -> bytes:
-    """Rewrite a bundle zip with every partner file cleaned and the team entry added."""
-    src = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as out:
-        for info in src.infolist():
-            data = src.read(info.filename)
-            if info.filename.startswith('agents/') and info.filename.endswith('.md'):
-                data = clean_partner_file(data.decode('utf-8', 'replace')).encode('utf-8')
-            elif info.filename.startswith('skills/') and info.filename.endswith('.md'):
-                data = scrub(data.decode('utf-8', 'replace')).encode('utf-8')
-            out.writestr(info.filename, data)
-        out.writestr(TEAM_ENTRY, json.dumps(manifest, ensure_ascii=False, indent=1))
-    return buf.getvalue()
+    """Copy the bundle zip with each partner and skill file cleaned, then add the team entry."""
+    source = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, 'w', zipfile.ZIP_DEFLATED) as target:
+        for entry in source.infolist():
+            name = entry.filename
+            target.writestr(name, _cleaned_entry(name, source.read(name)))
+        target.writestr(TEAM_ENTRY, json.dumps(manifest, ensure_ascii=False, indent=1))
+    return packed.getvalue()
 
 
-def read_team_entry(data: bytes) -> Optional[dict]:
-    """The team manifest of a file, or None when it is a plain bundle (or not a zip)."""
+def _is_team_manifest(manifest) -> bool:
+    return (
+        isinstance(manifest, dict)
+        and manifest.get('format') == 'naota-team'
+        and isinstance(manifest.get('members'), list)
+    )
+
+
+def read_team_entry(data: bytes) -> dict | None:
+    """The team manifest inside the file; None for a plain bundle or anything that is not a zip."""
     try:
-        z = zipfile.ZipFile(io.BytesIO(data))
-        raw = z.read(TEAM_ENTRY)
+        payload = zipfile.ZipFile(io.BytesIO(data)).read(TEAM_ENTRY)
+        manifest = json.loads(payload.decode('utf-8'))
     except (zipfile.BadZipFile, KeyError, OSError, ValueError):
+        manifest = None
+    if not _is_team_manifest(manifest):
         return None
-    try:
-        m = json.loads(raw.decode('utf-8'))
-    except ValueError:
-        return None
-    if (
-        not isinstance(m, dict)
-        or m.get('format') != 'naota-team'
-        or not isinstance(m.get('members'), list)
-    ):
-        return None
-    m['members'] = [str(s) for s in m['members'] if str(s or '').strip()][:30]
-    m['instructions'] = [str(t)[:INSTRUCTION_CHARS] for t in (m.get('instructions') or [])][
-        :MAX_INSTRUCTIONS
-    ]
-    m['name'] = str(m.get('name') or 'Team')[:120]
-    return m
+    slugs = [slug for slug in manifest['members'] if str(slug or '').strip()]
+    notes = _texts(manifest.get('instructions') or [])
+    manifest['members'] = _texts(slugs)[:_MAX_MEMBERS]
+    manifest['instructions'] = [note[:INSTRUCTION_CHARS] for note in notes][:MAX_INSTRUCTIONS]
+    manifest['name'] = str(manifest.get('name') or 'Team')[:_NAME_CHARS]
+    return manifest
 
 
-def preview(data: bytes) -> Dict[str, Any]:
-    """What the file holds, for the review step before adding it."""
-    m = read_team_entry(data)
-    if m is None:
+def _skill_folders(names: list[str]) -> list[str]:
+    folders = set()
+    for name in names:
+        parts = name.split('/')
+        if parts[0] == 'skills' and len(parts) >= 3:
+            folders.add(parts[1])
+    return sorted(folders)
+
+
+def preview(data: bytes) -> dict:
+    """Summary of the file for the review screen shown before it is added."""
+    manifest = read_team_entry(data)
+    if manifest is None:
         return {'ok': False}
     try:
-        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+        archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
-        names = []
-    skills = sorted(
-        {n.split('/')[1] for n in names if n.startswith('skills/') and n.count('/') >= 2}
+        archive = None
+    names = archive.namelist() if archive is not None else []
+    return dict(
+        ok=True,
+        name=manifest['name'],
+        description=manifest.get('description', ''),
+        members=manifest['members'],
+        leader=manifest.get('leader', ''),
+        skills=_skill_folders(names),
+        instructions=len(manifest['instructions']),
     )
-    return {
-        'ok': True,
-        'name': m['name'],
-        'description': m.get('description', ''),
-        'members': m['members'],
-        'leader': m.get('leader', ''),
-        'skills': skills,
-        'instructions': len(m['instructions']),
-    }
 
 
 def resolve_members(
-    manifest: dict, imported: List[str], skipped: List[str], existing: set
-) -> Tuple[List[str], List[str]]:
-    """Members to put in the new team: partners now present in the brain (imported now, or already there
-    under that slug). Returns (members, missing)."""
-    have = set(existing) | {
-        k.split(':', 1)[1] for k in imported + skipped if k.startswith('agent:')
-    }
-    members = [s for s in manifest['members'] if s in have]
-    missing = [s for s in manifest['members'] if s not in have]
-    return members, missing
+    manifest: dict, imported: list[str], skipped: list[str], existing: set
+) -> tuple[list[str], list[str]]:
+    """Split the manifest's members into (present, missing) for the new team.
+
+    Present means the partner is in the brain now: imported in this run, skipped because that slug
+    already existed, or listed in `existing`."""
+    present = set(existing)
+    for key in [*imported, *skipped]:
+        kind, colon, slug = key.partition(':')
+        if kind == 'agent' and colon:
+            present.add(slug)
+    found, absent = [], []
+    for slug in manifest['members']:
+        (found if slug in present else absent).append(slug)
+    return found, absent

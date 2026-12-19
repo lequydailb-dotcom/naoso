@@ -242,7 +242,9 @@ def test_report_lists_the_reads_the_loop_went_on_without(monkeypatch, gates):
     rows = slow_rows()
     assert rows and rows[0]['late'] == 1 and kept.report()['late_total'] >= 1
     # GET /health/loop is where the owner sees this report.
-    assert 'return {**loop_watch.report(), "disk": kept.report()}' in server_source('main.py')
+    health_loop = body_after(server_source('main.py'), 'async def health_loop():', '\n\n\n')
+    assert 'report = dict(loop_watch.report())' in health_loop
+    assert 'report["disk"] = kept.report()' in health_loop
 
 
 # == each place moved onto kept: a hanging disk must not hold the event loop ==
@@ -441,7 +443,7 @@ def test_connection_health_reads_on_worker_threads():
     assert 'await startup_smoke(await asyncio.to_thread(_app_version))' in loop_body
     for line in (
         'for conn in await asyncio.to_thread(mcp_store.resolved, True):',
-        'await asyncio.to_thread(_oauth_facts, oauth_mcp, conn["id"])',
+        "await asyncio.to_thread(_oauth_facts, oauth_mcp, conn['id'])",
         'await asyncio.to_thread(_last_notified)',
         'await asyncio.to_thread(_save_notified, fingerprint)',
     ):
@@ -483,7 +485,7 @@ def test_startup_warm_pass_opens_few_sessions_at_once(monkeypatch):
         monkeypatch.setenv('NAOTA_MCP_WARM_PARALLEL', setting)
         assert mcp_client.warm_parallel() == expected
     warm = body_after(server_source('mcp_client.py'), 'async def warm_pool(conns):', '\nasync def ')
-    assert 'sem = asyncio.Semaphore(warm_parallel())' in warm
+    assert 'gate = asyncio.Semaphore(warm_parallel())' in warm
 
 
 if __name__ == '__main__':

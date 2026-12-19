@@ -132,11 +132,11 @@ check(
 graph_js = read_repo_file('dashboard', 'graph.js')
 check(
     'addOrUpdate collects the existing node ids before linking',
-    'const coNode = new Set(d.nodes.map(x => x.id));' in graph_js,
+    'const existing = new Set(data.nodes.map((other) => other.id));' in graph_js,
 )
 check(
     'a link end pointing at nothing is SKIPPED, not pushed into the graph',
-    re.search(r'if \(!coNode\.has\(tid\)\) return;', graph_js) is not None,
+    re.search(r'if \(!existing\.has\(targetId\)\) continue;', graph_js) is not None,
 )
 
 print(('\n%d FAIL' % len(_fails)) if _fails else '\nTat ca OK')

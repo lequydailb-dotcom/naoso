@@ -122,7 +122,7 @@ check(
 )
 check(
     'chip khung chat gọi tên model mặc định khi biết',
-    'state.defaults[eff.provider]' in MP and 'defText(eff.provider)' in MP,
+    'settings.defaults[choice.provider]' in MP and 'defaultModelText(choice.provider)' in MP,
 )
 check(
     'thẻ gói chưa đặt model nói rõ CLI tự chọn theo gói',

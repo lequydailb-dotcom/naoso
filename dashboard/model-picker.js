@@ -1,814 +1,1259 @@
-// model-picker.js: đổi model (đa nhà cung cấp) + effort ngay trên khung chat.
-// Thuần frontend: đọc/ghi qua /settings + /provider/models (đã có sẵn ở backend).
+// model-picker.js: the model chip and the Effort chip under the chat box (every provider).
+// Front end only: it reads and writes through /settings and /provider/models, which the server already has.
 //
-// MODEL THEO PHIÊN: đổi model NGAY TRONG một phiên chat = ghim model đó cho
-// riêng phiên (POST /sessions/{id}/model) + vẫn cập nhật mặc định chung như cũ. Mở lại
-// phiên cũ là thấy đúng model đã chọn trong nó; đổi model ở phiên/tab khác không kéo
-// phiên đã ghim đổi theo. Phiên chưa từng đổi tay vẫn bám mặc định chung.
+// Each chat keeps its own model. Picking a model inside an open chat pins it to that chat
+// (POST /sessions/{id}/model); reopening the chat later shows the same model, and a pick made in
+// another chat or tab never drags it along. A chat nobody pinned keeps following the main model.
 (function () {
-  "use strict";
+	'use strict';
 
-  // Thang độ sâu suy nghĩ - phải KHỚP engine.REASONING_LEVELS bên server, nếu không người dùng
-  // chọn xong server lọc về "off" mà giao diện vẫn khoe đang bật.
-  const EFFORT = [["off", "models.r_off"], ["low", "models.r_low"], ["medium", "models.r_med"],
-                  ["high", "models.r_high"], ["xhigh", "models.r_xhigh"], ["ultra", "models.r_ultra"]];
-  // Effort chip labels (English): full keys so the i18n test can read them.
-  const EFF_KEY = { off: "eff.off", low: "eff.low", medium: "eff.medium", high: "eff.high", xhigh: "eff.xhigh", ultra: "eff.ultra" };
-  // FAST_NOTE_BEGIN
-  // Fast mode per brain (see composer-plus-fast-mode).
-  // Claude only on Opus 5.5, Opus 5 and Opus 4.8; an empty model means Claude Code's default (Opus), so it counts.
-  function fastNote(provider, model) {
-    const m = String(model || "").toLowerCase();
-    // The Claude Code alias "opus" points at Opus 5.5 (first in the catalog and the fallback default).
-    // Same rule as server/fast_mode.py: the version ends the id or is followed by a date (-YYYYMMDD).
-    const opusOk = !m || m === "opus" || /opus-(?:5-5|4-8|5)(?=$|-\d{8}(?!\d)|[^-\d.])/.test(m);
-    if (provider === "anthropic-cli") return opusOk ? { supported: true, note: "fast.claude" } : { supported: false, note: "fast.model_none" };
-    if (provider === "anthropic-api") return opusOk ? { supported: true, note: "fast.api" } : { supported: false, note: "fast.model_none" };
-    if (provider === "openai-oauth") return { supported: true, note: "fast.codex" };
-    if (provider === "openai" || provider === "openrouter" || provider === "gemini") return { supported: true, note: "fast.api" };
-    return { supported: false, note: "fast.none" };
-  }
-  // FAST_NOTE_END
-  let state = { providers: [], main: { provider: "", model: "" }, reasoning: "high", fast: false, defaults: {} };
-  let agentEff = null;   // { slug, level } while the chat in front is an assistant's
-  let sessionPin = null;   // {provider, model} phiên đang mở đã ghim; null = theo mặc định chung
-  let pinBroken = false;   // phiên có ghim nhưng ghim HỎNG (provider mất key) - server đang chạy mặc định chung
-  let pinLimited = 0;      // the pinned plan is out of quota until this epoch; the chat runs on the main model
-  let pinSid = null;       // phiên mà sessionPin đang nói về (chống vẽ nhầm khi đổi phiên nhanh)
-  // An assistant's chat: where its model comes from. "window" =
-  // picked in this window, "agent_chat" = the assistant's chat pin (the last model picked in any chat with it),
-  // "agent" = the model in the assistant's settings, "" = the main model. Background work only ever uses "agent".
-  let pinSource = "";
-  let pendingPin = null;   // model chọn khi CHƯA có phiên (chat trống) - áp ngay khi mint id
-  // Effort of the open chat window (windows never change each other). null = it follows its setting
-  // (the assistant's own level in an assistant's chat, the card's effort otherwise).
-  let sessionEff = null;
-  let pendingEff = null;   // effort chosen before the chat has an id, applied when it gets one
-  // where the chat in front REALLY runs (server `_route_view`): {provider, model, name, fallback,
-  // reason, until, limited:{provider: epoch}, selected_*}. From /sessions/{id}/meta or /chat/route, then from the
-  // "route" frame each turn sends. null = unknown, the chip shows the chosen model as before.
-  let route = null;
-  let routeTimer = null;  // reads the route again when the resting card's quota is due back
-  const lastRoute = {};   // session id -> {provider, fallback} of the last turn seen, for the one-line notices
-  let expanded = null;     // provider đang mở rộng trong popover; "" = đã thu hết (bấm lại tên nhà)
-  let filter = "";
+	// The thinking levels, in order. They must match engine.REASONING_LEVELS on the server, or a level
+	// the server does not know is quietly turned into "off" while the chip still claims it is on.
+	const EFFORT_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'ultra'];
+	// i18n key of the short label each level shows on the chip.
+	const CHIP_LABEL_KEY = {
+		off: 'eff.off',
+		low: 'eff.low',
+		medium: 'eff.medium',
+		high: 'eff.high',
+		xhigh: 'eff.xhigh',
+		ultra: 'eff.ultra',
+	};
+	// FAST_NOTE_BEGIN
+	// Whether a brain has Fast mode, and which tooltip explains it (see composer-plus-fast-mode).
+	// For Claude only Opus 5.5, Opus 5 and Opus 4.8 qualify; a blank model is Claude Code's default, Opus, so it does too.
+	function fastNote(provider, model) {
+		const id = String(model || '').toLowerCase();
+		// "opus" is Claude Code's alias for Opus 5.5. Same test as server/fast_mode.py: the version is the end of the id
+		// or is followed by a -YYYYMMDD date.
+		const opusFamily =
+			!id || id === 'opus' || /opus-(?:5-5|4-8|5)(?=$|-\d{8}(?!\d)|[^-\d.])/.test(id);
+		const yes = (note) => ({ supported: true, note: note });
+		const no = (note) => ({ supported: false, note: note });
+		switch (provider) {
+			case 'anthropic-cli':
+				return opusFamily ? yes('fast.claude') : no('fast.model_none');
+			case 'anthropic-api':
+				return opusFamily ? yes('fast.api') : no('fast.model_none');
+			case 'openai-oauth':
+				return yes('fast.codex');
+			case 'openai':
+			case 'openrouter':
+			case 'gemini':
+				return yes('fast.api');
+			default:
+				return no('fast.none');
+		}
+	}
+	// FAST_NOTE_END
 
-  const short = (m) => (m || "").split("/").pop().replace(/^(claude-|gpt-)/, "").slice(0, 26) || window.t("models.mp_default");
-  const provShort = (lbl) => (lbl || "").split(" ")[0];
-  // Chip text: the model name alone. No model set means the provider's own default, so the provider name stands in
-  // ("Claude") rather than a bare "Default".
-  // when the server knows which model "default" stands for, the chip names it.
-  const chipLabel = (eff, p) => (eff.model ? prettyModel(eff.model)
-    : (state.defaults || {})[eff.provider] ? prettyModel(state.defaults[eff.provider]) : (p ? provShort(p.label) : "Model"));
-  const defText = (pid) => (state.defaults || {})[pid] ? window.t("models.mp_default_is", { m: state.defaults[pid] })
-    : ["anthropic-cli", "openai-oauth", "grok-cli", "antigravity-cli"].indexOf(pid) >= 0
-      ? window.t("models.mp_default_cli") : window.t("models.mp_default");
-  // "claude-opus-4-8-20260101" -> "Opus 4.8", "gpt-5.1-codex" -> "GPT-5.1 codex", "openai/gpt-4o" -> "GPT-4o",
-  // "gemini-2.5-pro" -> "Gemini 2.5 pro". Pure, so the node test can run it.
-  function prettyModel(id) {
-    let n = String(id || "").split("/").pop().replace(/[-@]\d{8}$/, "").replace(/^claude-/, "");
-    const fam = /^(opus|sonnet|haiku|fable)((?:-\d{1,2})*)(.*)$/i.exec(n);
-    if (fam) {
-      const ver = fam[2] ? " " + fam[2].slice(1).split("-").join(".") : "";
-      return (fam[1][0].toUpperCase() + fam[1].slice(1).toLowerCase() + ver + fam[3].replace(/-/g, " ")).trim();
-    }
-    if (/^gpt-/i.test(n)) return ("GPT-" + n.slice(4)).replace(/-(?=[a-z])/g, " ").replace(/^GPT /, "GPT-");
-    n = n.replace(/-/g, " ").replace(/:/g, " ");
-    return n ? n[0].toUpperCase() + n.slice(1) : n;
-  }
-  const $ = (id) => document.getElementById(id);
-  const curSid = () => { try { return (window.NaotaSessions && window.NaotaSessions.current()) || null; } catch (e) { return null; } };
-  const curBrain = () => { try { return (window.NaotaSessions && window.NaotaSessions.brain()) || ""; } catch (e) { return ""; } };
-  // Model ĐANG HIỆU LỰC cho khung chat trước mặt: ghim của phiên thắng mặc định chung.
-  const effective = () => sessionPin || pendingPin || state.main;
-  // What the composer SHOWS ("khung chat bị chuyển thì phải chuyển luôn model ở khung đang chat"): the
-  // fallback card really answering, else the chosen model. Chip, picker tick, effort lock, Fast bolt, plan ring and
-  // `/model` all follow it. The choice itself (`effective`) is kept, so the chat goes back to it once its quota returns.
-  const shown = () => (route && route.fallback ? { provider: route.provider, model: route.model || "" } : effective());
-  // The Effort the chip shows and the slider sets ("Effort cũng theo model dự phòng luôn"): an
-  // assistant's own level in its chat, the fallback card's own level while one answers, else the chosen card's.
-  const onFallback = () => !!(route && route.fallback && route.reasoning);
-  // A fallback card always shows its own setting; otherwise this window's effort, then its default.
-  const shownEffort = () => (onFallback() ? route.reasoning : sessionEff || pendingEff
-    || (agentEff ? agentEff.level : state.reasoning));
+	// What /settings says about models.
+	const settings = {
+		providers: [],
+		main: { provider: '', model: '' },
+		reasoning: 'high',
+		fast: false,
+		defaults: {},
+	};
+	let agentChat = null; // { slug, level, pinned } when the chat in front belongs to an assistant
+	let chatPin = null; // { provider, model } pinned to the open chat; null means it follows the main model
+	// The chat has a pin that cannot run (its provider lost its key, a "ghim hỏng"): the server is using the main
+	// model meanwhile, so the chip must say that too.
+	let pinFailed = false;
+	let pinQuotaUntil = 0; // the pinned plan is out of quota until this epoch; the main model answers meanwhile
+	let pinChatId = null; // the chat chatPin describes, so a slow answer for an older chat is ignored
+	// In an assistant's chat, where its model comes from: "window" = picked in this window, "agent_chat" = the
+	// assistant's chat pin (last pick in any chat with it), "agent" = its settings, "" = the main model.
+	// Background work only ever uses "agent".
+	let pinOrigin = '';
+	let draftPin = null; // a model picked while the chat has no id yet; applied as soon as it gets one
+	// This window's own Effort (one window never changes another). null = follow the setting: the assistant's level
+	// in an assistant's chat, the card's level otherwise.
+	let chatEffort = null;
+	let draftEffort = null; // Effort picked before the chat has an id
+	// Where the chat in front really runs (server `_route_view`): provider, model, name, fallback, reason, until,
+	// limited {provider: epoch}, selected_*. Comes from /sessions/{id}/meta or /chat/route, then from each turn's
+	// "route" frame. null = not known, and the chip shows the chosen model.
+	let liveRoute = null;
+	let routeRecheck = null; // timer that reads the route again when a resting card's quota is due back
+	const routeSeen = {}; // chat id -> {provider, fallback} of its last turn, for the one-line notices
+	let openProvider = null; // provider expanded in the list; "" = all folded (its name was clicked again)
+	let searchText = '';
 
-  async function saveModel(patch) {
-    const fd = new FormData();
-    fd.append("section", "model");
-    fd.append("data", JSON.stringify(patch));
-    try { await fetch("/settings", { method: "POST", body: fd }); } catch (e) {}
-  }
+	const shortModel = (m) =>
+		(m || '')
+			.split('/')
+			.pop()
+			.replace(/^(claude-|gpt-)/, '')
+			.slice(0, 26) || window.t('models.mp_default');
+	const providerFirstWord = (label) => (label || '').split(' ')[0];
+	const knownDefault = (pid) => (settings.defaults || {})[pid];
+	// The chip shows a model name only. With no model set the provider's default runs: name it when the server told us
+	// which one, else let the provider's name stand in rather than a bare "Default".
+	function chipText(choice, provider) {
+		if (choice.model) return prettyModel(choice.model);
+		if (knownDefault(choice.provider)) return prettyModel(settings.defaults[choice.provider]);
+		return provider ? providerFirstWord(provider.label) : 'Model';
+	}
+	const PLAN_PROVIDERS = ['anthropic-cli', 'openai-oauth', 'grok-cli', 'antigravity-cli'];
+	function defaultModelText(pid) {
+		if (knownDefault(pid)) return window.t('models.mp_default_is', { m: settings.defaults[pid] });
+		if (PLAN_PROVIDERS.indexOf(pid) >= 0) return window.t('models.mp_default_cli');
+		return window.t('models.mp_default');
+	}
+	// A friendly name from a model id, pure so a node test can call it:
+	// "claude-opus-4-8-20260101" -> "Opus 4.8", "gpt-5.1-codex" -> "GPT-5.1 codex", "openai/gpt-4o" -> "GPT-4o",
+	// "gemini-2.5-pro" -> "Gemini 2.5 pro".
+	function prettyModel(id) {
+		const bare = String(id || '')
+			.split('/')
+			.pop()
+			.replace(/[-@]\d{8}$/, '')
+			.replace(/^claude-/, '');
+		const family = /^(opus|sonnet|haiku|fable)((?:-\d{1,2})*)(.*)$/i.exec(bare);
+		if (family) {
+			const [, name, versionPart, rest] = family;
+			const version = versionPart ? ' ' + versionPart.slice(1).replace(/-/g, '.') : '';
+			const head = name.charAt(0).toUpperCase() + name.slice(1).toLowerCase();
+			return (head + version + rest.replace(/-/g, ' ')).trim();
+		}
+		if (/^gpt-/i.test(bare)) {
+			const spaced = ('GPT-' + bare.slice(4)).replace(/-(?=[a-z])/g, ' ');
+			return spaced.replace(/^GPT /, 'GPT-');
+		}
+		const words = bare.replace(/[-:]/g, ' ');
+		return words && words.charAt(0).toUpperCase() + words.slice(1);
+	}
+	const byId = (id) => document.getElementById(id);
+	function sessionsApi(method, fallback) {
+		try {
+			return (window.NaotaSessions && window.NaotaSessions[method]()) || fallback;
+		} catch (e) {
+			return fallback;
+		}
+	}
+	const openChatId = () => sessionsApi('current', null);
+	const openBrain = () => sessionsApi('brain', '');
+	// The model the chat in front is set to use: its own pin beats the main model.
+	const chosenModel = () => chatPin || draftPin || settings.main;
+	// What the composer DISPLAYS: the fallback card really answering when there is one, else the choice. The chip,
+	// the tick in the list, the Effort lock, the Fast bolt, the usage ring and `/model` all follow it, while the choice
+	// itself stays put so the chat returns to it once the quota is back.
+	const displayedModel = () =>
+		liveRoute && liveRoute.fallback
+			? { provider: liveRoute.provider, model: liveRoute.model || '' }
+			: chosenModel();
+	// A fallback card that answers brings its own Effort setting with it.
+	const fallbackHasEffort = () => !!(liveRoute && liveRoute.fallback && liveRoute.reasoning);
+	// The Effort shown and set: the fallback card's own while it answers; else this window's, then the draft, then the
+	// assistant's level in its chat or the main level.
+	function displayedEffort() {
+		if (fallbackHasEffort()) return liveRoute.reasoning;
+		return chatEffort || draftEffort || (agentChat ? agentChat.level : settings.reasoning);
+	}
 
-  async function pinEffort(sid, level) {
-    const fd = new FormData();
-    fd.append("level", level || "");
-    fd.append("brain", curBrain());
-    try { await fetch(`/sessions/${encodeURIComponent(sid)}/reasoning`, { method: "POST", body: fd }); } catch (e) {}
-  }
+	// Fire-and-forget POST of a form; a network error is swallowed, the next read shows the real state.
+	async function postForm(url, fields) {
+		const form = new FormData();
+		Object.keys(fields).forEach((name) => form.append(name, fields[name]));
+		try {
+			await fetch(url, { method: 'POST', body: form });
+		} catch (e) {}
+	}
+	const chatUrl = (chatId, tail) => '/sessions/' + encodeURIComponent(chatId) + tail;
 
-  async function pinToSession(sid, prov, model) {
-    const fd = new FormData();
-    fd.append("provider", prov);
-    fd.append("model", model || "");
-    fd.append("brain", curBrain());   // phiên chưa có hàng trong DB thì server tự tạo
-    try { await fetch(`/sessions/${encodeURIComponent(sid)}/model`, { method: "POST", body: fd }); } catch (e) {}
-  }
+	async function postModelSettings(patch) {
+		await postForm('/settings', { section: 'model', data: JSON.stringify(patch) });
+	}
+	async function postChatEffort(chatId, level) {
+		await postForm(chatUrl(chatId, '/reasoning'), { level: level || '', brain: openBrain() });
+	}
+	// The server creates the chat's row when there is none yet, which is why the brain goes along.
+	async function postChatModel(chatId, provider, model) {
+		await postForm(chatUrl(chatId, '/model'), {
+			provider: provider,
+			model: model || '',
+			brain: openBrain(),
+		});
+	}
 
-  // a Naota Core chat's pin is Naota Core's pin, also shown and set as the Model of its card on the Partners
-  // page (the agent editor). The chip tells the page through one event.
-  const CORE_EVENT = "naota:core-model";
-  function coreChanged() {
-    if (!(agentEff && agentEff.slug === "naota-core")) return;
-    try { window.dispatchEvent(new CustomEvent(CORE_EVENT, { detail: { from: "chat" } })); } catch (e) {}
-  }
+	// A Naota Core chat's pin IS Naota Core's pin, also shown as the Model of its card on the Partners page (the
+	// agent editor). One window event keeps that page in step.
+	const CORE_EVENT = 'naota:core-model';
+	const inCoreChat = () => !!(agentChat && agentChat.slug === 'naota-core');
+	function announceCoreChange() {
+		if (!inCoreChat()) return;
+		try {
+			window.dispatchEvent(new CustomEvent(CORE_EVENT, { detail: { from: 'chat' } }));
+		} catch (e) {}
+	}
 
-  async function loadState() {
-    try {
-      const s = await (await fetch("/settings")).json();
-      const m = s.model || {};
-      state.providers = m.providers || [];
-      state.main = m.main || { provider: "anthropic-cli", model: "" };
-      state.reasoning = m.reasoning || "high";
-      state.fast = m.fast === true;
-      state.defaults = (m.routing || {}).defaults || {};
-    } catch (e) {}
-  }
+	async function fetchSettings() {
+		try {
+			const body = await (await fetch('/settings')).json();
+			const model = body.model || {};
+			settings.providers = model.providers || [];
+			settings.main = model.main || { provider: 'anthropic-cli', model: '' };
+			settings.reasoning = model.reasoning || 'high';
+			settings.fast = model.fast === true;
+			settings.defaults = (model.routing || {}).defaults || {};
+		} catch (e) {}
+	}
 
-  // Hỏi server "phiên đang mở có ghim model riêng không". Đổi phiên nhanh tay thì chỉ
-  // kết quả của phiên MỚI NHẤT được vẽ (so pinSid trước khi dùng).
-  async function loadSessionPin() {
-    const sid = curSid();
-    pinSid = sid;
-    if (!sid) {
-      sessionPin = null; pinBroken = false; pinLimited = 0; agentEff = null; pinSource = ""; sessionEff = null;
-      await refreshRoute();
-      return;
-    }
-    pendingPin = null; pendingEff = null;
-    try {
-      const r = await fetch(`/sessions/${encodeURIComponent(sid)}/meta`);
-      const d = r.ok ? await r.json() : null;
-      if (pinSid !== sid) return;   // user đã nhảy sang phiên khác trong lúc chờ
-      setRoute((d && d.route) || null);
-      // pin_ok=false: ghim còn trong DB nhưng không chạy được (provider mất key) -
-      // server đang rơi về mặc định chung, nên hiển thị cũng phải theo mặc định chung.
-      pinBroken = !!(d && d.pinned_provider && d.pin_ok === false);
-      pinLimited = (d && d.pin_limited_until) || 0;
-      // in an assistant's chat the effort chip shows and sets that assistant's own level (default medium).
-      // `pinned` = the level comes from the assistant's chat pin (the last level picked in a chat with it).
-      agentEff = d && d.agent_slug ? { slug: d.agent_slug, level: d.agent_reasoning || "medium",
-                                       pinned: !!d.agent_reasoning_pinned } : null;
-      pinSource = (d && d.pin_source) || "";
-      sessionEff = (d && d.pinned_reasoning) || null;
-      sessionPin = (d && d.pinned_provider && !pinBroken)
-        ? { provider: d.pinned_provider, model: d.pinned_model || "" } : null;
-    } catch (e) { if (pinSid === sid) { sessionPin = null; pinBroken = false; pinLimited = 0; agentEff = null; pinSource = ""; sessionEff = null; setRoute(null); } }
-  }
+	function forgetChatPin() {
+		chatPin = null;
+		pinFailed = false;
+		pinQuotaUntil = 0;
+		agentChat = null;
+		pinOrigin = '';
+		chatEffort = null;
+	}
 
-  // FALLBACK_BEGIN
-  // Keep the route and, while a card rests, read it again a few seconds after its quota is due back, so the chip turns
-  // green by itself (the server goes back to the chosen model on its own; nothing saved ever changed).
-  function setRoute(r) {
-    route = r && r.provider ? r : null;
-    if (routeTimer) { clearTimeout(routeTimer); routeTimer = null; }
-    const until = route && route.fallback ? Number(route.until || 0) : 0;
-    const wait = until ? until * 1000 - Date.now() + 5000 : 0;
-    if (wait > 0 && wait < 6 * 3600 * 1000) {
-      routeTimer = setTimeout(async () => { routeTimer = null; await refreshRoute(); renderBar(); }, wait);
-    }
-  }
-  // Read the route only (the pin is left alone): the open chat's from its meta, an empty chat's from /chat/route
-  // (where its first turn would run, the main card being perhaps out of quota).
-  async function refreshRoute() {
-    const sid = curSid();
-    try {
-      const r = await fetch(sid ? `/sessions/${encodeURIComponent(sid)}/meta` : "/chat/route");
-      const d = r.ok ? await r.json() : null;
-      if (curSid() !== sid) return;
-      setRoute(sid ? (d && d.route) : d);
-    } catch (e) {}
-  }
-  // "14:30" for a reset today, "06/11 14:30" for a later day.
-  function hhmm(epoch) {
-    const d = new Date(Number(epoch) * 1000);
-    if (isNaN(d.getTime())) return "";
-    const p2 = (n) => String(n).padStart(2, "0");
-    const t = p2(d.getHours()) + ":" + p2(d.getMinutes());
-    return d.toDateString() === new Date().toDateString() ? t : p2(d.getDate()) + "/" + p2(d.getMonth() + 1) + " " + t;
-  }
-  // Tooltip of the chip while a fallback card answers: what was chosen and why it is not running, then what runs.
-  function fallbackTitle(r, selP, runP) {
-    const why = r.reason === "quota"
-      ? (r.until ? window.t("mpick.route_quota_until", { time: hhmm(r.until) }) : window.t("mpick.route_quota"))
-      : r.reason === "signin" ? window.t("mpick.route_signin") : window.t("mpick.route_unavailable");
-    const sel = (selP ? selP.label : r.selected_name || r.selected_provider) + " · "
-      + (r.selected_model || defText(r.selected_provider));
-    const run = (runP ? runP.label : r.name || r.provider) + " · " + (r.model || defText(r.provider));
-    return window.t("mpick.route_chosen", { model: sel, why: why }) + "\n" + window.t("mpick.route_running", { model: run });
-  }
-  // The line a turn's "route" frame adds to the chat, or "": the first turn on a fallback card says so, the first one
-  // back on the chosen card says that too. Lines are not repeated turn after turn; a rerouted turn already has its line.
-  function routeLine(sid, d) {
-    const prev = lastRoute[sid];
-    lastRoute[sid] = { provider: d.provider, fallback: !!d.fallback };
-    if (d.rerouted) return "";
-    if (d.fallback) return prev && prev.fallback && prev.provider === d.provider ? "" : (d.content || "");
-    return prev && prev.fallback ? window.t("mpick.route_back", { nha: d.name || d.provider }) : "";
-  }
-  // Tags in the picker: a card resting out of quota, a card that lost its sign-in, and the card a fallback turn
-  // really runs on.
-  function routeTags(pid) {
-    let h = "";
-    if (route && route.limited && route.limited[pid]) {
-      h += ' <span class="mb-tag is-limited" title="' + escAttr(route.limited[pid] ? window.t("mpick.route_quota_until",
-        { time: hhmm(route.limited[pid]) }) : "") + '">' + escAttr(window.t("mpick.tag_limited")) + "</span>";
-    }
-    // A card that lost its sign-in needs the owner, not a wait: its own tag, never "out of quota until".
-    if (route && Array.isArray(route.signed_out) && route.signed_out.indexOf(pid) >= 0) {
-      h += ' <span class="mb-tag is-limited" title="' + escAttr(window.t("mpick.tag_signed_out_tip")) + '">'
-        + escAttr(window.t("mpick.tag_signed_out")) + "</span>";
-    }
-    if (route && route.fallback && route.provider === pid) {
-      h += ' <span class="mb-tag is-running">' + escAttr(window.t("mpick.tag_running")) + "</span>";
-    }
-    return h;
-  }
-  const escAttr = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  // FALLBACK_END
+	// Take what the chat's meta says about its pin, its Effort and its assistant.
+	function readChatMeta(meta) {
+		// pin_ok === false: the pin is still saved but cannot run (no key); the server falls back to the main model.
+		pinFailed = !!(meta.pinned_provider && meta.pin_ok === false);
+		pinQuotaUntil = meta.pin_limited_until || 0;
+		// In an assistant's chat the Effort chip starts from that assistant's level (medium by default); `pinned` says
+		// that level is the assistant's chat pin.
+		agentChat = meta.agent_slug
+			? {
+					slug: meta.agent_slug,
+					level: meta.agent_reasoning || 'medium',
+					pinned: !!meta.agent_reasoning_pinned,
+				}
+			: null;
+		pinOrigin = meta.pin_source || '';
+		chatEffort = meta.pinned_reasoning || null;
+		chatPin =
+			meta.pinned_provider && !pinFailed
+				? { provider: meta.pinned_provider, model: meta.pinned_model || '' }
+				: null;
+	}
 
-  function renderBar() {
-    const eff = effective();
-    const p = state.providers.find((x) => x.id === eff.provider);
-    const mt = $("mbModelTxt");
-    // a fallback card answering shows ITS model on the chip, with an amber dot; the tooltip keeps
-    // the chosen one and why it is not running. The choice itself is untouched and comes back by itself.
-    const fb = route && route.fallback ? route : null;
-    const runP = fb ? state.providers.find((x) => x.id === fb.provider) : null;
-    if (mt) {
-      // (owner): the chip shows the model name only, like "Opus 5.5" in the Claude app. The provider moves to
-      // the tooltip; the pin state shows as an icon (below).
-      mt.textContent = fb ? chipLabel({ provider: fb.provider, model: fb.model }, runP) : chipLabel(eff, p);
-      mt.title = fb ? fallbackTitle(fb, state.providers.find((x) => x.id === fb.selected_provider), runP)
-        : (p ? p.label + " · " + (eff.model || defText(eff.provider)) + "\n" : "") + (sessionPin
-        ? window.t(agentEff && agentEff.slug === "naota-core" ? "mpick.core_pin_title"
-          : agentEff && pinSource === "agent_chat" ? "mpick.agent_chat_pin_title"
-            : agentEff && pinSource === "agent" ? "mpick.agent_model_title" : "mpick.pin_title")
-        : pinBroken
-          ? window.t(pinLimited ? "mpick.pin_limited_title" : "mpick.pin_broken_title")
-          : window.t("mpick.follow_default"));
-      // The per-session pin keeps a visible mark: a small pin icon on the
-      // chip instead of the old "· ghim" text, orange-amber when the pin is broken. Screen readers get it in words.
-      const chip = $("mbOpen");
-      if (chip) {
-        chip.classList.toggle("is-pinned", !!sessionPin);
-        chip.classList.toggle("is-pin-broken", pinBroken && !fb);
-        chip.classList.toggle("is-fallback", !!fb);
-        let pin = chip.querySelector(".mb-pin");
-        if (!pin) {
-          pin = document.createElement("span");
-          pin.className = "mb-pin";
-          pin.setAttribute("aria-hidden", "true");
-          pin.innerHTML = typeof ic === "function" ? ic("pin") : "";
-          chip.insertBefore(pin, chip.querySelector(".mb-caret"));
-        }
-        pin.hidden = !(sessionPin || pinBroken);
-        chip.setAttribute("aria-label", mt.textContent
-          + (fb ? ", " + window.t("mpick.fallback_aria", { nha: fb.selected_name || fb.selected_provider }) : "")
-          + (sessionPin ? ", " + window.t("mpick.pin") : pinBroken ? ", " + window.t("mpick.pin_broken") : ""));
-      }
-    }
-    const eb = $("effTxt");
-    if (eb) {
-      // A locked Antigravity model runs at the level in its name, so the chip shows that level.
-      const effM = shown();
-      const own = window.NaotaEffortSlider && window.NaotaEffortSlider.isLocked(effM.provider, effM.model)
-        ? window.NaotaEffortSlider.lockedLevel(effM.model) : "";
-      const lvl = shownEffort();
-      eb.textContent = window.t(EFF_KEY[own || (EFFORT.find((e) => e[0] === lvl) || EFFORT[0])[0]]);
-      const effB = $("effBtn");
-      if (effB) effB.title = agentEff ? window.t("mpick.eff_agent")
-        : onFallback() ? window.t("mpick.eff_fallback", { nha: route.name || route.provider }) : "";
-    }
-    renderFast();
-  }
+	// Ask whether the open chat has its own model. When the owner hops between chats quickly, only the answer for the
+	// newest one is used.
+	async function fetchChatPin() {
+		const chatId = openChatId();
+		pinChatId = chatId;
+		if (!chatId) {
+			forgetChatPin();
+			await reloadRoute();
+			return;
+		}
+		draftPin = null;
+		draftEffort = null;
+		try {
+			const resp = await fetch(chatUrl(chatId, '/meta'));
+			const meta = resp.ok ? await resp.json() : null;
+			if (pinChatId !== chatId) return; // another chat was opened meanwhile
+			applyRoute((meta && meta.route) || null);
+			readChatMeta(meta || {});
+		} catch (e) {
+			if (pinChatId !== chatId) return;
+			forgetChatPin();
+			applyRoute(null);
+		}
+	}
 
-  // the bolt sits in the Effort popover (effort-slider.js) and the composer button became the plan usage
-  // ring (plan-limit.js). The Effort chip carries a small bolt while Fast mode is on, so it stays visible.
-  function fastTitle(on) {
-    const eff = shown();
-    const n = fastNote(eff.provider, eff.model);
-    // the last real state this brain reported (cooldown, provider refusal) as an extra line.
-    const st = fastStates[eff.provider];
-    const key = n.supported && on ? fastStateKey(st) : "";
-    return "Fast mode\n" + window.t(n.note) + (key ? "\n" + window.t(key, { reason: (st && st.reason) || "" }) : "");
-  }
-  function renderFast() {
-    const eff = shown();
-    const on = fastNote(eff.provider, eff.model).supported && state.fast;
-    const fi = $("effFast");
-    if (fi) fi.hidden = !on;
-    if (effSlider && effSlider.refreshFast) effSlider.refreshFast();
-    try { if (window.NaotaPlanLimit) window.NaotaPlanLimit.setProvider(eff.provider, eff.model); } catch (e) {}
-  }
-  // FAST_STATE_BEGIN
-  // Tooltip line for the last Fast mode state a brain reported (server: fast_mode.states()).
-  function fastStateKey(st) {
-    const s = st && st.state;
-    if (s === "cooldown") return "fast.state_cooldown";
-    if (s === "fallback") return "fast.state_fallback";
-    // Claude Code reports off with a reason (e.g. out_of_credits when usage credits are not enabled).
-    if (s === "off" && st.reason) return st.reason === "out_of_credits" ? "fast.state_credits" : "fast.state_off";
-    return "";
-  }
-  // FAST_STATE_END
-  let fastStates = {};
-  // Read on hover/focus: cheap, and always fresh after the last turn.
-  async function refreshFastState() {
-    try {
-      const r = await fetch("/model/fast-state");
-      const d = r.ok ? await r.json() : null;
-      fastStates = (d && d.states) || {};
-    } catch (e) {}
-    renderFast();
-  }
+	// FALLBACK_BEGIN
+	// Remember the route. While a card rests, read it again a few seconds after its quota is due back, so the chip
+	// turns green on its own (the server returns to the chosen model by itself; nothing saved was changed).
+	function applyRoute(next) {
+		liveRoute = next && next.provider ? next : null;
+		if (routeRecheck) {
+			clearTimeout(routeRecheck);
+			routeRecheck = null;
+		}
+		const backAt = liveRoute && liveRoute.fallback ? Number(liveRoute.until || 0) : 0;
+		if (!backAt) return;
+		const delay = backAt * 1000 - Date.now() + 5000;
+		if (delay <= 0 || delay >= 6 * 3600 * 1000) return;
+		routeRecheck = setTimeout(async () => {
+			routeRecheck = null;
+			await reloadRoute();
+			drawChips();
+		}, delay);
+	}
+	// Re-read the route alone, leaving the pin as it is: an open chat's from its meta, an empty chat's from
+	// /chat/route (where its first turn would go, in case the main card is out of quota).
+	async function reloadRoute() {
+		const chatId = openChatId();
+		try {
+			const resp = await fetch(chatId ? chatUrl(chatId, '/meta') : '/chat/route');
+			const body = resp.ok ? await resp.json() : null;
+			if (openChatId() !== chatId) return;
+			applyRoute(chatId ? body && body.route : body);
+		} catch (e) {}
+	}
+	// A reset time: "14:30" today, "06/11 14:30" on another day.
+	function resetClock(epoch) {
+		const when = new Date(Number(epoch) * 1000);
+		if (isNaN(when.getTime())) return '';
+		const two = (n) => String(n).padStart(2, '0');
+		const clock = two(when.getHours()) + ':' + two(when.getMinutes());
+		if (when.toDateString() === new Date().toDateString()) return clock;
+		return two(when.getDate()) + '/' + two(when.getMonth() + 1) + ' ' + clock;
+	}
+	// Chip tooltip while a fallback card answers: the chosen model and why it is not running, then the one running.
+	function fallbackTooltip(r, chosenProvider, runningProvider) {
+		let why = window.t('mpick.route_unavailable');
+		if (r.reason === 'quota') {
+			why = r.until
+				? window.t('mpick.route_quota_until', { time: resetClock(r.until) })
+				: window.t('mpick.route_quota');
+		} else if (r.reason === 'signin') {
+			why = window.t('mpick.route_signin');
+		}
+		const chosenName = chosenProvider
+			? chosenProvider.label
+			: r.selected_name || r.selected_provider;
+		const chosen = chosenName + ' · ' + (r.selected_model || defaultModelText(r.selected_provider));
+		const runningName = runningProvider ? runningProvider.label : r.name || r.provider;
+		const running = runningName + ' · ' + (r.model || defaultModelText(r.provider));
+		return (
+			window.t('mpick.route_chosen', { model: chosen, why: why }) +
+			'\n' +
+			window.t('mpick.route_running', { model: running })
+		);
+	}
+	// The line a turn's "route" frame adds to the chat, or "". The first turn on a fallback card says so, and so does
+	// the first turn back on the chosen card; nothing repeats turn after turn, and a rerouted turn has its line already.
+	function routeNotice(chatId, frame) {
+		const before = routeSeen[chatId];
+		routeSeen[chatId] = { provider: frame.provider, fallback: !!frame.fallback };
+		if (frame.rerouted) return '';
+		const wasFallback = !!(before && before.fallback);
+		if (!frame.fallback) {
+			return wasFallback ? window.t('mpick.route_back', { nha: frame.name || frame.provider }) : '';
+		}
+		const sameCard = wasFallback && before.provider === frame.provider;
+		return sameCard ? '' : frame.content || '';
+	}
+	// Tags beside a provider in the list: resting out of quota, signed out, and the one a fallback turn runs on.
+	function tag(kind, label, tip) {
+		const title = tip === undefined ? '' : ' title="' + escapeHtml(tip) + '"';
+		return ' <span class="mb-tag ' + kind + '"' + title + '>' + escapeHtml(label) + '</span>';
+	}
+	function providerRouteTags(pid) {
+		if (!liveRoute) return '';
+		let out = '';
+		const restingUntil = liveRoute.limited && liveRoute.limited[pid];
+		if (restingUntil) {
+			out += tag(
+				'is-limited',
+				window.t('mpick.tag_limited'),
+				window.t('mpick.route_quota_until', { time: resetClock(restingUntil) }),
+			);
+		}
+		// A lost sign-in needs the owner rather than a wait, so it gets its own tag, never "out of quota until".
+		const signedOut = Array.isArray(liveRoute.signed_out) && liveRoute.signed_out.indexOf(pid) >= 0;
+		if (signedOut) {
+			out += tag(
+				'is-limited',
+				window.t('mpick.tag_signed_out'),
+				window.t('mpick.tag_signed_out_tip'),
+			);
+		}
+		if (liveRoute.fallback && liveRoute.provider === pid) {
+			out += tag('is-running', window.t('mpick.tag_running'));
+		}
+		return out;
+	}
+	const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const escapeHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+	// FALLBACK_END
 
-  // Màn cảm ứng (điện thoại, máy tính bảng): focus một ô nhập là bật bàn phím ảo.
-  const camUng = () => { try { return window.matchMedia("(pointer: coarse)").matches; } catch (e) { return false; } };
-  let luotVe = 0;   // chỉ lượt vẽ MỚI NHẤT được ghi vào popup (lượt chờ mạng về muộn thì bỏ)
+	const findProvider = (pid) => settings.providers.find((p) => p.id === pid);
 
-  async function renderPop() {
-    const pop = $("mbPop");
-    if (!pop) return;
-    if (expanded == null) expanded = shown().provider || state.main.provider || "anthropic-cli";
-    const luot = ++luotVe;
-    // Nhà nào chưa có danh sách thì vẽ khung + dòng "đang tải" NGAY, rồi vẽ lại khi mạng về
-    // (o.cho). Trước đây popup mở ra trống trơn trong lúc chờ (Codex mất vài giây).
-    const o = {
-    // Thân bảng (ô tìm + nhà + model + hàng khoá) dựng bởi model-list.js, dùng CHUNG với ô
-    // The assistant's model on the Studio side. The thinking level has its own chip and popover.
-      providers: state.providers,
-      expanded, filter,
-      selected: shown(),   // the tick sits on the model really answering
-      searchId: "mbSearch",
-      short,
-      mark: (p) => (p.is_main ? " " + ic("check", { cls: "ic-ok" }) : "") + routeTags(p.id),
-      noWait: true,
-      connectedOnly: true,   // providers not connected are not listed in the chat picker
-    };
-    let html = await window.NaotaModelList.render(o);
-    if (luot !== luotVe || pop.hidden) return;
-    // An assistant's chat with its own model: one row to go back to following the main chat's model.
-    // In a partner's chat it also shows when only the thinking level is pinned, and it brings back both.
-    if (agentEff && (pinBroken || (agentEff.slug === "naota-core" ? sessionPin
-      : (sessionPin && (pinSource === "window" || pinSource === "agent_chat")) || sessionEff || agentEff.pinned))) {
-      html = '<button type="button" class="mb-follow">' + (typeof ic === "function" ? ic("rotate-cw") : "") + " " +
-        window.t(agentEff.slug === "naota-core" ? "mpick.follow_main" : "mpick.follow_agent") + "</button>" + html;
-    }
-    // Ô tìm đang được gõ thì giữ con trỏ ở đó sau khi vẽ lại. Mới MỞ bảng thì chỉ tự focus
-    // trên máy có bàn phím thật: trên điện thoại focus là bật bàn phím ảo che nửa bảng, người
-    // dùng chỉ muốn bấm chọn model.
-    const dangGo = document.activeElement && document.activeElement.id === "mbSearch";
-    pop.innerHTML = html;
-    const se = $("mbSearch");
-    if (se) {
-      se.oninput = () => { filter = se.value; renderPop(); };
-      if (dangGo || !camUng()) { se.focus(); se.selectionStart = se.selectionEnd = se.value.length; }
-    }
-    if (o.cho.length) {
-      await Promise.all(o.cho);
-      if (luot === luotVe && !pop.hidden) renderPop();
-    }
-  }
+	// Second half of the chip tooltip: where the chat's model comes from.
+	function pinTooltip() {
+		if (chatPin) {
+			let key = 'mpick.pin_title';
+			if (inCoreChat()) key = 'mpick.core_pin_title';
+			else if (agentChat && pinOrigin === 'agent_chat') key = 'mpick.agent_chat_pin_title';
+			else if (agentChat && pinOrigin === 'agent') key = 'mpick.agent_model_title';
+			return window.t(key);
+		}
+		if (pinFailed)
+			return window.t(pinQuotaUntil ? 'mpick.pin_limited_title' : 'mpick.pin_broken_title');
+		return window.t('mpick.follow_default');
+	}
 
-  // Đang gõ trong ô chat mà bấm chip model: hạ bàn phím xuống trước, kẻo bàn phím che bảng.
-  function dropKeyboard() {
-    if (!camUng()) return;
-    const a = document.activeElement;
-    if (a && a !== document.body && typeof a.blur === "function") a.blur();
-  }
-  function open() {
-    const pop = $("mbPop");
-    if (!pop) return;
-    if (sheetMode()) { sheetOpen("model"); return; }
-    effClose(); closePlus(); closeLimit();
-    dropKeyboard();
-    pop.hidden = false; renderPop();
-    // The chip sits under the card on the right now, so the list opens over it (as Effort and usage do), kept
-    // inside the card, instead of at the card's left edge.
-    const btn = $("mbOpen"), card = pop.offsetParent;
-    const maxLeft = card ? Math.max(8, card.clientWidth - pop.offsetWidth - 8) : 8;
-    pop.style.left = (btn ? Math.min(btn.offsetLeft, maxLeft) : 8) + "px";
-  }
-  function close() {
-    if (sheetIsOpen()) { sheetClose(); return; }
-    const pop = $("mbPop"); if (pop) pop.hidden = true;
-  }
-  function isOpen() { const pop = $("mbPop"); return pop && !pop.hidden; }
+	// The pin icon on the chip (it replaced a "· pinned" text), amber when the pin is broken; spelled out for screen
+	// readers in the aria-label.
+	function drawPinMark(chip, label, fallbackRoute) {
+		chip.classList.toggle('is-pinned', !!chatPin);
+		chip.classList.toggle('is-pin-broken', pinFailed && !fallbackRoute);
+		chip.classList.toggle('is-fallback', !!fallbackRoute);
+		let icon = chip.querySelector('.mb-pin');
+		if (!icon) {
+			icon = document.createElement('span');
+			icon.className = 'mb-pin';
+			icon.setAttribute('aria-hidden', 'true');
+			icon.innerHTML = typeof ic === 'function' ? ic('pin') : '';
+			chip.insertBefore(icon, chip.querySelector('.mb-caret'));
+		}
+		icon.hidden = !(chatPin || pinFailed);
+		let spoken = label;
+		if (fallbackRoute) {
+			const chosen = fallbackRoute.selected_name || fallbackRoute.selected_provider;
+			spoken += ', ' + window.t('mpick.fallback_aria', { nha: chosen });
+		}
+		if (chatPin) spoken += ', ' + window.t('mpick.pin');
+		else if (pinFailed) spoken += ', ' + window.t('mpick.pin_broken');
+		chip.setAttribute('aria-label', spoken);
+	}
 
-  // Where the slider's level goes: the assistant's own level, the fallback card's own effort while one answers (its card
-  // on the Models page; the chosen card's stays as it was), else the chosen card's.
-  async function saveEffort(v) {
-    if (onFallback()) {
-      const pid = route.provider;
-      route.reasoning = v; renderBar();
-      await saveModel({ profile: { provider: pid, reasoning: v } });
-      await loadState(); renderBar();   // that card may be MAIN, whose effort is the chat's main level
-      return;
-    }
-    // This window only. The Models page, the assistant's file and every other chat stay as they are.
-    const sid = curSid();
-    if (sid) { sessionEff = v; pendingEff = null; renderBar(); await pinEffort(sid, v); }
-    else { pendingEff = v; renderBar(); }
-  }
+	function drawModelChip() {
+		const label = byId('mbModelTxt');
+		if (!label) return;
+		const choice = chosenModel();
+		const provider = findProvider(choice.provider);
+		// A fallback card answering puts ITS model on the chip with an amber dot; the tooltip keeps the choice and why
+		// it is not running. The choice is not touched and comes back by itself.
+		const fallbackRoute = liveRoute && liveRoute.fallback ? liveRoute : null;
+		if (fallbackRoute) {
+			const runningProvider = findProvider(fallbackRoute.provider);
+			label.textContent = chipText(
+				{ provider: fallbackRoute.provider, model: fallbackRoute.model },
+				runningProvider,
+			);
+			label.title = fallbackTooltip(
+				fallbackRoute,
+				findProvider(fallbackRoute.selected_provider),
+				runningProvider,
+			);
+		} else {
+			// The model name alone, as the Claude app shows "Opus 5.5"; the provider goes to the tooltip.
+			label.textContent = chipText(choice, provider);
+			const head = provider
+				? provider.label + ' · ' + (choice.model || defaultModelText(choice.provider)) + '\n'
+				: '';
+			label.title = head + pinTooltip();
+		}
+		const chip = byId('mbOpen');
+		if (chip) drawPinMark(chip, label.textContent, fallbackRoute);
+	}
 
-  // Effort chip: split from the model picker, opens a small popover with a slider.
-  let effSlider = null;
-  // Draws the slider into #effPop. Shared by the popover of a computer and the sheet of a phone.
-  function effMount() {
-    const pop = $("effPop"), btn = $("effBtn");
-    if (!pop || !window.NaotaEffortSlider) return false;
-    if (effSlider) { effSlider.destroy(); effSlider = null; }
-    const eff = shown();
-    pop.hidden = false;
-    pop.style.left = "";
-    const locked = window.NaotaEffortSlider.isLocked(eff.provider, eff.model);
-    if (btn) btn.setAttribute("aria-expanded", "true");
-    const fn = fastNote(eff.provider, eff.model);
-    effSlider = window.NaotaEffortSlider.mount(pop, {
-      value: shownEffort(),
-      fast: {
-        supported: fn.supported, on: state.fast, title: fastTitle,
-        onHover: () => { if (state.fast) refreshFastState(); },
-        onToggle: async (on) => { state.fast = on; renderFast(); await saveModel({ fast: state.fast }); },
-      },
-      locked: locked,
-      lockedValue: locked ? window.NaotaEffortSlider.lockedLevel(eff.model) : "",
-      onChange: saveEffort,
-    });
-    return true;
-  }
-  function effOpen() {
-    const pop = $("effPop"), btn = $("effBtn");
-    if (sheetMode()) { sheetOpen("eff"); return; }
-    close(); closePlus(); closeLimit();
-    if (!effMount()) return;
-    // Keep the popover inside the card: on a narrow phone the chip sits far enough right that a
-    // popover opened at its left edge would spill past the screen.
-    const card = pop.offsetParent;
-    const maxLeft = card ? Math.max(8, card.clientWidth - pop.offsetWidth - 8) : 8;
-    pop.style.left = (btn ? Math.min(btn.offsetLeft, maxLeft) : 8) + "px";
-    if (effSlider.focus) effSlider.focus();
-  }
-  function effUnmount() {
-    const pop = $("effPop"), btn = $("effBtn");
-    if (effSlider) { effSlider.destroy(); effSlider = null; }
-    if (pop) pop.hidden = true;
-    if (btn) btn.setAttribute("aria-expanded", "false");
-  }
-  function effClose() {
-    if (sheetIsOpen()) { sheetClose(); return; }
-    effUnmount();
-  }
-  function effIsOpen() { const pop = $("effPop"); return pop && !pop.hidden; }
+	function drawEffortChip() {
+		const text = byId('effTxt');
+		if (!text) return;
+		const target = displayedModel();
+		const slider = window.NaotaEffortSlider;
+		// An Antigravity model with the level in its name always runs at that level, so the chip shows it.
+		const lockedAt =
+			slider && slider.isLocked(target.provider, target.model)
+				? slider.lockedLevel(target.model)
+				: '';
+		const wanted = displayedEffort();
+		const level = lockedAt || (EFFORT_LEVELS.indexOf(wanted) >= 0 ? wanted : EFFORT_LEVELS[0]);
+		text.textContent = window.t(CHIP_LABEL_KEY[level]);
+		const button = byId('effBtn');
+		if (!button) return;
+		if (agentChat) button.title = window.t('mpick.eff_agent');
+		else if (fallbackHasEffort())
+			button.title = window.t('mpick.eff_fallback', { nha: liveRoute.name || liveRoute.provider });
+		else button.title = '';
+	}
 
-  // SHEET_BEGIN
-  // Phone sheet: up to 860px the ring, the model chip and the Effort chip read as ONE pill (style.css), and a tap on any
-  // of them opens ONE sheet from the bottom with the three panels stacked: plan usage, Effort, model list. The panels
-  // are the same elements a computer opens one by one (#limitPop, #effPop, #mbPop), so both widths share every rule.
-  const sheetMq = (() => { try { return window.matchMedia("(max-width: 860px)"); } catch (e) { return null; } })();
-  const sheetMode = () => !!(sheetMq && sheetMq.matches && $("cpSheet"));
-  const sheetIsOpen = () => { const s = $("cpSheet"); return !!(s && s.classList.contains("is-open")); };
-  const SHEET_CHIPS = ["mbOpen", "effBtn", "limitBtn"];
-  let sheetHome = null;   // where #cpSheet lives in the card, to put it back on close
-  // The three chips
-  // stand apart again, and each opens the sheet with ITS panel only ("model", "eff" or "limit").
-  const SHEET_TITLE = { model: "cps.model", eff: "eff.title", limit: "lim.title" };
-  let sheetPart = "";
-  function sheetOpen(part) {
-    const s = $("cpSheet"), pop = $("mbPop"), card = $("cpSheetCard");
-    if (!s || !pop || sheetIsOpen()) return;
-    part = SHEET_TITLE[part] ? part : "model";
-    closePlus();
-    dropKeyboard();
-    // The sheet covers the whole screen, so it leaves the card for <body> while open: an ancestor that clips or
-    // transforms (the Chat page slot, a sliding page) cannot cut it or drag it along.
-    sheetHome = { parent: s.parentNode, next: s.nextSibling };
-    document.body.appendChild(s);
-    s.classList.add("is-open");
-    s.dataset.part = part;
-    sheetPart = part;
-    const ttl = $("cpSheetTitle");
-    if (ttl) ttl.textContent = window.t(SHEET_TITLE[part]);
-    if (card) {
-      card.setAttribute("role", "dialog");
-      card.setAttribute("aria-modal", "true");
-      card.setAttribute("aria-labelledby", "cpSheetTitle");
-      card.style.transform = "";
-    }
-    if (part === "model") {
-      pop.hidden = false;
-      // The list scrolls inside its panel: bring the model in use into view, it is rarely among the first rows.
-      renderPop().then(() => {
-        const cur = sheetIsOpen() && pop.querySelector(".mb-item.cur");
-        if (cur) pop.scrollTop = Math.max(0, cur.offsetTop - pop.offsetTop - (pop.clientHeight - cur.offsetHeight) / 2);
-      }).catch(() => {});
-    } else if (part === "eff") effMount();
-    else { try { if (window.NaotaPlanLimit && window.NaotaPlanLimit.showInSheet) window.NaotaPlanLimit.showInSheet(); } catch (e) {} }
-    const chip = $(SHEET_CHIPS[["model", "eff", "limit"].indexOf(part)]);
-    if (chip) chip.setAttribute("aria-expanded", "true");
-    const x = $("cpSheetClose");
-    if (x && !camUng()) { try { x.focus({ preventScroll: true }); } catch (e) {} }
-  }
-  function sheetClose() {
-    const s = $("cpSheet"), pop = $("mbPop"), card = $("cpSheetCard");
-    if (!s || !sheetIsOpen()) return;
-    s.classList.remove("is-open");
-    if (pop) pop.hidden = true;
-    effUnmount();
-    closeLimit();
-    if (card) { ["role", "aria-modal", "aria-labelledby"].forEach((a) => card.removeAttribute(a)); card.style.transform = ""; }
-    SHEET_CHIPS.forEach((id) => { const b = $(id); if (b) b.setAttribute("aria-expanded", "false"); });
-    if (sheetHome && sheetHome.parent) {
-      const next = sheetHome.next && sheetHome.next.parentNode === sheetHome.parent ? sheetHome.next : null;
-      sheetHome.parent.insertBefore(s, next);
-    }
-    sheetHome = null;
-    sheetPart = "";
-    delete s.dataset.part;
-    filter = "";
-  }
-  // A phone turned sideways past 860px, or a window dragged wider: the sheet goes away, the popovers take over.
-  if (sheetMq) {
-    const onMq = () => { if (sheetIsOpen() && !sheetMq.matches) sheetClose(); };
-    if (sheetMq.addEventListener) sheetMq.addEventListener("change", onMq); else if (sheetMq.addListener) sheetMq.addListener(onMq);
-  }
-  // Pull the sheet down by its head to close it (the grabber says so). A short pull springs back.
-  (function () {
-    let y0 = null, dy = 0;
-    const end = (shut) => {
-      const card = $("cpSheetCard");
-      y0 = null;
-      if (card) { card.classList.remove("is-dragging"); card.style.transform = ""; }
-      if (shut) sheetClose();
-    };
-    document.addEventListener("pointerdown", (e) => {
-      if (!sheetIsOpen() || !e.target.closest || !e.target.closest("#cpSheetHead") || e.target.closest("#cpSheetClose")) return;
-      y0 = e.clientY; dy = 0;
-      const card = $("cpSheetCard"); if (card) card.classList.add("is-dragging");
-    });
-    document.addEventListener("pointermove", (e) => {
-      if (y0 == null) return;
-      dy = Math.max(0, e.clientY - y0);
-      const card = $("cpSheetCard"); if (card) card.style.transform = "translateY(" + dy + "px)";
-    });
-    document.addEventListener("pointerup", () => { if (y0 != null) end(dy > 70); });
-    document.addEventListener("pointercancel", () => { if (y0 != null) end(false); });
-  })();
-  // SHEET_END
+	function drawChips() {
+		drawModelChip();
+		drawEffortChip();
+		drawFastMark();
+	}
 
-  // POP_ANCHOR_BEGIN
-  // Owner, 14/11/2026: "ấn vào model trong khung cộng sự popup bị nhảy lên trên khá xa với khung khiến cho việc lựa
-  // chọn model bị khó khăn". The composer's popovers (model list, Effort, plan usage, the + menu) opened above the WHOLE
-  // card, so a tall card (a file attached, a few lines typed) left them far above the chip, and a long model list then
-  // ran past the top of the chat column, which cut its first rows off. They now open just above the row of chips and
-  // stop at the top of the part of the screen in view (style.css reads the two values). A phone's sheet is not in the
-  // card, so it is not affected.
-  const ANCHORED_POPS = ["mbPop", "effPop", "limitPop", "plusMenu"];
-  const POP_GAP = 6;     // between the popover and the row, as it was between the popover and the card
-  const POP_MIN = 160;   // a few rows at least, even in a very short window
-  // The card is one row and the chips sit under it. The row itself has no box (display: contents), so the
-  // mic and send group (#cpRight) marks its top: the + menu still opens just above the card's last line. The model list,
-  // Effort and plan usage open right above THEIR chips under the card, over the card itself, as Claude's do;
-  // before, the whole card sat between them.
-  function placePops() {
-    const card = $("hudVoice"), row = $("cpRight"), under = $("cpUnder");
-    if (!card || !row || row.offsetParent !== card) return;
-    card.style.setProperty("--cp-pop-bottom", Math.max(POP_GAP, card.clientHeight - row.offsetTop + POP_GAP) + "px");
-    const chips = under && under.offsetParent === card ? under : row;
-    // The highest point a popover may reach: under the global header, and inside every box that clips its overflow
-    // (the console view, a page body), or its top rows are cut off.
-    let top = 0;
-    const head = document.querySelector(".hud-top");
-    if (head) { const r = head.getBoundingClientRect(); if (r.height) top = r.bottom; }
-    for (let el = card.parentElement; el && el !== document.body; el = el.parentElement) {
-      const cs = getComputedStyle(el);
-      if (cs.overflowX !== "visible" || cs.overflowY !== "visible") top = Math.max(top, el.getBoundingClientRect().top);
-    }
-    const room = Math.floor(row.getBoundingClientRect().top - POP_GAP - top - 8);
-    card.style.setProperty("--cp-pop-room", Math.max(POP_MIN, room) + "px");
-    card.style.setProperty("--cp-chip-pop-bottom", (card.clientHeight - chips.offsetTop + POP_GAP) + "px");
-    const chipRoom = Math.floor(chips.getBoundingClientRect().top - POP_GAP - top - 8);
-    card.style.setProperty("--cp-chip-pop-room", Math.max(POP_MIN, chipRoom) + "px");
-  }
-  const anyPopOpen = () => ANCHORED_POPS.some((id) => { const p = $(id); return !!(p && !p.hidden); });
-  function watchPops() {
-    const card = $("hudVoice");
-    if (!card) return;
-    // Placed the moment one opens, whoever opens it (this file, plan-limit.js, composer-plus.js), before it is painted.
-    const mo = new MutationObserver(() => { if (anyPopOpen()) placePops(); });
-    ANCHORED_POPS.forEach((id) => { const p = $(id); if (p) mo.observe(p, { attributes: true, attributeFilter: ["hidden"] }); });
-    // And again when the card changes size while one is open (a file dropped in, the text wraps) or the window does.
-    if (window.ResizeObserver) new ResizeObserver(() => { if (anyPopOpen()) placePops(); }).observe(card);
-    window.addEventListener("resize", () => { if (anyPopOpen()) placePops(); });
-  }
-  if (document.readyState !== "loading") watchPops();
-  else document.addEventListener("DOMContentLoaded", watchPops);
-  // POP_ANCHOR_END
+	// Fast mode: its bolt lives in the Effort popover (effort-slider.js); the composer button became the usage ring
+	// (plan-limit.js). While Fast mode is on the Effort chip wears a small bolt so it stays visible.
+	function fastTooltip(on) {
+		const target = displayedModel();
+		const note = fastNote(target.provider, target.model);
+		// Add the last real state this brain reported (cooldown, a refusal) as one more line.
+		const report = fastReports[target.provider];
+		const extraKey = note.supported && on ? fastStateLine(report) : '';
+		let text = 'Fast mode\n' + window.t(note.note);
+		if (extraKey) text += '\n' + window.t(extraKey, { reason: (report && report.reason) || '' });
+		return text;
+	}
+	function drawFastMark() {
+		const target = displayedModel();
+		const active = fastNote(target.provider, target.model).supported && settings.fast;
+		const bolt = byId('effFast');
+		if (bolt) bolt.hidden = !active;
+		if (effortSlider && effortSlider.refreshFast) effortSlider.refreshFast();
+		try {
+			if (window.NaotaPlanLimit) window.NaotaPlanLimit.setProvider(target.provider, target.model);
+		} catch (e) {}
+	}
+	// FAST_STATE_BEGIN
+	// The tooltip line for the last Fast mode state a brain reported (server: fast_mode.states()).
+	function fastStateLine(report) {
+		const kind = report && report.state;
+		switch (kind) {
+			case 'cooldown':
+				return 'fast.state_cooldown';
+			case 'fallback':
+				return 'fast.state_fallback';
+			case 'off':
+				// Claude Code turns it off with a reason, e.g. out_of_credits when usage credits are disabled.
+				if (!report.reason) return '';
+				return report.reason === 'out_of_credits' ? 'fast.state_credits' : 'fast.state_off';
+			default:
+				return '';
+		}
+	}
+	// FAST_STATE_END
+	let fastReports = {};
+	// Fetched on hover or focus: cheap, and current right after the last turn.
+	async function reloadFastReports() {
+		try {
+			const resp = await fetch('/model/fast-state');
+			const body = resp.ok ? await resp.json() : null;
+			fastReports = (body && body.states) || {};
+		} catch (e) {}
+		drawFastMark();
+	}
 
-  function closeLimit() { try { if (window.NaotaPlanLimit) window.NaotaPlanLimit.close(); } catch (e) {} }
-  function closePlus() { try { if (window.NaotaComposerMenu) window.NaotaComposerMenu.close(); } catch (e) {} }
+	// A touch screen (phone, tablet): focusing a text box there brings up the on-screen keyboard.
+	const isTouchScreen = () => {
+		try {
+			return window.matchMedia('(pointer: coarse)').matches;
+		} catch (e) {
+			return false;
+		}
+	};
+	let drawSeq = 0; // only the newest draw may write into the list; one that waited on the network and lost is dropped
 
-  // Chọn một model: ghi mặc định chung (chat mới sau này theo cái vừa chọn) + GHIM cho phiên
-  // đang mở (phiên này giữ đúng model kể cả khi mặc định chung bị đổi ở chỗ khác). Dùng chung
-  // cho cú bấm trong bảng chọn và lệnh `/model <tên>` của khung chat.
-  async function chonModel(prov, model) {
-    // In an assistant's chat (any partner, Naota Core) the choice pins THAT chat only. It
-    // used to also rewrite the main chat's model. An assistant chat with no pin follows the main chat's model.
-    // ("cài đặt ưu tiên của các kênh model không được tự ý đảo thứ tự", and windows never change each
-    // other): the pick pins THIS chat only. It no longer rewrites MAIN, which moved the picked card to the top of the
-    // Models page usage order and changed every chat that had no pin of its own.
-    const sid = curSid();
-    if (sid) {
-      sessionPin = { provider: prov, model: model };
-      pinBroken = false;   // ghim mới đè ghim hỏng cũ
-      pinSid = sid;
-      // In an assistant's chat the server also keeps the pick as that assistant's chat pin.
-      if (agentEff && agentEff.slug !== "naota-core") pinSource = "window";
-      await pinToSession(sid, prov, model);
-      coreChanged();
-    } else {
-      // Chat trống chưa mint id: nhớ lựa chọn, app.js gọi claimPending(sid) lúc gửi
-      // tin đầu để phiên mới sinh ra đã mang đúng ghim.
-      pendingPin = { provider: prov, model: model };
-      sessionPin = null;
-    }
-    await loadState(); await refreshRoute(); renderBar();   // the route too: picking a card lifts its out-of-quota mark
-    // ...and the usage ring's red mark with it (server: _clear_pin_limit), so the ring reads the meters again now.
-    try { if (window.NaotaPlanLimit) window.NaotaPlanLimit.refresh(); } catch (e) {}
-    // The new model may lock or unlock the slider.
-    if (sheetIsOpen() && sheetPart === "eff") effMount();
-    else if (effIsOpen()) { effClose(); effOpen(); }
-  }
+	// The row on top of the list in an assistant's chat that runs on its own model: it brings the chat back to
+	// following the main model (or, for a partner, the model and level in its settings).
+	function showFollowRow() {
+		if (!agentChat) return false;
+		if (pinFailed) return true;
+		if (inCoreChat()) return !!chatPin;
+		const ownPick = chatPin && (pinOrigin === 'window' || pinOrigin === 'agent_chat');
+		return !!(ownPick || chatEffort || agentChat.pinned);
+	}
 
-  // `/model <tên>`: tìm trong model của các nhà ĐÃ KẾT NỐI. Khớp NGUYÊN id thì thắng ngay; nếu
-  // không thì khớp một phần, và chỉ đổi khi ra ĐÚNG MỘT model - đoán bừa giữa hai nhà là đổi
-  // nhầm bộ não. Trả {kind: "one"|"many"|"none", prov, model, ds}.
-  async function timModel(query) {
-    const q = String(query || "").trim().toLowerCase();
-    if (!q) return { kind: "none" };
-    const nhaOk = state.providers.filter((p) => p.configured);
-    const dem = await Promise.all(nhaOk.map(async (p) => {
-      let ids = [];
-      try { ids = (window.NaotaModelList ? await window.NaotaModelList.models(p.id) : p.models) || []; }
-      catch (e) { ids = p.models || []; }
-      return { p, ids: ids.map((m) => (typeof m === "string" ? m : (m && (m.id || m.name)) || "")).filter(Boolean) };
-    }));
-    const dung = [], gan = [];
-    dem.forEach(({ p, ids }) => ids.forEach((id) => {
-      const k = id.toLowerCase();
-      if (k === q) dung.push({ prov: p.id, model: id, label: p.label });
-      else if (k.includes(q)) gan.push({ prov: p.id, model: id, label: p.label });
-    }));
-    const kq = dung.length ? dung : gan;
-    if (kq.length === 1) return { kind: "one", prov: kq[0].prov, model: kq[0].model, label: kq[0].label };
-    if (kq.length > 1) return { kind: "many", ds: kq.slice(0, 6).map((x) => (provShort(x.label) + " " + x.model)) };
-    return { kind: "none" };
-  }
+	async function drawModelList() {
+		const pop = byId('mbPop');
+		if (!pop) return;
+		if (openProvider == null) {
+			openProvider = displayedModel().provider || settings.main.provider || 'anthropic-cli';
+		}
+		const seq = ++drawSeq;
+		// model-list.js draws the body (search box, providers, models, lock row); the Studio side uses the same one for
+		// an assistant's model. A provider whose list is not loaded yet draws a "loading" row at once and fills in when
+		// the network answers (its promises land in `cho`), so the list never opens blank while Codex is slow.
+		const listOptions = {
+			providers: settings.providers,
+			expanded: openProvider,
+			filter: searchText,
+			selected: displayedModel(), // the tick goes on the model really answering
+			searchId: 'mbSearch',
+			short: shortModel,
+			mark: (p) => (p.is_main ? ' ' + ic('check', { cls: 'ic-ok' }) : '') + providerRouteTags(p.id),
+			noWait: true,
+			connectedOnly: true, // the chat picker lists connected providers only
+		};
+		let html = await window.NaotaModelList.render(listOptions);
+		if (seq !== drawSeq || pop.hidden) return;
+		if (showFollowRow()) {
+			const icon = typeof ic === 'function' ? ic('rotate-cw') : '';
+			const words = window.t(inCoreChat() ? 'mpick.follow_main' : 'mpick.follow_agent');
+			html = '<button type="button" class="mb-follow">' + icon + ' ' + words + '</button>' + html;
+		}
+		// Typing in the search box keeps the cursor there across redraws. A freshly opened list only grabs focus on a
+		// real keyboard: on a phone focus raises the on-screen keyboard over half the list, and people just tap a model.
+		const typing = !!document.activeElement && document.activeElement.id === 'mbSearch';
+		pop.innerHTML = html;
+		const search = byId('mbSearch');
+		if (search) {
+			search.oninput = () => {
+				searchText = search.value;
+				drawModelList();
+			};
+			if (typing || !isTouchScreen()) {
+				search.focus();
+				search.selectionStart = search.selectionEnd = search.value.length;
+			}
+		}
+		if (!listOptions.cho.length) return;
+		await Promise.all(listOptions.cho);
+		if (seq === drawSeq && !pop.hidden) drawModelList();
+	}
 
-  document.addEventListener("click", async (e) => {
-    if (sheetMode() || sheetIsOpen()) {
-      // Phone: each chip opens the sheet with its own panel. Only a tap on the dim part or on X closes it.
-      const up = sheetIsOpen();
-      const chip = e.target.closest("#mbOpen, #effBtn, #limitBtn");
-      if (chip) { up ? sheetClose() : sheetOpen(chip.id === "effBtn" ? "eff" : chip.id === "limitBtn" ? "limit" : "model"); return; }
-      if (!up) return;
-      if (e.target.closest("#cpSheetClose") || !e.target.closest("#cpSheetCard")) { sheetClose(); return; }
-      if (!e.target.closest("#mbPop")) return;
-    } else {
-      if (e.target.closest("#mbOpen")) { isOpen() ? close() : open(); return; }
-      if (e.target.closest("#effBtn")) { effIsOpen() ? effClose() : effOpen(); return; }
-      if (!e.target.closest("#effPop") && effIsOpen()) effClose();
-      if (!e.target.closest("#mbPop") && !e.target.closest("#mbOpen")) { if (isOpen()) close(); return; }
-    }
+	// Tapping a chip while typing in the chat box: lower the keyboard first so it does not cover the list.
+	function hideSoftKeyboard() {
+		if (!isTouchScreen()) return;
+		const focused = document.activeElement;
+		if (focused && focused !== document.body && typeof focused.blur === 'function') focused.blur();
+	}
+	// The chips sit under the card on its right, so a popover opens over its chip (like Effort and usage), kept inside
+	// the card; on a narrow phone a popover at the chip's left edge would run off the screen.
+	function alignOverChip(pop, chipButton) {
+		const card = pop.offsetParent;
+		const maxLeft = card ? Math.max(8, card.clientWidth - pop.offsetWidth - 8) : 8;
+		const left = chipButton ? Math.min(chipButton.offsetLeft, maxLeft) : 8;
+		pop.style.left = left + 'px';
+	}
+	function openModelList() {
+		const pop = byId('mbPop');
+		if (!pop) return;
+		if (usesSheet()) {
+			showSheet('model');
+			return;
+		}
+		closeEffort();
+		closePlusMenu();
+		closeUsage();
+		hideSoftKeyboard();
+		pop.hidden = false;
+		drawModelList();
+		alignOverChip(pop, byId('mbOpen'));
+	}
+	function closeModelList() {
+		if (sheetShown()) {
+			hideSheet();
+			return;
+		}
+		const pop = byId('mbPop');
+		if (pop) pop.hidden = true;
+	}
+	function modelListOpen() {
+		const pop = byId('mbPop');
+		return pop && !pop.hidden;
+	}
 
-    const goto = e.target.closest("[data-goto]");
-    if (goto) {
-      close();
-      try { if (window.Alpine) Alpine.store("nav").go(goto.dataset.goto); } catch (er) {}
-      return;
-    }
-    if (e.target.closest(".mb-follow")) {
-      const sid = curSid();
-      if (sid) await pinToSession(sid, "", "");
-      coreChanged();
-      sessionPin = null; pinBroken = false; pinLimited = 0; pendingPin = null; pinSource = "";
-      // An assistant's chat goes back to the model in its settings, which the chat's meta names.
-      await loadState(); await loadSessionPin(); renderBar(); close();
-      return;
-    }
-    const item = e.target.closest(".mb-item");
-    if (item) {
-      await chonModel(item.dataset.prov, item.dataset.model);
-      close();
-      return;
-    }
-    const prov = e.target.closest(".mb-prov");
-    // Bấm lại tên nhà đang mở là THU lại: OpenRouter hơn 300 model, không thu được thì phải
-    // cuộn hết mới sang được nhà khác.
-    if (prov && prov.dataset.prov) {
-      expanded = expanded === prov.dataset.prov ? "" : prov.dataset.prov;
-      renderPop(); return;
-    }
-  });
+	// Where a slider move goes. While a fallback card with its own setting answers: that card's Effort (on the Models
+	// page; the chosen card keeps its own). Otherwise this window only; the Models page, the assistant's file and other
+	// chats are left alone.
+	async function applyEffort(level) {
+		if (fallbackHasEffort()) {
+			const pid = liveRoute.provider;
+			liveRoute.reasoning = level;
+			drawChips();
+			await postModelSettings({ profile: { provider: pid, reasoning: level } });
+			await fetchSettings(); // that card may be MAIN, whose Effort is the chat's main level
+			drawChips();
+			return;
+		}
+		const chatId = openChatId();
+		if (!chatId) {
+			draftEffort = level;
+			drawChips();
+			return;
+		}
+		chatEffort = level;
+		draftEffort = null;
+		drawChips();
+		await postChatEffort(chatId, level);
+	}
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (sheetIsOpen()) {
-      const m = $(SHEET_CHIPS[["model", "eff", "limit"].indexOf(sheetPart)] || "mbOpen");
-      sheetClose(); if (m) m.focus(); return;
-    }
-    if (isOpen()) close();
-    if (effIsOpen()) { effClose(); const b = $("effBtn"); if (b) b.focus(); }
-  });
+	// The Effort chip has its own small popover with a slider, apart from the model list.
+	let effortSlider = null;
+	// Put the slider into #effPop; the computer's popover and the phone's sheet both use it.
+	function mountSlider() {
+		const pop = byId('effPop');
+		const button = byId('effBtn');
+		const api = window.NaotaEffortSlider;
+		if (!pop || !api) return false;
+		if (effortSlider) {
+			effortSlider.destroy();
+			effortSlider = null;
+		}
+		const target = displayedModel();
+		pop.hidden = false;
+		pop.style.left = '';
+		const locked = api.isLocked(target.provider, target.model);
+		if (button) button.setAttribute('aria-expanded', 'true');
+		const fast = fastNote(target.provider, target.model);
+		effortSlider = api.mount(pop, {
+			value: displayedEffort(),
+			fast: {
+				supported: fast.supported,
+				on: settings.fast,
+				title: fastTooltip,
+				onHover: () => {
+					if (settings.fast) reloadFastReports();
+				},
+				onToggle: async (on) => {
+					settings.fast = on;
+					drawFastMark();
+					await postModelSettings({ fast: settings.fast });
+				},
+			},
+			locked: locked,
+			lockedValue: locked ? api.lockedLevel(target.model) : '',
+			onChange: applyEffort,
+		});
+		return true;
+	}
+	function openEffort() {
+		if (usesSheet()) {
+			showSheet('eff');
+			return;
+		}
+		closeModelList();
+		closePlusMenu();
+		closeUsage();
+		if (!mountSlider()) return;
+		alignOverChip(byId('effPop'), byId('effBtn'));
+		if (effortSlider.focus) effortSlider.focus();
+	}
+	function unmountSlider() {
+		if (effortSlider) {
+			effortSlider.destroy();
+			effortSlider = null;
+		}
+		const pop = byId('effPop');
+		if (pop) pop.hidden = true;
+		const button = byId('effBtn');
+		if (button) button.setAttribute('aria-expanded', 'false');
+	}
+	function closeEffort() {
+		if (sheetShown()) {
+			hideSheet();
+			return;
+		}
+		unmountSlider();
+	}
+	function effortOpen() {
+		const pop = byId('effPop');
+		return pop && !pop.hidden;
+	}
 
-  window.initModelBar = async function () {
-    await loadState(); await loadSessionPin(); renderBar();
-    // Tải sẵn danh sách của nhà đang dùng lúc rảnh, để lần bấm chip đầu tiên mở ra có ngay.
-    try { const pid = state.main.provider; if (pid && window.NaotaModelList) window.NaotaModelList.models(pid); } catch (e) {}
-  };
+	// SHEET_BEGIN
+	// The phone sheet. Up to 860px wide the usage ring, the model chip and the Effort chip read as ONE pill
+	// (style.css), and a tap on one of them slides up ONE sheet showing that chip's panel. The panels are the very
+	// elements a computer opens as popovers (#limitPop, #effPop, #mbPop), so both widths share every rule.
+	const phoneQuery = (() => {
+		try {
+			return window.matchMedia('(max-width: 860px)');
+		} catch (e) {
+			return null;
+		}
+	})();
+	const usesSheet = () => !!(phoneQuery && phoneQuery.matches && byId('cpSheet'));
+	const sheetShown = () => {
+		const sheet = byId('cpSheet');
+		return !!(sheet && sheet.classList.contains('is-open'));
+	};
+	// The chip that opens each panel, and the title each panel puts on the sheet.
+	const SHEET_PANELS = ['model', 'eff', 'limit'];
+	const SHEET_TRIGGERS = ['mbOpen', 'effBtn', 'limitBtn'];
+	const SHEET_TITLE_KEYS = { model: 'cps.model', eff: 'eff.title', limit: 'lim.title' };
+	const triggerOf = (panel) => byId(SHEET_TRIGGERS[SHEET_PANELS.indexOf(panel)] || 'mbOpen');
+	let sheetOrigin = null; // where #cpSheet sat in the card, so closing puts it back
+	let sheetPanel = '';
+	const DIALOG_ATTRS = { role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'cpSheetTitle' };
+	// Center the model in use inside its scrolling panel; it is seldom among the first rows.
+	function scrollToCurrent(pop) {
+		const current = sheetShown() && pop.querySelector('.mb-item.cur');
+		if (!current) return;
+		const centred =
+			current.offsetTop - pop.offsetTop - (pop.clientHeight - current.offsetHeight) / 2;
+		pop.scrollTop = Math.max(0, centred);
+	}
+	function showSheet(panel) {
+		const sheet = byId('cpSheet');
+		const pop = byId('mbPop');
+		const card = byId('cpSheetCard');
+		if (!sheet || !pop || sheetShown()) return;
+		const part = SHEET_TITLE_KEYS[panel] ? panel : 'model';
+		closePlusMenu();
+		hideSoftKeyboard();
+		// Covering the whole screen, the sheet moves out of the card into <body> while open, so no clipping or
+		// transformed ancestor (the Chat page slot, a sliding page) can cut it or drag it along.
+		sheetOrigin = { parent: sheet.parentNode, next: sheet.nextSibling };
+		document.body.appendChild(sheet);
+		sheet.classList.add('is-open');
+		sheet.dataset.part = part;
+		sheetPanel = part;
+		const title = byId('cpSheetTitle');
+		if (title) title.textContent = window.t(SHEET_TITLE_KEYS[part]);
+		if (card) {
+			Object.keys(DIALOG_ATTRS).forEach((name) => card.setAttribute(name, DIALOG_ATTRS[name]));
+			card.style.transform = '';
+		}
+		if (part === 'eff') {
+			mountSlider();
+		} else if (part === 'limit') {
+			try {
+				const usage = window.NaotaPlanLimit;
+				if (usage && usage.showInSheet) usage.showInSheet();
+			} catch (e) {}
+		} else {
+			pop.hidden = false;
+			drawModelList()
+				.then(() => scrollToCurrent(pop))
+				.catch(() => {});
+		}
+		const trigger = triggerOf(part);
+		if (trigger) trigger.setAttribute('aria-expanded', 'true');
+		const closer = byId('cpSheetClose');
+		if (closer && !isTouchScreen()) {
+			try {
+				closer.focus({ preventScroll: true });
+			} catch (e) {}
+		}
+	}
+	function hideSheet() {
+		const sheet = byId('cpSheet');
+		if (!sheet || !sheetShown()) return;
+		const pop = byId('mbPop');
+		const card = byId('cpSheetCard');
+		sheet.classList.remove('is-open');
+		if (pop) pop.hidden = true;
+		unmountSlider();
+		closeUsage();
+		if (card) {
+			Object.keys(DIALOG_ATTRS).forEach((name) => card.removeAttribute(name));
+			card.style.transform = '';
+		}
+		SHEET_TRIGGERS.forEach((id) => {
+			const trigger = byId(id);
+			if (trigger) trigger.setAttribute('aria-expanded', 'false');
+		});
+		const home = sheetOrigin;
+		if (home && home.parent) {
+			const stillThere = home.next && home.next.parentNode === home.parent;
+			home.parent.insertBefore(sheet, stillThere ? home.next : null);
+		}
+		sheetOrigin = null;
+		sheetPanel = '';
+		delete sheet.dataset.part;
+		searchText = '';
+	}
+	// A phone rotated past 860px, or a window dragged wider: popovers take over from the sheet.
+	if (phoneQuery) {
+		const onWidthChange = () => {
+			if (sheetShown() && !phoneQuery.matches) hideSheet();
+		};
+		if (phoneQuery.addEventListener) phoneQuery.addEventListener('change', onWidthChange);
+		else if (phoneQuery.addListener) phoneQuery.addListener(onWidthChange);
+	}
+	// Dragging the sheet's head down closes it (the grabber hints at that); a short pull springs back.
+	(function () {
+		const CLOSE_AFTER_PX = 70;
+		let startY = null;
+		let pulled = 0;
+		const sheetCard = () => byId('cpSheetCard');
+		const finish = (shut) => {
+			startY = null;
+			const card = sheetCard();
+			if (card) {
+				card.classList.remove('is-dragging');
+				card.style.transform = '';
+			}
+			if (shut) hideSheet();
+		};
+		document.addEventListener('pointerdown', (e) => {
+			const target = e.target;
+			if (!sheetShown() || !target.closest) return;
+			if (!target.closest('#cpSheetHead') || target.closest('#cpSheetClose')) return;
+			startY = e.clientY;
+			pulled = 0;
+			const card = sheetCard();
+			if (card) card.classList.add('is-dragging');
+		});
+		document.addEventListener('pointermove', (e) => {
+			if (startY == null) return;
+			pulled = Math.max(0, e.clientY - startY);
+			const card = sheetCard();
+			if (card) card.style.transform = 'translateY(' + pulled + 'px)';
+		});
+		document.addEventListener('pointerup', () => {
+			if (startY != null) finish(pulled > CLOSE_AFTER_PX);
+		});
+		document.addEventListener('pointercancel', () => {
+			if (startY != null) finish(false);
+		});
+	})();
+	// SHEET_END
 
-  // Phiên mới mint id xong (app.js gọi ngay lúc gửi tin đầu): model đã chọn khi khung
-  // còn trống đi theo phiên vừa sinh, không bị phiên khác đổi mặc định chung đè mất.
-  window.NaotaModelBar = {
-    claimPending: function (sid) {
-      if (!sid || !(pendingPin || pendingEff)) return;
-      if (pendingPin) {
-        sessionPin = pendingPin; pinSid = sid;
-        pinToSession(sid, pendingPin.provider, pendingPin.model);
-        pendingPin = null;
-      }
-      if (pendingEff) { sessionEff = pendingEff; pinEffort(sid, pendingEff); pendingEff = null; }
-      renderBar();
-    },
-    // Lệnh `/model` của khung chat (chat-lenh.js): mở bảng chọn, đổi theo tên, hoặc cho biết model hiện tại.
-    // Trả true nếu bảng chọn có mặt để mở (thanh model ẩn thì false, chỗ gọi tự nói model hiện tại).
-    open: function () { if (!$("mbPop")) return false; open(); return true; },
-    chon: async function (query) {
-      const r = await timModel(query);
-      if (r.kind === "one") { await chonModel(r.prov, r.model); return { kind: "one", label: provShort(r.label), model: r.model }; }
-      return r;
-    },
-    fastNote: fastNote,
-    prettyModel: prettyModel,
-    // app.js hands over each turn's "route" frame: the chip follows the model really answering,
-    // with no reload and no engine restart. Returns the one line to add to the chat, or "".
-    noteRoute: function (sid, d) {
-      if (!sid || !d || !d.provider) return "";
-      const line = routeLine(sid, d);
-      if (sid === curSid()) { setRoute(d); renderBar(); if (isOpen()) renderPop(); }
-      return line;
-    },
-    closeAll: function () { close(); effClose(); closePlus(); },
-    // plan-limit.js asks: true while the three chips open the phone sheet, so the ring does not open its own popover.
-    sheetOwns: function () { return sheetMode() || sheetIsOpen(); },
-    hienTai: function () {
-      const eff = shown();
-      const p = state.providers.find((x) => x.id === eff.provider);
-      return { label: p ? provShort(p.label) : eff.provider, model: eff.model || "" };
-    },
-    // app.js gọi mỗi lần GỬI TIN: server đóng dấu model đang chạy cho phiên ngay lượt
-    // đầu, nên bar phải chuyển sang "ghim" tại chỗ - không chờ tới lần đổi phiên mới
-    // vẽ lại, kẻo trong lúc đó đổi mặc định chung ở trang Models là bar nói sai.
-    noteStamped: function (sid) {
-      if (!sid || (sessionPin && pinSid === sid)) return;
-      // A Naota Core chat has no stamp of its own: it runs on Naota Core's pin, or on the main model while there is none
-      // (server `_chat_provider_for_session`). Showing the main model as pinned here made an unpinned Core chat look
-      // pinned, and then "change" when the main model changed.
-      if (agentEff && agentEff.slug === "naota-core" && pinSid === sid) return;
-      if (pendingPin) return;   // claimPending pins the model picked before the first message
-      sessionPin = { provider: state.main.provider, model: state.main.model };
-      pinBroken = false; pinSid = sid;
-      renderBar();
-    },
-  };
+	// POP_ANCHOR_BEGIN
+	// The owner, 14/11/2026: "ấn vào model trong khung cộng sự popup bị nhảy lên trên khá xa với khung khiến cho việc
+	// lựa chọn model bị khó khăn". The composer's popovers (model list, Effort, usage, the + menu) used to open above
+	// the WHOLE card: with a tall card (a file attached, several lines typed) they floated far from the chip, and a long
+	// model list ran past the top of the chat column and lost its first rows. Now they open just above their row and
+	// stop at the top of the visible area; style.css reads the CSS variables set here. The phone sheet is outside the
+	// card and unaffected.
+	const ANCHORED_POPOVERS = ['mbPop', 'effPop', 'limitPop', 'plusMenu'];
+	const GAP_PX = 6; // space between a popover and its row, as there was between a popover and the card
+	const MIN_ROOM_PX = 160; // always room for a few rows, even in a very short window
+	// The highest point a popover may reach: below the global header and inside every ancestor that clips overflow
+	// (the console view, a page body), or its first rows get cut off.
+	function visibleTop(card) {
+		let top = 0;
+		const header = document.querySelector('.hud-top');
+		if (header) {
+			const box = header.getBoundingClientRect();
+			if (box.height) top = box.bottom;
+		}
+		for (let node = card.parentElement; node && node !== document.body; node = node.parentElement) {
+			const style = getComputedStyle(node);
+			const clips = style.overflowX !== 'visible' || style.overflowY !== 'visible';
+			if (clips) top = Math.max(top, node.getBoundingClientRect().top);
+		}
+		return top;
+	}
+	// The row has no box of its own (display: contents), so the mic and send group (#cpRight) marks where it starts:
+	// the + menu still opens right above the card's last line. The model list, Effort and usage open just above THEIR
+	// chips under the card, over the card itself like Claude's, instead of with the whole card in between.
+	function positionPopovers() {
+		const card = byId('hudVoice');
+		const row = byId('cpRight');
+		const under = byId('cpUnder');
+		if (!card || !row || row.offsetParent !== card) return;
+		const cardHeight = card.clientHeight;
+		card.style.setProperty(
+			'--cp-pop-bottom',
+			Math.max(GAP_PX, cardHeight - row.offsetTop + GAP_PX) + 'px',
+		);
+		const chipRow = under && under.offsetParent === card ? under : row;
+		const ceiling = visibleTop(card);
+		const roomAbove = (el) => Math.floor(el.getBoundingClientRect().top - GAP_PX - ceiling - 8);
+		card.style.setProperty('--cp-pop-room', Math.max(MIN_ROOM_PX, roomAbove(row)) + 'px');
+		card.style.setProperty('--cp-chip-pop-bottom', cardHeight - chipRow.offsetTop + GAP_PX + 'px');
+		card.style.setProperty('--cp-chip-pop-room', Math.max(MIN_ROOM_PX, roomAbove(chipRow)) + 'px');
+	}
+	const somePopoverOpen = () =>
+		ANCHORED_POPOVERS.some((id) => {
+			const pop = byId(id);
+			return !!(pop && !pop.hidden);
+		});
+	function watchPopovers() {
+		const card = byId('hudVoice');
+		if (!card) return;
+		const reposition = () => {
+			if (somePopoverOpen()) positionPopovers();
+		};
+		// Positioned the instant any of them is shown, whoever shows it (this file, plan-limit.js, composer-plus.js),
+		// before the browser paints it.
+		const shownWatcher = new MutationObserver(reposition);
+		ANCHORED_POPOVERS.forEach((id) => {
+			const pop = byId(id);
+			if (pop) shownWatcher.observe(pop, { attributes: true, attributeFilter: ['hidden'] });
+		});
+		// And again when the card (a dropped file, wrapping text) or the window changes size while one is open.
+		if (window.ResizeObserver) new ResizeObserver(reposition).observe(card);
+		window.addEventListener('resize', reposition);
+	}
+	if (document.readyState === 'loading')
+		document.addEventListener('DOMContentLoaded', watchPopovers);
+	else watchPopovers();
+	// POP_ANCHOR_END
 
-  // Đổi phiên (mở phiên cũ, chat mới, xoá phiên) → hỏi lại ghim của phiên rồi vẽ lại.
-  window.addEventListener("naota:sessions-changed", async () => { await loadSessionPin(); renderBar(); });
-  // The Models page turned Fast mode on or off from a card's Effort sheet: the composer's bolt follows at once.
-  window.addEventListener("naota:fast-changed", (e) => { state.fast = !!(e.detail && e.detail.on); renderFast(); });
-  // The Core card pinned or unpinned Naota Core: an open Core chat redraws its chip.
-  window.addEventListener(CORE_EVENT, async (e) => {
-    if ((e.detail || {}).from === "chat" || !(agentEff && agentEff.slug === "naota-core")) return;
-    await loadSessionPin(); renderBar();
-  });
+	function closeUsage() {
+		try {
+			if (window.NaotaPlanLimit) window.NaotaPlanLimit.close();
+		} catch (e) {}
+	}
+	function closePlusMenu() {
+		try {
+			if (window.NaotaComposerMenu) window.NaotaComposerMenu.close();
+		} catch (e) {}
+	}
 
-  // Từ điển về (fetch bất đồng bộ, thường SAU khi chip model đã vẽ) hoặc người dùng đổi
-  // ngôn ngữ giao diện: vẽ lại chip, và vẽ lại cả bảng chọn nếu nó đang mở.
-  window.addEventListener("naota:i18n", () => {
-    renderBar();
-    if (isOpen()) renderPop();
-  });
+	// Pick a model for the chat in front, from a click in the list or from the chat's `/model <name>` command.
+	// The pick pins THIS chat only (any chat, an assistant's or Naota Core's included). It no longer rewrites the main
+	// model: that used to move the picked card to the top of the Models page order ("cài đặt ưu tiên của các kênh model
+	// không được tự ý đảo thứ tự") and to change every chat without a pin of its own.
+	async function chooseModel(provider, model) {
+		const chatId = openChatId();
+		if (chatId) {
+			chatPin = { provider: provider, model: model };
+			pinFailed = false; // a fresh pin replaces a broken one
+			pinChatId = chatId;
+			// In an assistant's chat the server also stores the pick as that assistant's chat pin.
+			if (agentChat && agentChat.slug !== 'naota-core') pinOrigin = 'window';
+			await postChatModel(chatId, provider, model);
+			announceCoreChange();
+		} else {
+			// No chat id yet: keep the pick; app.js calls claimPending(sid) when the first message mints the id, so
+			// the new chat is born with this pin.
+			chatPin = null;
+			draftPin = { provider: provider, model: model };
+		}
+		await fetchSettings();
+		await reloadRoute(); // the route too: picking a card clears its out-of-quota mark
+		drawChips();
+		// ...and the usage ring's red mark with it (server: _clear_pin_limit), so the ring reads its meters again now.
+		try {
+			if (window.NaotaPlanLimit) window.NaotaPlanLimit.refresh();
+		} catch (e) {}
+		// The new model may lock or unlock the slider.
+		if (sheetShown() && sheetPanel === 'eff') mountSlider();
+		else if (effortOpen()) {
+			closeEffort();
+			openEffort();
+		}
+	}
 
-  if (document.readyState !== "loading") window.initModelBar();
-  else document.addEventListener("DOMContentLoaded", () => window.initModelBar());
+	async function modelIdsOf(provider) {
+		let list;
+		try {
+			list = window.NaotaModelList
+				? await window.NaotaModelList.models(provider.id)
+				: provider.models;
+		} catch (e) {
+			list = provider.models;
+		}
+		const idOf = (m) => (typeof m === 'string' ? m : (m && (m.id || m.name)) || '');
+		return (list || []).map(idOf).filter(Boolean);
+	}
+
+	// `/model <name>` searches the models of CONNECTED providers. An exact id wins outright; otherwise a partial
+	// match is used only when it names exactly one model, since a guess between two providers would switch brains by
+	// mistake. Answers {kind: "one"|"many"|"none", prov, model, label | ds}.
+	async function findModel(query) {
+		const wanted = String(query || '')
+			.trim()
+			.toLowerCase();
+		if (!wanted) return { kind: 'none' };
+		const connected = settings.providers.filter((p) => p.configured);
+		const perProvider = await Promise.all(
+			connected.map(async (p) => ({ p: p, ids: await modelIdsOf(p) })),
+		);
+		const exact = [];
+		const partial = [];
+		perProvider.forEach(({ p, ids }) => {
+			ids.forEach((id) => {
+				const lower = id.toLowerCase();
+				const hit = { prov: p.id, model: id, label: p.label };
+				if (lower === wanted) exact.push(hit);
+				else if (lower.includes(wanted)) partial.push(hit);
+			});
+		});
+		const hits = exact.length ? exact : partial;
+		if (hits.length === 1) {
+			return { kind: 'one', prov: hits[0].prov, model: hits[0].model, label: hits[0].label };
+		}
+		if (hits.length > 1) {
+			const ds = hits.slice(0, 6).map((h) => providerFirstWord(h.label) + ' ' + h.model);
+			return { kind: 'many', ds: ds };
+		}
+		return { kind: 'none' };
+	}
+
+	// Back to following: drop this chat's pin. An assistant's chat then reads its meta again, which names the model
+	// in the assistant's settings.
+	async function followDefault() {
+		const chatId = openChatId();
+		if (chatId) await postChatModel(chatId, '', '');
+		announceCoreChange();
+		chatPin = null;
+		pinFailed = false;
+		pinQuotaUntil = 0;
+		draftPin = null;
+		pinOrigin = '';
+		await fetchSettings();
+		await fetchChatPin();
+		drawChips();
+		closeModelList();
+	}
+
+	// Phone: every chip opens the sheet on its own panel; only the dimmed area or X closes it. Returns true when the
+	// click was fully handled here.
+	function sheetClick(e) {
+		const isUp = sheetShown();
+		const chip = e.target.closest('#mbOpen, #effBtn, #limitBtn');
+		if (chip) {
+			if (isUp) hideSheet();
+			else showSheet(SHEET_PANELS[SHEET_TRIGGERS.indexOf(chip.id)] || 'model');
+			return true;
+		}
+		if (!isUp) return true;
+		if (e.target.closest('#cpSheetClose') || !e.target.closest('#cpSheetCard')) {
+			hideSheet();
+			return true;
+		}
+		return !e.target.closest('#mbPop');
+	}
+	// Computer: the chips toggle their popovers and a click elsewhere closes them. True when handled here.
+	function popoverClick(e) {
+		const t = e.target;
+		if (t.closest('#mbOpen')) {
+			if (modelListOpen()) closeModelList();
+			else openModelList();
+			return true;
+		}
+		if (t.closest('#effBtn')) {
+			if (effortOpen()) closeEffort();
+			else openEffort();
+			return true;
+		}
+		if (effortOpen() && !t.closest('#effPop')) closeEffort();
+		if (t.closest('#mbPop') || t.closest('#mbOpen')) return false;
+		if (modelListOpen()) closeModelList();
+		return true;
+	}
+
+	document.addEventListener('click', async (e) => {
+		const handled = usesSheet() || sheetShown() ? sheetClick(e) : popoverClick(e);
+		if (handled) return;
+
+		const link = e.target.closest('[data-goto]');
+		if (link) {
+			closeModelList();
+			try {
+				if (window.Alpine) Alpine.store('nav').go(link.dataset.goto);
+			} catch (er) {}
+			return;
+		}
+		if (e.target.closest('.mb-follow')) {
+			await followDefault();
+			return;
+		}
+		const row = e.target.closest('.mb-item');
+		if (row) {
+			await chooseModel(row.dataset.prov, row.dataset.model);
+			closeModelList();
+			return;
+		}
+		// Clicking the open provider's name again folds it: OpenRouter lists 300+ models, and without folding you
+		// would scroll through all of them to reach another provider.
+		const header = e.target.closest('.mb-prov');
+		const pid = header && header.dataset.prov;
+		if (pid) {
+			openProvider = openProvider === pid ? '' : pid;
+			drawModelList();
+		}
+	});
+
+	document.addEventListener('keydown', (e) => {
+		if (e.key !== 'Escape') return;
+		if (sheetShown()) {
+			const trigger = triggerOf(sheetPanel);
+			hideSheet();
+			if (trigger) trigger.focus();
+			return;
+		}
+		if (modelListOpen()) closeModelList();
+		if (effortOpen()) {
+			closeEffort();
+			const button = byId('effBtn');
+			if (button) button.focus();
+		}
+	});
+
+	window.initModelBar = async function () {
+		await fetchSettings();
+		await fetchChatPin();
+		drawChips();
+		// Warm up the current provider's list while idle, so the first click on the chip opens it at once.
+		try {
+			const pid = settings.main.provider;
+			if (pid && window.NaotaModelList) window.NaotaModelList.models(pid);
+		} catch (e) {}
+	};
+
+	window.NaotaModelBar = {
+		// app.js calls this the moment the first message mints the chat id: the model and Effort picked while the box
+		// was empty go to the new chat, so no later change of the main model can override them.
+		claimPending: function (sid) {
+			if (!sid || !(draftPin || draftEffort)) return;
+			if (draftPin) {
+				chatPin = draftPin;
+				pinChatId = sid;
+				postChatModel(sid, draftPin.provider, draftPin.model);
+				draftPin = null;
+			}
+			if (draftEffort) {
+				chatEffort = draftEffort;
+				postChatEffort(sid, draftEffort);
+				draftEffort = null;
+			}
+			drawChips();
+		},
+		// The chat's `/model` command (chat-lenh.js): open the list, switch by name, or tell the current model.
+		// false means the model bar is hidden, so the caller states the current model itself.
+		open: function () {
+			if (!byId('mbPop')) return false;
+			openModelList();
+			return true;
+		},
+		chon: async function (query) {
+			const found = await findModel(query);
+			if (found.kind !== 'one') return found;
+			await chooseModel(found.prov, found.model);
+			return { kind: 'one', label: providerFirstWord(found.label), model: found.model };
+		},
+		fastNote: fastNote,
+		prettyModel: prettyModel,
+		// app.js passes each turn's "route" frame: the chip follows the model really answering without a reload or
+		// an engine restart. Returns the line to add to the chat, or "".
+		noteRoute: function (sid, frame) {
+			if (!sid || !frame || !frame.provider) return '';
+			const line = routeNotice(sid, frame);
+			if (sid === openChatId()) {
+				applyRoute(frame);
+				drawChips();
+				if (modelListOpen()) drawModelList();
+			}
+			return line;
+		},
+		closeAll: function () {
+			closeModelList();
+			closeEffort();
+			closePlusMenu();
+		},
+		// plan-limit.js asks this: while the chips open the phone sheet, the ring must not open a popover of its own.
+		sheetOwns: function () {
+			return usesSheet() || sheetShown();
+		},
+		hienTai: function () {
+			const current = displayedModel();
+			const provider = findProvider(current.provider);
+			return {
+				label: provider ? providerFirstWord(provider.label) : current.provider,
+				model: current.model || '',
+			};
+		},
+		// app.js calls this on every send. The server stamps the running model onto the chat on its first turn, so the
+		// chip switches to "pinned" right away; waiting for the next chat switch would let a main-model change on the
+		// Models page make the chip wrong meanwhile.
+		noteStamped: function (sid) {
+			if (!sid) return;
+			if (chatPin && pinChatId === sid) return;
+			// A Naota Core chat is never stamped: it runs on Naota Core's pin, or on the main model while it has none
+			// (server `_chat_provider_for_session`). Drawing the main model as pinned made an unpinned Core chat look
+			// pinned, then seem to "change" when the main model did.
+			if (inCoreChat() && pinChatId === sid) return;
+			if (draftPin) return; // claimPending pins what was picked before the first message
+			chatPin = { provider: settings.main.provider, model: settings.main.model };
+			pinFailed = false;
+			pinChatId = sid;
+			drawChips();
+		},
+	};
+
+	// Another chat was opened, a new one started or one deleted: read that chat's pin and redraw.
+	window.addEventListener('naota:sessions-changed', async () => {
+		await fetchChatPin();
+		drawChips();
+	});
+	// The Models page switched Fast mode from a card's Effort sheet: the composer's bolt follows at once.
+	window.addEventListener('naota:fast-changed', (e) => {
+		settings.fast = !!(e.detail && e.detail.on);
+		drawFastMark();
+	});
+	// The Core card pinned or unpinned Naota Core: an open Core chat redraws its chip.
+	window.addEventListener(CORE_EVENT, async (e) => {
+		if ((e.detail || {}).from === 'chat' || !inCoreChat()) return;
+		await fetchChatPin();
+		drawChips();
+	});
+	// The dictionary arrived (it loads asynchronously, usually after the chip was drawn) or the language changed:
+	// redraw the chip, and the list too when it is open.
+	window.addEventListener('naota:i18n', () => {
+		drawChips();
+		if (modelListOpen()) drawModelList();
+	});
+
+	if (document.readyState === 'loading') {
+		document.addEventListener('DOMContentLoaded', () => window.initModelBar());
+	} else {
+		window.initModelBar();
+	}
 })();

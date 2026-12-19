@@ -226,8 +226,10 @@ for (const [ten, o] of [
 // Và quét MỌI file .js trong dashboard/ thay vì một danh sách chép tay: file mới thêm vào sau
 // này tự động được canh, không phải nhớ ghi tên vào đây (chuyện không ai nhớ).
 {
-  // Both quote styles: files formatted with single quotes call t('...') the same way.
-  const TEN_HAM = /(?<![\w.$])(?:window\.)?(?:graphTw|dich|tw|t)\(\s*(["'])([a-z0-9_.]+)\1/g;
+  // Double quotes, single quotes (prettier made most of the dashboard single-quoted) and template strings without ${}
+  // must all be caught: scanning double quotes only lets every single-quoted key slip through while the test stays green.
+  // The closing quote must be followed by `,` or `)`: `t('improve.' + key)` is a prefix, the key is built at run time.
+  const TEN_HAM = /(?<![\w.$])(?:window\.)?(?:graphTw|dich|tw|t)\(\s*(["'`])([a-z0-9_.]+)\1(?=\s*[,)])/g;
   const thuMuc = path.join(ROOT, 'dashboard');
   const cacFile = fs
     .readdirSync(thuMuc)
@@ -235,12 +237,13 @@ for (const [ten, o] of [
     .sort();
   const thieuJs = [];
   let soKhoa = 0;
+  let soKhoaNhayDon = 0;
   for (const f of cacFile) {
     const src = fs.readFileSync(path.join(thuMuc, f), 'utf8');
     for (const m of src.matchAll(TEN_HAM)) {
       if (!m[2].includes('.')) continue; // "ok", "vi" ... là tham số thường, không phải khoá
-      if (m[2].endsWith('.')) continue; // t('improve.' + key): a prefix, the key is built at run time
       soKhoa++;
+      if (m[1] === "'") soKhoaNhayDon++;
       if (!(m[2] in vi)) thieuJs.push(`${f}:${m[2]}`);
     }
   }
@@ -257,6 +260,8 @@ for (const [ten, o] of [
     return [...src.matchAll(TEN_HAM)].some((m) => m[2].includes('.'));
   });
   check('quét được cả khoá gọi qua hàm rào tw()/dich()/graphTw()', raoDemDuoc);
+  // Canary for the single-quote branch: a regex that falls back to double quotes only drops this to 0.
+  check('quét được cả khoá viết nháy đơn', soKhoaNhayDon > 0, `${soKhoaNhayDon} khoá nháy đơn`);
 }
 
 // teams.js theo kiểu nháy đơn và gọi khoá qua hàm rào `tr('...')`: quét riêng để khoá của nó vẫn được canh.
@@ -298,7 +303,7 @@ const NGOAI_LE_DU_LIEU = {
       'từ khoá xếp loại nhật ký thay đổi, đơn vị thời gian người dùng gõ, tên danh mục làm khoá lọc, gập dấu',
   },
   'packs.js': {
-    tran: 11,
+    tran: 4,
     vi_sao: 'tên nhóm của kho gói là khoá lọc data-kho-nhom, nhãn hiện ra đã dịch qua tw()',
   },
   'ui-context.js': {
@@ -316,7 +321,7 @@ const NGOAI_LE_DU_LIEU = {
     vi_sao: 'regex phân loại câu người dùng nói (chờ, gọi, lệnh, chưa nói xong)',
   },
   'voice-turn.js': {
-    tran: 13,
+    tran: 10,
     vi_sao: 'danh sách từ người dùng nói: bảo chờ, bảo dừng, tiểu từ, liên từ',
   },
 };

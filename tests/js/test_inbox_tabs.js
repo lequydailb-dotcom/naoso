@@ -146,8 +146,8 @@ check(
 check(
   "'waiting for you' opens the Needs you list, by mouse or keyboard",
   /role="button" tabindex="0" data-go="you"/.test(tiles) &&
-    /C\.goWho\(g\.dataset\.go\)/.test(ST) &&
-    /e\.key === "Enter" \|\| e\.key === " "/.test(ST),
+    /inbox\.goWho\(tile\.dataset\.go\)/.test(ST) &&
+    /e\.key !== 'Enter' && e\.key !== ' '/.test(ST),
 );
 const bars = S.barsHtml(
   'By channel',
@@ -209,8 +209,8 @@ check(
 );
 check(
   'account: remembered in this browser, sent as account=, the per-channel list replaced by the per-account one',
-  /localStorage\.setItem\(ACC_KEY, _acc\)/.test(ST) &&
-    /"&account=" \+ encodeURIComponent\(_acc\)/.test(ST) &&
+  /writeStored\(ACC_KEY, account\)/.test(ST) &&
+    /'&account=' \+ encodeURIComponent\(account\)/.test(ST) &&
     /accountsHtml\(accs\)/.test(ST) &&
     !/ib\.st_by_ch"/.test(ST),
 );
@@ -220,9 +220,10 @@ check(
 );
 check(
   'period: the date range picker (quick ranges or days on the calendar), remembered in this browser, sent as from/to',
-  /window\.NaotaDateRange\.open\(rb, _range/.test(ST) &&
-    /localStorage\.setItem\(KEY/.test(ST) &&
-    /\/conversations\/insights\?" \+ \(d \? "from=" \+ d\.from \+ "&to=" \+ d\.to/.test(ST) &&
+  /window\.NaotaDateRange\.open\(rangeBtn, period/.test(ST) &&
+    /writeStored\(KEY, JSON\.stringify\(period\)\)/.test(ST) &&
+    /days \? 'from=' \+ days\.from \+ '&to=' \+ days\.to/.test(ST) &&
+    /'\/conversations\/insights\?' \+/.test(ST) &&
     /aria-haspopup="dialog"/.test(ST),
 );
 
@@ -238,71 +239,73 @@ check(
 );
 check(
   "one dropdown for the bot on duty, with 'No A.I. needed'; Cancel and Save only after a change",
-  /value="__none"/.test(KN) &&
-    /\(changed \? '<span class="kn-unsaved">'/.test(KN) &&
+  /var NO_AI = '__none';/.test(KN) &&
+    /\(changed \? saveControls\(\) : ''\)/.test(KN) &&
+    /kn-unsaved/.test(KN) &&
     /kn-cancel/.test(KN) &&
     /kn-save/.test(KN),
 );
 check(
   'a bot from another brain stays selectable, so Save never moves it silently',
-  /if \(cur && cur !== "__none" && !seen && a\)/.test(KN),
+  /if \(chosen && chosen !== NO_AI && !listed && account\)/.test(KN),
 );
-const DUTY = KN.slice(KN.indexOf('async function duty('), KN.indexOf('function after()'));
+const DUTY = KN.slice(KN.indexOf('async function assignBot('), KN.indexOf('function reloadAfterSave()'));
 check(
   "Save posts the bot to the account, and the 'No bot needed' mark when there is no bot",
-  /\/channels\/accounts\/" \+ encodeURIComponent\(a\.id\) \+ "\/bot"/.test(DUTY) &&
-    /\/channels\/no-bot"/.test(DUTY) &&
-    /val === "__none" \? "1" : "0"/.test(DUTY),
+  /'\/channels\/accounts\/' \+ encodeURIComponent\(account\.id\) \+ '\/bot'/.test(DUTY) &&
+    /'\/channels\/no-bot'/.test(DUTY) &&
+    /var declined = val === NO_AI;/.test(DUTY) &&
+    /on: declined \? '1' : '0'/.test(DUTY),
 );
 check(
   'Save has Undo back to the bot before, and says when the old bot was switched off',
-  /ib\.kn_saved_off/.test(KN) && /duty\(a, before\)\.then\(after\)/.test(KN),
+  /ib\.kn_saved_off/.test(KN) && /assignBot\(account, before\)\.then\(reloadAfterSave\)/.test(KN),
 );
 check(
   'per-chat switch: role=switch with its state, dimmed without a bot, POST /ai, Undo',
-  /role="switch" aria-checked="' \+ on/.test(KN) &&
-    /\(a\.bot_id \? "" : ' aria-disabled="true"'\)/.test(KN) &&
-    /\/conversations\/" \+ id \+ "\/ai"/.test(KN) &&
-    /on \? "0" : "1"/.test(KN),
+  /role="switch" aria-checked="\$\{on\}"/.test(KN) &&
+    /\$\{account\.bot_id \? '' : ' aria-disabled="true"'\}/.test(KN) &&
+    /'\/conversations\/' \+ id \+ '\/ai'/.test(KN) &&
+    /postAi\(id, !on\)/.test(KN),
 );
 check(
   'Allow appears when someone called the A.I. in a chat not allowed',
-  /c\.ai_pending && !on && a\.bot_id/.test(KN),
+  /chat\.ai_pending && !on && account\.bot_id/.test(KN),
 );
 check(
   "'Put an A.I. on several' ticks the places without a bot, one request each, says how many worked",
-  /\(a\.bot_id \? "" : " checked"\)/.test(KN) &&
-    /for \(var i = 0; i < ids\.length; i\+\+\)/.test(KN) &&
+  /\$\{account\.bot_id \? '' : ' checked'\}/.test(KN) &&
+    /for \(var id of ids\) \{\s*var account = members\.find[\s\S]{0,40}\s*var result = await assignBot\(account, botId\)/.test(KN) &&
     /ib\.kn_bulk_done/.test(KN) &&
     /ib\.kn_bulk_some/.test(KN),
 );
 check(
   'the account card (record, import, edit, delete) is the same one, from conversations.js',
-  /C\.accountCard\(a\)/.test(KN) &&
+  /ctx\.accountCard\(account\)/.test(KN) &&
     /accountCard: function \(account\) \{\s*return accountCard\(account\);\s*\}/.test(CV),
 );
 //: the card took the top of the pane; it now opens from an Info button in a popup.
-const PANE = KN.slice(KN.indexOf('function paintPane('), KN.indexOf('function chatRows('));
-const INFO = KN.slice(KN.indexOf('function openInfo('), KN.indexOf('function openBulk('));
+const PANE = KN.slice(KN.indexOf('function drawPane('), KN.indexOf('function chatRows('));
+const INFO = KN.slice(KN.indexOf('function showModal('), KN.indexOf('function openBulk('));
 check(
   'the pane no longer draws the account card; an Info button does, with a red dot when the account has an error',
   !/accountCard/.test(PANE) &&
     !/kn-card/.test(PANE) &&
     /class="s-btn-ghost kn-info" aria-haspopup="dialog"/.test(PANE) &&
-    /a\.loi \? '<span class="kn-info-bad"/.test(PANE) &&
-    /ib\.kn_info"/.test(PANE),
+    /account\.loi \? '<span class="kn-info-bad"/.test(PANE) &&
+    /ib\.kn_info'/.test(PANE),
 );
 check(
   'the Info popup: the same card, Bot settings when there is a bot, closes on X, Escape, outside, or a card button',
-  /C\.accountCard\(a\)/.test(INFO) &&
+  /ctx\.accountCard\(account\)/.test(INFO) &&
     /role="dialog" aria-modal="true"/.test(INFO) &&
-    /a\.bot_id \? '<div class="ht-form-acts"><button type="button" class="s-btn-ghost kn-botset">/.test(
+    /account\.bot_id\s*\? `<div class="ht-form-acts"><button type="button" class="s-btn-ghost kn-botset">/.test(
       INFO,
     ) &&
-    /e\.key === "Escape"/.test(INFO) &&
-    /e\.target === box/.test(INFO) &&
-    /\.ht-acc-acts button"\)\) setTimeout\(close, 0\)/.test(INFO) &&
-    /C\.openBot\(a\.bot_id\)/.test(INFO),
+    /e\.key === 'Escape'/.test(INFO) &&
+    /e\.target === overlay/.test(INFO) &&
+    /\.ht-acc-acts button'\);\s*if \(cardAction\) setTimeout\(popup\.dismiss, 0\)/.test(INFO) &&
+    /ctx\.openBot\(account\.bot_id\)/.test(INFO),
 );
 check(
   'no hint lines above the chat list; with no bot the switch is dimmed and says to pick one when pressed',
@@ -310,8 +313,8 @@ check(
     !('ib.kn_hint' in VI) &&
     !('ib.kn_hint_nobot' in VI) &&
     !('ib.kn_hint_nobot' in EN) &&
-    /\(a\.bot_id \? "" : ' aria-disabled="true"'\)/.test(KN) &&
-    /if \(ac && !ac\.bot_id\) \{\s*C\.toast\(t\("ib\.kn_need_bot"/.test(KN) &&
+    /\$\{account\.bot_id \? '' : ' aria-disabled="true"'\}/.test(KN) &&
+    /if \(account && !account\.bot_id\) \{\s*ctx\.toast\(tr\('ib\.kn_need_bot'/.test(KN) &&
     /\.ib-tg\[aria-disabled="true"\]/.test(CSS) &&
     !!VI['ib.kn_need_bot'] &&
     !!EN['ib.kn_need_bot'],
@@ -319,19 +322,19 @@ check(
 check(
   "a nick's groups and people come 20 a page, Previous / Next with 'from-to of n', search asks the server",
   /var PAGE = 20/.test(KN) &&
-    /"&offset=" \+ pg \* PAGE/.test(KN) &&
-    /if \(d\.total != null\) _total = d\.total/.test(KN) &&
+    /'&offset=' \+\s*wanted \* PAGE/.test(KN) &&
+    /if \(reply\.total != null\) view\.total = reply\.total/.test(KN) &&
     /ib\.kn_range/.test(KN) &&
-    /\(q \? "&q=" \+ encodeURIComponent\(q\) : ""\)/.test(KN) &&
-    /setTimeout\(function \(\) \{ loadChats\(_sel, 0\); \}, 300\)/.test(KN) &&
+    /\(query \? '&q=' \+ encodeURIComponent\(query\) : ''\)/.test(KN) &&
+    /setTimeout\(\(\) => fetchChats\(view\.picked, 0\), 300\)/.test(KN) &&
     !/limit=200/.test(KN),
 );
 check(
   'the channel list has its own search: name, channel or bot, without Vietnamese marks, only the sections redraw',
   /class="kn-tq"/.test(KN) &&
-    /\[a\.label, C\.channelName\(a\.channel\), a\.bot_name\]/.test(KN) &&
-    /normalize\("NFD"\)/.test(KN) &&
-    /secs\.innerHTML = sectionsHtml\(accs\(\)\)/.test(KN) &&
+    /\[account\.label, ctx\.channelName\(account\.channel\), account\.bot_name\]/.test(KN) &&
+    /normalize\('NFD'\)/.test(KN) &&
+    /sections\.innerHTML = channelSectionsHtml\(accounts\(\)\)/.test(KN) &&
     /ib\.kn_tree_none/.test(KN),
 );
 check(
@@ -343,7 +346,7 @@ check(
 check(
   'phones: the list, then the picked nick or Page with a back button',
   /kn-grid\.det \.kn-tree, \.kn-grid:not\(\.det\) \.kn-pane \{ display: none; \}/.test(CSS) &&
-    /_det = true; paint\(\)/.test(KN),
+    /view\.detail = true;\s*paint\(\)/.test(KN),
 );
 
 // ---- 3. wiring ----

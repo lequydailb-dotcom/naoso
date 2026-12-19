@@ -1,11 +1,13 @@
-"""Explicit owner compose consent and read-only current input authority.
+"""Owner consent to one compose run, and read-only checks of what it still covers.
 
-Consent is immutable M0-linked history with a separately revocable grant. This
-service never dispatches an operation/model or grants edit/activation authority.
-Current checks reuse the complete existing input-basis hash rather than copying
-the trial ledger into another authority store. Only authenticated operation
-creation may account for the host's own experiment generation mutation.
-"""
+A consent row is written once and stays tied to its M0 history; only the grant
+beside it can later be revoked. Nothing in this module starts an operation or a
+model, and nothing here hands out edit or activation rights.
+
+Live checks recompute the existing full input-basis hash rather than copying the
+trial ledger into a second store of authority. The single experiment-generation
+step tolerated here is the host's own, taken when it records an authenticated
+compose operation."""
 
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ from improvement_operation_schema import assert_installed
 from improvement_qualification_records import require_product_store
 from improvement_trial_records import _brain
 
+# The exact key set a compose_authorize event stores as its result.
 _META = {
     'authorization_id',
     'experiment_id',
@@ -39,484 +42,559 @@ _META = {
     'status',
 }
 
+# Phases in which an experiment can still take compose work.
+_OPEN_PHASES = ('probing', 'comparing')
+
+# Schema versions readable here; from 9 on the operation tables exist too.
+_READABLE_SCHEMAS = frozenset(range(8, 18))
+_SCHEMAS_WITH_OPERATIONS = frozenset(range(9, 18))
+
+# Error codes used at several call sites.
+_HISTORY_CHANGED = 'compose_permission_history_changed'
+_OUTCOME_CHANGED = 'compose_outcome_history_changed'
+_PUBLICATION_CHANGED = 'compose_publication_history_changed'
+_CONTROL_CHANGED = 'compose_control_history_changed'
+_REVOKED = 'compose_permission_revoked'
+
+_COMPOSITION_COLUMNS = (
+    'experiment_id',
+    'authorization_id',
+    'operation_id',
+    'result_id',
+    'input_hash',
+    'basis_hash',
+    'output_hash',
+    'decisions_hash',
+    'outcome',
+    'candidate_id',
+    'created_at',
+)
+_DEFINITION_COPIED = (
+    'contract_id',
+    'case_set_id',
+    'base_bundle_id',
+    'repeat_policy',
+    'timeout_seconds',
+)
+_CANDIDATE_REF = ('id', 'content_hash', 'patch_hash', 'provenance_hash')
+_REPORT_REF = ('id', 'report_hash', 'publication_id')
+_GUARD_KEYS = {'version', 'kind', 'experiment', 'input_hash', 'basis_hash'}
+
+
+def _require(ok, code, kind=None):
+    """Raise `kind(code)`, a ConflictError unless another type is given, when `ok` is false."""
+    if not ok:
+        raise (kind or IM.ConflictError)(code)
+
+
+# These modules import this one (directly or through others), so their classes
+# are looked up only when needed.
+
+
+def _experiment_records():
+    from improvement_experiments import ExperimentRecords
+
+    return ExperimentRecords
+
+
+def _operation_records():
+    from improvement_operation_records import OperationRecords
+
+    return OperationRecords
+
+
+def _composer_class():
+    from improvement_compositions import ComposerService
+
+    return ComposerService
+
+
+def _events_naming(db, brain_id, operation, field, value):
+    """Up to two events of `operation` whose stored result has `value` under `field`.
+
+    Two rows are enough to tell a single match from an ambiguous history."""
+    return db.execute(
+        'SELECT * FROM improvement_events WHERE brain_id=? AND operation=? '
+        'AND json_extract(result_json,?)=? LIMIT 2',
+        (brain_id, operation, '$.' + field, value),
+    ).fetchall()
+
+
+def _by_id(db, table, identifier, brain_id):
+    # `table` is always one of this module's literal table names.
+    return db.execute(
+        f'SELECT * FROM {table} WHERE id=? AND brain_id=?', (identifier, brain_id)
+    ).fetchone()
+
 
 def _permission_metadata(assets, connection, row):
-    events = list(
-        connection.execute(
-            "SELECT * FROM improvement_events WHERE brain_id=? AND operation='compose_authorize' "
-            "AND json_extract(result_json,'$.authorization_id')=? LIMIT 2",
-            (row['brain_id'], row['id']),
-        )
-    )
-    if len(events) != 1:
-        raise AssetUnavailable('compose_permission_history_unavailable')
-    event = events[0]
-    value = json.loads(event['result_json'])
-    if type(value) is not dict or set(value) != _META:
-        raise AssetUnavailable('compose_permission_history_changed')
-    _generation(value['experiment_generation'])
-    for key in ('input_hash', 'basis_hash', 'guard_blob_hash'):
-        _digest(value[key])
-    expected = {
+    """Consent metadata of one authorization row, proven by its single compose_authorize event."""
+    brain_id = row['brain_id']
+    found = _events_naming(connection, brain_id, 'compose_authorize', 'authorization_id', row['id'])
+    _require(len(found) == 1, 'compose_permission_history_unavailable', AssetUnavailable)
+    event = found[0]
+    recorded = json.loads(event['result_json'])
+    _require(type(recorded) is dict and set(recorded) == _META, _HISTORY_CHANGED, AssetUnavailable)
+    _generation(recorded['experiment_generation'])
+    _digest(recorded['input_hash'])
+    _digest(recorded['basis_hash'])
+    _digest(recorded['guard_blob_hash'])
+    as_granted = {
         'authorization_id': row['id'],
-        **{key: row[key] for key in ('experiment_id', 'context_id', 'input_hash', 'basis_hash')},
+        'experiment_id': row['experiment_id'],
+        'context_id': row['context_id'],
+        'input_hash': row['input_hash'],
+        'basis_hash': row['basis_hash'],
         'generation': 1,
         'status': 'active',
     }
-    if (
-        any(value.get(key) != item for key, item in expected.items())
-        or event['actor'] != row['actor']
-    ):
-        raise AssetUnavailable('compose_permission_history_changed')
-    payload = {
-        'experiment_id': row['experiment_id'],
-        'expected_generation': value['experiment_generation'],
+    faithful = all(recorded.get(name) == want for name, want in as_granted.items())
+    _require(faithful and event['actor'] == row['actor'], _HISTORY_CHANGED, AssetUnavailable)
+    replayed = assets._replay(
+        connection,
+        brain_id,
+        event['event_key'],
+        'compose_authorize',
+        {
+            'experiment_id': row['experiment_id'],
+            'expected_generation': recorded['experiment_generation'],
+        },
+    )
+    _require(replayed == recorded, _HISTORY_CHANGED, AssetUnavailable)
+    # Revocation moves the grant on, so report the grant's live values.
+    live = dict(recorded)
+    live['generation'] = row['generation']
+    live['status'] = row['status']
+    return live
+
+
+def _check_creation(db, assets, brain_id, request, operation, experiment, generation):
+    """The stored operation must equal the caller's row and have been created exactly once,
+    by an authenticated operation_create made at experiment generation `generation`."""
+    stored = _by_id(db, 'improvement_operations', operation['id'], brain_id)
+    _require(
+        stored is not None
+        and dict(stored) == dict(operation)
+        and json.loads(stored['request_json']) == request,
+        'compose_operation_changed',
+    )
+    at_creation = {
+        **_operation_records()._public(stored),
+        'status': 'pending',
+        'generation': 1,
+        'attempt': 0,
     }
-    if (
-        assets._replay(
-            connection, row['brain_id'], event['event_key'], 'compose_authorize', payload
+    creations = _events_naming(db, brain_id, 'operation_create', 'operation_id', stored['id'])
+    proven = False
+    if len(creations) == 1:
+        creation = {
+            'request': request,
+            'input_blob_hash': stored['input_blob_hash'],
+            'expected_generation': generation,
+        }
+        replayed = assets._replay(
+            db, brain_id, creations[0]['event_key'], 'operation_create', creation
         )
-        != value
-    ):
-        raise AssetUnavailable('compose_permission_history_changed')
-    return {**value, 'generation': row['generation'], 'status': row['status']}
+        proven = replayed == at_creation and experiment['updated_at'] == stored['created_at']
+    _require(proven, 'compose_operation_history_changed')
 
 
 def operation_permission(connection, assets, principal, request, *, operation=None):
-    """SQL-only compose admission shared with the actual metadata owner.
+    """SQL-only admission of a compose operation, shared with the real metadata owner.
 
-    This is not the source/blob guard: the concrete host must also call current.
-    No caller-supplied operation row or ambiguous creation history is accepted.
-    """
+    It does not guard sources or blobs: the concrete host must still call
+    `current`. A caller-made operation row and an ambiguous creation history are
+    both refused."""
     from improvement_operation_protocol import operation_request
-    from improvement_operation_records import OperationRecords
 
     request = operation_request(request)
-    if request['kind'] != 'compose':
-        raise ValueError('compose_operation_required')
-    brain = _brain(principal)
+    _require(request['kind'] == 'compose', 'compose_operation_required', ValueError)
+    brain_id = _brain(principal)
     require_product_store(assets, principal, connection=connection)
-    row = ComposePermissions._row(connection, brain, request['compose_authorization_id'])
-    metadata = _permission_metadata(assets, connection, row)
-    if row['status'] != 'active' or row['generation'] != 1:
-        raise PermissionError('compose_permission_revoked')
-    if any(
-        request[key] != row[key]
-        for key in ('experiment_id', 'context_id', 'definition_hash', 'input_hash')
-    ):
-        raise IM.ConflictError('compose_operation_permission_changed')
-    experiment = connection.execute(
-        'SELECT * FROM improvement_experiments WHERE id=? AND brain_id=?',
-        (row['experiment_id'], brain),
-    ).fetchone()
-    if experiment is None:
-        raise PermissionError('compose_experiment_unavailable')
-    generation = metadata['experiment_generation']
+    grant = ComposePermissions._row(connection, brain_id, request['compose_authorization_id'])
+    metadata = _permission_metadata(assets, connection, grant)
+    _require(grant['status'] == 'active' and grant['generation'] == 1, _REVOKED, PermissionError)
+    _require(
+        all(
+            request[name] == grant[name]
+            for name in ('experiment_id', 'context_id', 'definition_hash', 'input_hash')
+        ),
+        'compose_operation_permission_changed',
+    )
+    experiment = _by_id(connection, 'improvement_experiments', grant['experiment_id'], brain_id)
+    _require(experiment is not None, 'compose_experiment_unavailable', PermissionError)
+    wanted_generation = metadata['experiment_generation']
     if operation is not None:
-        actual = connection.execute(
-            'SELECT * FROM improvement_operations WHERE id=? AND brain_id=?',
-            (operation['id'], brain),
-        ).fetchone()
-        if (
-            actual is None
-            or dict(actual) != dict(operation)
-            or json.loads(actual['request_json']) != request
-        ):
-            raise IM.ConflictError('compose_operation_changed')
-        public = OperationRecords._public(actual)
-        initial = {**public, 'status': 'pending', 'generation': 1, 'attempt': 0}
-        events = list(
-            connection.execute(
-                "SELECT * FROM improvement_events WHERE brain_id=? AND operation='operation_create' "
-                "AND json_extract(result_json,'$.operation_id')=? LIMIT 2",
-                (brain, actual['id']),
-            )
+        _check_creation(
+            connection, assets, brain_id, request, operation, experiment, wanted_generation
         )
-        payload = {
-            'request': request,
-            'input_blob_hash': actual['input_blob_hash'],
-            'expected_generation': generation,
-        }
-        if (
-            len(events) != 1
-            or assets._replay(
-                connection, brain, events[0]['event_key'], 'operation_create', payload
-            )
-            != initial
-            or experiment['updated_at'] != actual['created_at']
-        ):
-            raise IM.ConflictError('compose_operation_history_changed')
-        generation += 1
-    if (
-        experiment['generation'] != generation
-        or experiment['phase'] not in ('probing', 'comparing')
-        or experiment['context_id'] != row['context_id']
-        or experiment['definition_hash'] != row['definition_hash']
-    ):
-        raise IM.ConflictError('compose_operation_state_changed')
-    return row, metadata
+        # Recording the operation advanced the experiment by one step.
+        wanted_generation += 1
+    _require(
+        experiment['generation'] == wanted_generation
+        and experiment['phase'] in _OPEN_PHASES
+        and experiment['context_id'] == grant['context_id']
+        and experiment['definition_hash'] == grant['definition_hash'],
+        'compose_operation_state_changed',
+    )
+    return grant, metadata
 
 
 class ComposePermissions:
+    """Compose consent of the owner: grant, revoke, inspect and re-check it live."""
+
     def __init__(self, plans, *, owner=None):
         if owner is not None:
-            from improvement_compositions import ComposerService
-
-            if type(owner) is not ComposerService or owner.plans is not plans:
+            composer = _composer_class()
+            if type(owner) is not composer or owner.plans is not plans:
                 raise TypeError('concrete_compose_owner_required')
-        self._owner = owner
+        self._composer = owner
         self.inputs = ComposeInputs(plans)
-        self.plans, self.assets, self.store, self.blobs = (
-            plans,
-            plans.assets,
-            plans.store,
-            plans.blobs,
-        )
+        self.plans = plans
+        self.assets = plans.assets
+        self.store = plans.store
+        self.blobs = plans.blobs
 
     @classmethod
     def from_existing(cls, assets):
-        """Metadata/revocation only; no plans, host, migrations or blob reads."""
+        """A view for metadata and revocation only: no plans, host, migrations or blob reads."""
         if type(assets) is not IM.ImprovementStore:
             raise TypeError('concrete_compose_store_required')
-        instance = cls.__new__(cls)
-        instance.plans, instance.inputs, instance._owner = None, None, None
-        instance.assets, instance.store, instance.blobs = assets, assets.store, assets.blobs
-        return instance
+        view = cls.__new__(cls)
+        view.plans = view.inputs = view._composer = None
+        view.assets = assets
+        view.store = assets.store
+        view.blobs = assets.blobs
+        return view
 
-    def _live(self):
+    def _require_live(self):
+        """Live work needs real plans and inputs, and an open composer when one was given."""
         from improvement_comparison_plans import ExperimentPlans
 
-        if type(self.plans) is not ExperimentPlans or type(self.inputs) is not ComposeInputs:
-            raise PermissionError('compose_live_authority_unavailable')
-        if self._owner is not None:
-            self._owner._open()
+        _require(
+            type(self.plans) is ExperimentPlans and type(self.inputs) is ComposeInputs,
+            'compose_live_authority_unavailable',
+            PermissionError,
+        )
+        if self._composer is not None:
+            self._composer._open()
+
+    def _has_compose_tables(self):
+        return IM._schema_version(self.store) >= 8
+
+    def _require_schema(self):
+        _require(self._has_compose_tables(), 'compose_permission_unavailable', PermissionError)
 
     def scope(self, principal, experiment_id, authorization_id=None):
-        """Authenticate the path before any live workflow or native verifier."""
-        from improvement_experiments import ExperimentRecords
-
-        brain = _brain(principal)
+        """Check the experiment (and authorization) path before any live workflow or native
+        verifier gets to run."""
+        records = _experiment_records()
+        brain_id = _brain(principal)
         _identifier(experiment_id)
-        ExperimentRecords(self.assets)._available()
-        with closing(self.store._conn()) as connection:
-            row = ExperimentRecords._row(connection, brain, experiment_id)
-            ExperimentRecords._public(row)
-            if authorization_id is not None:
-                _identifier(authorization_id)
-                self._installed()
-                permission = self._row(connection, brain, authorization_id)
-                if permission['experiment_id'] != experiment_id:
-                    raise PermissionError('experiment_compose_permission_unavailable')
+        records(self.assets)._available()
+        with closing(self.store._conn()) as db:
+            records._public(records._row(db, brain_id, experiment_id))
+            if authorization_id is None:
+                return
+            _identifier(authorization_id)
+            self._require_schema()
+            grant = self._row(db, brain_id, authorization_id)
+            _require(
+                grant['experiment_id'] == experiment_id,
+                'experiment_compose_permission_unavailable',
+                PermissionError,
+            )
+
+    # Answering a repeated owner control from history.
+
+    def _earlier_result(self, db, brain_id, control, event_key, event, request, ids):
+        """What an identical earlier control returned, or None when there was none."""
+        experiment_id, authorization_id = ids
+        earlier = self.assets._replay(db, brain_id, event_key, event, request)
+        if earlier is None:
+            return None
+        if control == 'compose-authorize':
+            earlier = self._metadata(db, self._row(db, brain_id, earlier['authorization_id']))
+        _require(earlier.get('experiment_id') == experiment_id, _CONTROL_CHANGED)
+        _require(
+            authorization_id is None or earlier.get('authorization_id') == authorization_id,
+            _CONTROL_CHANGED,
+        )
+        return earlier
+
+    def _recorded_start(self, db, brain_id, event_key, request, ids):
+        """A compose start already saved for this control, reported as recorded, or None."""
+        experiment_id, authorization_id = ids
+        start_key = _composer_class()._start_key(brain_id, event_key)
+        started = self.assets._replay(db, brain_id, start_key, 'compose_generate_start', request)
+        if started is None:
+            return None
+        stored = _by_id(db, 'improvement_operations', started['operation_id'], brain_id)
+        _require(stored is not None, 'compose_operation_unavailable', PermissionError)
+        public = _operation_records()._public(stored)
+        stored_request = json.loads(stored['request_json'])
+        _require(
+            public['experiment_id'] == experiment_id
+            and public['kind'] == 'compose'
+            and stored_request['compose_authorization_id'] == authorization_id
+            and started['authorization_id'] == authorization_id
+            and started['experiment_id'] == experiment_id,
+            _CONTROL_CHANGED,
+        )
+        return {**started, 'status': 'operation_recorded', 'operation_status': stored['status']}
 
     def replay_control(self, principal, experiment_id, operation, data):
-        """Cold saved owner intent only; no host, source, writer or redispatch."""
-        from improvement_compositions import ComposerService
-        from improvement_experiments import ExperimentRecords
-        from improvement_operation_records import OperationRecords
-
+        """Answer a saved owner control from history alone: no host, source, writer or new
+        dispatch. Returns (True, saved) on a hit, else (False, None) once new work may start."""
         if operation not in ('compose', 'compose-authorize', 'compose-preview'):
             raise ValueError('invalid_experiment_control')
-        authorization_id = data.get('authorization_id') if operation == 'compose' else None
+        composing = operation == 'compose'
+        authorization_id = data.get('authorization_id') if composing else None
         self.scope(principal, experiment_id, authorization_id)
-        self._installed()
-        brain, generation = _brain(principal), data['expected_generation']
-        with closing(self.store._conn()) as connection:
-            experiment = ExperimentRecords._row(connection, brain, experiment_id)
-            authorization = None
-            if operation == 'compose':
-                authorization = self._metadata(
-                    connection, self._row(connection, brain, authorization_id)
-                )
-                payload = {'authorization_id': authorization_id, 'expected_generation': generation}
+        self._require_schema()
+        brain_id = _brain(principal)
+        generation = data['expected_generation']
+        ids = (experiment_id, authorization_id)
+        with closing(self.store._conn()) as db:
+            experiment = _experiment_records()._row(db, brain_id, experiment_id)
+            consent = None
+            if composing:
+                consent = self._metadata(db, self._row(db, brain_id, authorization_id))
                 event = 'compose_generate'
+                request = {'authorization_id': authorization_id, 'expected_generation': generation}
             else:
-                payload = {'experiment_id': experiment_id, 'expected_generation': generation}
                 event = 'compose_authorize'
+                request = {'experiment_id': experiment_id, 'expected_generation': generation}
             if operation != 'compose-preview':
-                saved = self.assets._replay(connection, brain, data['event_key'], event, payload)
-                if saved is not None:
-                    if operation == 'compose-authorize':
-                        saved = self._metadata(
-                            connection, self._row(connection, brain, saved['authorization_id'])
-                        )
-                    if saved.get('experiment_id') != experiment_id or (
-                        authorization_id is not None
-                        and saved.get('authorization_id') != authorization_id
-                    ):
-                        raise IM.ConflictError('compose_control_history_changed')
-                    return True, saved
-            if operation == 'compose':
-                started = self.assets._replay(
-                    connection,
-                    brain,
-                    ComposerService._start_key(brain, data['event_key']),
-                    'compose_generate_start',
-                    payload,
+                earlier = self._earlier_result(
+                    db, brain_id, operation, data['event_key'], event, request, ids
                 )
+                if earlier is not None:
+                    return True, earlier
+            if composing:
+                started = self._recorded_start(db, brain_id, data['event_key'], request, ids)
                 if started is not None:
-                    row = connection.execute(
-                        'SELECT * FROM improvement_operations WHERE id=? AND brain_id=?',
-                        (started['operation_id'], brain),
-                    ).fetchone()
-                    if row is None:
-                        raise PermissionError('compose_operation_unavailable')
-                    public = OperationRecords._public(row)
-                    request = json.loads(row['request_json'])
-                    if (
-                        public['experiment_id'] != experiment_id
-                        or public['kind'] != 'compose'
-                        or request['compose_authorization_id'] != authorization_id
-                        or started['authorization_id'] != authorization_id
-                        or started['experiment_id'] != experiment_id
-                    ):
-                        raise IM.ConflictError('compose_control_history_changed')
-                    return True, {
-                        **started,
-                        'status': 'operation_recorded',
-                        'operation_status': row['status'],
-                    }
-            # A closed/stale intent cannot wake a live factory just because no
-            # matching historical event exists. New live work repeats all guards.
-            if experiment['phase'] not in ('probing', 'comparing'):
-                raise IM.ConflictError('experiment_stopping')
-            if self.assets._policy(connection, brain)['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            if authorization is not None:
-                if authorization['status'] != 'active' or authorization['generation'] != 1:
-                    raise PermissionError('compose_permission_revoked')
-                if authorization['experiment_generation'] != generation:
-                    raise IM.ConflictError('compose_permission_generation_changed')
-            if experiment['generation'] != generation:
-                raise IM.ConflictError('experiment_state_stale')
+                    return True, started
+            # Finding no history must never let a closed or stale intent wake a live
+            # factory; brand new work goes through every guard again.
+            _require(experiment['phase'] in _OPEN_PHASES, 'experiment_stopping')
+            _require(
+                self.assets._policy(db, brain_id)['mode'] != 'off',
+                'improvement_disabled',
+                PermissionError,
+            )
+            if consent is not None:
+                _require(
+                    consent['status'] == 'active' and consent['generation'] == 1,
+                    _REVOKED,
+                    PermissionError,
+                )
+                _require(
+                    consent['experiment_generation'] == generation,
+                    'compose_permission_generation_changed',
+                )
+            _require(experiment['generation'] == generation, 'experiment_state_stale')
             return False, None
 
-    def policy(self, principal, experiment_id):
-        from improvement_experiments import ExperimentRecords
+    # Read-only views.
 
+    def policy(self, principal, experiment_id):
+        records = _experiment_records()
         self.scope(principal, experiment_id)
-        with closing(self.store._conn()) as connection:
-            row = ExperimentRecords._row(connection, _brain(principal), experiment_id)
-            public = ExperimentRecords._public(row)
-            value = json.loads(row['definition_json'])
-            count = value['decision_policy']['multiple_tests']
-            return {
+        with closing(self.store._conn()) as db:
+            stored = records._row(db, _brain(principal), experiment_id)
+            definition_hash = records._public(stored)['definition_hash']
+            definition = json.loads(stored['definition_json'])
+            tests = definition['decision_policy']['multiple_tests']
+            view = {
                 'experiment_id': experiment_id,
-                'definition_hash': public['definition_hash'],
-                'multiple_tests': count,
-                'candidate_policy': 'two_proposals_and_one_compose'
-                if count == 3
-                else 'two_proposals',
-                **{
-                    key: value[key]
-                    for key in (
-                        'contract_id',
-                        'case_set_id',
-                        'base_bundle_id',
-                        'repeat_policy',
-                        'timeout_seconds',
-                    )
-                },
-                'native_capability': 'unknown',
-                'business_proof': False,
+                'definition_hash': definition_hash,
+                'multiple_tests': tests,
+                'candidate_policy': (
+                    'two_proposals_and_one_compose' if tests == 3 else 'two_proposals'
+                ),
             }
+            for name in _DEFINITION_COPIED:
+                view[name] = definition[name]
+            view['native_capability'] = 'unknown'
+            view['business_proof'] = False
+            return view
+
+    def _publication(self, db, brain_id, experiment_id, stored):
+        """One composition row, proven by its single compose_generate event."""
+        consent = self._metadata(db, self._row(db, brain_id, stored['authorization_id']))
+        published = _events_naming(db, brain_id, 'compose_generate', 'composition_id', stored['id'])
+        _require(len(published) == 1, _PUBLICATION_CHANGED)
+        saved = self.assets._replay(
+            db,
+            brain_id,
+            published[0]['event_key'],
+            'compose_generate',
+            {
+                'authorization_id': stored['authorization_id'],
+                'expected_generation': consent['experiment_generation'],
+            },
+        )
+        kept = stored['outcome'] == 'keep_base'
+        _require(
+            bool(saved)
+            and saved.get('experiment_id') == experiment_id
+            and saved.get('operation_id') == stored['operation_id']
+            and saved.get('result_id') == stored['result_id']
+            and saved.get('composition_id') == stored['id']
+            and saved.get('status') == ('keep_base' if kept else 'candidate_staged'),
+            _PUBLICATION_CHANGED,
+        )
+        reference = {'composition_id': stored['id']}
+        for column in _COMPOSITION_COLUMNS:
+            reference[column] = stored[column]
+        reference['authority_status'] = 'not_checked'
+        reference['business_proof'] = False
+        return reference
 
     def compositions(self, principal, experiment_id):
-        """Bounded immutable publication references, never decrypted evidence."""
+        """Immutable publication references, at most one, never decrypted evidence."""
         self.scope(principal, experiment_id)
-        if IM._schema_version(self.store) < 8:
+        if not self._has_compose_tables():
             return []
-        brain = _brain(principal)
-        with closing(self.store._conn()) as connection:
-            rows = list(
-                connection.execute(
-                    'SELECT * FROM improvement_compositions WHERE experiment_id=? AND brain_id=? LIMIT 2',
-                    (experiment_id, brain),
-                )
+        brain_id = _brain(principal)
+        with closing(self.store._conn()) as db:
+            published = db.execute(
+                'SELECT * FROM improvement_compositions '
+                'WHERE experiment_id=? AND brain_id=? LIMIT 2',
+                (experiment_id, brain_id),
+            ).fetchall()
+            _require(len(published) <= 1, _PUBLICATION_CHANGED)
+            return [self._publication(db, brain_id, experiment_id, item) for item in published]
+
+    def _final_status(self, db, brain_id, final, start_key, request, expected, publications):
+        """Status and publication proven by the final compose_generate event."""
+        final_key = final['event_key']
+        saved = self.assets._replay(db, brain_id, final_key, 'compose_generate', request)
+        _require(start_key == _composer_class()._start_key(brain_id, final_key), _OUTCOME_CHANGED)
+        _require(
+            all(
+                saved.get(name) == expected[name]
+                for name in ('authorization_id', 'experiment_id', 'operation_id')
+            ),
+            _OUTCOME_CHANGED,
+        )
+        status = saved.get('status')
+        if status in ('keep_base', 'candidate_staged'):
+            single = len(publications) == 1
+            _require(
+                single and publications[0]['composition_id'] == saved.get('composition_id'),
+                _OUTCOME_CHANGED,
             )
-            if len(rows) > 1:
-                raise IM.ConflictError('compose_publication_history_changed')
-            result = []
-            for row in rows:
-                authorization = self._metadata(
-                    connection, self._row(connection, brain, row['authorization_id'])
-                )
-                events = list(
-                    connection.execute(
-                        "SELECT * FROM improvement_events WHERE brain_id=? AND operation='compose_generate' "
-                        "AND json_extract(result_json,'$.composition_id')=? LIMIT 2",
-                        (brain, row['id']),
-                    )
-                )
-                if len(events) != 1:
-                    raise IM.ConflictError('compose_publication_history_changed')
-                payload = {
-                    'authorization_id': row['authorization_id'],
-                    'expected_generation': authorization['experiment_generation'],
-                }
-                saved = self.assets._replay(
-                    connection, brain, events[0]['event_key'], 'compose_generate', payload
-                )
-                if (
-                    not saved
-                    or saved.get('experiment_id') != experiment_id
-                    or saved.get('operation_id') != row['operation_id']
-                    or saved.get('result_id') != row['result_id']
-                    or saved.get('composition_id') != row['id']
-                    or saved.get('status')
-                    != ('keep_base' if row['outcome'] == 'keep_base' else 'candidate_staged')
-                ):
-                    raise IM.ConflictError('compose_publication_history_changed')
-                result.append(
-                    {
-                        'composition_id': row['id'],
-                        **{
-                            key: row[key]
-                            for key in (
-                                'experiment_id',
-                                'authorization_id',
-                                'operation_id',
-                                'result_id',
-                                'input_hash',
-                                'basis_hash',
-                                'output_hash',
-                                'decisions_hash',
-                                'outcome',
-                                'candidate_id',
-                                'created_at',
-                            )
-                        },
-                        'authority_status': 'not_checked',
-                        'business_proof': False,
-                    }
-                )
-            return result
+            return status, publications[0]
+        # Anything else must be a clean failure that published nothing.
+        _require(
+            status in ('invalid_output', 'native_incomplete')
+            and saved.get('candidates') == []
+            and not publications,
+            _OUTCOME_CHANGED,
+        )
+        return status, None
+
+    def _outcome(self, db, brain_id, experiment_id, stored, events, publications):
+        """The one compose disposition: its start, and its end once there is one."""
+        public = _operation_records()._public(stored)
+        stored_request = json.loads(stored['request_json'])
+        grant = self._row(db, brain_id, stored_request['compose_authorization_id'])
+        consent = self._metadata(db, grant)
+        _require(
+            consent['experiment_id'] == experiment_id
+            and consent['context_id'] == public['context_id']
+            and consent['input_hash'] == public['input_hash']
+            and stored_request['definition_hash'] == grant['definition_hash'],
+            _OUTCOME_CHANGED,
+        )
+        request = {
+            'authorization_id': consent['authorization_id'],
+            'expected_generation': consent['experiment_generation'],
+        }
+        starts = [item for item in events if item['operation'] == 'compose_generate_start']
+        finals = [item for item in events if item['operation'] == 'compose_generate']
+        _require(len(starts) == 1 and len(finals) <= 1, _OUTCOME_CHANGED)
+        start_key = starts[0]['event_key']
+        expected = {
+            'authorization_id': consent['authorization_id'],
+            'experiment_id': experiment_id,
+            'operation_id': public['operation_id'],
+            'input_hash': public['input_hash'],
+            'generation': consent['experiment_generation'] + 1,
+        }
+        started = self.assets._replay(db, brain_id, start_key, 'compose_generate_start', request)
+        _require(started == expected, _OUTCOME_CHANGED)
+        if finals:
+            status, publication = self._final_status(
+                db, brain_id, finals[0], start_key, request, expected, publications
+            )
+        else:
+            _require(not publications, _OUTCOME_CHANGED)
+            status, publication = 'operation_recorded', None
+        shown = publication or {}
+        return {
+            'experiment_id': experiment_id,
+            'authorization_id': consent['authorization_id'],
+            'authorization_status': consent['status'],
+            'authorization_generation': consent['generation'],
+            'operation_id': public['operation_id'],
+            'operation_status': public['status'],
+            'status': status,
+            'input_hash': consent['input_hash'],
+            'basis_hash': consent['basis_hash'],
+            'composition_id': shown.get('composition_id'),
+            'result_id': shown.get('result_id'),
+            'candidate_id': shown.get('candidate_id'),
+            'authority_status': 'not_checked',
+            'business_proof': False,
+        }
 
     def outcomes(self, principal, experiment_id):
-        """One recorded compose disposition, including starts without publication.
+        """The recorded compose disposition, a start without publication included.
 
-        Read existing authenticated events and role metadata only. A saved start
-        is historical, never permission to resume or an inferred live owner.
-        """
-        from improvement_operation_records import OperationRecords
-        from improvement_compositions import ComposerService
-
+        Only authenticated events and role metadata are read. A saved start is
+        history: it is neither leave to resume nor a sign of a live owner."""
         self.scope(principal, experiment_id)
-        if IM._schema_version(self.store) < 8:
+        if not self._has_compose_tables():
             return []
-        brain = _brain(principal)
+        brain_id = _brain(principal)
         publications = self.compositions(principal, experiment_id)
-        with closing(self.store._conn()) as connection:
-            rows = list(
-                connection.execute(
-                    'SELECT * FROM improvement_operations WHERE brain_id=? AND experiment_id=? '
-                    "AND kind='compose' LIMIT 2",
-                    (brain, experiment_id),
-                )
-            )
-            events = list(
-                connection.execute(
-                    'SELECT * FROM improvement_events WHERE brain_id=? '
-                    "AND operation IN ('compose_generate_start','compose_generate') "
-                    "AND json_extract(result_json,'$.experiment_id')=? LIMIT 3",
-                    (brain, experiment_id),
-                )
-            )
-            if len(rows) > 1 or len(events) > 2:
-                raise IM.ConflictError('compose_outcome_history_changed')
-            if not rows:
-                if events or publications:
-                    raise IM.ConflictError('compose_outcome_history_changed')
+        with closing(self.store._conn()) as db:
+            operations = db.execute(
+                'SELECT * FROM improvement_operations '
+                "WHERE brain_id=? AND experiment_id=? AND kind='compose' LIMIT 2",
+                (brain_id, experiment_id),
+            ).fetchall()
+            events = db.execute(
+                'SELECT * FROM improvement_events WHERE brain_id=? '
+                "AND operation IN ('compose_generate_start','compose_generate') "
+                "AND json_extract(result_json,'$.experiment_id')=? LIMIT 3",
+                (brain_id, experiment_id),
+            ).fetchall()
+            _require(len(operations) <= 1 and len(events) <= 2, _OUTCOME_CHANGED)
+            if not operations:
+                _require(not events and not publications, _OUTCOME_CHANGED)
                 return []
-            row = rows[0]
-            public = OperationRecords._public(row)
-            request = json.loads(row['request_json'])
-            permission = self._row(connection, brain, request['compose_authorization_id'])
-            authorization = self._metadata(connection, permission)
-            if (
-                authorization['experiment_id'] != experiment_id
-                or authorization['context_id'] != public['context_id']
-                or authorization['input_hash'] != public['input_hash']
-                or request['definition_hash'] != permission['definition_hash']
-            ):
-                raise IM.ConflictError('compose_outcome_history_changed')
-            payload = {
-                'authorization_id': authorization['authorization_id'],
-                'expected_generation': authorization['experiment_generation'],
-            }
-            starts = [event for event in events if event['operation'] == 'compose_generate_start']
-            finals = [event for event in events if event['operation'] == 'compose_generate']
-            if len(starts) != 1 or len(finals) > 1:
-                raise IM.ConflictError('compose_outcome_history_changed')
-            start = self.assets._replay(
-                connection, brain, starts[0]['event_key'], 'compose_generate_start', payload
+            outcome = self._outcome(
+                db, brain_id, experiment_id, operations[0], events, publications
             )
-            expected = {
-                'authorization_id': authorization['authorization_id'],
-                'experiment_id': experiment_id,
-                'operation_id': public['operation_id'],
-                'input_hash': public['input_hash'],
-                'generation': authorization['experiment_generation'] + 1,
-            }
-            if start != expected:
-                raise IM.ConflictError('compose_outcome_history_changed')
-            status, publication = 'operation_recorded', None
-            if finals:
-                final = finals[0]
-                saved = self.assets._replay(
-                    connection, brain, final['event_key'], 'compose_generate', payload
-                )
-                if starts[0]['event_key'] != ComposerService._start_key(
-                    brain, final['event_key']
-                ) or any(
-                    saved.get(key) != expected[key]
-                    for key in ('authorization_id', 'experiment_id', 'operation_id')
-                ):
-                    raise IM.ConflictError('compose_outcome_history_changed')
-                status = saved.get('status')
-                if status in ('keep_base', 'candidate_staged'):
-                    if len(publications) != 1 or publications[0]['composition_id'] != saved.get(
-                        'composition_id'
-                    ):
-                        raise IM.ConflictError('compose_outcome_history_changed')
-                    publication = publications[0]
-                elif (
-                    status not in ('invalid_output', 'native_incomplete')
-                    or saved.get('candidates') != []
-                    or publications
-                ):
-                    raise IM.ConflictError('compose_outcome_history_changed')
-            elif publications:
-                raise IM.ConflictError('compose_outcome_history_changed')
-            return [
-                {
-                    'experiment_id': experiment_id,
-                    'authorization_id': authorization['authorization_id'],
-                    'authorization_status': authorization['status'],
-                    'authorization_generation': authorization['generation'],
-                    'operation_id': public['operation_id'],
-                    'operation_status': public['status'],
-                    'status': status,
-                    'input_hash': authorization['input_hash'],
-                    'basis_hash': authorization['basis_hash'],
-                    'composition_id': publication['composition_id'] if publication else None,
-                    'result_id': publication['result_id'] if publication else None,
-                    'candidate_id': publication['candidate_id'] if publication else None,
-                    'authority_status': 'not_checked',
-                    'business_proof': False,
-                }
-            ]
+            return [outcome]
+
+    # Preview.
 
     def preview(self, principal, experiment_id, *, expected_generation, event_key):
-        self._live()
+        self._require_live()
         self.scope(principal, experiment_id)
-        payload = {'experiment_id': experiment_id, 'expected_generation': expected_generation}
-        with closing(self.store._conn()) as connection:
-            old = self.assets._replay(
-                connection, _brain(principal), event_key, 'compose_preview', payload
-            )
+        brain_id = _brain(principal)
+        request = {'experiment_id': experiment_id, 'expected_generation': expected_generation}
+        with closing(self.store._conn()) as db:
+            # Replaying first refuses a key already used for a different request.
+            self.assets._replay(db, brain_id, event_key, 'compose_preview', request)
         built = self.inputs.build(principal, experiment_id, expected_generation=expected_generation)
-        basis = self._load(_brain(principal), built['basis_hash'])
-        result = {
+        basis = self._load(brain_id, built['basis_hash'])
+        shown = {
             'experiment_id': experiment_id,
             'generation': expected_generation,
             'input_hash': built['input_hash'],
@@ -526,342 +604,381 @@ class ComposePermissions:
             'native_capability': 'unknown',
             'business_proof': False,
         }
-        with self.store._Tx(self.store) as connection:
-            before = self._capture(connection, principal, experiment_id, expected_generation)
-            observed, _ = self.plans.authoring.observe(principal, before['authoring']['target'])
-            if (
-                self._authority_hash(before) != basis['authority_snapshot_hash']
-                or observed['source_authority_hash'] != basis['source_authority_hash']
-            ):
-                raise IM.ConflictError('compose_preview_changed')
-            self._fence(connection, principal, before, observed)
-            old = self.assets._replay(
-                connection, _brain(principal), event_key, 'compose_preview', payload
+        with self.store._Tx(self.store) as db:
+            snapshot = self._capture(db, principal, experiment_id, expected_generation)
+            observed, _content = self.plans.authoring.observe(
+                principal, snapshot['authoring']['target']
             )
-            if old is not None and old != result:
-                raise IM.ConflictError('compose_preview_changed')
-            self._live()
-            if old is None:
-                self.assets._event(
-                    connection, principal, event_key, 'compose_preview', payload, result
-                )
-            self.inputs._fence(connection, principal, before)
-        return result
+            _require(
+                self._authority_hash(snapshot) == basis['authority_snapshot_hash']
+                and observed['source_authority_hash'] == basis['source_authority_hash'],
+                'compose_preview_changed',
+            )
+            self._fence(db, principal, snapshot, observed)
+            earlier = self.assets._replay(db, brain_id, event_key, 'compose_preview', request)
+            _require(earlier is None or earlier == shown, 'compose_preview_changed')
+            self._require_live()
+            if earlier is None:
+                self.assets._event(db, principal, event_key, 'compose_preview', request, shown)
+            self.inputs._fence(db, principal, snapshot)
+        return shown
 
-    def _installed(self):
-        if IM._schema_version(self.store) < 8:
-            raise PermissionError('compose_permission_unavailable')
+    # Storage.
 
     def _connection(self, connection):
+        """Accept only a plain connection to this store's own database file, at a schema
+        version this module can read."""
         if type(connection) is not sqlite3.Connection:
             raise TypeError('concrete_compose_connection_required')
-        databases = connection.execute('PRAGMA database_list').fetchall()
-        if (
-            len(databases) != 1
-            or databases[0][1] != 'main'
-            or not databases[0][2]
-            or Path(databases[0][2]).resolve() != self.store.path.resolve()
-        ):
-            raise ValueError('compose_connection_mismatch')
-        version = connection.execute('SELECT version FROM improvement_schema WHERE id=1').fetchone()
-        if not version or version[0] not in (8, 9, 10, 11, 12, 13, 14, 15, 16, 17):
-            raise IM.SchemaError('unsupported_improvement_schema')
-        if version[0] in (9, 10, 11, 12, 13, 14, 15, 16, 17):
+        attached = connection.execute('PRAGMA database_list').fetchall()
+        _require(len(attached) == 1, 'compose_connection_mismatch', ValueError)
+        schema_name, file_name = attached[0][1], attached[0][2]
+        _require(
+            schema_name == 'main'
+            and bool(file_name)
+            and Path(file_name).resolve() == self.store.path.resolve(),
+            'compose_connection_mismatch',
+            ValueError,
+        )
+        found = connection.execute('SELECT version FROM improvement_schema WHERE id=1').fetchone()
+        _require(
+            bool(found) and found[0] in _READABLE_SCHEMAS,
+            'unsupported_improvement_schema',
+            IM.SchemaError,
+        )
+        if found[0] in _SCHEMAS_WITH_OPERATIONS:
             assert_installed(connection)
 
     @staticmethod
     def _row(connection, brain, identifier):
-        row = connection.execute(
-            'SELECT a.*,g.generation,g.status FROM improvement_compose_authorizations a '
-            'JOIN improvement_compose_grants g ON g.authorization_id=a.id AND g.brain_id=a.brain_id '
+        joined = connection.execute(
+            'SELECT a.*,g.generation,g.status '
+            'FROM improvement_compose_authorizations a '
+            'JOIN improvement_compose_grants g '
+            'ON g.authorization_id=a.id AND g.brain_id=a.brain_id '
             'WHERE a.id=? AND a.brain_id=?',
             (identifier, brain),
         ).fetchone()
-        if row is None:
-            raise PermissionError('compose_permission_unavailable')
-        return dict(row)
+        _require(joined is not None, 'compose_permission_unavailable', PermissionError)
+        return dict(joined)
 
-    def _metadata(self, connection, row):
-        return _permission_metadata(self.assets, connection, row)
+    def _metadata(self, db, grant):
+        return _permission_metadata(self.assets, db, grant)
 
     def get(self, principal, authorization_id):
-        brain = _brain(principal)
+        brain_id = _brain(principal)
         _identifier(authorization_id)
-        self._installed()
-        with closing(self.store._conn()) as connection:
-            return self._metadata(connection, self._row(connection, brain, authorization_id))
+        self._require_schema()
+        with closing(self.store._conn()) as db:
+            return self._metadata(db, self._row(db, brain_id, authorization_id))
 
     def list(self, principal, experiment_id):
-        brain = _brain(principal)
+        brain_id = _brain(principal)
         _identifier(experiment_id)
         self.scope(principal, experiment_id)
-        if IM._schema_version(self.store) < 8:
+        if not self._has_compose_tables():
             return []
-        with closing(self.store._conn()) as connection:
-            identifiers = [
-                row[0]
-                for row in connection.execute(
+        with closing(self.store._conn()) as db:
+            # One past the cap, so an overflowing history is refused, not cut short.
+            ids = [
+                entry[0]
+                for entry in db.execute(
                     'SELECT id FROM improvement_compose_authorizations '
                     'WHERE experiment_id=? AND brain_id=? ORDER BY created_at,id LIMIT 101',
-                    (experiment_id, brain),
+                    (experiment_id, brain_id),
                 )
             ]
-            if len(identifiers) > 100:
-                raise IM.ConflictError('compose_permission_history_bound')
-            return [
-                self._metadata(connection, self._row(connection, brain, identifier))
-                for identifier in identifiers
-            ]
+            _require(len(ids) <= 100, 'compose_permission_history_bound')
+            return [self._metadata(db, self._row(db, brain_id, each)) for each in ids]
 
     def revoke(self, principal, authorization_id, *, expected_generation, event_key):
-        brain = _brain(principal)
+        brain_id = _brain(principal)
         _identifier(authorization_id)
         _generation(expected_generation)
-        self._installed()
-        payload = {'authorization_id': authorization_id, 'expected_generation': expected_generation}
-        with self.store._Tx(self.store) as connection:
-            old = self.assets._replay(connection, brain, event_key, 'compose_revoke', payload)
-            if old is not None:
-                return old
-            row = self._row(connection, brain, authorization_id)
-            if row['generation'] != expected_generation or row['status'] != 'active':
-                raise IM.ConflictError('compose_permission_stale')
-            connection.execute(
-                "UPDATE improvement_compose_grants SET generation=generation+1,status='revoked',revoked_at=? "
-                'WHERE authorization_id=? AND brain_id=?',
-                (time.time(), authorization_id, brain),
+        self._require_schema()
+        request = {'authorization_id': authorization_id, 'expected_generation': expected_generation}
+        with self.store._Tx(self.store) as db:
+            earlier = self.assets._replay(db, brain_id, event_key, 'compose_revoke', request)
+            if earlier is not None:
+                return earlier
+            grant = self._row(db, brain_id, authorization_id)
+            _require(
+                grant['generation'] == expected_generation and grant['status'] == 'active',
+                'compose_permission_stale',
             )
-            result = self._metadata(connection, self._row(connection, brain, authorization_id))
-            self.assets._event(connection, principal, event_key, 'compose_revoke', payload, result)
-            return result
+            db.execute(
+                'UPDATE improvement_compose_grants '
+                "SET generation=generation+1,status='revoked',revoked_at=? "
+                'WHERE authorization_id=? AND brain_id=?',
+                (time.time(), authorization_id, brain_id),
+            )
+            revoked = self._metadata(db, self._row(db, brain_id, authorization_id))
+            self.assets._event(db, principal, event_key, 'compose_revoke', request, revoked)
+            return revoked
 
-    def _capture(self, connection, principal, experiment_id, generation):
-        self._live()
-        before = self.inputs._snapshot(connection, principal, experiment_id, generation)
-        for comparison in before['comparisons']:
-            comparison['policy'] = self.inputs.reports._policy(before['prepared'][0])
-        return before
+    # The live authority snapshot.
+
+    def _capture(self, db, principal, experiment_id, generation):
+        self._require_live()
+        snapshot = self.inputs._snapshot(db, principal, experiment_id, generation)
+        definition = snapshot['prepared'][0]
+        for comparison in snapshot['comparisons']:
+            # Remember which policy each comparison is being checked under.
+            comparison['policy'] = self.inputs.reports._policy(definition)
+        return snapshot
 
     @staticmethod
-    def _authority_hash(before):
-        # Exactly the producer's stable basis: retain complete current SQL
-        # history, definition and binding, not process-local checker identities.
-        stable = {key: value for key, value in before.items() if key != 'prepared'}
-        stable['definition'] = before['prepared'][0]
-        stable['binding_hash'] = before['prepared'][0]['binding_hash']
+    def _authority_hash(snapshot):
+        # Hash exactly what the producer hashed: the whole current SQL history, the
+        # definition and its binding, without checker identities local to one process.
+        definition = snapshot['prepared'][0]
+        stable = {name: part for name, part in snapshot.items() if name != 'prepared'}
+        stable['definition'] = definition
+        stable['binding_hash'] = definition['binding_hash']
         return IM._hash(stable)
 
-    def _load(self, brain, digest):
+    def _load(self, brain_id, digest):
+        """Read a blob that must hold one JSON object in canonical encoding."""
         _digest(digest)
-        raw = self.blobs.read(brain, digest)
+        blob = self.blobs.read(brain_id, digest)
         try:
-            value = json.loads(raw)
-            if type(value) is not dict or IM._json(value).encode('utf-8') != raw:
-                raise ValueError('noncanonical_compose_permission_blob')
-        except (ValueError, UnicodeError, TypeError, RecursionError) as error:
-            raise AssetUnavailable('compose_permission_blob_unavailable') from error
-        return value
+            document = json.loads(blob)
+            canonical = type(document) is dict and IM._json(document).encode('utf-8') == blob
+            _require(canonical, 'noncanonical_compose_permission_blob', ValueError)
+        except (ValueError, UnicodeError, TypeError, RecursionError) as failure:
+            raise AssetUnavailable('compose_permission_blob_unavailable') from failure
+        return document
 
-    def _input_history(self, connection, brain, metadata):
-        payload = {
-            'experiment_id': metadata['experiment_id'],
-            'expected_generation': metadata['experiment_generation'],
+    def _input_history(self, db, brain_id, consent):
+        """The compose_input event behind the consented input must still replay unchanged."""
+        input_hash, basis_hash = consent['input_hash'], consent['basis_hash']
+        request = {
+            'experiment_id': consent['experiment_id'],
+            'expected_generation': consent['experiment_generation'],
         }
-        key = 'compose-input-' + IM._hash([brain, payload])
-        actual = self.assets._replay(connection, brain, key, 'compose_input', payload)
-        expected = {key: metadata[key] for key in ('input_hash', 'basis_hash')}
-        expected.update(
-            input_blob_hash=metadata['input_hash'], basis_blob_hash=metadata['basis_hash']
+        key = f'compose-input-{IM._hash([brain_id, request])}'
+        replayed = self.assets._replay(db, brain_id, key, 'compose_input', request)
+        _require(
+            replayed
+            == {
+                'input_hash': input_hash,
+                'basis_hash': basis_hash,
+                'input_blob_hash': input_hash,
+                'basis_blob_hash': basis_hash,
+            },
+            'compose_authorized_input_unavailable',
+            AssetUnavailable,
         )
-        if actual != expected:
-            raise AssetUnavailable('compose_authorized_input_unavailable')
 
-    def _links(self, row, metadata, guard, basis, data, before, observed, baseline):
-        value = before['prepared'][0]
-        if (
-            set(guard) != {'version', 'kind', 'experiment', 'input_hash', 'basis_hash'}
-            or type(guard['version']) is not int
-            or guard['version'] != 1
-            or guard['kind'] != 'compose_permission_guard'
-            or guard['experiment'] != before['experiment']
-            or guard['input_hash'] != row['input_hash']
-            or guard['basis_hash'] != row['basis_hash']
-        ):
-            raise IM.ConflictError('compose_permission_basis_changed')
-        expected = {
+    def _links(self, grant, consent, guard, basis, data, snapshot, observed, content):
+        """Guard, basis, input data and baseline must all still describe the live snapshot
+        the consent was given for."""
+        definition = snapshot['prepared'][0]
+        _require(
+            set(guard) == _GUARD_KEYS
+            and type(guard['version']) is int
+            and guard['version'] == 1
+            and guard['kind'] == 'compose_permission_guard'
+            and guard['experiment'] == snapshot['experiment']
+            and guard['input_hash'] == grant['input_hash']
+            and guard['basis_hash'] == grant['basis_hash'],
+            'compose_permission_basis_changed',
+        )
+        wanted_basis = {
             'version': 1,
             'kind': 'compose_input_basis',
-            'experiment_id': row['experiment_id'],
-            'context_id': row['context_id'],
-            'definition_hash': row['definition_hash'],
-            'generation': metadata['experiment_generation'],
+            'experiment_id': grant['experiment_id'],
+            'context_id': grant['context_id'],
+            'definition_hash': grant['definition_hash'],
+            'generation': consent['experiment_generation'],
             'source_authority_hash': observed['source_authority_hash'],
-            'authority_snapshot_hash': self._authority_hash(before),
+            'authority_snapshot_hash': self._authority_hash(snapshot),
             'candidate_refs': [
-                {key: item[key] for key in ('id', 'content_hash', 'patch_hash', 'provenance_hash')}
-                for item in before['candidates']
+                {name: candidate[name] for name in _CANDIDATE_REF}
+                for candidate in snapshot['candidates']
             ],
             'report_refs': [
-                {key: item['saved'][key] for key in ('id', 'report_hash', 'publication_id')}
-                for item in before['comparisons']
+                {name: comparison['saved'][name] for name in _REPORT_REF}
+                for comparison in snapshot['comparisons']
             ],
         }
-        if (
-            basis != expected
-            or row['definition_hash'] != IM._hash(value)
-            or row['context_generation'] != value['context_generation']
-            or row['policy_version'] != value['policy_version']
-            or any(
-                data.get(key) != row[key]
-                for key in ('experiment_id', 'context_id', 'definition_hash')
-            )
-            or data.get('baseline', {}).get('content', '').encode('utf-8') != baseline
-        ):
-            raise IM.ConflictError('compose_authorized_input_changed')
+        baseline_text = data.get('baseline', {}).get('content', '')
+        _require(
+            basis == wanted_basis
+            and grant['definition_hash'] == IM._hash(definition)
+            and grant['context_generation'] == definition['context_generation']
+            and grant['policy_version'] == definition['policy_version']
+            and data.get('experiment_id') == grant['experiment_id']
+            and data.get('context_id') == grant['context_id']
+            and data.get('definition_hash') == grant['definition_hash']
+            and baseline_text.encode('utf-8') == content,
+            'compose_authorized_input_changed',
+        )
         render_compose_input(data)
 
-    def _fence(self, connection, principal, before, observed):
-        self.inputs._fence(connection, principal, before)
-        value = before['prepared'][0]
-        for comparison in before['comparisons']:
-            if self.inputs.reports._policy(value) != comparison['policy']:
-                raise IM.ConflictError('compose_policy_changed')
-            self.inputs.reports._guard(
-                connection, principal, comparison['metadata'], before['experiment']['generation']
+    def _fence(self, db, principal, snapshot, observed):
+        self.inputs._fence(db, principal, snapshot)
+        definition = snapshot['prepared'][0]
+        generation = snapshot['experiment']['generation']
+        for comparison in snapshot['comparisons']:
+            _require(
+                self.inputs.reports._policy(definition) == comparison['policy'],
+                'compose_policy_changed',
             )
-        self.plans.authoring._guard(connection, principal, before['authoring'], observed)
-        self.inputs._fence(connection, principal, before)
+            self.inputs.reports._guard(db, principal, comparison['metadata'], generation)
+        self.plans.authoring._guard(db, principal, snapshot['authoring'], observed)
+        self.inputs._fence(db, principal, snapshot)
 
     def current(self, connection, principal, authorization_id, *, operation=None):
-        self._live()
-        brain = _brain(principal)
+        self._require_live()
+        brain_id = _brain(principal)
         _identifier(authorization_id)
         self._connection(connection)
         require_product_store(self.assets, principal, connection=connection)
         assert_installed(connection)
-        row = self._row(connection, brain, authorization_id)
-        if row['status'] != 'active' or row['generation'] != 1:
-            raise PermissionError('compose_permission_revoked')
-        metadata = self._metadata(connection, row)
-        generation = metadata['experiment_generation']
-        request = None
-        if operation is not None:
-            request = json.loads(operation['request_json'])
-            if request.get('compose_authorization_id') != authorization_id:
-                raise IM.ConflictError('compose_operation_permission_changed')
-            operation_permission(connection, self.assets, principal, request, operation=operation)
-            generation += 1
-        before = self._capture(connection, principal, row['experiment_id'], generation)
-        data, basis, guard = (
-            self._load(brain, metadata[key])
-            for key in ('input_hash', 'basis_hash', 'guard_blob_hash')
+        grant = self._row(connection, brain_id, authorization_id)
+        _require(
+            grant['status'] == 'active' and grant['generation'] == 1, _REVOKED, PermissionError
         )
-        self._input_history(connection, brain, metadata)
-        observed, baseline = self.plans.authoring.observe(principal, before['authoring']['target'])
-        authority = before
+        consent = self._metadata(connection, grant)
+        generation = consent['experiment_generation']
+        op_request = None
         if operation is not None:
-            original = guard.get('experiment')
-            if type(original) is not dict or before['experiment'] != {
-                **original,
-                'generation': generation,
-                'updated_at': operation['created_at'],
-            }:
-                raise IM.ConflictError('compose_operation_experiment_changed')
-            authority = {**before, 'experiment': original}
-        self._links(row, metadata, guard, basis, data, authority, observed, baseline)
-        # Capturing includes policy-file reads. Finish all such reads before
-        # the source guards and final SQL-only consent/state checks.
-        if self._capture(connection, principal, row['experiment_id'], generation) != before:
-            raise IM.ConflictError('compose_authority_changed')
-        self._fence(connection, principal, before, observed)
-        self.inputs._fence(connection, principal, before)
-        # No further policy/blob/host observations after this final SQL fence.
-        if self._row(connection, brain, authorization_id) != row:
-            raise IM.ConflictError('compose_permission_changed')
+            op_request = json.loads(operation['request_json'])
+            _require(
+                op_request.get('compose_authorization_id') == authorization_id,
+                'compose_operation_permission_changed',
+            )
+            operation_permission(
+                connection, self.assets, principal, op_request, operation=operation
+            )
+            generation += 1  # the operation's own creation took one step
+        experiment_id = grant['experiment_id']
+        snapshot = self._capture(connection, principal, experiment_id, generation)
+        data = self._load(brain_id, consent['input_hash'])
+        basis = self._load(brain_id, consent['basis_hash'])
+        guard = self._load(brain_id, consent['guard_blob_hash'])
+        self._input_history(connection, brain_id, consent)
+        target = snapshot['authoring']['target']
+        observed, content = self.plans.authoring.observe(principal, target)
+        as_consented = snapshot
         if operation is not None:
-            operation_permission(connection, self.assets, principal, request, operation=operation)
+            consented = guard.get('experiment')
+            _require(
+                type(consented) is dict
+                and snapshot['experiment']
+                == {**consented, 'generation': generation, 'updated_at': operation['created_at']},
+                'compose_operation_experiment_changed',
+            )
+            as_consented = {**snapshot, 'experiment': consented}
+        self._links(grant, consent, guard, basis, data, as_consented, observed, content)
+        # A capture reads policy files; take the second one now so all of those reads are
+        # done before the source guards and the closing SQL-only checks.
+        repeat = self._capture(connection, principal, experiment_id, generation)
+        _require(repeat == snapshot, 'compose_authority_changed')
+        self._fence(connection, principal, snapshot, observed)
+        self.inputs._fence(connection, principal, snapshot)
+        # Past this point only SQL is consulted: no policy, blob or host reads.
+        _require(
+            self._row(connection, brain_id, authorization_id) == grant,
+            'compose_permission_changed',
+        )
+        if operation is not None:
+            operation_permission(
+                connection, self.assets, principal, op_request, operation=operation
+            )
         require_product_store(self.assets, principal, connection=connection)
-        self._live()
+        self._require_live()
         return {
-            'authorization': metadata,
+            'authorization': consent,
             'data': data,
             'basis': basis,
-            'prepared': before['prepared'],
-            'snapshot': before,
+            'prepared': snapshot['prepared'],
+            'snapshot': snapshot,
         }
 
+    # Granting consent.
+
+    def _granted_before(self, db, brain_id, event_key, request):
+        """Metadata of a consent already granted under this event key, or None."""
+        earlier = self.assets._replay(db, brain_id, event_key, 'compose_authorize', request)
+        if earlier is None:
+            return None
+        return self._metadata(db, self._row(db, brain_id, earlier['authorization_id']))
+
     def authorize(self, principal, experiment_id, *, expected_generation, event_key):
-        self._live()
-        brain = _brain(principal)
+        self._require_live()
+        brain_id = _brain(principal)
         _identifier(experiment_id)
         _generation(expected_generation)
-        self._installed()
+        self._require_schema()
         require_product_store(self.assets, principal)
-        payload = {'experiment_id': experiment_id, 'expected_generation': expected_generation}
-        with closing(self.store._conn()) as connection:
-            old = self.assets._replay(connection, brain, event_key, 'compose_authorize', payload)
-            if old is not None:
-                return self._metadata(
-                    connection, self._row(connection, brain, old['authorization_id'])
-                )
-            assert_installed(connection)
-            before = self._capture(connection, principal, experiment_id, expected_generation)
-            if connection.execute(
-                "SELECT 1 FROM improvement_operations WHERE experiment_id=? AND brain_id=? AND kind='compose'",
-                (experiment_id, brain),
-            ).fetchone():
-                raise IM.ConflictError('compose_already_recorded')
+        request = {'experiment_id': experiment_id, 'expected_generation': expected_generation}
+        with closing(self.store._conn()) as db:
+            granted = self._granted_before(db, brain_id, event_key, request)
+            if granted is not None:
+                return granted
+            assert_installed(db)
+            snapshot = self._capture(db, principal, experiment_id, expected_generation)
+            composed = db.execute(
+                'SELECT 1 FROM improvement_operations '
+                "WHERE experiment_id=? AND brain_id=? AND kind='compose'",
+                (experiment_id, brain_id),
+            ).fetchone()
+            _require(not composed, 'compose_already_recorded')
         built = self.inputs.build(principal, experiment_id, expected_generation=expected_generation)
-        guard = {
-            'version': 1,
-            'kind': 'compose_permission_guard',
-            'experiment': before['experiment'],
-            'input_hash': built['input_hash'],
-            'basis_hash': built['basis_hash'],
-        }
-        guard_blob = self.blobs.write(brain, input_bytes(guard))
-        value, stamp = before['prepared'][0], time.time()
-        with self.store._Tx(self.store) as connection:
-            old = self.assets._replay(connection, brain, event_key, 'compose_authorize', payload)
-            if old is not None:
-                return self._metadata(
-                    connection, self._row(connection, brain, old['authorization_id'])
-                )
-            self.inputs._fence(connection, principal, before)
-            self._live()
-            identifier = 'icpa_' + secrets.token_hex(12)
-            connection.execute(
+        input_hash, basis_hash = built['input_hash'], built['basis_hash']
+        guard_hash = self.blobs.write(
+            brain_id,
+            input_bytes(
+                {
+                    'version': 1,
+                    'kind': 'compose_permission_guard',
+                    'experiment': snapshot['experiment'],
+                    'input_hash': input_hash,
+                    'basis_hash': basis_hash,
+                }
+            ),
+        )
+        definition = snapshot['prepared'][0]
+        granted_at = time.time()
+        with self.store._Tx(self.store) as db:
+            granted = self._granted_before(db, brain_id, event_key, request)
+            if granted is not None:
+                return granted
+            self.inputs._fence(db, principal, snapshot)
+            self._require_live()
+            new_id = f'icpa_{secrets.token_hex(12)}'
+            db.execute(
                 'INSERT INTO improvement_compose_authorizations VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                 (
-                    identifier,
-                    brain,
+                    new_id,
+                    brain_id,
                     experiment_id,
-                    value['context_id'],
-                    IM._hash(value),
-                    built['input_hash'],
-                    built['basis_hash'],
-                    value['context_generation'],
-                    value['policy_version'],
+                    definition['context_id'],
+                    IM._hash(definition),
+                    input_hash,
+                    basis_hash,
+                    definition['context_generation'],
+                    definition['policy_version'],
                     principal.by,
-                    stamp,
+                    granted_at,
                 ),
             )
-            connection.execute(
+            db.execute(
                 "INSERT INTO improvement_compose_grants VALUES(?,?,1,'active',NULL)",
-                (identifier, brain),
+                (new_id, brain_id),
             )
-            metadata = {
-                'authorization_id': identifier,
+            consent = {
+                'authorization_id': new_id,
                 'experiment_id': experiment_id,
-                'context_id': value['context_id'],
-                'input_hash': built['input_hash'],
-                'basis_hash': built['basis_hash'],
-                'guard_blob_hash': guard_blob,
+                'context_id': definition['context_id'],
+                'input_hash': input_hash,
+                'basis_hash': basis_hash,
+                'guard_blob_hash': guard_hash,
                 'experiment_generation': expected_generation,
                 'generation': 1,
                 'status': 'active',
             }
-            self.assets._event(
-                connection, principal, event_key, 'compose_authorize', payload, metadata
-            )
-            return self.current(connection, principal, identifier)['authorization']
+            self.assets._event(db, principal, event_key, 'compose_authorize', request, consent)
+            return self.current(db, principal, new_id)['authorization']

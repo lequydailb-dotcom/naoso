@@ -731,7 +731,7 @@ for _state in ('archived', 'deleted'):
     )
 check(
     "marks: the counts route passes the owner's marks",
-    'principal=principal, marks=job_marks.marks(root),'
+    'agent_jobs.active_counts(keys, root, marks=job_marks.marks(root),'
     in (ROOT / 'server' / 'main.py').read_text(encoding='utf-8'),
 )
 

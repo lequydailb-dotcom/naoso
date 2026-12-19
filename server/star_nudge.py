@@ -1,19 +1,20 @@
-"""Lời mời tặng sao Naota trên GitHub.
+"""When and how Naota invites the owner to star the project on GitHub.
 
-Mục tiêu là tăng sao cho dự án bằng một lời mời hiện "thi thoảng, đúng lúc", viết cho người
-không biết GitHub là gì. Ba quyết định nằm ở đây:
+The invitation should show up rarely and at a good moment, worded for people who have never
+heard of GitHub. Three decisions live here:
 
-- LẦN ĐẦU THẢ TIM cho một câu trả lời là lúc dễ xin sao nhất. Tim là lời "mình thích" rõ nhất, nên lý do `heart` không phải chờ đủ ngưỡng dùng.
-- Các khoảnh khắc khác (việc nền vừa xong, lần mở đầu sau khi cập nhật) chỉ mời người ĐÃ DÙNG
-  THẬT: cài từ 7 ngày, dùng ít nhất 3 ngày khác nhau, khoảng 20 lượt chat.
-- Số sao KHÔNG viết cứng: đọc số thật từ GitHub mỗi
-  ngày một lần, mốc kế tiếp tự tính theo bước tròn. Không đọc được thì không hiện số nào.
+- The FIRST heart on an answer is the easiest moment to ask: a heart is the clearest "I like
+  this", so the `heart` reason skips the usage threshold.
+- Other moments (a background job just finished, the first open after an update) only invite
+  people who REALLY use Naota: installed 7+ days ago, active on 3+ different days, ~20 chats.
+- The star count is never hard-coded. The real number is read from GitHub once a day and the next
+  milestone is a rounded step above it; with no number, none is shown.
 
-Trạng thái (đã tặng, để sau, đừng hỏi nữa) nằm trong settings.json của server chứ không trong
-trình duyệt: người dùng Naota trên cả máy tính lẫn điện thoại không bị hỏi hai lần.
+The state (starred, later, never ask again) lives in the server's settings.json rather than the
+browser, so an owner using both a computer and a phone is not asked twice.
 
-Module này không biết gì về FastAPI: mọi hàm nhận thời điểm `now` và dữ liệu đầu vào, để test
-gọi thẳng. Route nằm ở routes/star_nudge.py.
+Nothing here knows FastAPI: every function takes `now` and its inputs, so tests call them directly.
+The HTTP routes are in routes/star_nudge.py.
 """
 
 import json
@@ -22,220 +23,246 @@ import urllib.request
 from pathlib import Path
 
 REPO = 'vuongtex/naota'
-REPO_URL = 'https://github.com/' + REPO
-API_URL = 'https://api.github.com/repos/' + REPO
+REPO_URL = f'https://github.com/{REPO}'
+API_URL = f'https://api.github.com/repos/{REPO}'
 
-NGAY = 86400
-TUOI_TOI_THIEU = 7 * NGAY  # cài (lượt chat đầu tiên) từ 7 ngày trở lên
-SO_NGAY_DUNG = 3  # dùng ít nhất 3 ngày khác nhau
-SO_LUOT = 20  # khoảng 20 lượt chat của người dùng
-HOAN = 7 * NGAY  # "Để sau" = hỏi lại sau 7 ngày
-HOAN_DONG = 3 * NGAY  # đóng bằng X (không chọn gì) = hỏi lại sau 3 ngày
-TOI_DA_HOAN = 6  # hoãn (Để sau hoặc X) đủ 6 lần là thôi hẳn
-CACH_LAN_HIEN = 20 * 3600  # hiện rồi thì không hiện lại trong ~1 ngày (trừ khi tự mở)
+NGAY = 24 * 3600  # one day in seconds (name kept: callers and tests import it)
+_HOUR = 3600
 
-SAO_TTL_OK = NGAY  # số sao: đọc lại mỗi ngày
-SAO_TTL_LOI = 3600  # GitHub lỗi: thử lại sau 1 giờ, không gọi mỗi lần mở thẻ
+MIN_AGE_S = 7 * NGAY  # first chat at least a week ago
+MIN_ACTIVE_DAYS = 3
+MIN_TURNS = 20
+LATER_DELAY_S = 7 * NGAY  # "Later" asks again after a week
+CLOSE_DELAY_S = 3 * NGAY  # closing with X asks again after three days
+TOI_DA_HOAN = 6  # after this many "Later"/X, never ask again (name kept for tests)
+QUIET_GAP_S = 20 * _HOUR  # once shown, stay quiet for about a day unless opened by hand
 
-MOC_LUOT = (50, 100, 200, 500, 1000, 2000, 5000)  # tròn N lượt chat
-MOC_NGAY = (30, 100, 365, 730, 1095)  # tròn N ngày từ lượt chat đầu tiên
+STARS_TTL_S = NGAY
+STARS_RETRY_S = _HOUR  # GitHub failed: retry after an hour, not on every card open
 
-LY_DO = ('heart', 'work', 'load', 'manual')
-HANH_DONG = ('opened', 'later', 'dismiss', 'never', 'done')
+TURN_MILESTONES = (50, 100, 200, 500, 1000, 2000, 5000)
+DAY_MILESTONES = (30, 100, 365, 730, 1095)
+
+LY_DO = ('heart', 'work', 'load', 'manual')  # reasons the dashboard may give
+HANH_DONG = ('opened', 'later', 'dismiss', 'never', 'done')  # buttons on the card
+
+_SETTLED = ('done', 'never')
+_USAGE_TTL_S = 600
 
 
 def moc_tiep(n: int) -> int:
-    """Mốc tròn kế tiếp, LỚN HƠN hẳn n. Bước to dần theo quy mô để mốc luôn trong tầm với:
-    286 → 300, 1.240 → 1.500, 7.300 → 8.000, 23.000 → 25.000."""
-    n = max(0, int(n))
-    buoc = 100 if n < 1000 else 500 if n < 5000 else 1000 if n < 20000 else 5000
-    return (n // buoc + 1) * buoc
+    """The next round milestone strictly above `n`. The step grows with the count so the goal
+    always feels reachable: 286 -> 300, 1240 -> 1500, 7300 -> 8000, 23000 -> 25000."""
+    count = max(0, int(n))
+    if count < 1000:
+        step = 100
+    elif count < 5000:
+        step = 500
+    elif count < 20000:
+        step = 1000
+    else:
+        step = 5000
+    return step * (count // step + 1)
 
 
 def trang_thai(cfg_block) -> dict:
-    """Khối `star_nudge` của settings, đủ trường, kiểu đúng. File sửa tay hay bản cũ thiếu
-    trường thì đọc ra giá trị trung tính chứ không vỡ."""
-    b = cfg_block if isinstance(cfg_block, dict) else {}
+    """The `star_nudge` settings block with every field present and typed. A hand-edited or old
+    file with missing or odd fields reads as neutral values instead of breaking."""
+    block = cfg_block if isinstance(cfg_block, dict) else {}
 
-    def so(k):
+    def number(field: str) -> float:
         try:
-            return float(b.get(k) or 0)
+            return float(block.get(field) or 0)
         except (TypeError, ValueError):
             return 0.0
 
-    tt = b.get('state') if b.get('state') in ('done', 'never') else ''
+    state = block.get('state')
     return {
-        'state': tt,
-        'later_until': so('later_until'),
-        'later_count': int(so('later_count')),
-        'shown_at': so('shown_at'),
-        'opened_at': so('opened_at'),
-        'seen_version': str(b.get('seen_version') or ''),
-        'turns_seen': int(so('turns_seen')),
-        'days_seen': int(so('days_seen')),
+        'state': state if state in _SETTLED else '',
+        'later_until': number('later_until'),
+        'later_count': int(number('later_count')),
+        'shown_at': number('shown_at'),
+        'opened_at': number('opened_at'),
+        'seen_version': str(block.get('seen_version') or ''),
+        'turns_seen': int(number('turns_seen')),
+        'days_seen': int(number('days_seen')),
     }
 
 
 def du_lau(dung: dict, now: float) -> bool:
-    """Đã dùng thật chưa. `dung` = {"turns", "first_ts", "days"} đếm từ kho hội thoại."""
+    """True when the owner really uses Naota. `dung` is {'turns', 'first_ts', 'days'}."""
     try:
-        t0 = float(dung.get('first_ts') or 0)
-        return (
-            t0 > 0
-            and now - t0 >= TUOI_TOI_THIEU
-            and int(dung.get('days') or 0) >= SO_NGAY_DUNG
-            and int(dung.get('turns') or 0) >= SO_LUOT
-        )
+        first = float(dung.get('first_ts') or 0)
+        if first <= 0 or now - first < MIN_AGE_S:
+            return False
+        if int(dung.get('days') or 0) < MIN_ACTIVE_DAYS:
+            return False
+        return int(dung.get('turns') or 0) >= MIN_TURNS
     except (TypeError, ValueError):
         return False
 
 
-def _moc_dat(gia_tri, cac_moc) -> int:
-    """Mốc lớn nhất đã chạm, 0 nếu chưa chạm mốc nào."""
-    dat = [m for m in cac_moc if gia_tri >= m]
-    return dat[-1] if dat else 0
+def _highest_reached(value, milestones) -> int:
+    """The largest milestone `value` has reached, or 0."""
+    reached = 0
+    for mark in milestones:
+        if value >= mark:
+            reached = mark
+    return reached
 
 
-def _con_cho(st: dict, now: float) -> bool:
-    """Đang trong thời gian không được làm phiền."""
-    return (
-        st['state'] in ('done', 'never')
-        or st['later_until'] > now
-        or now - st['shown_at'] < CACH_LAN_HIEN
-    )
+def _quiet_now(state: dict, now: float) -> bool:
+    """True while the owner must not be bothered."""
+    if state['state'] in _SETTLED or state['later_until'] > now:
+        return True
+    return now - state['shown_at'] < QUIET_GAP_S
+
+
+def _on_load(state: dict, usage: dict, version: str, now: float):
+    """Opening the app: celebrate a new milestone, or a fresh update for a real user.
+
+    A milestone already proves real use (50 chats, 30 days), so it skips the usage threshold."""
+    turns = int(usage.get('turns') or 0)
+    turn_mark = _highest_reached(turns, TURN_MILESTONES)
+    if turn_mark > state['turns_seen']:
+        return ('milestone', turn_mark)
+    first = float(usage.get('first_ts') or 0)
+    day_mark = _highest_reached(int((now - first) // NGAY), DAY_MILESTONES) if first > 0 else 0
+    if day_mark > state['days_seen'] and turns >= MIN_TURNS:
+        return ('anniversary', day_mark)
+    updated = state['seen_version'] and state['seen_version'] != version
+    if updated and du_lau(usage, now):
+        return ('update', 0)
+    return None
 
 
 def chon_khoanh_khac(st: dict, ly_do: str, dung: dict, phien_ban: str, now: float):
-    """Mời lúc này không, và mời bằng lời chào nào. Trả (kind, n) hoặc None.
+    """Decide whether to invite now and with which greeting: (kind, n) or None.
 
-    kind: heart | work | milestone (n = số lượt) | anniversary (n = số ngày) | update | manual.
-    `manual` (người dùng tự mở từ trang Cập nhật hay nút sao ở góc) luôn có."""
+    kind is heart | work | milestone (n = chats) | anniversary (n = days) | update | manual.
+    `manual` (opened by hand from the Updates page or the star button) is always granted."""
     if ly_do == 'manual':
         return ('manual', 0)
-    if _con_cho(st, now):
+    if _quiet_now(st, now):
         return None
     if ly_do == 'heart':
         return ('heart', 0)
     if ly_do == 'work':
         return ('work', 0) if du_lau(dung, now) else None
-    if ly_do != 'load':
-        return None
-    # Mở app: ăn mừng một cột mốc mới, hoặc bản vừa cập nhật. Cột mốc tự nó đã là bằng chứng
-    # dùng thật (50 lượt chat, 30 ngày), nên không cần đủ ngưỡng như hai lý do kia.
-    m = _moc_dat(int(dung.get('turns') or 0), MOC_LUOT)
-    if m > st['turns_seen']:
-        return ('milestone', m)
-    t0 = float(dung.get('first_ts') or 0)
-    d = _moc_dat(int((now - t0) // NGAY), MOC_NGAY) if t0 > 0 else 0
-    if d > st['days_seen'] and int(dung.get('turns') or 0) >= SO_LUOT:
-        return ('anniversary', d)
-    if st['seen_version'] and st['seen_version'] != phien_ban and du_lau(dung, now):
-        return ('update', 0)
+    if ly_do == 'load':
+        return _on_load(st, dung, phien_ban, now)
     return None
 
 
 def danh_dau_da_hien(st: dict, kind: str, n: int, phien_ban: str, now: float) -> dict:
-    """Ghi lại lần mời vừa trao cho dashboard: giờ hiện, cột mốc đã ăn mừng (không ăn mừng lại)."""
-    m = dict(st)
+    """Record the invitation just handed to the dashboard: when it showed, and which milestone
+    was celebrated so it is not celebrated again. Returns a copy."""
+    updated = {**st, 'seen_version': phien_ban}
     if kind != 'manual':
-        m['shown_at'] = now
+        updated['shown_at'] = now
     if kind == 'milestone':
-        m['turns_seen'] = max(st['turns_seen'], n)
-    if kind == 'anniversary':
-        m['days_seen'] = max(st['days_seen'], n)
-    m['seen_version'] = phien_ban
-    return m
+        updated['turns_seen'] = max(st['turns_seen'], n)
+    elif kind == 'anniversary':
+        updated['days_seen'] = max(st['days_seen'], n)
+    return updated
 
 
 def ap_hanh_dong(st: dict, hanh_dong: str, now: float) -> dict:
-    """Trạng thái mới sau một cú bấm. Trả bản sao, không sửa `st`."""
-    m = dict(st)
+    """The state after one button press. Returns a copy; `st` is untouched."""
+    updated = dict(st)
     if hanh_dong == 'opened':
-        m['opened_at'] = now
+        updated['opened_at'] = now
     elif hanh_dong in ('later', 'dismiss'):
-        m['later_count'] = st['later_count'] + 1
-        m['later_until'] = now + (HOAN if hanh_dong == 'later' else HOAN_DONG)
-        if m['later_count'] >= TOI_DA_HOAN:
-            m['state'] = 'never'
-    elif hanh_dong == 'never':
-        m['state'] = 'never'
-    elif hanh_dong == 'done':
-        m['state'] = 'done'
-    return m
+        delay = LATER_DELAY_S if hanh_dong == 'later' else CLOSE_DELAY_S
+        updated['later_until'] = now + delay
+        updated['later_count'] = st['later_count'] + 1
+        if updated['later_count'] >= TOI_DA_HOAN:
+            updated['state'] = 'never'
+    elif hanh_dong in _SETTLED:
+        updated['state'] = hanh_dong
+    return updated
 
 
-# ── Số sao trên GitHub ───────────────────────────────────────────────────────────────────────
+# ---- star count on GitHub ----
 
 
-def _hoi_github(timeout: float = 5.0) -> int:
-    """Gọi API công khai của GitHub (không cần đăng nhập, 60 lượt/giờ mỗi IP - dư cho một lần
-    mỗi ngày). urllib tự đi qua HTTPS_PROXY của máy nếu có."""
-    req = urllib.request.Request(
-        API_URL, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'naota'}
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 - URL cố định https
-        n = json.loads(r.read().decode('utf-8')).get('stargazers_count')
-    if not isinstance(n, int) or n < 0:
-        raise ValueError('stargazers_count không hợp lệ')
-    return n
+def _fetch_star_count(timeout: float = 5.0) -> int:
+    """Ask GitHub's public API (no sign-in; 60 calls an hour per IP, plenty for once a day).
+    urllib honours the machine's HTTPS_PROXY on its own."""
+    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'naota'}
+    request = urllib.request.Request(API_URL, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - fixed https URL
+        payload = json.loads(response.read().decode('utf-8'))
+    count = payload.get('stargazers_count')
+    if isinstance(count, int) and count >= 0:
+        return count
+    raise ValueError('stargazers_count không hợp lệ')
 
 
-def so_sao(cache_path: Path, now: float, hoi=_hoi_github):
-    """Số sao hiện tại hoặc None. Nhớ vào file để khởi động lại không gọi GitHub lần nữa; lỗi
-    cũng được nhớ (1 giờ) để mất mạng không làm mỗi lần mở thẻ treo 5 giây."""
+def _read_cache(cache_path) -> dict:
     try:
-        c = json.loads(Path(cache_path).read_text(encoding='utf-8'))
+        return json.loads(Path(cache_path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        c = {}
-    at = c.get('at') if isinstance(c.get('at'), (int, float)) else 0
-    n = c.get('n') if isinstance(c.get('n'), int) else None
-    ttl = SAO_TTL_OK if n is not None else SAO_TTL_LOI
-    if at and 0 <= now - at < ttl:
-        return n
+        return {}
+
+
+def so_sao(cache_path: Path, now: float, hoi=_fetch_star_count):
+    """The current star count, or None. The answer is cached in a file so a restart does not ask
+    GitHub again; failures are cached for an hour so a dead network does not stall every card."""
+    cached = _read_cache(cache_path)
+    fetched_at = cached.get('at') if isinstance(cached.get('at'), (int, float)) else 0
+    count = cached.get('n') if isinstance(cached.get('n'), int) else None
+    ttl = STARS_RETRY_S if count is None else STARS_TTL_S
+    if fetched_at and 0 <= now - fetched_at < ttl:
+        return count
     try:
-        n = hoi()
-    except Exception:  # noqa: BLE001 - mất mạng, GitHub chặn, JSON lạ: đều là "không có số"
-        n = None
+        count = hoi()
+    except Exception:  # noqa: BLE001 - offline, blocked, odd JSON: all mean "no number"
+        count = None
     try:
-        Path(cache_path).write_text(json.dumps({'n': n, 'at': now}), encoding='utf-8')
+        Path(cache_path).write_text(json.dumps({'n': count, 'at': now}), encoding='utf-8')
     except OSError:
         pass
-    return n
+    return count
 
 
 def goi_sao(n):
-    """Phần số của thẻ: {stars, milestone, remaining} hoặc None khi không có số."""
+    """The number part of the card, {stars, milestone, remaining}, or None without a number."""
     if not isinstance(n, int):
         return None
-    moc = moc_tiep(n)
-    return {'stars': n, 'milestone': moc, 'remaining': moc - n}
+    target = moc_tiep(n)
+    return {'stars': n, 'milestone': target, 'remaining': target - n}
 
 
+# Cache of dem_dung's answer (tests reset it directly).
 _DUNG_CACHE = {'at': 0.0, 'v': None}
+
+_USAGE_SQL = (
+    'SELECT COUNT(*) AS n, MIN(m.ts) AS t0, COUNT(DISTINCT CAST(m.ts / 86400 AS INTEGER)) AS d '
+    'FROM messages m JOIN sessions s ON s.id = m.session_id '
+    "WHERE m.role = 'user' AND s.channel IN ('web', 'dashboard')"
+)
 
 
 def dem_dung(read, now: float = None) -> dict:
-    """Đếm mức dùng từ kho hội thoại: lượt người dùng gõ ở dashboard, lượt đầu tiên, số ngày
-    khác nhau có dùng. Chỉ kênh dashboard: thẻ mời hiện ở đó, và tin tự động của việc nền
-    không phải là "người dùng đã dùng". Nhớ 10 phút vì bảng messages có thể lớn."""
-    now = time.time() if now is None else now
-    if _DUNG_CACHE['v'] is not None and now - _DUNG_CACHE['at'] < 600:
+    """Measure usage from the conversation store: owner turns typed in the dashboard, the first
+    one, and how many distinct days had any. Dashboard only, because that is where the card shows
+    and automatic messages from background jobs are not "the owner used it". Cached ten minutes
+    since the messages table can be large."""
+    moment = time.time() if now is None else now
+    if _DUNG_CACHE['v'] is not None and moment - _DUNG_CACHE['at'] < _USAGE_TTL_S:
         return _DUNG_CACHE['v']
-    v = {'turns': 0, 'first_ts': 0.0, 'days': 0}
+    usage = {'turns': 0, 'first_ts': 0.0, 'days': 0}
     try:
-        rows = read(
-            'SELECT COUNT(*) AS n, MIN(m.ts) AS t0, COUNT(DISTINCT CAST(m.ts / 86400 AS INTEGER)) AS d '
-            'FROM messages m JOIN sessions s ON s.id = m.session_id '
-            "WHERE m.role = 'user' AND s.channel IN ('web', 'dashboard')"
-        )
+        rows = read(_USAGE_SQL)
         if rows:
-            r = rows[0]
-            v = {
-                'turns': int(r['n'] or 0),
-                'first_ts': float(r['t0'] or 0),
-                'days': int(r['d'] or 0),
+            top = rows[0]
+            usage = {
+                'turns': int(top['n'] or 0),
+                'first_ts': float(top['t0'] or 0),
+                'days': int(top['d'] or 0),
             }
-    except Exception:  # noqa: BLE001 - kho lỗi thì coi như chưa đủ lâu, không mời
+    except Exception:  # noqa: BLE001 - a broken store counts as "not long enough": no invite
         pass
-    _DUNG_CACHE.update(at=now, v=v)
-    return v
+    _DUNG_CACHE.update(at=moment, v=usage)
+    return usage

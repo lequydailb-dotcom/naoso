@@ -112,17 +112,17 @@ check(
 const GC = read('github-connect.js');
 check(
   'the picker draws the + row under its list, like the chat composer',
-  /'<div class="gh-foot"><div class="cp-pin-err" role="status"><\/div>' \+ footRow\(addUrl\)/.test(
-    GC,
+  GC.includes(
+    '`<div class="gh-foot"><div class="cp-pin-err" role="status"></div>${listFootMarkup(addUrl)}</div>`',
   ) &&
-    GC.includes('tw("gh.add_on_github")') &&
-    GC.includes('tw("gh.connect_more")') &&
+    GC.includes("tw('gh.add_on_github')") &&
+    GC.includes("tw('gh.connect_more')") &&
     /G\.list\(box, \{/.test(TG) &&
     TG.includes('addUrl: addUrl'),
 );
 check(
   'the list is fetched again on return from GitHub',
-  /if \(away\) \{ away = false; load\(\); \}/.test(GC),
+  /if \(!leftForGithub\) return;\s*leftForGithub = false;\s*fetchRepos\(\);/.test(GC),
 );
 check(
   'the + row sits under the list in the drawer and the create box',

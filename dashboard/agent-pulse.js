@@ -1,356 +1,635 @@
-/* Bảng Nhịp chủ động của một trợ lý (T3; thiết kế mục 10, hợp đồng T3 mục 4).
+/* agent-pulse.js: the proactive Pulse panel of one assistant (T3; design section 10, T3 contract
+   section 4).
 
-   Hai chỗ dùng:
-   - Trang Cộng sự, cột phải của một trợ lý (workspace.js gọi `mount`): mọi ngữ cảnh (chat riêng, từng nhóm).
-   - Dòng thành viên ở ngăn Nhóm (teams.js gọi `mount` với `only: "team:<id>"`): đúng ngữ cảnh của nhóm đó.
+   Shown in two places:
+   - the Partners page, right column of an assistant (workspace.js calls `mount`): every context,
+     the private chat and each team;
+   - a member row in the Teams drawer (teams.js calls `mount` with `only: "team:<id>"`): just that
+     team's context.
 
-   Đọc GET /agents/{slug}/pulse; nút Đánh thức, Tạm dừng/Tiếp, Đặt lại nhịp, Quay lại thay đổi, Nhịp nhanh nhất gọi
-   POST /agents/{slug}/pulse/<hành động>. Chỉ hiện "Đã lưu" và vẽ lại SAU khi máy chủ trả 200 (không hiện thành công
-   trước). Phần J (phán xử) và L (bài học) góp mục riêng qua sổ đăng ký `window.NaotaPulseParts` (mảng {name, render(view)}):
-   file này không biết gì về chúng.
+   Reads GET /agents/{slug}/pulse. The Wake, Pause/Resume, Reset, Revert and fastest-pulse controls
+   POST to /agents/{slug}/pulse/<action>. "Saved" is shown, and the panel redrawn, only AFTER the
+   server answers 200; success is never shown early. Parts J (judging) and L (lessons) add their
+   own sections through the `window.NaotaPulseParts` registry (an array of {name, render(view)}),
+   so this file knows nothing about them.
 
-   `panelHtml`, `contextLabel`, `changeLine`, `partsHtml` thuần (không DOM, không mạng) để test chạy dưới node. */
+   `renderPanel`, `labelForContext`, `describeChange` and `renderParts` are pure (no DOM, no network) so the
+   tests run them under node. */
 (function () {
-  "use strict";
+	'use strict';
 
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// Checked on every call: a test may define `window` after this file was loaded.
+	const hasWindow = () => typeof window !== 'undefined';
 
-  function esc(t) {
-    return String(t == null ? "" : t)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  // Nút "i" (info-tip.js): có thì lời giải thích ẩn sau nút cạnh tiêu đề; không có (test Node) thì vẽ thẳng ra.
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tw("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
+	// Translate through window.t in the page; under node read vi.json and fill {name} slots.
+	function tw(key, vars) {
+		if (hasWindow() && window.t) return window.t(key, vars);
+		try {
+			const text = require('./i18n/vi.json')[key] || key;
+			return String(text).replace(/\{(\w+)\}/g, (slot, name) =>
+				vars && vars[name] != null ? String(vars[name]) : slot,
+			);
+		} catch (e) {
+			return key;
+		}
+	}
 
+	const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const esc = (value) =>
+		String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
 
-  // Khoá viết TRỌN (không ghép chuỗi) để bộ kiểm i18n đọc được từng khoá đang dùng.
-  var TIER_KEY = ["pulse.tier_0", "pulse.tier_1", "pulse.tier_2", "pulse.tier_3", "pulse.tier_4", "pulse.tier_5",
-    "pulse.tier_6", "pulse.tier_7", "pulse.tier_8"];
-  var STATE_KEY = { active: "pulse.state.active", awake: "pulse.state.awake", slowed: "pulse.state.slowed",
-    hibernating: "pulse.state.hibernating", waiting_owner: "pulse.state.waiting_owner", paused: "pulse.state.paused",
-    off: "pulse.state.off" };
-  // Đổi chính sách (cửa sổ quan sát 6.4): tên loại dùng chung với mục Bài học, trạng thái riêng của bảng Nhịp.
-  var POLICY_KIND = { offset_set: "lessons.change.offset_set", eagerness_set: "lessons.change.eagerness_set",
-    lesson_add: "lessons.change.lesson_add", lesson_remove: "lessons.change.lesson_remove",
-    lesson_promote: "lessons.change.lesson_promote" };
-  var POLICY_STATUS = { observing: "pulse.policy.status.observing", kept: "pulse.policy.status.kept",
-    reverted: "pulse.policy.status.reverted" };
-  var WHY_KEY = { direct_call: "pulse.why.direct_call", owner_message: "pulse.why.owner_message",
-    owner_reply: "pulse.why.owner_reply", new_job: "pulse.why.new_job", reaction: "pulse.why.reaction",
-    manual: "pulse.why.manual", related_event: "pulse.why.related_event" };
-  var REASON_KEY = { helpful: "pulse.reason.helpful", unhelpful: "pulse.reason.unhelpful",
-    low_demand: "pulse.reason.low_demand", wake: "pulse.reason.wake", max_tier: "pulse.reason.max_tier" };
-  var EV_KEY = { tier_change: "pulse.ev.tier_change", revert: "pulse.ev.revert", reset: "pulse.ev.reset",
-    max_tier: "pulse.ev.max_tier", on: "pulse.ev.on", off: "pulse.ev.off", paused: "pulse.ev.paused",
-    resume: "pulse.ev.resume", policy_change: "pulse.ev.policy_change", policy_revert: "pulse.ev.policy_revert" };
-  var FB_KIND_KEY = { reaction: "pulse.fb.kind.reaction", reaction_reason: "pulse.fb.kind.reaction_reason",
-    host_event: "pulse.fb.kind.host_event", seen_ignored: "pulse.fb.kind.seen_ignored" };
-  var FB_STATUS_KEY = { live: "pulse.fb.status.live", superseded: "pulse.fb.status.superseded",
-    void: "pulse.fb.status.void" };
+	// The "i" button (info-tip.js) hides the explanations behind a button by the title. Without it
+	// (node tests) the explanations are drawn in place.
+	const infoTip = () => (hasWindow() && window.NaotaInfo) || null;
+	const infoBtn = () => (infoTip() ? infoTip().btn(tw('info.more')) : '');
+	function infoBody(inner) {
+		const tip = infoTip();
+		return tip ? tip.body(inner) : `<div class="info-body">${inner}</div>`;
+	}
 
-  var PROP_STATUS_KEY = { pending: "pulse.prop.status.pending", accepted: "pulse.prop.status.accepted",
-    rejected: "pulse.prop.status.rejected" };
+	// Every key is written out WHOLE (never glued together) so the i18n checker can read each one.
+	const TIER_KEY = [
+		'pulse.tier_0',
+		'pulse.tier_1',
+		'pulse.tier_2',
+		'pulse.tier_3',
+		'pulse.tier_4',
+		'pulse.tier_5',
+		'pulse.tier_6',
+		'pulse.tier_7',
+		'pulse.tier_8',
+	];
+	const STATE_KEY = {
+		active: 'pulse.state.active',
+		awake: 'pulse.state.awake',
+		slowed: 'pulse.state.slowed',
+		hibernating: 'pulse.state.hibernating',
+		waiting_owner: 'pulse.state.waiting_owner',
+		off: 'pulse.state.off',
+		paused: 'pulse.state.paused',
+	};
+	// Policy changes (observation window 6.4): kind names are shared with the Lessons part, the
+	// statuses belong to the Pulse panel.
+	const POLICY_KIND = {
+		offset_set: 'lessons.change.offset_set',
+		eagerness_set: 'lessons.change.eagerness_set',
+		lesson_add: 'lessons.change.lesson_add',
+		lesson_promote: 'lessons.change.lesson_promote',
+		lesson_remove: 'lessons.change.lesson_remove',
+	};
+	const POLICY_STATUS = {
+		observing: 'pulse.policy.status.observing',
+		reverted: 'pulse.policy.status.reverted',
+		kept: 'pulse.policy.status.kept',
+	};
+	const WHY_KEY = {
+		direct_call: 'pulse.why.direct_call',
+		owner_message: 'pulse.why.owner_message',
+		owner_reply: 'pulse.why.owner_reply',
+		new_job: 'pulse.why.new_job',
+		reaction: 'pulse.why.reaction',
+		manual: 'pulse.why.manual',
+		related_event: 'pulse.why.related_event',
+	};
+	const REASON_KEY = {
+		helpful: 'pulse.reason.helpful',
+		unhelpful: 'pulse.reason.unhelpful',
+		low_demand: 'pulse.reason.low_demand',
+		wake: 'pulse.reason.wake',
+		max_tier: 'pulse.reason.max_tier',
+	};
+	const EV_KEY = {
+		tier_change: 'pulse.ev.tier_change',
+		revert: 'pulse.ev.revert',
+		reset: 'pulse.ev.reset',
+		max_tier: 'pulse.ev.max_tier',
+		on: 'pulse.ev.on',
+		off: 'pulse.ev.off',
+		paused: 'pulse.ev.paused',
+		resume: 'pulse.ev.resume',
+		policy_change: 'pulse.ev.policy_change',
+		policy_revert: 'pulse.ev.policy_revert',
+	};
+	const FB_KIND_KEY = {
+		reaction: 'pulse.fb.kind.reaction',
+		reaction_reason: 'pulse.fb.kind.reaction_reason',
+		host_event: 'pulse.fb.kind.host_event',
+		seen_ignored: 'pulse.fb.kind.seen_ignored',
+	};
+	const FB_STATUS_KEY = {
+		live: 'pulse.fb.status.live',
+		void: 'pulse.fb.status.void',
+		superseded: 'pulse.fb.status.superseded',
+	};
+	const PROP_STATUS_KEY = {
+		pending: 'pulse.prop.status.pending',
+		rejected: 'pulse.prop.status.rejected',
+		accepted: 'pulse.prop.status.accepted',
+	};
+	// Labels for a change source that is not a wake reason.
+	const SOURCE_KEY = {
+		owner: 'pulse.by_owner',
+		schedule: 'pulse.by_schedule',
+		auto: 'pulse.by_auto',
+	};
 
-  /* Đề xuất của lượt quét: chờ thì có Nhận thành việc / Bác; đã quyết thì chỉ trạng thái. */
-  function proposalsHtml(list, o) {
-    var items = (list || []).filter(function (p) { return !o.only || p.context_ref === o.only; });
-    if (!items.length) return "";
-    return '<div class="pulse-sub">' + esc(tw("pulse.proposals_title")) + '</div><ul class="pulse-list">' +
-      items.slice(0, 8).map(function (p) {
-        var busy = o.busy && o.busy["pp" + p.id] ? " disabled" : "";
-        var acts = p.status === "pending" ? '<div class="pulse-acts">' +
-          '<button type="button" class="ws-btn pulse-act" data-pulse-act="proposal_accept" data-pid="' + esc(p.id) + '"' +
-            busy + ">" + esc(tw("pulse.btn.accept")) + "</button>" +
-          '<button type="button" class="ws-btn pulse-act" data-pulse-act="proposal_reject" data-pid="' + esc(p.id) + '"' +
-            busy + ">" + esc(tw("pulse.btn.reject")) + "</button></div>" : "";
-        return "<li><strong>" + esc(p.title) + "</strong>" + (p.brief ? " · " + esc(p.brief) : "") + " · " +
-          esc(contextLabel(p.context_ref, o.teamNames)) + " · " +
-          esc(tw(pick(PROP_STATUS_KEY, p.status, "pulse.prop.status.pending"))) + acts + "</li>";
-      }).join("") + "</ul>";
-  }
+	const LIST_LIMIT = 8;
+	const SEP = ' · ';
 
-  function pick(map, v, dflt) { return Object.prototype.hasOwnProperty.call(map, v) ? map[v] : dflt; }
+	// Own keys only, so "constructor" and friends never count as a known value.
+	const pick = (table, value, fallback) =>
+		Object.prototype.hasOwnProperty.call(table, value) ? table[value] : fallback;
 
-  function tierLabel(tier) {
-    var n = Number(tier);
-    return n >= 0 && n <= 8 ? tw(TIER_KEY[n]) : "";
-  }
+	// Rows meant for this context: everything when no `only` is set.
+	const forContext = (rows, only, alsoShared) =>
+		(rows || []).filter(
+			(row) => !only || row.context_ref === only || (alsoShared && row.context_ref === '*'),
+		);
 
-  function stateLabel(st) { return tw(pick(STATE_KEY, st, "pulse.state.awake")); }
+	const disabledIf = (flag) => (flag ? ' disabled' : '');
 
-  function contextLabel(ctx, teamNames) {
-    var c = String(ctx || "");
-    if (c === "*") return tw("pulse.ctx_all");
-    if (c.indexOf("dm:") === 0) return tw("pulse.ctx_dm");
-    if (c.indexOf("team:") === 0) {
-      var id = c.slice(5), names = teamNames || {};
-      return tw("pulse.ctx_team", { name: names[id] || id });
-    }
-    return c;
-  }
+	// One action button; `data` is the extra attribute text (leading space included).
+	const actButton = (action, data, extra, label) =>
+		`<button type="button" class="ws-btn pulse-act" data-pulse-act="${action}"${data}${extra}>` +
+		`${esc(label)}</button>`;
 
-  function when(ts) {
-    if (ts == null) return tw("pulse.never");
-    try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (e) { return String(ts); }
-  }
+	// A titled section of list items; nothing at all when there are no items.
+	function section(titleKey, listClass, items, drawItem) {
+		if (items.length === 0) return '';
+		const body = items.slice(0, LIST_LIMIT).map(drawItem).join('');
+		return (
+			`<div class="pulse-sub">${esc(tw(titleKey))}</div>` + `<ul class="${listClass}">${body}</ul>`
+		);
+	}
 
-  function num(v, d) { return (Math.round(Number(v || 0) * Math.pow(10, d)) / Math.pow(10, d)).toFixed(d); }
+	function labelForTier(tier) {
+		const level = Number(tier);
+		if (!(level >= 0 && level <= 8)) return '';
+		return tw(TIER_KEY[level]);
+	}
 
-  /* Một lần đổi nhịp: trước/sau, lý do, nguồn. */
-  function changeLine(ev) {
-    var e = ev || {};
-    var parts = [];
-    if (e.kind === "tier_change" || e.kind === "revert" || e.kind === "reset") {
-      var b = (e.before || {}).tier, a = (e.after || {}).tier;
-      if (b != null && a != null) parts.push(tw("pulse.change_line", { before: tierLabel(b), after: tierLabel(a) }));
-    }
-    parts.unshift(tw(pick(EV_KEY, e.kind, "pulse.ev.tier_change")));
-    if (e.reason && pick(REASON_KEY, e.reason, "")) parts.push(tw(REASON_KEY[e.reason]));
-    if (e.source) parts.push(tw("pulse.source", { s: pick(WHY_KEY, e.source, "") ? tw(WHY_KEY[e.source]) :
-      (e.source === "owner" ? tw("pulse.by_owner") : e.source === "schedule" ? tw("pulse.by_schedule") :
-        e.source === "auto" ? tw("pulse.by_auto") : e.source) }));
-    return parts.join(" · ");
-  }
+	const labelForState = (state) => tw(pick(STATE_KEY, state, 'pulse.state.awake'));
 
-  function emojiOf(v) {
-    var JR = (typeof window !== "undefined" && window.NaotaReactions) || null;
-    if (!JR) { try { JR = require("./reactions.js"); } catch (e) { JR = null; } }
-    var r = JR && JR.emojiOf ? JR.emojiOf(v) : null;
-    return r ? (r.emoji || "") : "";
-  }
+	function labelForContext(ctx, teamNames) {
+		const ref = String(ctx || '');
+		if (ref === '*') return tw('pulse.ctx_all');
+		if (ref.startsWith('dm:')) return tw('pulse.ctx_dm');
+		if (!ref.startsWith('team:')) return ref;
+		const teamId = ref.slice('team:'.length);
+		const names = teamNames || {};
+		return tw('pulse.ctx_team', { name: names[teamId] || teamId });
+	}
 
-  function feedbackLine(f) {
-    var x = f || {};
-    var kind = tw(pick(FB_KIND_KEY, x.kind, "pulse.fb.kind.host_event"));
-    var status = tw(pick(FB_STATUS_KEY, x.status, "pulse.fb.status.live"));
-    var mark = x.kind === "reaction" || x.kind === "reaction_reason" ? emojiOf(x.emoji) : "";
-    var share = Number(x.share) < 0.999 ? " " + tw("pulse.fb.share", { p: Math.round(Number(x.share) * 100) }) : "";
-    return (mark ? mark + " " : "") + kind + share + " · " + contextLabel(x.context_ref) + " · " + status;
-  }
+	function formatWhen(ts) {
+		if (ts === null || ts === undefined) return tw('pulse.never');
+		try {
+			return new Date(Number(ts) * 1000).toLocaleString();
+		} catch (e) {
+			return String(ts);
+		}
+	}
 
-  function ctxRowHtml(c, o) {
-    var ctx = c.context_ref, paused = c.state === "paused", off = c.state === "off";
-    var lines = [
-      tw("pulse.state_tier", { s: stateLabel(c.state), t: c.state === "hibernating" ? tierLabel(8) : tierLabel(c.tier) }),
-      tw("pulse.last_review", { t: when(c.last_eval_at) }),
-      tw("pulse.next_review", { t: c.next_due_at == null ? tw("pulse.none_scheduled") : when(c.next_due_at) })
-    ];
-    if (c.last_wake_why) {
-      lines.push(tw("pulse.wake_reason", { r: pick(WHY_KEY, c.last_wake_why, "") ? tw(WHY_KEY[c.last_wake_why])
-        : c.last_wake_why }));
-    }
-    lines.push(tw("pulse.usefulness", { u: num(c.u, 2), c: num(c.confidence, 2) }));
-    var busy = o.busy && o.busy[ctx];
-    var dis = busy || off ? " disabled" : "";
-    var acts = '<div class="pulse-acts">' +
-      '<button type="button" class="ws-btn pulse-act" data-pulse-act="wake" data-ctx="' + esc(ctx) + '"' +
-        (paused ? " disabled" : dis) + ">" + esc(tw("pulse.btn.wake")) + "</button>" +
-      '<button type="button" class="ws-btn pulse-act" data-pulse-act="' + (paused ? "resume" : "pause") + '" data-ctx="' +
-        esc(ctx) + '"' + dis + ">" + esc(tw(paused ? "pulse.btn.resume" : "pulse.btn.pause")) + "</button>" +
-      '<button type="button" class="ws-btn pulse-act" data-pulse-act="reset" data-ctx="' + esc(ctx) + '"' + dis + ">" +
-        esc(tw("pulse.btn.reset")) + "</button></div>";
-    return '<div class="pulse-ctx" data-ctx="' + esc(ctx) + '"><div class="pulse-ctx-head"><span class="pulse-ctx-name">' +
-      esc(contextLabel(ctx, o.teamNames)) + "</span>" + (c.quota_wait ? '<span class="pulse-badge">' +
-      esc(tw("pulse.quota")) + "</span>" : "") + "</div>" +
-      lines.map(function (l) { return '<div class="pulse-line">' + esc(l) + "</div>"; }).join("") + acts + "</div>";
-  }
+	function num(value, digits) {
+		const scale = Math.pow(10, digits);
+		return (Math.round(Number(value || 0) * scale) / scale).toFixed(digits);
+	}
 
-  /* Đổi chính sách đang quan sát (6.4): chủ quay lại được bằng nút (review T3 P P3). */
-  function policyHtml(list, o) {
-    var pcs = (list || []).filter(function (p) { return !o.only || p.context_ref === o.only || p.context_ref === "*"; });
-    if (!pcs.length) return "";
-    return '<div class="pulse-sub">' + esc(tw("pulse.policy_title")) + '</div><ul class="pulse-list">' +
-      pcs.slice(0, 8).map(function (p) {
-        var can = p.status === "observing", key = "pc" + p.id;
-        return "<li>" + esc(tw(POLICY_KIND[p.kind] || "pulse.policy.kind_other")) + " · " +
-          esc(contextLabel(p.context_ref, o.teamNames)) + " · " + esc(tw(POLICY_STATUS[p.status] || "pulse.policy.status.observing")) +
-          (can ? ' <button type="button" class="ws-btn pulse-act" data-pulse-act="revert_policy" data-change="' + esc(p.id) +
-            '"' + (o.busy && o.busy[key] ? " disabled" : "") + ">" + esc(tw("pulse.btn.revert")) + "</button>" : "") + "</li>";
-      }).join("") + "</ul>";
-  }
+	const wakeWhy = (why) => (pick(WHY_KEY, why, '') ? tw(WHY_KEY[why]) : why);
 
-  /* 2026-11-14 (Auto toàn quyền): the times the assistant set itself to check back, with what it will check. Shown on
-     the full panel and the compact column so the owner sees what is coming before it lands. */
-  function followupsHtml(list, o) {
-    var items = (list || []).filter(function (f) { return !o.only || f.context_ref === o.only; });
-    if (!items.length) return "";
-    return '<div class="pulse-sub">' + esc(tw("pulse.followups_title")) + '</div><ul class="pulse-list pulse-followups">' +
-      items.slice(0, 8).map(function (f) {
-        return "<li>" + esc(tw("pulse.followup_line", { t: when(f.due_at), note: f.note || "" })) + "</li>";
-      }).join("") + "</ul>";
-  }
+	function sourceLabel(source) {
+		if (pick(WHY_KEY, source, '')) return tw(WHY_KEY[source]);
+		const key = pick(SOURCE_KEY, source, '');
+		return key ? tw(key) : source;
+	}
 
-  /* Mục của phần J/L (sổ đăng ký). Mỗi mục tự escape; lỗi của một mục không làm hỏng bảng. */
-  function partsHtml(view, registry, ctx) {
-    var list = registry || (typeof window !== "undefined" ? window.NaotaPulseParts : null) || [];
-    return list.map(function (p) {
-      try {
-        // `render(view, null, {slug})`: mục nào cần slug (nút sửa của phán xử, nút thu hồi bài học) lấy từ ngữ cảnh.
-        var h = p && typeof p.render === "function" ? p.render(view || {}, null, ctx || {}) : "";
-        return h ? '<div class="pulse-part" data-part="' + esc(p.name || "") + '">' + h + "</div>" : "";
-      } catch (e) { return ""; }
-    }).join("");
-  }
+	/* One pulse change: its kind, before and after, the reason and who made it. */
+	function describeChange(ev) {
+		const event = ev || {};
+		const pieces = [tw(pick(EV_KEY, event.kind, 'pulse.ev.tier_change'))];
+		if (['tier_change', 'revert', 'reset'].includes(event.kind)) {
+			const from = (event.before || {}).tier;
+			const to = (event.after || {}).tier;
+			if (from != null && to != null) {
+				pieces.push(
+					tw('pulse.change_line', { before: labelForTier(from), after: labelForTier(to) }),
+				);
+			}
+		}
+		if (event.reason && pick(REASON_KEY, event.reason, ''))
+			pieces.push(tw(REASON_KEY[event.reason]));
+		if (event.source) pieces.push(tw('pulse.source', { s: sourceLabel(event.source) }));
+		return pieces.join(SEP);
+	}
 
-  function noteLines(xs) {
-    return xs.filter(Boolean).map(function (x) { return '<div class="pulse-line pulse-note">' + esc(x) + "</div>"; }).join("");
-  }
+	function emojiOf(value) {
+		let reactions = (hasWindow() && window.NaotaReactions) || null;
+		if (!reactions) {
+			try {
+				reactions = require('./reactions.js');
+			} catch (e) {
+				reactions = null;
+			}
+		}
+		const found = reactions && reactions.emojiOf ? reactions.emojiOf(value) : null;
+		return found ? found.emoji || '' : '';
+	}
 
-  /* Cả bảng. `view`: kết quả GET /agents/{slug}/pulse. `o`: {only, teamNames, busy, msg, err, registry}. */
-  function panelHtml(view, opts) {
-    var o = opts || {}, v = view || {};
-    var html = '<div class="pulse-head"><span class="pulse-title">' + esc(tw("pulse.title")) + infoBtn() + "</span></div>";
-    // (tab Cài đặt gọn, ít thông tin): mọi câu giải thích nằm sau nút i cạnh tiêu đề.
-    // Ngoài mặt chỉ còn các dòng nhịp và ô chọn.
-    var hi = html.length;
-    var ctxs = (v.contexts || []).filter(function (c) { return !o.only || c.context_ref === o.only; });
-    if (!v.agent_key || !ctxs.length) {
-      // Auto đang bật mà chưa có dòng nhịp (chưa tới lần thức đầu): nói đúng như vậy, không khuyên "bật Auto".
-      html += '<div class="pulse-line">' + esc(tw(v.resonance ? "pulse.empty_waiting" : "pulse.empty")) + "</div>";
-    } else {
-      html += ctxs.map(function (c) { return ctxRowHtml(c, o); }).join("");
-    }
-    if (!o.only && v.agent_key) {
-      var mt = v.aggregate ? Number(v.aggregate.max_tier) : 1;
-      html += '<label class="pulse-max"><span>' + esc(tw("pulse.max_tier")) + '</span><select class="pulse-max-sel">' +
-        [0, 1, 2, 3, 4, 5, 6, 7].map(function (n) {
-          return '<option value="' + n + '"' + (n === mt ? " selected" : "") + ">" + esc(tierLabel(n)) + "</option>";
-        }).join("") + "</select></label>";
-    }
-    // The (i) block goes right after the title; empty lines are dropped.
-    html = html.slice(0, hi) + infoBody(noteLines([
-      tw(v.resonance ? "pulse.resonance_on" : "pulse.resonance_off"),
-      o.only ? "" : tw("pulse.intro"),
-      !o.only && v.agent_key ? tw("pulse.max_tier_note") : ""
-    ])) + html.slice(hi);
-    var changes = (v.changes || []).filter(function (e) { return !o.only || e.context_ref === o.only || e.context_ref === "*"; });
-    if (changes.length) {
-      html += '<div class="pulse-sub">' + esc(tw("pulse.changes_title")) + '</div><ul class="pulse-list">' +
-        changes.slice(0, 8).map(function (e) {
-          var can = e.kind === "tier_change" && !e.reverted_by;
-          return "<li>" + esc(changeLine(e)) + " · " + esc(contextLabel(e.context_ref, o.teamNames)) +
-            (can ? ' <button type="button" class="ws-btn pulse-act" data-pulse-act="revert" data-ev="' + esc(e.id) +
-              '">' + esc(tw("pulse.btn.revert")) + "</button>" : "") + "</li>";
-        }).join("") + "</ul>";
-    }
-    html += policyHtml(v.policy_changes, o);
-    var fb = (v.feedback || []).filter(function (f) { return !o.only || f.context_ref === o.only; });
-    if (fb.length) {
-      html += '<div class="pulse-sub">' + esc(tw("pulse.feedback_title")) + '</div><ul class="pulse-list">' +
-        fb.slice(0, 8).map(function (f) { return "<li>" + esc(feedbackLine(f)) + "</li>"; }).join("") + "</ul>";
-    }
-    html += proposalsHtml(v.proposals, o);
-    html += followupsHtml(v.followups, o);
-    // Hàng thành viên của MỘT nhóm (`only`): các mục chỉ vẽ phần của ngữ cảnh đó; tên nhóm thay cho mã.
-    html += partsHtml(v, o.registry, { slug: o.slug || v.slug || "", only: o.only || "", teamNames: o.teamNames || {} });
-    if (o.err) html += '<div class="pulse-line pulse-err" role="alert">' + esc(tw("pulse.error", { e: o.err })) + "</div>";
-    else if (o.msg) html += '<div class="pulse-line pulse-ok" role="status">' + esc(o.msg) + "</div>";
-    return html;
-  }
+	function describeFeedback(f) {
+		const item = f || {};
+		const isReaction = item.kind === 'reaction' || item.kind === 'reaction_reason';
+		const mark = isReaction ? emojiOf(item.emoji) : '';
+		const share = Number(item.share);
+		const shareText =
+			share < 0.999 ? ' ' + tw('pulse.fb.share', { p: Math.round(share * 100) }) : '';
+		const kind = tw(pick(FB_KIND_KEY, item.kind, 'pulse.fb.kind.host_event'));
+		const status = tw(pick(FB_STATUS_KEY, item.status, 'pulse.fb.status.live'));
+		return (
+			(mark ? `${mark} ` : '') +
+			kind +
+			shareText +
+			SEP +
+			labelForContext(item.context_ref) +
+			SEP +
+			status
+		);
+	}
 
-  /* Bản tối giản: bản GỌN cho cột Cài đặt của một trợ lý. Không nhịp, không ngưỡng,
-     không lịch sử thay đổi: chỉ dòng hạn mức bằng lời thường (mục nào trong sổ đăng ký có `compact(view)`) và đề xuất
-     đang chờ chủ quyết, nếu có. Bảng đầy đủ vẫn ở hàng thành viên của ngăn Nhóm. */
-  function compactHtml(view, opts) {
-    var o = opts || {}, v = view || {};
-    var list = o.registry || (typeof window !== "undefined" ? window.NaotaPulseParts : null) || [];
-    var html = list.map(function (p) {
-      try { return p && typeof p.compact === "function" ? p.compact(v) : ""; } catch (e) { return ""; }
-    }).join("");
-    html += proposalsHtml((v.proposals || []).filter(function (p) { return p.status === "pending"; }), o);
-    html += followupsHtml(v.followups, o);
-    if (o.err) html += '<div class="pulse-line pulse-err" role="alert">' + esc(tw("pulse.error", { e: o.err })) + "</div>";
-    else if (o.msg) html += '<div class="pulse-line pulse-ok" role="status">' + esc(o.msg) + "</div>";
-    return html;
-  }
+	/* A proposal from the scan: while pending it offers Accept as a task / Reject, then only the
+	   status. */
+	function proposalItem(p, o) {
+		const busy = disabledIf(o.busy && o.busy['pp' + p.id]);
+		const pid = ` data-pid="${esc(p.id)}"`;
+		let controls = '';
+		if (p.status === 'pending') {
+			controls =
+				'<div class="pulse-acts">' +
+				actButton('proposal_accept', pid, busy, tw('pulse.btn.accept')) +
+				actButton('proposal_reject', pid, busy, tw('pulse.btn.reject')) +
+				'</div>';
+		}
+		const brief = p.brief ? SEP + esc(p.brief) : '';
+		const status = tw(pick(PROP_STATUS_KEY, p.status, 'pulse.prop.status.pending'));
+		return (
+			`<li><strong>${esc(p.title)}</strong>${brief}${SEP}` +
+			esc(labelForContext(p.context_ref, o.teamNames)) +
+			SEP +
+			esc(status) +
+			controls +
+			'</li>'
+		);
+	}
 
-  /* {code, j}: thành công chỉ khi máy chủ trả 200 và ok = true. */
-  function call(url, body) {
-    var init = { credentials: "same-origin" };
-    if (body !== undefined) {
-      init.method = "POST";
-      init.headers = { "Content-Type": "application/json" };
-      init.body = JSON.stringify(body || {});
-    }
-    return fetch(url, init).then(function (r) {
-      return r.json().then(function (j) { return { code: r.status, j: j }; }, function () { return { code: r.status, j: {} }; });
-    });
-  }
+	function renderProposals(list, o) {
+		const items = forContext(list, o.only, false);
+		return section('pulse.proposals_title', 'pulse-list', items, (p) => proposalItem(p, o));
+	}
 
-  function brainOf(o) {
-    if (o && o.brain) return o.brain;
-    try { return (window.NaotaSessions && window.NaotaSessions.brain()) || "brain"; } catch (e) { return "brain"; }
-  }
+	function renderContextRow(c, o) {
+		const ctx = c.context_ref;
+		const paused = c.state === 'paused';
+		const shownTier = c.state === 'hibernating' ? labelForTier(8) : labelForTier(c.tier);
+		const nextReview =
+			c.next_due_at == null ? tw('pulse.none_scheduled') : formatWhen(c.next_due_at);
+		const facts = [
+			tw('pulse.state_tier', { s: labelForState(c.state), t: shownTier }),
+			tw('pulse.last_review', { t: formatWhen(c.last_eval_at) }),
+			tw('pulse.next_review', { t: nextReview }),
+		];
+		if (c.last_wake_why) facts.push(tw('pulse.wake_reason', { r: wakeWhy(c.last_wake_why) }));
+		facts.push(tw('pulse.usefulness', { u: num(c.u, 2), c: num(c.confidence, 2) }));
 
-  /* Gắn bảng vào `host`. Trả {reload}. Mọi hành động chỉ báo thành công sau khi máy chủ trả 200. */
-  function mount(host, opts) {
-    if (!host || !opts || !opts.slug) return null;
-    var o = Object.assign({ busy: {} }, opts), view = null;
-    var base = "/agents/" + encodeURIComponent(o.slug) + "/pulse";
-    function draw() { host.classList.add("pulse-panel"); host.innerHTML = o.compact ? compactHtml(view, o) : panelHtml(view, o); }
-    function load() {
-      return call(base + "?brain=" + encodeURIComponent(brainOf(o))).then(function (res) {
-        if (res.code !== 200 || !res.j || res.j.ok !== true) throw res.j;
-        view = res.j; o.err = ""; draw();
-      }).catch(function (e) { o.err = (e && e.error) || tw("pulse.error_generic"); draw(); });
-    }
-    function act(name, body, key) {
-      o.busy[key] = true; o.msg = ""; o.err = ""; draw();
-      return call(base + "/" + name + "?brain=" + encodeURIComponent(brainOf(o)), body || {}).then(function (res) {
-        if (res.code !== 200 || !res.j || res.j.ok !== true) throw res.j;
-        view = res.j.view || view; o.msg = tw("pulse.done");
-      }).catch(function (e) {
-        o.err = (e && e.error) || tw("pulse.error_generic");
-      }).then(function () { o.busy[key] = false; draw(); });
-    }
-    host.addEventListener("click", function (ev) {
-      var b = ev.target && ev.target.closest ? ev.target.closest("[data-pulse-act]") : null;
-      if (!b || b.disabled || !host.contains(b)) return;
-      var name = b.getAttribute("data-pulse-act");
-      if (name === "revert") return act("revert", { event_id: Number(b.getAttribute("data-ev")) }, "ev" + b.getAttribute("data-ev"));
-      if (name === "revert_policy") {
-        return act("revert", { change_id: Number(b.getAttribute("data-change")) }, "pc" + b.getAttribute("data-change"));
-      }
-      if (name === "proposal_accept" || name === "proposal_reject") {
-        var pid = b.getAttribute("data-pid");
-        return act("proposals/" + encodeURIComponent(pid) + (name === "proposal_accept" ? "/accept" : "/reject"), {}, "pp" + pid);
-      }
-      var ctx = b.getAttribute("data-ctx");
-      act(name, { context_ref: ctx }, ctx);
-    });
-    host.addEventListener("change", function (ev) {
-      if (ev.target && ev.target.classList && ev.target.classList.contains("pulse-max-sel")) {
-        act("max_tier", { tier: Number(ev.target.value) }, "max");
-      }
-    });
-    if (!o.teamNames) {
-      // Tên nhóm cho nhãn ngữ cảnh (chỉ đọc). Lỗi thì nhãn dùng mã nhóm.
-      o.teamNames = {};
-      call("/teams?brain=" + encodeURIComponent(brainOf(o))).then(function (res) {
-        ((res.j && res.j.teams) || []).forEach(function (t) { o.teamNames[t.team_id] = t.name || ""; });
-        if (view) draw();
-      }).catch(function () {});
-    }
-    load();
-    return { reload: load };
-  }
+		const locked = disabledIf((o.busy && o.busy[ctx]) || c.state === 'off');
+		const ctxAttr = ` data-ctx="${esc(ctx)}"`;
+		const controls =
+			'<div class="pulse-acts">' +
+			actButton('wake', ctxAttr, paused ? ' disabled' : locked, tw('pulse.btn.wake')) +
+			actButton(
+				paused ? 'resume' : 'pause',
+				ctxAttr,
+				locked,
+				tw(paused ? 'pulse.btn.resume' : 'pulse.btn.pause'),
+			) +
+			actButton('reset', ctxAttr, locked, tw('pulse.btn.reset')) +
+			'</div>';
+		const badge = c.quota_wait ? `<span class="pulse-badge">${esc(tw('pulse.quota'))}</span>` : '';
+		const name = esc(labelForContext(ctx, o.teamNames));
+		const rows = facts.map((fact) => `<div class="pulse-line">${esc(fact)}</div>`).join('');
+		return (
+			`<div class="pulse-ctx"${ctxAttr}><div class="pulse-ctx-head">` +
+			`<span class="pulse-ctx-name">${name}</span>${badge}</div>` +
+			rows +
+			controls +
+			'</div>'
+		);
+	}
 
-  if (typeof window !== "undefined" && !window.NaotaPulseParts) window.NaotaPulseParts = [];
-  var apiOut = { panelHtml: panelHtml, contextLabel: contextLabel, changeLine: changeLine, feedbackLine: feedbackLine,
-    partsHtml: partsHtml, followupsHtml: followupsHtml, compactHtml: compactHtml, proposalsHtml: proposalsHtml, policyHtml: policyHtml, tierLabel: tierLabel, stateLabel: stateLabel, mount: mount };
-  if (typeof window !== "undefined") window.NaotaPulse = apiOut;
-  if (typeof module !== "undefined" && module.exports) module.exports = apiOut;
+	/* Policy changes still under observation (6.4): the owner can revert one with a button (T3
+	   review P3). */
+	function renderPolicyChanges(list, o) {
+		const items = forContext(list, o.only, true);
+		return section('pulse.policy_title', 'pulse-list', items, (p) => {
+			const kind = tw(POLICY_KIND[p.kind] || 'pulse.policy.kind_other');
+			const status = tw(POLICY_STATUS[p.status] || 'pulse.policy.status.observing');
+			let revert = '';
+			if (p.status === 'observing') {
+				const busy = disabledIf(o.busy && o.busy['pc' + p.id]);
+				const attr = ` data-change="${esc(p.id)}"`;
+				revert = ' ' + actButton('revert_policy', attr, busy, tw('pulse.btn.revert'));
+			}
+			const where = esc(labelForContext(p.context_ref, o.teamNames));
+			return `<li>${esc(kind)}${SEP}${where}${SEP}${esc(status)}${revert}</li>`;
+		});
+	}
+
+	/* 2026-11-14 (full Auto): the times the assistant booked itself to check back, with what it
+	   will check. Shown on the full panel and the compact column, so the owner sees it coming. */
+	function renderFollowups(list, o) {
+		const items = forContext(list, o.only, false);
+		return section('pulse.followups_title', 'pulse-list pulse-followups', items, (f) => {
+			const line = tw('pulse.followup_line', { t: formatWhen(f.due_at), note: f.note || '' });
+			return `<li>${esc(line)}</li>`;
+		});
+	}
+
+	const registeredParts = (registry) =>
+		registry || (hasWindow() ? window.NaotaPulseParts : null) || [];
+
+	/* Sections of parts J and L (the registry). Each escapes its own text; one that throws only
+	   loses its own section. */
+	function renderParts(view, registry, ctx) {
+		return registeredParts(registry)
+			.map((part) => {
+				try {
+					// render(view, null, {slug}): parts that need the slug (the judge's edit button,
+					// a lesson's withdraw button) read it from the context.
+					const canRender = part && typeof part.render === 'function';
+					const inner = canRender ? part.render(view || {}, null, ctx || {}) : '';
+					if (!inner) return '';
+					return `<div class="pulse-part" data-part="${esc(part.name || '')}">${inner}</div>`;
+				} catch (e) {
+					return '';
+				}
+			})
+			.join('');
+	}
+
+	const noteLines = (texts) =>
+		texts
+			.filter(Boolean)
+			.map((text) => `<div class="pulse-line pulse-note">${esc(text)}</div>`)
+			.join('');
+
+	function statusLine(o) {
+		if (o.err) {
+			const text = tw('pulse.error', { e: o.err });
+			return `<div class="pulse-line pulse-err" role="alert">${esc(text)}</div>`;
+		}
+		if (o.msg) return `<div class="pulse-line pulse-ok" role="status">${esc(o.msg)}</div>`;
+		return '';
+	}
+
+	function maxTierPicker(view) {
+		const current = view.aggregate ? Number(view.aggregate.max_tier) : 1;
+		let options = '';
+		for (let level = 0; level <= 7; level++) {
+			const selected = level === current ? ' selected' : '';
+			options += `<option value="${level}"${selected}>${esc(labelForTier(level))}</option>`;
+		}
+		return (
+			`<label class="pulse-max"><span>${esc(tw('pulse.max_tier'))}</span>` +
+			`<select class="pulse-max-sel">${options}</select></label>`
+		);
+	}
+
+	function changesHtml(list, o) {
+		const items = forContext(list, o.only, true);
+		return section('pulse.changes_title', 'pulse-list', items, (e) => {
+			let revert = '';
+			if (e.kind === 'tier_change' && !e.reverted_by) {
+				const attr = ` data-ev="${esc(e.id)}"`;
+				revert = ' ' + actButton('revert', attr, '', tw('pulse.btn.revert'));
+			}
+			const where = esc(labelForContext(e.context_ref, o.teamNames));
+			return `<li>${esc(describeChange(e))}${SEP}${where}${revert}</li>`;
+		});
+	}
+
+	/* The whole panel. `view`: the GET /agents/{slug}/pulse answer. `opts`: {only, teamNames, busy,
+	   msg, err, registry}. */
+	function renderPanel(view, opts) {
+		const o = opts || {};
+		const v = view || {};
+		const head =
+			`<div class="pulse-head"><span class="pulse-title">${esc(tw('pulse.title'))}` +
+			`${infoBtn()}</span></div>`;
+		// The Settings tab stays short: every explanation sits behind the "i" next to the title,
+		// right after it, and only the pulse rows and the picker show. Empty lines are dropped.
+		const wholeAgent = !o.only;
+		const resonanceKey = v.resonance ? 'pulse.resonance_on' : 'pulse.resonance_off';
+		const explained = infoBody(
+			noteLines([
+				tw(resonanceKey),
+				wholeAgent ? tw('pulse.intro') : '',
+				wholeAgent && v.agent_key ? tw('pulse.max_tier_note') : '',
+			]),
+		);
+		const contexts = forContext(v.contexts, o.only, false);
+		let rows;
+		if (!v.agent_key || contexts.length === 0) {
+			// Auto is on but no pulse row exists yet (before the first wake): say exactly that,
+			// rather than advising to switch Auto on.
+			rows = `<div class="pulse-line">${esc(tw(v.resonance ? 'pulse.empty_waiting' : 'pulse.empty'))}</div>`;
+		} else {
+			rows = contexts.map((c) => renderContextRow(c, o)).join('');
+		}
+		const picker = wholeAgent && v.agent_key ? maxTierPicker(v) : '';
+		const feedback = section(
+			'pulse.feedback_title',
+			'pulse-list',
+			forContext(v.feedback, o.only, false),
+			(f) => `<li>${esc(describeFeedback(f))}</li>`,
+		);
+		// A team member row (`only`): parts draw just that context, with team names instead of ids.
+		const partContext = {
+			slug: o.slug || v.slug || '',
+			only: o.only || '',
+			teamNames: o.teamNames || {},
+		};
+		return [
+			head,
+			explained,
+			rows,
+			picker,
+			changesHtml(v.changes, o),
+			renderPolicyChanges(v.policy_changes, o),
+			feedback,
+			renderProposals(v.proposals, o),
+			renderFollowups(v.followups, o),
+			renderParts(v, o.registry, partContext),
+			statusLine(o),
+		].join('');
+	}
+
+	/* The compact panel for an assistant's Settings column: no pulse rows, thresholds or change
+	   history. Only the plain-words quota lines (registry parts with `compact(view)`) and the
+	   proposals still waiting for the owner, if any. The full panel stays in the Teams member row. */
+	function renderCompact(view, opts) {
+		const o = opts || {};
+		const v = view || {};
+		const quotas = registeredParts(o.registry)
+			.map((part) => {
+				try {
+					return part && typeof part.compact === 'function' ? part.compact(v) : '';
+				} catch (e) {
+					return '';
+				}
+			})
+			.join('');
+		const waiting = (v.proposals || []).filter((p) => p.status === 'pending');
+		return quotas + renderProposals(waiting, o) + renderFollowups(v.followups, o) + statusLine(o);
+	}
+
+	/* Resolves to {code, j}; the caller treats only a 200 with ok === true as success. */
+	function call(url, body) {
+		const init =
+			body === undefined
+				? { credentials: 'same-origin' }
+				: {
+						credentials: 'same-origin',
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(body || {}),
+					};
+		return fetch(url, init).then((response) =>
+			response.json().then(
+				(j) => ({ code: response.status, j }),
+				() => ({ code: response.status, j: {} }),
+			),
+		);
+	}
+
+	function currentBrain(o) {
+		const chosen = o && o.brain;
+		if (chosen) return chosen;
+		try {
+			return (window.NaotaSessions && window.NaotaSessions.brain()) || 'brain';
+		} catch (e) {
+			return 'brain';
+		}
+	}
+
+	const succeeded = (res) => res.code === 200 && res.j && res.j.ok === true;
+	const errorText = (e) => (e && e.error) || tw('pulse.error_generic');
+
+	/* Attach the panel to `host` and return {reload}. An action reports success only after the
+	   server answered 200. */
+	function mount(host, opts) {
+		if (!(host && opts && opts.slug)) return null;
+		const o = Object.assign({ busy: {} }, opts);
+		let view = null;
+		const base = `/agents/${encodeURIComponent(o.slug)}/pulse`;
+		const brainQuery = () => '?brain=' + encodeURIComponent(currentBrain(o));
+
+		function draw() {
+			host.classList.add('pulse-panel');
+			host.innerHTML = o.compact ? renderCompact(view, o) : renderPanel(view, o);
+		}
+
+		const load = () =>
+			call(base + brainQuery())
+				.then((res) => {
+					if (!succeeded(res)) throw res.j;
+					view = res.j;
+					o.err = '';
+					draw();
+				})
+				.catch((e) => {
+					o.err = errorText(e);
+					draw();
+				});
+
+		function act(action, body, busyKey) {
+			o.busy[busyKey] = true;
+			o.msg = '';
+			o.err = '';
+			draw();
+			return call(`${base}/${action}${brainQuery()}`, body || {})
+				.then((res) => {
+					if (!succeeded(res)) throw res.j;
+					view = res.j.view || view;
+					o.msg = tw('pulse.done');
+				})
+				.catch((e) => {
+					o.err = errorText(e);
+				})
+				.then(() => {
+					o.busy[busyKey] = false;
+					draw();
+				});
+		}
+
+		function onButton(button) {
+			const action = button.getAttribute('data-pulse-act');
+			if (action === 'revert') {
+				const eventId = button.getAttribute('data-ev');
+				return act('revert', { event_id: Number(eventId) }, 'ev' + eventId);
+			}
+			if (action === 'revert_policy') {
+				const changeId = button.getAttribute('data-change');
+				return act('revert', { change_id: Number(changeId) }, 'pc' + changeId);
+			}
+			if (action === 'proposal_accept' || action === 'proposal_reject') {
+				const pid = button.getAttribute('data-pid');
+				const verdict = action === 'proposal_accept' ? 'accept' : 'reject';
+				return act(`proposals/${encodeURIComponent(pid)}/${verdict}`, {}, 'pp' + pid);
+			}
+			const ctx = button.getAttribute('data-ctx');
+			act(action, { context_ref: ctx }, ctx);
+		}
+
+		host.addEventListener('click', (ev) => {
+			const target = ev.target;
+			const button = target && target.closest ? target.closest('[data-pulse-act]') : null;
+			if (button && !button.disabled && host.contains(button)) onButton(button);
+		});
+		host.addEventListener('change', (ev) => {
+			const target = ev.target;
+			if (target && target.classList && target.classList.contains('pulse-max-sel')) {
+				act('max_tier', { tier: Number(target.value) }, 'max');
+			}
+		});
+		// Team names for the context labels (read only). On failure the labels show team ids.
+		function fetchTeamNames() {
+			const names = {};
+			o.teamNames = names;
+			call('/teams' + brainQuery())
+				.then((res) => {
+					for (const team of (res.j && res.j.teams) || []) names[team.team_id] = team.name || '';
+					if (view !== null) draw();
+				})
+				.catch(() => {});
+		}
+		if (!o.teamNames) fetchTeamNames();
+		const handle = { reload: load };
+		load();
+		return handle;
+	}
+
+	if (hasWindow() && !window.NaotaPulseParts) window.NaotaPulseParts = [];
+	const api = {
+		panelHtml: renderPanel,
+		contextLabel: labelForContext,
+		changeLine: describeChange,
+		feedbackLine: describeFeedback,
+		partsHtml: renderParts,
+		followupsHtml: renderFollowups,
+		compactHtml: renderCompact,
+		proposalsHtml: renderProposals,
+		policyHtml: renderPolicyChanges,
+		tierLabel: labelForTier,
+		stateLabel: labelForState,
+		mount,
+	};
+	if (hasWindow()) window.NaotaPulse = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

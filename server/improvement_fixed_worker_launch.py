@@ -1,620 +1,793 @@
-"""Fixed guardian worker creation, with job assignment inside CreateProcessW.
+"""Start the fixed guardian worker suspended, already inside its job object.
 
-No consumer or qualification is installed. The host must authenticate this source
-and the complete declared bootstrap manifest; hashes alone do not authorize it.
-The guardian must serialize its borrowed job/pipe capabilities throughout launch.
-It alone owns job/debug/descendant drain and seals its ORIGINAL pipe copies before
-host private input. This owner closes only its own duplicates and declared pins.
-No SDK, account, model, arbitrary argv/environment or socket handles enter here.
+The job is attached through CreateProcessW's attribute list, so the child is never outside the
+job, not even for an instant. Nothing here installs a consumer or a qualification. The host has to
+authenticate this file and the whole declared bootstrap manifest itself; matching hashes alone do
+not grant anything. While the launch runs, the guardian keeps its borrowed job and pipe handles
+from being used concurrently. Draining the job, the debug session and any descendants is the
+guardian's job alone, as is sealing its ORIGINAL pipe copies before private host input arrives.
+This owner only closes the duplicates it made and the pins it declared. No SDK, account, model,
+free-form argv or environment, and no socket handle ever reaches this code.
 """
 
 from __future__ import annotations
 
-from functools import lru_cache
 import json
 import os
-from pathlib import Path, PureWindowsPath
 import re
 import subprocess
+from functools import cache
+from pathlib import Path, PureWindowsPath
 
 from improvement_native_bootstrap import (
-    validate_bootstrap_manifest,
     _canonical,
     _load_guard_type,
     _runtime_paths,
+    validate_bootstrap_manifest,
 )
 
+# CreateProcessW creation flags, spelled out.
+_CREATE_NO_WINDOW = 0x08000000
+_EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_CREATE_SUSPENDED = 0x00000004
+_DEBUG_ONLY_THIS_PROCESS = 0x00000002
+_CREATION_FLAGS = (
+    _CREATE_NO_WINDOW
+    | _EXTENDED_STARTUPINFO_PRESENT
+    | _CREATE_UNICODE_ENVIRONMENT
+    | _CREATE_SUSPENDED
+    | _DEBUG_ONLY_THIS_PROCESS
+)
+_ATTRIBUTE_JOB_LIST = 0x0002000D
+_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_STARTF_USESTDHANDLES = 0x100
+_JOB_INFO_EXTENDED_LIMITS = 9
+_JOB_INFO_BASIC_ACCOUNTING = 1
+_JOB_KILL_ON_CLOSE_ONLY = 0x2000
+_FILE_TYPE_PIPE = 3
+_DUPLICATE_SAME_ACCESS = 2
+_WAIT_SIGNALLED = 0
+_WAIT_TIMED_OUT = 258
+_LONGEST_WINDOWS_PATH = 32766
+_STDIO_ORDER = ('stdin', 'stdout', 'stderr')
 
-_FLAGS = 0x08080406  # NO_WINDOW | EXTENDED_STARTUPINFO | UNICODE_ENV | SUSPENDED | DEBUG_ONLY
-_RETAINED = set()
+# Owners whose launch or close failed. Keeping them referenced means a failure never lets the
+# garbage collector drop handles whose state is not proven.
+_UNRESOLVED_OWNERS = set()
 
 
-def _invalid():
+def _refuse():
     raise ValueError('invalid_fixed_worker_launch')
 
 
-def _fields(value, fields):
-    if (
-        type(value) is not dict
-        or any(type(key) is not str for key in value)
-        or set(value) != fields
-    ):
-        _invalid()
+def _require_exact_keys(value, expected):
+    if type(value) is not dict:
+        _refuse()
+    if any(type(key) is not str for key in value) or set(value) != expected:
+        _refuse()
 
 
 def _path(value):
-    if type(value) is not str or not value or len(value) > 32766:
-        _invalid()
-    try:
-        value.encode('utf-16-le')
-    except UnicodeEncodeError:
-        _invalid()
-    parsed = PureWindowsPath(value)
-    if (
-        not parsed.is_absolute()
-        or re.fullmatch('[A-Za-z]:', parsed.drive) is None
-        or str(parsed) != value
-        or re.search(r'[\x00-\x1f<>"|?*:]', value[2:])
-        or any(part in ('.', '..') or part.endswith((' ', '.')) for part in parsed.parts[1:])
-    ):
-        _invalid()
+    """Accept only a plain absolute drive-letter Windows path that is already in normal form."""
+    if type(value) is not str or not value or len(value) > _LONGEST_WINDOWS_PATH:
+        _refuse()
+    # A surrogate code point cannot be encoded for the wide-character Windows API.
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+        _refuse()
+    windows_path = PureWindowsPath(value)
+    if not windows_path.is_absolute() or str(windows_path) != value:
+        _refuse()
+    if re.fullmatch('[A-Za-z]:', windows_path.drive) is None:
+        _refuse()
+    if re.search(r'[\x00-\x1f<>"|?*:]', value[2:]):
+        _refuse()
+    for segment in windows_path.parts[1:]:
+        if segment in ('.', '..') or segment.endswith((' ', '.')):
+            _refuse()
 
 
-def _handle(value):
+def _require_handle(value):
     if type(value) is not int or not 0 < value < 2**64 - 1:
-        _invalid()
+        _refuse()
+
+
+def _declared_paths(bootstrap):
+    """Every filesystem path a bootstrap manifest names, collected before any is checked."""
+    runtime_paths = [runtime_pin['path'] for runtime_pin in bootstrap['runtime'].values()]
+    return (bootstrap['source']['root'], bootstrap['imports']['site_packages'], *runtime_paths)
 
 
 def _policy(value):
-    _fields(value, {'version', 'bootstrap', 'scratch'})
-    if type(value['version']) is not int or value['version'] != 1:
-        _invalid()
+    _require_exact_keys(value, {'version', 'bootstrap', 'scratch'})
+    if not (type(value['version']) is int and value['version'] == 1):
+        _refuse()
     _path(value['scratch'])
-    manifest = validate_bootstrap_manifest(value['bootstrap'])
-    if manifest['entrypoint'] not in ('trial', 'operation'):
-        _invalid()
-    for path in (
-        manifest['source']['root'],
-        manifest['imports']['site_packages'],
-        *(pin['path'] for pin in manifest['runtime'].values()),
-    ):
-        _path(path)
-    # Validate original built-in path types before canonical copying can erase subclasses.
-    for path in (
-        value['bootstrap']['source']['root'],
-        value['bootstrap']['imports']['site_packages'],
-        *(pin['path'] for pin in value['bootstrap']['runtime'].values()),
-    ):
-        _path(path)
-    result = {'version': 1, 'bootstrap': manifest, 'scratch': value['scratch']}
-    return json.loads(_canonical(result))
+    checked = validate_bootstrap_manifest(value['bootstrap'])
+    if checked['entrypoint'] not in ('trial', 'operation'):
+        _refuse()
+    for declared in _declared_paths(checked):
+        _path(declared)
+    # The canonical copy below turns str subclasses into plain str, so the caller's own values
+    # are checked as well, while their real types are still visible.
+    for declared in _declared_paths(value['bootstrap']):
+        _path(declared)
+    normalised = {'version': 1, 'bootstrap': checked, 'scratch': value['scratch']}
+    return json.loads(_canonical(normalised))
 
 
 class FixedWorkerLaunchError(OSError):
-    """Retryable owned refusal; exception text contains no private dispatch data."""
+    """A refusal the owner can retry after cleanup; the message carries no private dispatch data."""
 
-    def __init__(self, owner):
+    def __init__(self, launch_owner):
         super().__init__('fixed_worker_launch_unproven')
-        self.owner = owner
+        self.owner = launch_owner
 
 
 class _NativeCloseRejected(OSError):
-    """Internal status emitted only after the actual native BOOL is FALSE."""
+    """Raised only once CloseHandle really returned FALSE."""
 
 
-@lru_cache(maxsize=1)
+def _structures(ctypes, wintypes):
+    """ctypes layouts of the Win32 structures the launch reads or fills."""
+    handle, pointer = wintypes.HANDLE, ctypes.c_void_p
+
+    class StartupInfo(ctypes.Structure):  # STARTUPINFOW
+        _fields_ = [
+            ('size', wintypes.DWORD),
+            ('reserved_text', wintypes.LPWSTR),
+            ('desktop_name', wintypes.LPWSTR),
+            ('window_title', wintypes.LPWSTR),
+            ('left', wintypes.DWORD),
+            ('top', wintypes.DWORD),
+            ('pixel_width', wintypes.DWORD),
+            ('pixel_height', wintypes.DWORD),
+            ('columns', wintypes.DWORD),
+            ('rows', wintypes.DWORD),
+            ('fill_attribute', wintypes.DWORD),
+            ('use_flags', wintypes.DWORD),
+            ('show_window', wintypes.WORD),
+            ('reserved_count', wintypes.WORD),
+            ('reserved_bytes', pointer),
+            ('input_handle', handle),
+            ('output_handle', handle),
+            ('error_handle', handle),
+        ]
+
+    class StartupInfoEx(ctypes.Structure):  # STARTUPINFOEXW
+        _fields_ = [('base', StartupInfo), ('attribute_list', pointer)]
+
+    class ProcessInformation(ctypes.Structure):  # PROCESS_INFORMATION
+        _fields_ = [
+            ('process_handle', handle),
+            ('thread_handle', handle),
+            ('process_id', wintypes.DWORD),
+            ('thread_id', wintypes.DWORD),
+        ]
+
+    class JobBasicLimits(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+        _fields_ = [
+            ('per_process_user_time', ctypes.c_longlong),
+            ('per_job_user_time', ctypes.c_longlong),
+            ('limit_flags', wintypes.DWORD),
+            ('minimum_working_set', ctypes.c_size_t),
+            ('maximum_working_set', ctypes.c_size_t),
+            ('active_process_limit', wintypes.DWORD),
+            ('affinity_mask', ctypes.c_size_t),
+            ('priority_class', wintypes.DWORD),
+            ('scheduling_class', wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):  # IO_COUNTERS: six 64-bit counters
+        _fields_ = [
+            (counter, ctypes.c_ulonglong)
+            for counter in (
+                'read_operations',
+                'write_operations',
+                'other_operations',
+                'read_bytes',
+                'write_bytes',
+                'other_bytes',
+            )
+        ]
+
+    class JobExtendedLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ('limits', JobBasicLimits),
+            ('io_counters', IoCounters),
+            ('process_memory_limit', ctypes.c_size_t),
+            ('job_memory_limit', ctypes.c_size_t),
+            ('peak_process_memory', ctypes.c_size_t),
+            ('peak_job_memory', ctypes.c_size_t),
+        ]
+
+    class JobAccounting(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [
+            ('total_user_time', ctypes.c_longlong),
+            ('total_kernel_time', ctypes.c_longlong),
+            ('period_user_time', ctypes.c_longlong),
+            ('period_kernel_time', ctypes.c_longlong),
+            ('page_faults', wintypes.DWORD),
+            ('process_count', wintypes.DWORD),
+            ('active_processes', wintypes.DWORD),
+            ('terminated_processes', wintypes.DWORD),
+        ]
+
+    class ObjectBasicInfo(ctypes.Structure):  # PUBLIC_OBJECT_BASIC_INFORMATION
+        _fields_ = [
+            ('attributes', wintypes.ULONG),
+            ('granted_access', wintypes.ULONG),
+            ('handle_count', wintypes.ULONG),
+            ('pointer_count', wintypes.ULONG),
+            ('reserved', wintypes.ULONG * 10),
+        ]
+
+    return (
+        StartupInfo,
+        StartupInfoEx,
+        ProcessInformation,
+        JobExtendedLimits,
+        JobAccounting,
+        ObjectBasicInfo,
+    )
+
+
+def _bind_kernel(ctypes, wintypes, kernel32, startup_ex, process_information):
+    handle, pointer, dword, ok = wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL
+    filetime_out = ctypes.POINTER(wintypes.FILETIME)
+    signatures = {
+        'GetCurrentProcess': ([], handle),
+        'GetHandleInformation': ([handle, ctypes.POINTER(dword)], ok),
+        'GetFileType': ([handle], dword),
+        'DuplicateHandle': (
+            [handle, handle, handle, ctypes.POINTER(handle), dword, ok, dword],
+            ok,
+        ),
+        'CloseHandle': ([handle], ok),
+        'QueryInformationJobObject': (
+            [handle, ctypes.c_int, pointer, dword, ctypes.POINTER(dword)],
+            ok,
+        ),
+        'IsProcessInJob': ([handle, handle, ctypes.POINTER(ok)], ok),
+        'InitializeProcThreadAttributeList': (
+            [pointer, dword, dword, ctypes.POINTER(ctypes.c_size_t)],
+            ok,
+        ),
+        'UpdateProcThreadAttribute': (
+            [pointer, dword, ctypes.c_size_t, pointer, ctypes.c_size_t, pointer, pointer],
+            ok,
+        ),
+        'DeleteProcThreadAttributeList': ([pointer], None),
+        'CreateProcessW': (
+            [
+                wintypes.LPCWSTR,
+                wintypes.LPWSTR,
+                pointer,
+                pointer,
+                ok,
+                dword,
+                pointer,
+                wintypes.LPCWSTR,
+                ctypes.POINTER(startup_ex),
+                ctypes.POINTER(process_information),
+            ],
+            ok,
+        ),
+        'WaitForSingleObject': ([handle, dword], dword),
+        'GetWindowsDirectoryW': ([wintypes.LPWSTR, wintypes.UINT], wintypes.UINT),
+        'GetProcessTimes': ([handle, filetime_out, filetime_out, filetime_out, filetime_out], ok),
+        'GetThreadTimes': ([handle, filetime_out, filetime_out, filetime_out, filetime_out], ok),
+    }
+    for function_name, (parameters, returns) in signatures.items():
+        bound = getattr(kernel32, function_name)
+        bound.argtypes = parameters
+        bound.restype = returns
+
+
+@cache
 def _backend():
     if os.name != 'nt':
         raise OSError('fixed_worker_windows_required')
-    import ctypes as C
-    from ctypes import wintypes as W
+    import ctypes
+    from ctypes import wintypes
 
-    if C.sizeof(C.c_void_p) != 8 or C.sizeof(W.DWORD) != 4:
+    if ctypes.sizeof(wintypes.DWORD) != 4 or ctypes.sizeof(ctypes.c_void_p) != 8:
         raise OSError('fixed_worker_abi_unsupported')
-    H, P = W.HANDLE, C.c_void_p
-
-    class Startup(C.Structure):
-        _fields_ = [
-            ('cb', W.DWORD),
-            ('reserved', W.LPWSTR),
-            ('desktop', W.LPWSTR),
-            ('title', W.LPWSTR),
-            ('x', W.DWORD),
-            ('y', W.DWORD),
-            ('width', W.DWORD),
-            ('height', W.DWORD),
-            ('chars_x', W.DWORD),
-            ('chars_y', W.DWORD),
-            ('fill', W.DWORD),
-            ('flags', W.DWORD),
-            ('show', W.WORD),
-            ('reserved_size', W.WORD),
-            ('reserved_data', P),
-            ('stdin', H),
-            ('stdout', H),
-            ('stderr', H),
-        ]
-
-    class StartupEx(C.Structure):
-        _fields_ = [('startup', Startup), ('attributes', P)]
-
-    class ProcessInfo(C.Structure):
-        _fields_ = [('process', H), ('thread', H), ('pid', W.DWORD), ('tid', W.DWORD)]
-
-    class BasicLimits(C.Structure):
-        _fields_ = [
-            ('process_time', C.c_longlong),
-            ('job_time', C.c_longlong),
-            ('flags', W.DWORD),
-            ('min', C.c_size_t),
-            ('max', C.c_size_t),
-            ('active', W.DWORD),
-            ('affinity', C.c_size_t),
-            ('priority', W.DWORD),
-            ('scheduling', W.DWORD),
-        ]
-
-    class IO(C.Structure):
-        _fields_ = [(name, C.c_ulonglong) for name in ('a', 'b', 'c', 'd', 'e', 'f')]
-
-    class ExtendedLimits(C.Structure):
-        _fields_ = [
-            ('basic', BasicLimits),
-            ('io', IO),
-            ('process_mem', C.c_size_t),
-            ('job_mem', C.c_size_t),
-            ('peak_process', C.c_size_t),
-            ('peak_job', C.c_size_t),
-        ]
-
-    class Accounting(C.Structure):
-        _fields_ = [
-            ('user', C.c_longlong),
-            ('kernel', C.c_longlong),
-            ('period_user', C.c_longlong),
-            ('period_kernel', C.c_longlong),
-            ('faults', W.DWORD),
-            ('total', W.DWORD),
-            ('active', W.DWORD),
-            ('terminated', W.DWORD),
-        ]
-
-    class ObjectInfo(C.Structure):
-        _fields_ = [
-            ('attributes', W.ULONG),
-            ('access', W.ULONG),
-            ('handles', W.ULONG),
-            ('pointers', W.ULONG),
-            ('reserved', W.ULONG * 10),
-        ]
-
-    if C.sizeof(Startup) != 104 or C.sizeof(StartupEx) != 112 or C.sizeof(ProcessInfo) != 24:
+    (
+        StartupInfo,
+        StartupInfoEx,
+        ProcessInformation,
+        JobExtendedLimits,
+        JobAccounting,
+        ObjectBasicInfo,
+    ) = _structures(ctypes, wintypes)
+    expected_sizes = ((StartupInfo, 104), (StartupInfoEx, 112), (ProcessInformation, 24))
+    if any(ctypes.sizeof(layout) != size for layout, size in expected_sizes):
         raise OSError('fixed_worker_layout_unsupported')
-    kernel = C.WinDLL('kernel32', use_last_error=True)
-    native = C.WinDLL('ntdll')
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    ntdll = ctypes.WinDLL('ntdll')
+    _bind_kernel(ctypes, wintypes, kernel32, StartupInfoEx, ProcessInformation)
+    ntdll.NtQueryObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryObject.restype = wintypes.LONG
 
-    def declare(name, args, result):
-        function = getattr(kernel, name)
-        function.argtypes, function.restype = args, result
+    def succeeded(result):
+        if result:
+            return result
+        raise ctypes.WinError(ctypes.get_last_error())
 
-    declare('GetCurrentProcess', [], H)
-    declare('GetHandleInformation', [H, C.POINTER(W.DWORD)], W.BOOL)
-    declare('GetFileType', [H], W.DWORD)
-    declare('DuplicateHandle', [H, H, H, C.POINTER(H), W.DWORD, W.BOOL, W.DWORD], W.BOOL)
-    declare('CloseHandle', [H], W.BOOL)
-    declare('QueryInformationJobObject', [H, C.c_int, P, W.DWORD, C.POINTER(W.DWORD)], W.BOOL)
-    declare('IsProcessInJob', [H, H, C.POINTER(W.BOOL)], W.BOOL)
-    declare(
-        'InitializeProcThreadAttributeList', [P, W.DWORD, W.DWORD, C.POINTER(C.c_size_t)], W.BOOL
-    )
-    declare('UpdateProcThreadAttribute', [P, W.DWORD, C.c_size_t, P, C.c_size_t, P, P], W.BOOL)
-    declare('DeleteProcThreadAttributeList', [P], None)
-    declare(
-        'CreateProcessW',
-        [
-            W.LPCWSTR,
-            W.LPWSTR,
-            P,
-            P,
-            W.BOOL,
-            W.DWORD,
-            P,
-            W.LPCWSTR,
-            C.POINTER(StartupEx),
-            C.POINTER(ProcessInfo),
-        ],
-        W.BOOL,
-    )
-    declare('WaitForSingleObject', [H, W.DWORD], W.DWORD)
-    declare('GetWindowsDirectoryW', [W.LPWSTR, W.UINT], W.UINT)
-    for name in ('GetProcessTimes', 'GetThreadTimes'):
-        declare(name, [H, *([C.POINTER(W.FILETIME)] * 4)], W.BOOL)
-    native.NtQueryObject.argtypes = [H, C.c_int, P, W.ULONG, C.POINTER(W.ULONG)]
-    native.NtQueryObject.restype = W.LONG
+    class AttributeList:
+        """One PROC_THREAD_ATTRIBUTE_LIST holding the job and the three inheritable handles.
 
-    def check(value):
-        if not value:
-            raise C.WinError(C.get_last_error())
-        return value
+        'initializing' and 'deleting' mean a native call was interrupted midway: the list's real
+        state is unknown and it must not be touched again."""
 
-    class Attributes:
         def __init__(self):
-            self.state = 'empty'
-            self.buffer = self.jobs = self.handles = None
+            self.phase = 'empty'
+            self.buffer = None
+            self.jobs = None
+            self.handles = None
 
         @property
         def live(self):
-            return self.state in ('initializing', 'live', 'deleting')
+            return self.phase in ('initializing', 'live', 'deleting')
 
-        def prepare(self, job, handles):
-            self.jobs, self.handles = (H * 1)(job), (H * 3)(*handles)
-            size = C.c_size_t()
-            kernel.InitializeProcThreadAttributeList(None, 2, 0, C.byref(size))
-            if not 0 < size.value < 65536:
+        def prepare(self, job_handle, inheritable):
+            # Both arrays must outlive the list, so they hang off this object.
+            self.jobs, self.handles = (
+                (wintypes.HANDLE * 1)(job_handle),
+                (wintypes.HANDLE * 3)(*inheritable),
+            )
+            needed = ctypes.c_size_t()
+            kernel32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(needed))
+            if not 0 < needed.value < 65536:
                 raise OSError('fixed_worker_attributes_invalid')
-            self.buffer = C.create_string_buffer(size.value)
-            self.state = 'initializing'
-            initialized = kernel.InitializeProcThreadAttributeList(self.buffer, 2, 0, C.byref(size))
-            if not initialized:
-                self.state = 'empty'
-                check(initialized)
-            self.state = 'live'
-            check(
-                kernel.UpdateProcThreadAttribute(
-                    self.buffer, 0, 0x0002000D, self.jobs, C.sizeof(self.jobs), None, None
-                )
+            self.buffer = ctypes.create_string_buffer(needed.value)
+            self.phase = 'initializing'
+            done = kernel32.InitializeProcThreadAttributeList(
+                self.buffer, 2, 0, ctypes.byref(needed)
             )
-            check(
-                kernel.UpdateProcThreadAttribute(
-                    self.buffer, 0, 0x00020002, self.handles, C.sizeof(self.handles), None, None
+            if not done:
+                self.phase = 'empty'
+                succeeded(done)
+            self.phase = 'live'
+            for attribute, array in (
+                (_ATTRIBUTE_JOB_LIST, self.jobs),
+                (_ATTRIBUTE_HANDLE_LIST, self.handles),
+            ):
+                succeeded(
+                    kernel32.UpdateProcThreadAttribute(
+                        self.buffer, 0, attribute, array, ctypes.sizeof(array), None, None
+                    )
                 )
-            )
 
         def close(self):
-            if self.state in ('initializing', 'deleting'):
+            if self.phase == 'initializing' or self.phase == 'deleting':
                 raise OSError('fixed_worker_attribute_state_unknown')
-            if self.state == 'live':
-                self.state = 'deleting'
-                kernel.DeleteProcThreadAttributeList(self.buffer)
-                self.state = 'closed'
+            if self.phase != 'live':
+                return
+            self.phase = 'deleting'
+            kernel32.DeleteProcThreadAttributeList(self.buffer)
+            self.phase = 'closed'
 
-    class Backend:
-        def close(self, handle):
-            if not kernel.CloseHandle(handle):
+    class Win32Calls:
+        """Thin wrappers over the Win32 calls; tests patch these methods one by one."""
+
+        def close(self, owned_handle):
+            if not kernel32.CloseHandle(owned_handle):
                 raise _NativeCloseRejected('fixed_worker_native_close_rejected')
 
-        def handle_flags(self, handle):
-            flags = W.DWORD()
-            check(kernel.GetHandleInformation(handle, C.byref(flags)))
+        def handle_flags(self, target):
+            flags = wintypes.DWORD()
+            succeeded(kernel32.GetHandleInformation(target, ctypes.byref(flags)))
             return flags.value
 
-        def job(self, handle):
-            if self.handle_flags(handle) != 0:
+        def job(self, job_handle):
+            if self.handle_flags(job_handle) != 0:
                 raise OSError('fixed_worker_job_flags_invalid')
-            limits, accounting = ExtendedLimits(), Accounting()
-            check(
-                kernel.QueryInformationJobObject(handle, 9, C.byref(limits), C.sizeof(limits), None)
-            )
-            check(
-                kernel.QueryInformationJobObject(
-                    handle, 1, C.byref(accounting), C.sizeof(accounting), None
+            limits = JobExtendedLimits()
+            accounting = JobAccounting()
+            for info_class, target in (
+                (_JOB_INFO_EXTENDED_LIMITS, limits),
+                (_JOB_INFO_BASIC_ACCOUNTING, accounting),
+            ):
+                succeeded(
+                    kernel32.QueryInformationJobObject(
+                        job_handle, info_class, ctypes.byref(target), ctypes.sizeof(target), None
+                    )
                 )
-            )
-            if limits.basic.flags != 0x2000 or accounting.active or accounting.total:
+            kill_only = limits.limits.limit_flags == _JOB_KILL_ON_CLOSE_ONLY
+            empty = not accounting.active_processes and not accounting.process_count
+            if not (kill_only and empty):
                 raise OSError('fixed_worker_job_not_empty_or_kill_only')
 
-        def pipe(self, handle, *, read):
-            self.handle_flags(handle)
-            if kernel.GetFileType(handle) != 3:
+        def pipe(self, pipe_handle, *, read):
+            self.handle_flags(pipe_handle)
+            if kernel32.GetFileType(pipe_handle) != _FILE_TYPE_PIPE:
                 raise OSError('fixed_worker_pipe_required')
-            info, count = ObjectInfo(), W.ULONG()
-            status = native.NtQueryObject(handle, 0, C.byref(info), C.sizeof(info), C.byref(count))
-            if status or count.value != C.sizeof(info) or not info.access & (1 if read else 2):
+            info = ObjectBasicInfo()
+            returned = wintypes.ULONG()
+            status = ntdll.NtQueryObject(
+                pipe_handle, 0, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(returned)
+            )
+            wanted_access = 1 if read else 2
+            if status or returned.value != ctypes.sizeof(info):
+                raise OSError('fixed_worker_pipe_access_invalid')
+            if not info.granted_access & wanted_access:
                 raise OSError('fixed_worker_pipe_access_invalid')
 
         def handle_slot(self):
-            return H()
+            return wintypes.HANDLE()
 
-        def duplicate(self, handle, result):
-            current = kernel.GetCurrentProcess()
-            check(kernel.DuplicateHandle(current, handle, current, C.byref(result), 0, True, 2))
-
-        def attribute_storage(self):
-            return Attributes()
-
-        def attributes(self, job, handles, storage):
-            storage.prepare(job, handles)
-
-        def environment(self, scratch):
-            buffer = C.create_unicode_buffer(32768)
-            count = kernel.GetWindowsDirectoryW(buffer, len(buffer))
-            if not 0 < count < len(buffer):
-                raise OSError('fixed_worker_windows_directory_invalid')
-            windows = buffer.value
-            env = {
-                'SYSTEMROOT': windows,
-                'WINDIR': windows,
-                'PATH': str(Path(windows) / 'System32') + ';' + windows,
-                'HOME': scratch,
-                'USERPROFILE': scratch,
-                'APPDATA': scratch,
-                'LOCALAPPDATA': scratch,
-                'TEMP': scratch,
-                'TMP': scratch,
-            }
-            return C.create_unicode_buffer(
-                '\0'.join(key + '=' + env[key] for key in sorted(env)) + '\0\0'
+        def duplicate(self, source, slot):
+            this_process = kernel32.GetCurrentProcess()
+            succeeded(
+                kernel32.DuplicateHandle(
+                    this_process,
+                    source,
+                    this_process,
+                    ctypes.byref(slot),
+                    0,
+                    True,
+                    _DUPLICATE_SAME_ACCESS,
+                )
             )
 
-        def create(self, executable, command, cwd, environment, attributes, handles, result):
-            startup = StartupEx()
-            startup.startup.cb, startup.startup.flags = C.sizeof(startup), 0x100
-            startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = handles
-            startup.attributes = C.cast(attributes.buffer, P)
-            line = C.create_unicode_buffer(command)
-            check(
-                kernel.CreateProcessW(
-                    executable,
-                    line,
+        def attribute_storage(self):
+            return AttributeList()
+
+        def attributes(self, job_handle, inheritable, storage):
+            storage.prepare(job_handle, inheritable)
+
+        def environment(self, scratch_dir):
+            directory = ctypes.create_unicode_buffer(32768)
+            length = kernel32.GetWindowsDirectoryW(directory, len(directory))
+            if length <= 0 or length >= len(directory):
+                raise OSError('fixed_worker_windows_directory_invalid')
+            windows = directory.value
+            variables = dict.fromkeys(
+                ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'), scratch_dir
+            )
+            variables['SYSTEMROOT'] = variables['WINDIR'] = windows
+            variables['PATH'] = f'{Path(windows) / "System32"};{windows}'
+            block = ''.join(f'{name}={variables[name]}\0' for name in sorted(variables))
+            return ctypes.create_unicode_buffer(block + '\0')
+
+        def create(
+            self,
+            program,
+            command_line,
+            working_dir,
+            env_block,
+            attribute_list,
+            std_handles,
+            process_out,
+        ):
+            startup = StartupInfoEx()
+            startup.base.size = ctypes.sizeof(startup)
+            startup.base.use_flags = _STARTF_USESTDHANDLES
+            (
+                startup.base.input_handle,
+                startup.base.output_handle,
+                startup.base.error_handle,
+            ) = std_handles
+            startup.attribute_list = ctypes.cast(attribute_list.buffer, ctypes.c_void_p)
+            writable_command = ctypes.create_unicode_buffer(command_line)
+            succeeded(
+                kernel32.CreateProcessW(
+                    program,
+                    writable_command,
                     None,
                     None,
                     True,
-                    _FLAGS,
-                    environment,
-                    cwd,
-                    C.byref(startup),
-                    C.byref(result),
+                    _CREATION_FLAGS,
+                    env_block,
+                    working_dir,
+                    ctypes.byref(startup),
+                    ctypes.byref(process_out),
                 )
             )
 
         def process_info(self):
-            return ProcessInfo()
+            return ProcessInformation()
 
-        def in_job(self, process, job):
-            value = W.BOOL()
-            check(kernel.IsProcessInJob(process, job, C.byref(value)))
-            return bool(value.value)
+        def in_job(self, process_handle, job_handle):
+            member = wintypes.BOOL()
+            succeeded(kernel32.IsProcessInJob(process_handle, job_handle, ctypes.byref(member)))
+            return bool(member.value)
 
-        def birth(self, handle, thread=False):
-            values = [W.FILETIME() for _ in range(4)]
-            function = kernel.GetThreadTimes if thread else kernel.GetProcessTimes
-            check(function(handle, *[C.byref(value) for value in values]))
-            return values[0].dwHighDateTime << 32 | values[0].dwLowDateTime
+        def birth(self, target, thread=False):
+            created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+            reader = kernel32.GetThreadTimes if thread else kernel32.GetProcessTimes
+            succeeded(
+                reader(
+                    target,
+                    ctypes.byref(created),
+                    ctypes.byref(exited),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                )
+            )
+            return (created.dwHighDateTime << 32) | created.dwLowDateTime
 
-        def terminal(self, process):
-            status = kernel.WaitForSingleObject(process, 0)
-            if status not in (0, 258):
-                raise OSError('fixed_worker_exit_unproven')
-            return status == 0
+        def terminal(self, process_handle):
+            outcome = kernel32.WaitForSingleObject(process_handle, 0)
+            if outcome == _WAIT_SIGNALLED:
+                return True
+            if outcome == _WAIT_TIMED_OUT:
+                return False
+            raise OSError('fixed_worker_exit_unproven')
 
-    return Backend()
+    return Win32Calls()
+
+
+def _bootstrap_command(executable, source_root):
+    entry = str(Path(source_root) / 'improvement_native_bootstrap.py')
+    command = subprocess.list2cmdline([executable, '-I', '-S', '-B', entry])
+    if len(command.encode('utf-16-le')) // 2 > _LONGEST_WINDOWS_PATH:
+        raise OSError('fixed_worker_command_too_long')
+    return command
 
 
 class FixedWorkerLaunch:
-    """Own one fixed suspended root; never resume, terminate or pump it here.
+    """Owner of one fixed root process, created suspended. It never resumes, kills or pumps it.
 
-    policy is exactly {version:1, bootstrap:<validated declared manifest>, scratch}.
-    job_handle and stdio={stdin,stdout,stderr} are live borrowed capabilities.
-    metadata is None or {}; Windows sockets require later socket sharing instead.
-    launch() returns a fresh capabilities dict, also exposed by capabilities:
-    process_handle/thread_handle/pid/tid/birth/thread_birth. Handles are borrowed
-    from this owner and must not be closed by a consumer. No Popen transfer occurs.
-    temporary_duplicates_closed covers OUR copies only. The guardian must seal
-    every original data-pipe copy before private host input and hold source guards
-    through its full job drain. close() checks root exit, not debug/job quiescence.
-    Every failed operation exposes error.owner; retry cleanup only after the
-    guardian proves its root/debug/descendant terminal state. No finalizer hides
-    a leaked or unknown capability. Partially closed capabilities may be None.
-    An interrupted Initialize/Delete or native close with an ambiguous result
-    remains unproven: retaining its owner does not authorize a blind retry.
-    """
+    Inputs: `policy` must be exactly {version: 1, bootstrap: <validated declared manifest>,
+    scratch}; `job_handle` and `stdio` ({stdin, stdout, stderr}) are live handles lent by the
+    caller; `metadata` is None or an empty dict (Windows sockets go through later socket sharing,
+    never through here).
+
+    `launch()` returns a new capabilities dict, also readable as `capabilities`, with
+    process_handle, thread_handle, pid, tid, birth and thread_birth. Those handles stay owned
+    here and a consumer must not close them; nothing is handed to Popen.
+    `temporary_duplicates_closed` speaks only for OUR duplicates. Sealing every original data pipe
+    before private host input, and holding the source guards through the full job drain, remain
+    the guardian's duty. `close()` checks that the root exited, not that the debug session or the
+    job went quiet.
+
+    Every failure raises an error whose `.owner` is this object. Retry cleanup only after the
+    guardian has proven the root, debug and descendant processes terminal. No finalizer covers for
+    a leaked or unknown handle, and a handle already closed may show as None. An interrupted
+    Initialize/Delete, or a native close whose outcome is unclear, stays unproven: keeping the
+    owner alive is not permission to retry blindly."""
 
     def __init__(self, policy, *, job_handle, stdio, metadata=None):
-        self._policy = _policy(policy)
-        _handle(job_handle)
-        _fields(stdio, {'stdin', 'stdout', 'stderr'})
-        for value in stdio.values():
-            _handle(value)
-        if len({job_handle, *stdio.values()}) != 4:
-            _invalid()
-        if metadata is not None and (type(metadata) is not dict or metadata):
-            _invalid()
-        self._job, self._stdio = job_handle, dict(stdio)
-        self._api = self._attributes = self._process = None
-        self._guards, self._readers, self._duplicates = [], [], []
-        self._handle_states = {}
-        self._birth = self._thread_birth = None
-        self._used = self._closed = self._closing = self._terminal_known = False
-        self._unknown_creation = False
-        self.created = self.temporary_duplicates_closed = False
+        self._spec = _policy(policy)
+        _require_handle(job_handle)
+        _require_exact_keys(stdio, set(_STDIO_ORDER))
+        for borrowed in stdio.values():
+            _require_handle(borrowed)
+        if len({job_handle, *stdio.values()}) != 1 + len(_STDIO_ORDER):
+            _refuse()
+        if metadata is not None and not (type(metadata) is dict and not metadata):
+            _refuse()
+        self._job = job_handle
+        self._stdio = dict(stdio)
+        self._api = None
+        self._attributes = None
+        self._process = None
+        self._guards = []
+        self._open_readers = []
+        self._dup_slots = []
+        self._close_states = {}
+        self._birth = None
+        self._thread_birth = None
+        self._launched = False
+        self._closed = False
+        self._closing = False
+        self._root_exit_proven = False
+        self._creation_unclear = False
+        self.created = False
+        self.temporary_duplicates_closed = False
 
-    def _failure(self):
-        _RETAINED.add(self)
+    def _unproven(self):
+        _UNRESOLVED_OWNERS.add(self)
         return FixedWorkerLaunchError(self)
+
+    def _root_handle(self, which):
+        already_closed = self._close_states.get(('root', which)) == 'closed'
+        return None if already_closed else getattr(self._process, f'{which}_handle')
 
     @property
     def capabilities(self):
-        if not self.created or self._closed:
+        if self._closed or not self.created:
             return None
         return {
-            'process_handle': None
-            if self._handle_states.get(('root', 'process')) == 'closed'
-            else self._process.process,
-            'thread_handle': None
-            if self._handle_states.get(('root', 'thread')) == 'closed'
-            else self._process.thread,
-            'pid': self._process.pid,
-            'tid': self._process.tid,
+            'process_handle': self._root_handle('process'),
+            'thread_handle': self._root_handle('thread'),
+            'pid': self._process.process_id,
+            'tid': self._process.thread_id,
             'birth': self._birth,
             'thread_birth': self._thread_birth,
         }
 
-    def _guard(self, kind, path, digest):
+    def _hold_guard(self, guard_type, path, digest):
         try:
-            guard = kind(path, digest)
+            opened = guard_type(path, digest)
         except BaseException as error:
-            partial = getattr(error, 'guard', None)
-            if partial is not None:
-                self._guards.append(partial)
+            # A guard that opened part of its handles before failing still has to be closed.
+            half_open = getattr(error, 'guard', None)
+            if half_open is not None:
+                self._guards.append(half_open)
             raise
-        self._guards.append(guard)
-        return guard
+        self._guards.append(opened)
+        return opened
 
-    def _pins(self):
+    def _pin_runtime(self, kind, runtime_pin, get_os_handle):
+        guard = self._hold_guard(kind, runtime_pin['path'], runtime_pin['sha256'])
+        reader = open(runtime_pin['path'], 'rb')
+        self._open_readers.append(reader)
+        report = guard.compare_file_handle(get_os_handle(reader.fileno()))
+        identity_fields = ('sha256', 'volume_serial_64', 'file_id_128')
+        same_file = report['matches'] is True and all(
+            report['actual'][field] == runtime_pin[field] for field in identity_fields
+        )
+        if not same_file:
+            raise OSError('fixed_worker_runtime_identity_invalid')
+        reader.close()
+        self._open_readers.pop()
+
+    def _pin_sources(self):
         import msvcrt
 
-        manifest = self._policy['bootstrap']
-        actual_runtime = _runtime_paths()
-        if any(
-            os.path.normcase(actual_runtime[name]) != os.path.normcase(pin['path'])
-            for name, pin in manifest['runtime'].items()
+        bootstrap = self._spec['bootstrap']
+        running = _runtime_paths()
+        for name, runtime_pin in bootstrap['runtime'].items():
+            if os.path.normcase(running[name]) != os.path.normcase(runtime_pin['path']):
+                raise OSError('fixed_worker_direct_base_runtime_required')
+        source_root = Path(bootstrap['source']['root'])
+        packages_root = Path(bootstrap['imports']['site_packages'])
+        kind = _load_guard_type(source_root, bootstrap['source']['files'])
+        for runtime_pin in bootstrap['runtime'].values():
+            self._pin_runtime(kind, runtime_pin, msvcrt.get_osfhandle)
+        for base, files in (
+            (source_root, bootstrap['source']['files']),
+            (packages_root, bootstrap['imports']['files']),
         ):
-            raise OSError('fixed_worker_direct_base_runtime_required')
-        root, packages = (
-            Path(manifest['source']['root']),
-            Path(manifest['imports']['site_packages']),
-        )
-        kind = _load_guard_type(root, manifest['source']['files'])
-        for pin in manifest['runtime'].values():
-            guard = self._guard(kind, pin['path'], pin['sha256'])
-            reader = open(pin['path'], 'rb')
-            self._readers.append(reader)
-            compared = guard.compare_file_handle(msvcrt.get_osfhandle(reader.fileno()))
-            if compared['matches'] is not True or any(
-                compared['actual'][key] != pin[key]
-                for key in ('sha256', 'volume_serial_64', 'file_id_128')
-            ):
-                raise OSError('fixed_worker_runtime_identity_invalid')
-            reader.close()
-            self._readers.pop()
-        for name, digest in manifest['source']['files'].items():
-            self._guard(kind, root.joinpath(*name.split('/')), digest)
-        for name, digest in manifest['imports']['files'].items():
-            self._guard(kind, packages.joinpath(*name.split('/')), digest)
-        if not Path(self._policy['scratch']).is_dir():
+            for relative, digest in files.items():
+                self._hold_guard(kind, base.joinpath(*relative.split('/')), digest)
+        if not Path(self._spec['scratch']).is_dir():
             raise OSError('fixed_worker_scratch_unavailable')
 
-    def _close_capability(self, key, handle):
-        state = self._handle_states.get(key, 'live')
-        if state == 'closed':
-            return
-        if state == 'closing':
+    def _close_owned_handle(self, key, native_handle):
+        states = self._close_states
+        known = states.get(key, 'live')
+        if known == 'closing':
             raise OSError('fixed_worker_close_result_unknown')
-        if handle:
-            self._handle_states[key] = 'closing'
-            try:
-                self._api.close(handle)
-            except _NativeCloseRejected:
-                # A documented CloseHandle failure keeps the capability owned.
-                # Every other exception, including OSError after native success,
-                # keeps 'closing': its result is unknown and cannot be retried.
-                self._handle_states[key] = 'live'
-                raise
-        self._handle_states[key] = 'closed'
+        if known == 'closed':
+            return
+        if not native_handle:
+            states[key] = 'closed'
+            return
+        states[key] = 'closing'
+        try:
+            self._api.close(native_handle)
+        except _NativeCloseRejected:
+            # CloseHandle said FALSE, which is documented: we still own the handle. Any other
+            # exception (even an OSError raised after a native success) leaves 'closing' in
+            # place, because the outcome is unknown and must not be retried.
+            states[key] = 'live'
+            raise
+        states[key] = 'closed'
+
+    def _close_duplicates(self):
+        while self._dup_slots:
+            newest = self._dup_slots[-1]
+            self._close_owned_handle(('duplicate', id(newest)), newest.value)
+            self._dup_slots.pop()
+
+    def _process_fully_known(self):
+        info = self._process
+        return all((info.process_handle, info.thread_handle, info.process_id, info.thread_id))
+
+    def _record_creation(self) -> bool:
+        """Note that a root process exists. False when CreateProcessW filled the structure only
+        partly, which makes every later cleanup step unprovable."""
+        self.created = True
+        if self._process_fully_known():
+            return True
+        self._creation_unclear = True
+        return False
+
+    def _create_root(self):
+        api = self._api
+        api.job(self._job)
+        for stream in _STDIO_ORDER:
+            api.pipe(self._stdio[stream], read=stream == 'stdin')
+        self._pin_sources()
+        for stream in _STDIO_ORDER:
+            slot = api.handle_slot()
+            self._dup_slots.append(slot)
+            api.duplicate(self._stdio[stream], slot)
+        inheritable = [slot.value for slot in self._dup_slots]
+        self._attributes = api.attribute_storage()
+        api.attributes(self._job, inheritable, self._attributes)
+        bootstrap = self._spec['bootstrap']
+        source_root = bootstrap['source']['root']
+        executable = bootstrap['runtime']['executable']['path']
+        command = _bootstrap_command(executable, source_root)
+        environment = api.environment(self._spec['scratch'])
+        self._process = api.process_info()
+        api.create(
+            executable,
+            command,
+            source_root,
+            environment,
+            self._attributes,
+            inheritable,
+            self._process,
+        )
 
     def launch(self):
-        if self._used or self._closed or self._closing:
-            raise self._failure()
-        self._used = True
+        if self._launched or self._closed or self._closing:
+            raise self._unproven()
+        self._launched = True
         try:
             self._api = _backend()
-            self._api.job(self._job)
-            for name in ('stdin', 'stdout', 'stderr'):
-                self._api.pipe(self._stdio[name], read=name == 'stdin')
-            self._pins()
-            for name in ('stdin', 'stdout', 'stderr'):
-                slot = self._api.handle_slot()
-                self._duplicates.append(slot)
-                self._api.duplicate(self._stdio[name], slot)
-            handles = [slot.value for slot in self._duplicates]
-            self._attributes = self._api.attribute_storage()
-            self._api.attributes(self._job, handles, self._attributes)
-            manifest = self._policy['bootstrap']
-            root, executable = manifest['source']['root'], manifest['runtime']['executable']['path']
-            command = subprocess.list2cmdline(
-                [executable, '-I', '-S', '-B', str(Path(root) / 'improvement_native_bootstrap.py')]
-            )
-            if len(command.encode('utf-16-le')) // 2 > 32766:
-                raise OSError('fixed_worker_command_too_long')
-            environment = self._api.environment(self._policy['scratch'])
-            self._process = self._api.process_info()
-            self._api.create(
-                executable, command, root, environment, self._attributes, handles, self._process
-            )
-            # This is the first operation after successful native creation. Keep
-            # raw PROCESS_INFORMATION, without a fallible duplicate or postcheck.
-            self.created = True
-            if not all(
-                (self._process.process, self._process.thread, self._process.pid, self._process.tid)
-            ):
-                self._unknown_creation = True
+            self._create_root()
+            # Nothing fallible may run between a successful CreateProcessW and this line: the
+            # raw PROCESS_INFORMATION is kept as is, without a duplicate or a check first.
+            if not self._record_creation():
                 raise OSError('fixed_worker_creation_capability_unknown')
-            if not self._api.in_job(self._process.process, self._job):
+            if not self._api.in_job(self._process.process_handle, self._job):
                 raise OSError('fixed_worker_assignment_unproven')
-            self._birth = self._api.birth(self._process.process)
-            self._thread_birth = self._api.birth(self._process.thread, True)
+            self._birth = self._api.birth(self._process.process_handle)
+            self._thread_birth = self._api.birth(self._process.thread_handle, True)
             for guard in self._guards:
                 guard.snapshot()
             self._attributes.close()
             self._attributes = None
-            while self._duplicates:
-                slot = self._duplicates[-1]
-                self._close_capability(('duplicate', id(slot)), slot.value)
-                self._duplicates.pop()
+            self._close_duplicates()
             self.temporary_duplicates_closed = True
             return self.capabilities
         except BaseException:
-            # A signal or wrapper failure can interrupt Python after the native
-            # call filled this already-owned output structure. Never mistake
-            # that case for pre-create refusal and release its source pins.
-            if self._process is not None and (self._process.process or self._process.thread):
-                self.created = True
-                if not all(
-                    (
-                        self._process.process,
-                        self._process.thread,
-                        self._process.pid,
-                        self._process.tid,
-                    )
-                ):
-                    self._unknown_creation = True
-            raise self._failure() from None
+            # A signal or a wrapper error can stop Python after CreateProcessW already filled
+            # the output structure we own. That must never pass for a refusal before creation,
+            # which would release the source pins of a process that exists.
+            filled = self._process
+            if filled is not None and (filled.process_handle or filled.thread_handle):
+                self._record_creation()
+            raise self._unproven() from None
+
+    def _require_root_exit(self):
+        if self._creation_unclear:
+            raise OSError('fixed_worker_creation_capability_unknown')
+        if not self.created or self._root_exit_proven:
+            return
+        info = self._process
+        if not info or not info.process_handle or not self._api.terminal(info.process_handle):
+            raise OSError('fixed_worker_root_terminal_required')
+        self._root_exit_proven = True
 
     def close(self):
         if self._closed:
             return
         try:
-            if self._unknown_creation:
-                raise OSError('fixed_worker_creation_capability_unknown')
-            if self.created and not self._terminal_known:
-                if (
-                    not self._process
-                    or not self._process.process
-                    or not self._api.terminal(self._process.process)
-                ):
-                    raise OSError('fixed_worker_root_terminal_required')
-                self._terminal_known = True
+            self._require_root_exit()
             self._closing = True
             if self._attributes is not None:
                 self._attributes.close()
                 self._attributes = None
-            while self._duplicates:
-                slot = self._duplicates[-1]
-                self._close_capability(('duplicate', id(slot)), slot.value)
-                self._duplicates.pop()
-            while self._readers:
-                self._readers[-1].close()
-                self._readers.pop()
+            self._close_duplicates()
+            while self._open_readers:
+                self._open_readers[-1].close()
+                self._open_readers.pop()
             while self._guards:
                 self._guards[-1].close()
                 self._guards.pop()
             if self.created:
-                for name in ('thread', 'process'):
-                    handle = getattr(self._process, name)
-                    if handle:
-                        self._close_capability(('root', name), handle)
-                        setattr(self._process, name, None)
+                for which in ('thread', 'process'):
+                    field = f'{which}_handle'
+                    root_handle = getattr(self._process, field)
+                    if root_handle:
+                        self._close_owned_handle(('root', which), root_handle)
+                        setattr(self._process, field, None)
             self._closed = True
-            _RETAINED.discard(self)
+            _UNRESOLVED_OWNERS.discard(self)
         except BaseException:
-            raise self._failure() from None
+            raise self._unproven() from None

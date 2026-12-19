@@ -134,11 +134,11 @@ with tempfile.TemporaryDirectory() as tmp_dir:
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 expect(
     'CANARY: _do_turn định tuyến theo phiên (chỗ thật sự quyết định engine)',
-    '_chat_provider_for_session(mcfg, _row0)' in main_src,
+    '_chat_provider_for_session(t.mcfg, t.row)' in main_src,
 )
 expect(
     'vòng nhận WS suy engine_label từ provider hiệu lực của phiên',
-    '_chat_provider_for_session(mcfg, _prow)' in main_src,
+    '_chat_provider_for_session(mcfg, session_row)' in main_src,
 )
 expect('có endpoint ghim model theo phiên', '/sessions/{session_id}/model' in main_src)
 expect('endpoint meta nhẹ cho model bar', '/sessions/{session_id}/meta' in main_src)
@@ -154,8 +154,8 @@ expect('meta trả cờ pin_ok (ghim còn chạy được không)', '"pin_ok"' i
 # `_pin_to_stamp`, which also keeps a resting pin (test_pin_survives_fallback).
 expect(
     'CANARY: vòng WS đóng dấu model đang chạy cho phiên',
-    '_stamp = _pin_to_stamp(mcfg, _prow, prov, api_model)' in main_src
-    and 'store.set_pinned_model(conv_sid, *_stamp)' in main_src,
+    'pin_stamp = _pin_to_stamp(mcfg, session_row, prov, api_model)' in main_src
+    and 'store.set_pinned_model(conv_sid, *pin_stamp)' in main_src,
 )
 healthy_pin_stamp = main._pin_to_stamp(
     {'main': {'provider': 'groq', 'model': 'm'}, 'groq_api_key': 'k'},
@@ -169,7 +169,10 @@ expect(
 )
 
 picker_js = (ROOT / 'dashboard' / 'model-picker.js').read_text(encoding='utf-8')
-expect('model bar: đổi model trong phiên là ghim cho phiên', 'pinToSession' in picker_js)
+expect(
+    'model bar: đổi model trong phiên là ghim cho phiên',
+    "await postForm(chatUrl(chatId, '/model'), {" in picker_js and picker_js.count('postChatModel(') >= 2,
+)
 expect('model bar: vẽ lại khi đổi phiên', 'naota:sessions-changed' in picker_js)
 expect('model bar: chat trống chọn model xong mint id là ghim theo', 'claimPending' in picker_js)
 expect(

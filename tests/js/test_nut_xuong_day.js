@@ -160,7 +160,7 @@ check(
 );
 check(
   'icon through ic() with a fallback when icons.js is missing',
-  /typeof win\.ic === "function"\) \? win\.ic\("chevron-down"\)/.test(SCROLL),
+  /typeof win\.ic === 'function' \? win\.ic\('chevron-down'\)/.test(SCROLL),
 );
 check(
   'main chat uses the shared module on #chatArea with its button, selectors and the 90px threshold',

@@ -269,13 +269,13 @@ function wiring() {
   const g = read('dashboard/fetch-gop.js');
   check(
     'the batch post itself never drops the page copies',
-    /NO_CHANGE_POSTS = [^\n]*\|batch\)/.test(g) && /gocThat\("\/batch"/.test(g),
+    /NO_CHANGE_POSTS =\s*[^\n]*\|batch\)/.test(g) && /realFetch\('\/batch'/.test(g),
   );
   check(
     'fetch-gop starts the boot moment as it loads',
-    /api\.visit\("boot"\);\s*\n\}\)\(\);\s*$/.test(g),
+    /api\.visit\('boot'\);\s*\n\}\)\(\);\s*$/.test(g),
   );
-  check('every page draw is a moment', /api\.visit\("page:" \+ page\);/.test(g));
+  check('every page draw is a moment', /api\.visit\('page:' \+ page\);/.test(g));
   check(
     'every chat switch is a moment',
     /window\.NaotaFetchGop\.visit\('chat', \{ sid: sessId \}\)/.test(read('dashboard/app.js')),

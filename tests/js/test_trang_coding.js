@@ -95,7 +95,7 @@ check(
 );
 check(
   'the page refreshes its git chips when the composer pins or unpins',
-  CD.indexOf('"naota:pinned-folder-changed"') !== -1,
+  /['"]naota:pinned-folder-changed['"]/.test(CD),
 );
 check(
   "khoá cũ nói 'repo' đã bỏ hẳn",
@@ -166,7 +166,7 @@ check(
 );
 check(
   'the page reads its channel from /coding/sessions instead of the folder registry',
-  /api\("\/coding\/sessions\?[^)]*\)[\s\S]{0,200}S\.kenh = r\.kenh/.test(CD_NC),
+  /api\(['"]\/coding\/sessions\?[^)]*\)[\s\S]{0,200}S\.kenh = r\.kenh/.test(CD_NC),
 );
 check(
   'errors have their own slot in the page bar, so a chip redraw cannot wipe them',
@@ -213,10 +213,10 @@ check(
 check('và KHÔNG đẻ bộ lớp bố cục thứ hai', !/\.cd-left|\.cd-main|\.cd-page/.test(CSS));
 check(
   'bấm một hội thoại ở cột trái thì dải chip cập nhật theo',
-  /function bocMoPhien\(\)/.test(CD) &&
+  /const wrapSessionOpen = \(\) =>/.test(CD) &&
     /NaotaSessions\.open = function/.test(CD) &&
-    /function traMoPhien\(\)/.test(CD) &&
-    /roi\(\)[\s\S]{0,200}traMoPhien\(\)/.test(CD),
+    /const unwrapSessionOpen = \(\) =>/.test(CD) &&
+    /const leave = \(\) => \{[\s\S]{0,300}unwrapSessionOpen\(\)/.test(CD),
 );
 
 // ---- 4b. Ba chế độ, và Plan phải thật sự lập kế hoạch ----
@@ -234,7 +234,7 @@ check(
 );
 check(
   'menu chế độ đánh dấu cái đang chọn',
-  /chon: \(S\.rb\.muc_quyen \|\| "auto"\) === m/.test(CD),
+  /selected: \(S\.binding\.muc_quyen \|\| ['"]auto['"]\) === level/.test(CD),
 );
 check(
   'Plan nhìn khác hai mức kia',
@@ -252,7 +252,7 @@ check(
   (() => {
     const MAIN = fs.readFileSync(path.join(ROOT, 'server', 'main.py'), 'utf8');
     return (
-      (MAIN.match(/\+ _khoi_coding\(_row0, brain\)/g) || []).length >= 2 &&
+      (MAIN.match(/\+ _khoi_coding\((?:self|t)\.row, (?:self|t)\.brain\)/g) || []).length >= 2 &&
       /def _khoi_coding\(/.test(MAIN)
     );
   })(),
@@ -274,17 +274,21 @@ check(
 );
 check(
   'rời trang có gỡ dải chip khỏi #modelBar',
-  /function goChip\(\)/.test(CD) && /roi\(\)[\s\S]{0,200}goChip\(\)/.test(CD),
+  /const leave = \(\) => \{[\s\S]{0,200}detach\(document\.getElementById\(['"]cdChips['"]\)\)/.test(CD),
 );
-check('rời trang có trả khung chat về cuộc cũ', /traKhungChat\(\)/.test(CD));
+check(
+  'rời trang có trả khung chat về cuộc cũ',
+  /const handBackChat = \(\) =>/.test(CD) &&
+    /const leave = \(\) => \{[\s\S]{0,300}handBackChat\(\)/.test(CD),
+);
 check(
   'chip KHÔNG viết lại chip model của app',
   !/class="mb-chip|id="mbOpen/.test(CD) && !/mbModelTxt|mbEffortTxt/.test(CD),
 );
-check('dải chip nhét vào chính #modelBar đã mượn', /getElementById\("modelBar"\)/.test(CD));
+check('dải chip nhét vào chính #modelBar đã mượn', /getElementById\(['"]modelBar['"]\)/.test(CD));
 
 // ---- 6. Hành động phá huỷ phải hỏi lại, và nói rõ cái gì mất ----
-check('rollback hỏi lại', /confirm\(t\("coding\.ckpt_confirm"/.test(CD));
+check('rollback hỏi lại', /confirm\(t\(['"]coding\.ckpt_confirm['"]/.test(CD));
 check('câu hỏi rollback nói rõ không hoàn tác', tu('coding.ckpt_confirm', 'không hoàn tác'));
 // Chốt cũ ghim `var(--warn)`, mà bảng màu KHÔNG có token tên đó: trình duyệt bỏ cả dòng khai
 // báo nên chip Toàn quyền bấy lâu trông y hệt chip thường, còn test thì vẫn xanh vì nó chỉ soi
@@ -332,11 +336,11 @@ check(
 );
 check(
   'hộp duyệt đứng trên chính endpoint /browse đã có, không đẻ endpoint mới',
-  /fetch\("\/browse\?/.test(FP_MA),
+  /fetch\(\s*'\/browse\?/.test(FP_MA),
 );
 check(
   'and asks for md=0: picking a code folder must not count .md files',
-  /md=" \+ \(o\.demMd \? "1" : "0"\)/.test(FP_MA) && /demMd: false/.test(CF),
+  /var countFlag = opts\.demMd \? '1' : '0'/.test(FP_MA) && /'\/browse\?md=' \+ countFlag/.test(FP_MA) && /demMd: false/.test(CF),
 );
 check(
   'server có đường md=0 và báo thư mục nào là repo git',
@@ -358,14 +362,14 @@ check(
 );
 check(
   'bấm lên trên và bấm vào thư mục con đều duyệt tiếp',
-  /duyet\(d\.parent\)/.test(FP_MA) && /duyet\(x\.path\)/.test(FP_MA),
+  /navigate\(parent\)/.test(FP_MA) && /navigate\(entry\.path\)/.test(FP_MA),
 );
-check('vẫn dán được đường dẫn dài rồi Enter', /fp-go/.test(FP_MA) && /key !== "Enter"/.test(FP_MA));
+check('vẫn dán được đường dẫn dài rồi Enter', /fp-go/.test(FP_MA) && /key !== 'Enter'/.test(FP_MA));
 check(
   'a pin error shows IN the picker and keeps it open',
-  /chon: function \(p\) \{ return (?:pin|pinTo)\(p\); \}/.test(CF) &&
-    /return \(d && d\.error\) \|\| tw\("cp\.pin_failed"\)/.test(CF) &&
-    /if \(loi\) \{ mach\(loi, true\); return; \}/.test(FP_MA),
+  /chon: \((\w+)\) => pinTo\(\1\)/.test(CF) &&
+    /return \(reply && reply\.error\) \|\| tr\('cp\.pin_failed'\)/.test(CF) &&
+    /if \(problem\) \{\s*setHint\(problem, true\);\s*\} else \{\s*close\(\);/.test(FP_MA),
 );
 check(
   'chữ của hộp duyệt có ở cả hai từ điển',
@@ -375,11 +379,12 @@ check(
 // ẩn, nên hộp hiện ra TRỐNG TRƠN và người dùng lại phải gõ tay đường dẫn (đã được báo).
 check(
   'chưa gắn gì thì hộp mở ở màn ĐIỂM XUẤT PHÁT, không đổ thẳng vào thư mục nhà',
-  /function veDiem\(\)/.test(FP_MA) && /return p \? taiThuMuc\(p\) : veDiem\(\)/.test(FP_MA),
+  /function showStarts\(\)/.test(FP_MA) &&
+    /if \(!target\) return showStarts\(\);\s*return browseFolder\(target\);/.test(FP_MA),
 );
 check(
   'điểm xuất phát lấy từ server, có brain đang mở',
-  /fetch\("\/browse\/starts\?brain=/.test(FP_MA) && /brain: brain\(\)/.test(CD_MA),
+  /fetch\('\/browse\/starts\?brain='/.test(FP_MA) && /brain: brain\(\)/.test(CD_MA),
 );
 check(
   'server trả điểm xuất phát: bộ não, thư mục chứa các bộ não, thư mục nhà',
@@ -403,7 +408,7 @@ check(
 );
 check(
   'không lấy được điểm nào thì vẫn duyệt thư mục nhà như bản trước',
-  /if \(!ds2\.length\) return taiThuMuc\(""\)/.test(FP_MA),
+  /if \(starts\.length === 0\) return browseFolder\(''\)/.test(FP_MA),
 );
 check('có đường VỀ màn điểm xuất phát khi đã duyệt sâu', /data-nha/.test(FP_MA));
 check(
@@ -454,9 +459,9 @@ check(
 // Không gỡ thì chúng đọng lại và đóng oan một menu mở sau đó.
 check(
   'bộ nghe đóng menu được GỠ chứ không đọng lại',
-  /function goBoDong\(\)/.test(CD_MA) &&
-    /removeEventListener\("click", _boDong/.test(CD_MA) &&
-    /function dongMenu\(\)\s*\{\s*goBoDong\(\)/.test(CD_MA),
+  /const dropOutsideCloser = \(\) =>/.test(CD_MA) &&
+    /removeEventListener\(['"]click['"], outsideCloser/.test(CD_MA) &&
+    /const closeMenu = \(\) => \{\s*dropOutsideCloser\(\)/.test(CD_MA),
 );
 
 // ---- 7b. Mở file: bấm trong cây thư mục hay bấm chip "file đang mở" ----
@@ -495,11 +500,11 @@ check(
 );
 check(
   'nút thu gọn cột dùng đúng lớp của trang Trò chuyện',
-  /cp-side-toggle/.test(CD) && /classList\.toggle\("side-thu"\)/.test(CD),
+  /cp-side-toggle/.test(CD) && /classList\.toggle\(['"]side-thu['"]\)/.test(CD),
 );
 check(
   'the Code page column gets the same corner collapse/expand pair, after mount',
-  /NaotaChatSide\.mount\(el\.querySelector\("#cdSide"\)[\s\S]{0,300}W\.NaotaSideFoldButtons\(/.test(
+  /NaotaChatSide\.mount\(\w+\.querySelector\(['"]#cdSide['"]\)[\s\S]{0,300}W\.NaotaSideFoldButtons\(/.test(
     CD,
   ),
 );
@@ -532,7 +537,7 @@ check(
 );
 check(
   'menu đo chỗ trống thật quanh chip rồi mới đặt',
-  /m\.style\.maxHeight/.test(CD_MA) && /W\.innerHeight/.test(CD_MA) && /m\.offsetWidth/.test(CD_MA),
+  /box\.style\.maxHeight/.test(CD_MA) && /W\.innerHeight/.test(CD_MA) && /box\.offsetWidth/.test(CD_MA),
 );
 
 // ---- 9. Nối vào rail ----

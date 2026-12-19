@@ -1,1513 +1,1910 @@
-/* Trang Gói: xem gói đã cài, cài từ tệp .zip, bật tắt, gỡ.
+/* Naota Store page: browse the catalog, install from the Store or from a .zip, pause and uninstall
+ * packs, plus the single-plugin .zip install of the Plugins page.
  *
- * File riêng thay vì nhét vào console.js (đã ~7k dòng), theo đúng cách studio.js và
- * chatbots.js đang làm: console.js dựng khung rồi gọi window.NaotaPacks.render(el).
+ * Kept out of console.js on purpose: console.js only builds the page frame and then calls
+ * window.NaotaPacks.render(el), the same split studio.js and chatbots.js use.
  *
- * Nguyên tắc của màn hình xác nhận: nó VẼ TỪ /packs/inspect chứ không tự đoán. Danh sách "gói
- * này chứa gì" viết tay trong JS thì sau vài tháng nó lệch khỏi thứ server thật sự cài, mà
- * lệch theo hướng nguy hiểm - người dùng đọc thấy ít hơn thực tế. Server mở tệp ra, kiểm, rồi
- * trả về đúng cái sắp xảy ra.
+ * Every confirmation screen is drawn from what the server says after opening the file
+ * (/packs/inspect, /plugins/inspect). A list written by hand here would drift away from what the
+ * installer really does, and it would drift the dangerous way: the owner would read less than
+ * what is about to happen.
  */
 (function () {
-  "use strict";
-
-  // Icon dùng chung của dashboard. KHÔNG emoji: `tests/python/test_icons.py` canh chuyện đó,
-  // và lý do là emoji vẽ khác nhau theo hệ điều hành lẫn theo phông, nên giao diện lệch hẳn
-  // giữa các máy.
-  function ic(ten, opt) { return (window.ic ? window.ic(ten, opt) : ""); }
-
-  const esc = (s) => (s || "").toString()
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-
-  // Từ điển vi.json khi file này chạy DƯỚI NODE (test nạp nó bằng `new Function`). Trong thân
-  // một `new Function` thì `require` KHÔNG tồn tại - nó là biến của module, không phải biến
-  // toàn cục - nên mượn `process.mainModule.require`. Ba đường dò vì lối nạp đó không để lại
-  // vị trí của chính file này. Trong trình duyệt không có `process`, cả khối rơi vào catch.
-  let _tuVi = null;
-  function tuDienVi() {
-    if (_tuVi) return _tuVi;
-    _tuVi = {};
-    try {
-      const req = process.mainModule.require;
-      const p = req("path");
-      const goc = p.dirname(process.mainModule.filename);
-      [p.join(process.cwd(), "dashboard/i18n/vi.json"),
-       p.join(goc, "../../dashboard/i18n/vi.json"),
-       p.join(goc, "i18n/vi.json")].forEach((d) => {
-        if (Object.keys(_tuVi).length) return;
-        try { _tuVi = req(d) || {}; } catch (e) { /* thử đường kế tiếp */ }
-      });
-    } catch (e) { /* trình duyệt: không có process, và cũng không cần */ }
-    return _tuVi;
-  }
-
-  // Chữ hiện ra lấy từ từ điển. Trong trình duyệt là window.t (i18n/index.js nạp trước file
-  // này); dưới node là vi.json ở trên, để hàm trả về chữ THẬT chứ không phải mã khoá trần -
-  // mấy test kho so đúng câu hiện ra trên thẻ.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    const s = tuDienVi()[khoa];
-    if (s == null) return khoa;
-    return String(s).replace(/\{(\w+)\}/g, (m, ten) =>
-      (bien && bien[ten] != null) ? String(bien[ten]) : m);
-  }
-  // (i) button from info-tip.js; without it (node tests) the explanation is drawn inline.
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tw("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
-  // Tên nhóm của gói là tiếng Việt và là KHOÁ lọc (`data-kho-nhom`), nên chỉ dịch lúc vẽ; xem
-  // `NaotaI18n.catLabel`. Tên lạ do gói cộng đồng tự đặt thì giữ nguyên.
-  function nhanNhom(ten) {
-    const i = (typeof window !== "undefined") && window.NaotaI18n;
-    return i && typeof i.catLabel === "function" ? i.catLabel(ten) : (ten || "");
-  }
-
-  // name/description là map đa ngôn ngữ. Lấy theo ngôn ngữ giao diện, rơi về en, rồi về giá
-  // trị đầu tiên có được - thiếu bản dịch thì hiện tiếng khác, không bao giờ hiện trống.
-  function nn(v, mac) {
-    if (!v) return mac || "";
-    if (typeof v === "string") return v;
-    // Ngôn ngữ hiện tại lấy bằng một lời GỌI HÀM, phải có cặp ngoặc. Thiếu ngoặc thì `v[lang]`
-    // tra bằng một object hàm, luôn trượt, và mọi tên gói rơi về tiếng Anh trong giao diện
-    // tiếng Việt - hỏng lặng lẽ, vì vẫn có chữ để hiện nên trông như gói thiếu bản dịch chứ
-    // không như một lỗi. Lỗi này đã tồn tại một thời gian trong file này.
-    const lang = (window.NaotaI18n && NaotaI18n.lang()) || "vi";
-    return v[lang] || v.en || Object.values(v)[0] || mac || "";
-  }
-
-  function co(b) {
-    b = Number(b || 0);
-    if (!b) return "";
-    if (b < 1024) return b + " B";
-    if (b < 1024 * 1024) return Math.round(b / 1024) + " KB";
-    return (b / 1024 / 1024).toFixed(1) + " MB";
-  }
-
-  async function postJson(url, obj) {
-    try {
-      const r = await fetch(url, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(obj || {})
-      });
-      return await r.json();
-    } catch (e) { return { ok: false, error: String(e) }; }
-  }
-
-  // Một cái khung cho MỌI hộp thoại của trang gói. `pkm=true` là biến thể dựng riêng cho luồng
-  // cài: trên máy tính là thẻ giữa màn hình, trên điện thoại là tờ trượt từ đáy. CSS lo phần
-  // hình, chỗ này chỉ gắn lớp.
-  function modal(html, pkm) {
-    let m = document.getElementById("packModal");
-    if (!m) {
-      m = document.createElement("div");
-      m.id = "packModal";
-      document.body.appendChild(m);
-    }
-    // Gán lại CẢ className chứ không add thêm: một hộp thoại mở tiếp sau hộp thoại khác phải
-    // xoá sạch biến thể của lượt trước, nếu không hộp báo lỗi ngắn vẫn dính bố cục tờ trượt.
-    m.className = "mp-overlay open" + (pkm ? " pkm-lop" : "");
-    m.innerHTML = '<div class="mp-box' + (pkm ? " pkm" : "") + '">'
-      + (pkm ? '<div class="pkm-nam"></div>' : "") + html + '</div>';
-    m.querySelectorAll('[data-act="close"]').forEach(b => b.onclick = dong);
-    // Bấm ra NGOÀI hộp là đóng - thói quen của mọi tờ trượt trên điện thoại. Đóng ở đây luôn
-    // an toàn vì nó chỉ huỷ, không có nhánh nào "đóng tức là đồng ý".
-    m.onclick = (e) => { if (e.target === m) dong(); };
-    return m;
-  }
-  function dong() {
-    const m = document.getElementById("packModal");
-    if (m) { m.classList.remove("open"); m.onclick = null; }
-  }
-
-  // Đầu hộp thoại cài: ảnh đại diện, tên, dòng phụ, nút đóng. `ten` và `phu` là HTML đã escape
-  // sẵn ở chỗ gọi - vài chỗ cần chèn <code> nên không escape lại ở đây.
-  function pkmDau(g, ten, phu) {
-    return '<div class="pkm-dau">' + (g ? veAvatar(g) : "")
-      + '<div class="pkm-chu"><div class="pkm-ten">' + ten + '</div>'
-      + (phu ? '<div class="pkm-phu">' + phu + '</div>' : "") + '</div>'
-      + '<button class="mp-x" data-act="close" title="' + esc(tw("common.close")) + '">'
-      + ic("x") + '</button></div>';
-  }
-
-  function dangCho(ten, dong2) {
-    modal(pkmDau(null, esc(ten), "")
-      + '<div class="pkm-danh"><div class="pkm-quay"></div><div>' + esc(dong2) + '</div></div>', true);
-  }
-
-  // Hỏng thì hiện đúng một khối đỏ nói ra chuyện gì, kèm bước dừng nếu server có trả. `lamLai`
-  // là đường quay về chọn tệp khác - thiếu nó thì người dùng phải đóng hộp rồi mò lại từ đầu.
-  function manHinhLoi(ten, loi, buoc, lamLai) {
-    modal(pkmDau(null, esc(ten), "")
-      + '<div class="pkm-than"><div class="pkm-canh do">'
-      + '<div class="pkm-canh-tieu">' + ic("triangle-alert") + tw("store.err.title") + '</div>'
-      + '<div>' + esc(loi) + '</div>'
-      + (buoc ? '<div class="pkm-o-phu">' + tw("store.err.stage", { buoc: esc(buoc) })
-          + '</div>' : "")
-      + '</div></div>'
-      + '<div class="pkm-chan">'
-      + (lamLai ? '<button class="mp-btn" id="pkLai">' + tw("store.pick_other_file")
-          + '</button>' : "")
-      + '<button class="mp-btn primary" data-act="close">' + tw("common.close")
-      + '</button></div>', true);
-    const b = document.getElementById("pkLai");
-    if (b) b.onclick = lamLai;
-  }
-
-  // Hộp hỏi lại dùng chung. Trả về Promise<bool>: gọi xong `await` là biết người dùng bấm gì.
-  //
-  // Vì sao không dùng `confirm()` của trình duyệt: nó không xuống dòng được, không in đậm được,
-  // không liệt kê được cái gì sắp mất, và trên điện thoại nó là một hộp hệ thống bé xíu mà
-  // người ta bấm OK theo phản xạ. Việc gỡ một dịch vụ đang có kết nối chạy thì đáng một câu
-  // hỏi đọc được.
-  function hoi(o) {
-    return new Promise(resolve => {
-      let xong = false;
-      const tra = (v) => { if (!xong) { xong = true; resolve(v); } };
-      const m = modal(pkmDau(o.icon ? { id: o.id || "", name: o.ten, icon: o.icon } : null,
-          esc(o.tieu), o.phu ? esc(o.phu) : "")
-        + '<div class="pkm-than">'
-        + '<div class="pkm-canh ' + (o.mau || "vang") + '">'
-        + '<div class="pkm-canh-tieu">' + ic(o.mau === "do" ? "triangle-alert" : "info")
-        + esc(o.canhTieu || tw("store.confirm.title")) + '</div>'
-        + '<div>' + (o.than || "") + '</div></div>'
-        + (o.themHtml || "") + '</div>'
-        + '<div class="pkm-chan">'
-        + '<button class="mp-btn" id="pkHoiKhong">'
-        + esc(o.khong || tw("common.cancel")) + '</button>'
-        + '<button class="mp-btn ' + (o.mau === "do" ? "danger" : "primary") + '" id="pkHoiCo">'
-        + esc(o.co || tw("store.confirm.yes")) + '</button></div>', true);
-      // Nút HUỶ giữ tiêu điểm: gõ Enter theo quán tính không được phép là "đồng ý xoá".
-      const k = document.getElementById("pkHoiKhong");
-      k.focus();
-      k.onclick = () => { dong(); tra(false); };
-      document.getElementById("pkHoiCo").onclick = () => { dong(); tra(true); };
-      m.querySelectorAll('[data-act="close"]').forEach(b => b.onclick = () => { dong(); tra(false); });
-      m.onclick = (e) => { if (e.target === m) { dong(); tra(false); } };
-    });
-  }
-
-  // Loại năng lực, thứ chia lưới kho thành các tab. Thứ tự ở đây LÀ thứ tự chip trên màn
-  // hình, đi từ thứ người dùng hiểu nhanh nhất (trợ lý) tới thứ kỹ thuật nhất (kết nối).
-  //
-  // `bundle` (a pack made of several kinds, and where an unknown kind lands) gets its tab only while the list
-  // holds such a pack: an always-on tab would mostly open an empty grid. Until 2026-11-11 it had no
-  // tab at all, so `naota.crm`, the one bundle in the Store, could not be found or installed from this page.
-  //
-  // Icon lấy ĐÚNG icon trang tương ứng ở thanh bên (`console.js` VIEW_ICON), không chọn lại
-  // cho đẹp: người dùng nhận ra "cái này là kỹ năng" bằng hình họ đã thấy hàng ngày.
-  // `nhan` giữ KHOÁ từ điển chứ không giữ chữ: bảng này dựng lúc nạp file, sớm hơn lúc từ
-  // điển về, nên chỗ VẼ mới tra bằng tw().
-  const LOAI = {
-    agent:     { nhan: "store.kind.agent",     icon: "bot",      trang: "workspace" },
-    skill:     { nhan: "store.kind.skill",     icon: "puzzle",   trang: "skills" },
-    workflow:  { nhan: "store.kind.workflow",  icon: "workflow", trang: "workspace" },
-    tool:      { nhan: "store.kind.tool",      icon: "toolbox",  trang: "plugins" },
-    connector: { nhan: "store.kind.connector", icon: "plug",     trang: "mcp" },
-    bundle:    { nhan: "store.kind.bundle",    icon: "package",  trang: "" },
-    // Recommended (formerly "Recommended repos"): not a kind but a tab of its own, listing every Store entry that follows
-    // its author's GitHub repo (`upstream`), whatever its kind. It only shows when the Store has one.
-    repo:      { nhan: "store.kind.repo",      icon: "git-branch", trang: "" },
-    // All (owner, 2026-11-16: "the Store must have an All tab, to see every app, skill and workflow, easy to
-    // search"): not a kind either. Always the first tab, it lists every pack, so its search box covers the whole
-    // Store and nobody has to guess a pack's kind before looking for it.
-    all:       { nhan: "store.kind.all",       icon: "package",    trang: "" },
-  };
-  const THU_TU_LOAI = ["agent", "skill", "workflow", "tool", "connector"];
-  const theoGoc = g => !!(g && g.upstream && g.upstream.repo);
-  const trongTab = (g, loai) => loai === "all" ? true
-    : loai === "repo" ? theoGoc(g) : (g.kind || "bundle") === loai;
-  // The tabs to draw for this catalog, in screen order: All always first, then Recommended, and Bundle last, those
-  // two only when they have a pack.
-  const tabKinds = ds => ["all"].concat(ds.some(theoGoc) ? ["repo"] : [], THU_TU_LOAI,
-    ds.some(g => trongTab(g, "bundle")) ? ["bundle"] : []);
-
-  // Trần dung lượng tệp .zip, do server nói (`/packs` trả `max_mb`). Giữ ở module để hộp thoại
-  // chọn tệp nói đúng con số ngay cả khi nó mở lại sau một lần lỗi, lúc không còn `d` trong tay.
-  let _maxMb = 25;
-  // Folder the installs land in (`/packs` returns `dir`), told in the (i) of the .zip dialog.
-  let _thuMuc = "";
-
-  // Loại được chọn sẵn khi mở kho. `moKho()` đặt, `render()` lấy rồi XOÁ ngay - nó là ý định
-  // của MỘT lần bấm tab, không phải trạng thái của trang.
-  let _loaiCho = "";
-  // Từ khoá điền sẵn vào ô tìm, cùng vòng đời với `_loaiCho`: đặt một lần rồi xoá ngay.
-  let _timCho = "";
-  // "Open on the has-an-update group", same life as `_loaiCho`. The bell's "Store has updates" notice sets "Có bản mới" so the
-  // owner lands on just the packs to update, not on the whole Store.
-  let _openUpdatesNext = false;
-  // Trang đã dẫn người dùng sang kho, để vẽ nút quay lại. `null` = vào thẳng từ thanh bên.
-  //
-  // HAI biến chứ không một, và đây là lý do: `_veTrang` là ý định của MỘT lần bấm tab, còn
-  // `_veLuot` là đường về của LƯỢT đang mở - nó phải sống qua mọi lần vẽ lại, vì trang tự vẽ
-  // lại sau mỗi lần cài, gỡ hay bật tắt.
-  //
-  // Gộp làm một thì hoặc nút biến mất ngay sau khi cài xong một món (đúng lúc cần nó nhất),
-  // hoặc nó dính lại: bấm tab từ trang Kỹ năng, rời đi, rồi vào kho từ THANH BÊN - và thấy
-  // một cái nút "Quay lại Kỹ năng" trỏ về nơi mình không hề đi ra. Ca thứ hai trước đây
-  // không xảy ra được vì kho không có mặt trên thanh bên; giờ có rồi.
-  let _veTrang = null;
-  let _veLuot = null;
-
-
-  function vaultTom(v) {
-    // Tóm tắt "gói này thêm gì vào bộ não", dạng "2 trợ lý, 1 kỹ năng".
-    const TEN = { agents: "store.vault.agents", workflows: "store.vault.workflows",
-                  skills: "store.vault.skills" };
-    return Object.keys(TEN)
-      .filter(k => ((v || {})[k] || []).length)
-      .map(k => tw(TEN[k], { count: v[k].length }));
-  }
-
-  // ---- Màn hình xác nhận trước khi cài, vẽ hoàn toàn từ kết quả /packs/inspect ----
-  //
-  // Trật tự đọc được đặt cứng, vì đây là màn hình duy nhất trong app nơi người dùng đồng ý cho
-  // mã lạ chạy trong máy chủ của họ: đây là gói gì → nó đến từ tệp nào và vân tay ra sao → nó
-  // chạm vào đâu trong máy → cảnh báo → rồi mới tới hai cái nút.
-  //
-  // `tuTep` là hàm quay về bước chọn tệp. Có khi cài từ kho thì không có nó, và chân hộp hiện
-  // "Huỷ" thay cho "Chọn tệp khác".
-  //
-  // `tuy` cho lối vào từ chỗ khác ngoài trang kho, như "vừa quét QR Zalo xong thì mời cài gói
-  // Zalo": `batSan` bật sẵn công tắc chạy ngay (người dùng vừa tự tay đấu đúng dịch vụ này, gói tắt thì
-  // cài xong không có gì xảy ra), `sauKhiCai(r)` thay cho việc vẽ lại trang kho vào `el`.
-  function manHinhDongY(d, el, tuTep, tuy) {
-    tuy = tuy || {};
-    const coMa = d.tier === "code";
-    const batSan = !coMa || !!tuy.batSan;
-    const py = (d.py_files || []);
-    const kn = (d.connectors || []);
-    // Inbox channels the pack adds: file stem only ("channels/zernio.py" -> "zernio").
-    const packChannels = (d.channels || []).map(x => String(x).replace(/^.*\//, "").replace(/\.py$/, ""));
-    const vt = vaultTom(d.vault);
-    // Mỗi ô trong bảng là MỘT câu hỏi người cài thật sự hỏi, nên ô nào không có câu trả lời
-    // thì biến mất chứ không hiện một dòng trống.
-    const o = (nhan, gt, phu, rong) =>
-      '<div class="pkm-o' + (rong ? " rong" : "") + '"><div class="pkm-o-nhan">' + nhan + '</div>'
-      + gt + (phu ? '<div class="pkm-o-phu">' + phu + '</div>' : "") + '</div>';
-    const bang = [
-      o(tw("store.inspect.file"), '<div class="pkm-o-gt">'
-        + esc(d.filename || tw("store.inspect.file_fallback"))
-        + ' <span class="nhe">· ' + co(d.size) + '</span></div>'),
-      o(tw("store.inspect.sha"),
-        '<div class="pkm-o-ma">' + esc((d.sha256 || "").slice(0, 20)) + '…</div>',
-        tw("store.inspect.sha_note")),
-      kn.length ? o(tw("store.inspect.add_conn"),
-        '<div class="pkm-o-gt">' + tw("store.inspect.conn_count", { count: kn.length }) + ' '
-        + kn.map(x => '<code>' + esc(x) + '</code>').join(", ") + '</div>',
-        tw("store.inspect.conn_note"), true) : "",
-      // How name clashes and uninstall are handled: behind the (i) on the label.
-      vt.length ? o(tw("store.inspect.add_vault") + infoBtn(),
-        '<div class="pkm-o-gt">' + vt.join(", ") + '</div>'
-        + infoBody(esc(tw("store.inspect.vault_note"))), "", true) : "",
-    ].filter(Boolean).join("");
-
-    modal(
-      pkmDau(d, esc(nn(d.name, d.id))
-          + (d.version ? '<span class="pkm-ver">v' + esc(d.version) + '</span>' : ""),
-        '<code>' + esc(d.id) + '</code>'
-          + (d.author && d.author.name
-              ? ' · ' + tw("store.inspect.author", { ten: esc(d.author.name) }) : ""))
-      + '<div class="pkm-than">'
-      + (nn(d.description) ? '<p class="pkm-mota">' + esc(nn(d.description)) + '</p>' : "")
-      + '<div class="pkm-bang">' + bang + '</div>'
-      + (d.da_cai
-          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("info")
-            + tw("store.inspect.already.title") + '</div><div>'
-            + tw("store.inspect.already.body",
-                 { ver: '<b>' + esc(d.da_cai.version || "?") + '</b>' })
-            + '</div></div>' : "")
-      // Vá bảo mật gói khai `replaces` sẽ gỡ gói cũ và nhận dữ liệu plugin của nó. Màn hình đồng ý
-      // trước đây chỉ nói "đang chạy bản X", người cài không biết gói nào bị thay.
-      + (Array.isArray(d.replaces) && d.replaces.length
-          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("info")
-            + tw("store.inspect.replaces.title") + '</div><div>'
-            + tw("store.inspect.replaces.body",
-                 { ids: d.replaces.map(function (x) { return '<code>' + esc(x) + '</code>'; }).join(", ") })
-            + '</div></div>' : "")
-      + (d.warning
-          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("info")
-            + tw("store.inspect.skipped.title") + '</div><div>' + esc(d.warning)
-            + '</div></div>' : "")
-      // Gói chưa qua review của người phát hành kho: nói dài hơn một dòng. Không chặn - ai tin
-      // nguồn nào là lựa chọn của người cài - nhưng họ phải biết mình đang chọn gì.
-      + ((d._tin && d._tin.verified === false)
-          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("info")
-            + tw("store.inspect.community.title") + '</div><div>'
-            + tw("store.inspect.community.body") + '</div></div>' : "")
-      // A pack channel talks to customers under the shop's name: say what it may do before the code warning,
-      // one plain line per power, so "runs code" is never the only thing the owner reads.
-      + (packChannels.length
-          ? '<div class="pkm-canh vang"><div class="pkm-canh-tieu">' + ic("inbox")
-            + tw("store.inspect.channel.title", { name: packChannels.map(x => '<code>' + esc(x) + '</code>').join(", ") })
-            + '</div><ul class="pkm-ds">'
-            + [tw("store.inspect.channel.inbox"), tw("store.inspect.channel.customers"),
-               tw("store.inspect.channel.webhook"), tw("store.inspect.channel.code")]
-                .map(x => '<li>' + x + '</li>').join("")
-            + '</ul></div>' : "")
-      // Khối cảnh báo cho gói có mã: KHÔNG gập được, không icon ổ khoá, không làm mềm chữ.
-      // `permissions` trong manifest là lời khai của tác giả, không có tầng nào chặn, và
-      // `min_mode` chỉ giới hạn cái MODEL được gọi chứ không giới hạn cái mã làm được.
-      //
-      // Bỏ ô "gõ đúng mã gói": chủ app thấy nó chỉ thêm một bước gõ máy móc mỗi lần
-      // cập nhật mà không làm ai đọc cảnh báo kỹ hơn. Cảnh báo vẫn hiện nguyên, nút Huỷ vẫn
-      // nhận tiêu điểm mặc định, và công tắc "bật ngay" của gói có mã vẫn mặc định tắt.
-      + (coMa
-        ? '<div class="pkm-canh do"><div class="pkm-canh-tieu">' + ic("triangle-alert")
-          + tw("store.inspect.code.title") + '</div>'
-          + '<div>' + tw("store.inspect.code.body") + '</div>'
-          + (py.length
-              ? '<div class="pkm-o-phu">' + tw("store.inspect.code.files") + ' '
-                + py.slice(0, 12).map(x => '<code>' + esc(x) + '</code>').join(", ")
-                + (py.length > 12
-                    ? " " + tw("store.inspect.code.more", { count: py.length - 12 }) : "")
-                + '</div>' : "")
-          + '</div>' : "")
-      // Mặc định của công tắc đi theo BẬC của gói, không phải một hằng số:
-      //
-      //   có mã   tắt. Người dùng nên mở tệp ra xem trước khi cho nó chạy trong máy chủ mình.
-      //   dữ liệu bật. Gói chỉ-dữ-liệu không chạy gì cả - nó chỉ thêm một khuôn connector hay
-      //           vài tệp vào bộ não - nên cài xong mà nó nằm im là một cái bẫy chứ không phải
-      //           một lớp an toàn. Vấp thật khi thử đường di trú: kết nối đang chết, người dùng
-      //           bấm cài đúng gói cần, và KHÔNG có gì xảy ra vì gói vào máy ở trạng thái tắt.
-      + '<button class="pkm-gat" id="pkBat" type="button" aria-pressed="' + (batSan ? "true" : "false") + '">'
-      + '<span><span class="pkm-gat-t">' + tw("store.inspect.enable.title") + '</span>'
-      + '<span class="pkm-gat-s">'
-      + (batSan ? tw("store.inspect.enable.on_note")
-                : tw("store.inspect.enable.off_note"))
-      + '</span></span>'
-      + '<span class="pkm-cong"><span></span></span></button>'
-      + '</div>'
-      + '<div class="pkm-chan"><span class="mp-note" id="pkNote"></span>'
-      + '<button class="mp-btn" ' + (tuTep ? 'id="pkKhac"' : 'data-act="close"') + '>'
-      + (tuTep ? tw("store.pick_other_file") : tw("common.cancel")) + '</button>'
-      + '<button class="mp-btn primary" id="pkCai">' + tw("store.inspect.install_btn")
-      + '</button></div>', true);
-
-    // Nút bên TRÁI (huỷ / chọn tệp khác) nhận tiêu điểm mặc định: Enter theo quán tính không
-    // được phép là "đồng ý cài mã lạ".
-    const trai = document.querySelector("#packModal .pkm-chan .mp-btn");
-    if (trai) trai.focus();
-    const khac = document.getElementById("pkKhac");
-    if (khac) khac.onclick = tuTep;
-    const gat = document.getElementById("pkBat");
-    gat.onclick = () => gat.setAttribute("aria-pressed",
-      gat.getAttribute("aria-pressed") === "true" ? "false" : "true");
-    const note = document.getElementById("pkNote");
-    document.getElementById("pkCai").onclick = async () => {
-      note.textContent = tw("store.installing");
-      const r = await postJson("/packs/install", {
-        staging_id: d.staging_id, consent_sha256: d.sha256,
-        enable: gat.getAttribute("aria-pressed") === "true",
-        source: d.source || { kind: "zip" },
-        // Brain ĐANG MỞ. `currentBrainPath` là hàm toàn cục mà app.js phơi ra và cả
-        // console.js lẫn chat-render.js đều dùng - đi qua nó thay vì tự đoán chỗ khác.
-        brain: (typeof currentBrainPath === "function" ? currentBrainPath() : "") || "brain",
-      });
-      if (!r || !r.ok) {
-        note.textContent = (r && r.error) || tw("store.install_failed");
-        return;
-      }
-      dong();
-      if (typeof tuy.sauKhiCai === "function") tuy.sauKhiCai(r);
-      else veLai(el);
-      baoDoiTen(d, r);
-    };
-  }
-
-  // The brain already had an item with this name (the user renamed or edited the pack's copy, then
-  // uninstalled and installed again). The pack's copy went in under a new name: say which, or the user
-  // looks for the old name on the Partners page and thinks the install did nothing.
-  function baoDoiTen(d, r) {
-    const ds = ((r && r.vault) || {}).doi_ten || [];
-    if (!ds.length) return;
-    modal(pkmDau(d, esc(tw("store.installed_renamed.title")), esc(nn(d.name, d.id)))
-      + '<div class="pkm-than"><p class="pkm-mota">' + esc(tw("store.installed_renamed.body")) + '</p><ul>'
-      + ds.map(x => '<li>' + tw("store.installed_renamed.row",
-          { goc: '<code>' + esc(x.goc || "") + '</code>', moi: '<code>' + esc(x.slug || "") + '</code>' }) + '</li>').join("")
-      + '</ul></div><div class="pkm-chan"><button class="mp-btn primary" data-act="close">'
-      + tw("common.close") + '</button></div>', true);
-  }
-
-  async function tuUrl(el, url, expect, tin, tuy) {
-    // Tải từ kho hay từ link đều dừng ở bước SOI rồi mở đúng màn hình xác nhận như tệp tải
-    // lên. Đường từ kho về máy không được phép ngắn hơn đường từ tệp: cùng một thứ để đọc,
-    // cùng một chốt dấu vân tay.
-    dangCho(tw("store.downloading.title"), tw("store.downloading.body"));
-    const d = await postJson("/packs/install-url", { url: url, expect_sha256: expect || "" });
-    if (!d || !d.ok) {
-      manHinhLoi(tw("store.install_from_store"),
-        (d && d.error) || tw("store.download_failed"), d && d.stage);
-      return;
-    }
-    d._tin = tin || null;
-    manHinhDongY(d, el, null, tuy);
-  }
-
-  // Mở thẳng màn hình đồng ý cài của MỘT gói trong kho, theo id, từ bất kỳ trang nào.
-  // Lối vào đầu tiên: quét QR Zalo xong thì mời cài `naota.zalo`, vì ba tool Zalo mở rộng đã rời
-  // app sang kho. Đi qua ĐÚNG đường cài từ kho (`tuUrl`: tải, soi, hiện mã, chốt vân tay), không
-  // có đường tắt nào cài mà người dùng chưa thấy màn hình này.
-  //
-  // Trả "da_cai" khi gói đã cài và đang bật (không mở gì), "da_tat" khi đã cài nhưng đang tắt
-  // (bật lại là việc của người dùng ở trang kho), "khong_co" khi kho không có gói đó, "mo" khi
-  // đã mở màn hình đồng ý.
-  async function caiGoiKho(id, tuy) {
-    tuy = tuy || {};
-    let ds;
-    try { ds = await (await fetch("/packs/store" + brainQuery("?"))).json(); } catch (e) { ds = null; }
-    if (ds && ds.need_password) return "need_password";   // no sign-in password yet: say so, not "not found"
-    const g = ((ds && ds.packs) || []).find(x => x && x.id === id && x.nguon !== "app");
-    if (!g || !g.download || !g.download.url) return "khong_co";
-    if (g.installed) return g.enabled === false ? "da_tat" : "da_cai";
-    const el = tuy.el || document.createElement("div");
-    await tuUrl(el, g.download.url, g.download.sha256, g, tuy);
-    return "mo";
-  }
-
-  // ---- Gỡ một connector ĐI KÈM APP khỏi kho Kết nối ----
-  //
-  // Ba bước, và bước nào cũng cần thiết: hỏi server xem cái gì sắp dừng (`plan`), hỏi NGƯỜI
-  // DÙNG một câu đọc được, rồi mới gỡ.
-  //
-  // Trước đây đường này gỡ THẲNG khi connector chưa có kết nối nào - một cú bấm nhầm vào
-  // dấu × bé ở góc thẻ là dịch vụ biến khỏi kho, không ai hỏi câu nào. Câu hỏi chỉ hiện đúng
-  // trong ca đã có kết nối chạy, tức là ca hiếm hơn, còn ca thường thì im lặng.
-  //
-  // Dùng chung cho cả thẻ trong kho lẫn dấu × trên trang Kết nối - hai lối vào một hành động
-  // thì phải hỏi y hệt nhau. Vì thế nó nằm ở `window.NaotaPacks`.
-  async function goApp(ten, id) {
-    const p = await postJson("/connect/core-toggle", { id: id, off: true, plan: true });
-    if (!p || !p.ok) {
-      return { ok: false, error: (p && p.error) || tw("store.conn.read_failed") };
-    }
-    const kn = p.connections || [];
-    const dongY = await hoi({
-      tieu: tw("store.conn.remove_title", { ten: ten }),
-      mau: "do", co: tw("proj.remove_short"), khong: tw("store.conn.keep"),
-      canhTieu: kn.length
-        ? tw("store.conn.will_stop", { count: kn.length })
-        : tw("store.conn.sure"),
-      than: (kn.length
-        ? tw("store.conn.stop_body",
-             { ten: "<b>" + kn.map(x => esc(x.label)).join(", ") + "</b>" })
-        : tw("store.conn.gone_body")),
-    });
-    if (!dongY) return { ok: false, huy: true };
-    const r = await postJson("/connect/core-toggle", { id: id, off: true, confirm: true });
-    return { ok: !!(r && r.ok), error: (r && r.error) || tw("store.conn.remove_failed") };
-  }
-
-  // ---- Ảnh đại diện của một mục ----
-  // Ưu tiên icon THẬT của mục (connector đi kèm app đều có logo). Không có thì icon của loại trên
-  // ô màu riêng theo id: đó là chỗ dựa của lưới, mắt nhận ra hàng nào là hàng nào trước khi đọc chữ.
-  const MAU_AVATAR = ["#2563eb", "#e8590c", "#0f766e", "#16a34a", "#7c3aed", "#0891b2",
-                      "#ca8a04", "#dc2626", "#0d9488", "#db2777"];
-
-  function mauTheoId(id) {
-    let h = 0;
-    for (let i = 0; i < String(id).length; i++) h = (h * 31 + String(id).charCodeAt(i)) >>> 0;
-    return MAU_AVATAR[h % MAU_AVATAR.length];
-  }
-
-  function veAvatar(g) {
-    // Thứ tự, đúng như `console.js iconInner` cho phần logo:
-    //   đường dẫn/URL ảnh (logo hãng)  -> <img>
-    //   tên icon Lucide                -> SVG trên ô màu nhạt
-    //   trợ lý (agent)                 -> chân dung trợ lý y như trang Cộng sự (`NaotaAvatar`)
-    //   còn lại                        -> icon của LOẠI (skill = mảnh ghép, quy trình, công cụ...)
-    //
-    // `ic()` KHÔNG tự nhận đường dẫn (đó là việc của `iconInner`), nên bỏ nhánh <img> là mọi
-    // logo hãng hiện thành dấu hỏi - đúng lỗi thấy trên màn hình bản dựng đầu.
-    //
-    // ô chữ cái đậm màu ("Su", "LP") bị chê là xấu và không nói lên gì. Giờ ô là
-    // icon của đúng loại năng lực, màu riêng theo id nhưng nhạt nền, nên lưới đọc ra ngay đâu là
-    // skill, đâu là trợ lý, mà các thẻ cạnh nhau vẫn khác màu.
-    const src = String((g && g.icon) || "");
-    if (/^(https?:|\/)/.test(src)) {
-      return '<div class="kho-ava kho-ava-img"><img src="' + esc(src)
-        + '" alt="" loading="lazy"></div>';
-    }
-    const kind = (g && g.kind) || "bundle";
-    const A = typeof window !== "undefined" && window.NaotaAvatar;
-    if (kind === "agent" && A && A.html && window.NaotaPet) {
-      try { return '<div class="kho-ava kho-ava-agent">' + A.html({ slug: g.id || "" }, 40) + '</div>'; }
-      catch (e) { /* the mascot library is not ready: fall back to the kind icon */ }
-    }
-    const coIcon = src && window.Icons && window.Icons.has && window.Icons.has(src);
-    const ten = coIcon ? src : (LOAI[kind] || LOAI.bundle).icon;
-    return '<div class="kho-ava kho-ava-ic" style="--kho-mau:' + mauTheoId(g.id) + '">' + ic(ten) + '</div>';
-  }
-
-  // ---- Nút trên thẻ ----
-  // Bốn tình huống, và chúng KHÔNG cùng một hành động bên dưới. Mục tải từ kho thì cài là tải
-  // về rồi qua màn hình xác nhận, gỡ là trình gỡ gói. Connector đi kèm app thì không tải gì cả,
-  // "gỡ" chỉ là ghi vào sổ đã-gỡ (`core_off`) để nó biến khỏi kho Kết nối - tệp trong `system/`
-  // không hề bị đụng, vì cây code là read-only trên Docker và bị `git pull` ghi đè trên bản
-  // native. Trộn hai thứ này làm một là gỡ nhầm hoặc gỡ hụt.
-  // Gói ĐÃ CÀI mà kho đang công bố số hiệu khác. Một hàm dùng chung cho cả nút, thẻ, bộ đếm
-  // và bộ lọc: trước đây phép so này chỉ nằm trong `nutThe`, nên cái nút "Có bản mới" là
-  // thứ DUY NHẤT trong toàn giao diện biết chuyện đó - không đếm được, không lọc được, và
-  // không thấy được từ tab khác.
-  //
-  // So bằng KHÁC chứ không phải LỚN HƠN, có chủ ý: kho là nguồn sự thật về bản đang phát
-  // hành, nên một gói bị RÚT về bản cũ (bản mới hỏng) cũng phải kéo lại được. So kiểu lớn hơn
-  // sẽ khoá người dùng ở đúng cái bản vừa bị rút.
-  //
-  // Connector đi kèm app không bao giờ tính: chúng không tải từ đâu cả (`download.url` rỗng).
-  // The brain open now, as a query string for the Store routes: a pack's assistants and skills live in ONE
-  // brain, and the server says so when that is not this one.
-  function brainQuery(prefix) {
-    const b = (typeof currentBrainPath === "function" ? currentBrainPath() : "") || "";
-    return b ? prefix + "brain=" + encodeURIComponent(b) : "";
-  }
-
-  function coBanMoi(g) {
-    return !!(g && g.nguon !== "app" && g.installed && g.installed_version && g.version
-              && g.installed_version !== g.version);
-  }
-
-  function nutThe(g) {
-    const moi = coBanMoi(g);
-    if (g.nguon === "app") {
-      return g.installed
-        ? { nhan: tw("store.btn.remove_from_naota"), lop: "kho-btn kho-btn-go", act: "coreoff" }
-        : { nhan: tw("store.btn.reinstall"), lop: "kho-btn kho-btn-chinh", act: "coreon" };
-    }
-    if (moi) {
-      return { nhan: tw("store.btn.update_to", { ver: esc(g.version) }),
-               lop: "kho-btn kho-btn-chinh", act: "cai" };
-    }
-    // Installed in another brain, nothing of it in this one (16/11/2026): install it here too.
-    if (g.installed && g.add_to_brain) {
-      return { nhan: tw("store.btn.add_to_brain"), lop: "kho-btn kho-btn-chinh", act: "addbrain", tat: true };
-    }
-    if (g.installed) {
-      return { nhan: tw("store.btn.uninstall"), lop: "kho-btn kho-btn-go", act: "go", tat: true };
-    }
-    return { nhan: tw("store.btn.install"), lop: "kho-btn kho-btn-chinh", act: "cai" };
-  }
-
-  // Dòng trạng thái dưới mô tả. Nói ĐỦ HAI SỐ khi có bản mới, vì "đang chạy cái gì" và "kho
-  // có cái gì" là hai câu hỏi khác nhau và người dùng cần cả hai để quyết định có bấm không.
-  function dongDaCai(g) {
-    // the user deleted the pack's agents in the app, so the server stopped
-    // calling it installed. Say why the card offers Install again.
-    if (!g.installed) {
-      return g.removed_from_brain
-        ? '<div class="kho-daicai">' + ic("info") + ' ' + tw("store.removed_from_brain") + '</div>' : "";
-    }
-    if (g.nguon === "app" || !g.installed_version) {
-      return '<div class="kho-daicai">' + ic("check") + ' ' + tw("store.installed_here")
-        + '</div>' + dongBrainKhac(g);
-    }
-    if (coBanMoi(g)) {
-      return '<div class="kho-daicai moi">' + ic("arrow-up") + ' '
-        + tw("store.running_store_has",
-             { cai: esc(g.installed_version), kho: esc(g.version) }) + '</div>' + dongBrainKhac(g);
-    }
-    return '<div class="kho-daicai">' + ic("check") + ' '
-      + tw("store.installed_latest", { ver: esc(g.installed_version) }) + '</div>' + dongBrainKhac(g);
-  }
-
-  // Installed for the machine, but the pack's assistants and skills are only in another brain.
-  function dongBrainKhac(g) {
-    return g.items_brain
-      ? '<div class="kho-daicai">' + ic("info") + ' '
-        + tw("store.items_other_brain", { brain: esc(g.items_brain) }) + '</div>' : "";
-  }
-
-  // "Updated from the author" line: the author's GitHub repo as a link, and the day the Store last took a new
-  // version from it. The repo is a plain owner/name (checked server-side in `packs_store._upstream`).
-  function dongGoc(g) {
-    if (!theoGoc(g)) return "";
-    const u = g.upstream;
-    return '<div class="prov-meta kho-goc">' + ic("git-branch") + ' ' + tw("store.upstream_follows")
-      + ' <a href="https://github.com/' + esc(u.repo) + '" target="_blank" rel="noopener noreferrer">'
-      + esc(u.repo) + '</a>'
-      + (u.synced ? ' · ' + esc(tw("store.upstream_synced", { ngay: u.synced })) : "") + '</div>';
-  }
-
-  // `showKind`: the card says its kind. Only the All tab asks for it, the one place where the open tab does not.
-  function theKho(g, showKind) {
-    const lo = LOAI[g.kind] || LOAI.bundle;
-    const n = nutThe(g);
-    // Số hiệu KHÔNG nằm ở đây khi gói đã cài. Dòng meta lấy `g.version` (số của KHO), nên thẻ
-    // của một gói đã cài bản cũ hiện "v1.0.1" ngay trên dòng "Đã cài trên máy" - tức là nói
-    // với người dùng rằng họ đang chạy 1.0.1, đúng lúc họ chạy 1.0.0. Gói đã cài thì để dòng
-    // "Đã cài" kể chuyện phiên bản, một chỗ duy nhất và nói đủ cả hai số.
-    const meta = [g.id, g.installed ? "" : (g.version ? "v" + g.version : ""),
-                  (g.author && g.author.name) || ""].filter(Boolean).map(esc).join(" · ");
-    // A description shows at most three lines and an ellipsis (`.kho-mo-ta`); a long one
-    // also gets the (i) on the name, which holds the full text.
-    const moTa = nn(g.description);
-    const dai = moTa.length > 90;
-    return '<div class="cat-card kho-the" data-loai="' + esc(g.kind || "bundle") + '"'
-      + ' data-nhom="' + esc(g.nhom || "") + '" data-ng="' + (g.verified ? "1" : "0") + '">'
-      // Tags: no kind tag (the open tab already says it) and no official/community
-      // tag (community packs keep their own filter and their own warning on the confirm screen).
-      // Of the tier only the exception shows: "Runs code", a small amber chip beside the group one.
-      // "Data only" is most packs and the safe case, so a tag on every card would say nothing.
-      // The title line keeps just the name and the (i).
-      + '<div class="kho-dau">' + veAvatar(g)
-      + '<span class="kho-chips">'
-      + (g.tier === "code" ? '<span class="kho-chip-ma">' + tw("store.tier.code") + '</span>' : "")
-      // A pack with no group already shows its kind in the group chip below: not twice.
-      + (showKind === true && g.nhom ? '<span class="kho-nhom">' + esc(tw(lo.nhan)) + '</span>' : "")
-      + '<span class="kho-nhom">' + esc(g.nhom ? nhanNhom(g.nhom) : tw(lo.nhan)) + '</span>'
-      + '</span></div>'
-      + '<div class="kho-ten">' + esc(nn(g.name, g.id))
-      + (dai ? infoBtn() : "")
-      + '</div>'
-      + '<div class="cat-desc kho-mo-ta">' + esc(moTa) + '</div>'
-      + (dai ? infoBody(esc(moTa)) : "")
-      + '<div class="prov-meta">' + meta + '</div>'
-      + dongGoc(g)
-      + dongDaCai(g)
-      + '<div class="kho-nut">'
-      // Bật/tắt tạm một gói đã cài. Trước đây nút này chỉ có ở khối "Đã cài" dưới trang;
-      // khối đó bỏ đi rồi nên nó về đây, chứ không được biến mất - tắt tạm KHÁC gỡ hẳn, và
-      // người ta cần nó khi một gói đang gây phiền mà chưa muốn mất cấu hình.
-      + (n.tat
-          ? '<button class="kho-btn kho-btn-phu" data-kho-act="tat" data-kho-id="' + esc(g.id)
-            + '">' + (g.enabled === false ? tw("cb.bat") : tw("cb.tat")) + '</button>'
-          : "")
-      + '<button class="' + n.lop + '" data-kho-act="' + n.act + '" data-kho-id="' + esc(g.id) + '">'
-      + n.nhan + '</button>'
-      + backButton(g)
-      + '</div>'
-      + '</div>';
-  }
-
-  // "Back to <version>": the version that ran before the last update is kept on the machine
-  // (pack_rollback.py). Pressed again after going back, the same button goes forward.
-  function backButton(g) {
-    if (!g.installed || !g.previous_version || g.nguon === "app") return "";
-    return '<button class="kho-btn kho-btn-phu" data-kho-act="back" data-kho-id="' + esc(g.id) + '"'
-      + ' title="' + esc(tw("store.btn.back_hint")) + '">'
-      + esc(tw("store.btn.back_to", { ver: g.previous_version })) + '</button>';
-  }
-
-  // Trạng thái lưới kho. Để ở module vì mọi lần bấm tab, bấm nhóm hay đổi trang đều chỉ VẼ LẠI
-  // từ dữ liệu đã tải, không gọi lại mạng.
-  // Opens on All unless the caller asks for a kind (`moKho`).
-  let _kho = { dl: null, loai: "all", nhom: "Tất cả", trang: 1, tim: "", sap: "" };
-  // Sort box (owner). Only orders that need no server: install counts and stars wait for
-  // a central server (later, with the business edition). The choice is a
-  // per-device convenience, so it lives in localStorage and the page works without it.
-  const SAP = { "de-xuat": "store.sort.recommended", "moi": "store.sort.recent", "ten": "store.sort.name" };
-  function docSap() {
-    try { const v = localStorage.getItem("naota.kho.sap"); return SAP[v] ? v : "de-xuat"; }
-    catch (e) { return "de-xuat"; }
-  }
-  // Stable: ties keep the catalog's own order, which is how the Store owner lays it out.
-  // Recommended = packs that follow their author's repo first, then catalog order.
-  function sapXep(ds, kieu) {
-    const co = ds.map((g, i) => [g, i]);
-    const theoThu = (a, b) => a[1] - b[1];
-    if (kieu === "moi") {
-      co.sort((a, b) => String(b[0].updated || "").localeCompare(String(a[0].updated || "")) || theoThu(a, b));
-    } else if (kieu === "ten") {
-      co.sort((a, b) => nn(a[0].name, a[0].id).localeCompare(nn(b[0].name, b[0].id), "vi") || theoThu(a, b));
-    } else {
-      co.sort((a, b) => (theoGoc(b[0]) ? 1 : 0) - (theoGoc(a[0]) ? 1 : 0) || theoThu(a, b));
-    }
-    return co.map(x => x[0]);
-  }
-  // 18, not 20: it splits evenly into the 3 and 2 column grids, so the last
-  // row of a full page is never left half empty.
-  const MOI_TRANG = 18;
-  // Danh mục cũ hơn ngần này (giây) thì trang Kho tự lấy lại một lần ở nền. Xem `veKho`.
-  const CU_QUA = 30 * 60;
-
-  async function veKho(el, host, lamMoi, loaiDau, timDau, onlyUpdates) {
-    host.innerHTML = '<div class="mp-empty">' + tw("store.catalog_loading") + '</div>';
-    let d;
-    try { d = await (await fetch("/packs/store" + (lamMoi ? "?refresh=1" + brainQuery("&") : brainQuery("?")))).json(); }
-    catch (e) { d = { ok: false, error: String(e) }; }
-    if (d && d.need_password) {
-      host.innerHTML = '<div class="mp-empty">' + esc(d.error || "") + '</div>';
-      showNeedPassword(host);
-      return;
-    }
-    if (!d || !d.ok) {
-      // Kho không tới được thì KHÔNG phải là hỏng cả trang: cài từ tệp vẫn chạy như thường.
-      host.innerHTML = '<div class="mp-empty">'
-        + tw("store.catalog_failed", { loi: esc((d && d.error) || tw("store.catalog_failed_reason")) })
-        + '<br>' + tw("store.catalog_failed_hint") + '</div>';
-      return;
-    }
-    _kho.dl = d;
-    _kho.trang = 1;
-    _kho.tim = timDau || "";
-    if (loaiDau && LOAI[loaiDau]) _kho.loai = loaiDau;
-    _kho.nhom = onlyUpdates ? "Có bản mới" : "Tất cả";
-    veLuoi(el, host);
-
-    // Danh mục cache 6 giờ ở phía server (`packs_store.TTL`). Với việc TÌM một gói mới thì 6
-    // giờ là hợp lý. Với việc BIẾT gói mình đã cài có bản mới chưa thì nó sai một cách im
-    // lặng: mở trang ra vẫn là danh mục của sáng nay, không dấu hiệu gì, và người dùng kết
-    // luận là Naota không có tính năng cập nhật.
-    //
-    // Nên khi bản đang cầm đã quá cũ, lấy lại MỘT lần ở nền rồi vẽ lại. Không đụng TTL của
-    // server (các nơi khác vẫn hưởng cache), chỉ trang Kho mới trả cái giá một request nhỏ.
-    // Chốt `_kho.dl === d` để nếu người dùng đã bấm Làm mới hay đổi trang trong lúc chờ thì
-    // bản về sau không đè lên thứ mới hơn.
-    const tuoi = d.fetched_at ? (Date.now() / 1000 - Number(d.fetched_at)) : 0;
-    if (!lamMoi && tuoi > CU_QUA) {
-      fetch("/packs/store?refresh=1" + brainQuery("&"))
-        .then(r => r.json())
-        .then(d2 => {
-          if (d2 && d2.ok && _kho.dl === d) { _kho.dl = d2; veLuoi(el, host); }
-        })
-        .catch(() => {});
-    }
-  }
-
-  // Vẽ lại lưới kho = thay sạch `host.innerHTML`, nên Ô TÌM cũng bị vứt đi và dựng lại. Gõ một
-  // chữ là ô đang gõ rời khỏi trang, con trỏ rơi về `body`, phải bấm chuột vào ô mới gõ được
-  // chữ thứ hai - đúng lỗi chỉ gõ được một chữ mỗi lần trong ô tìm kiếm.
-  // Gọi `focus()` trên ô CŨ không cứu được gì vì nó không còn nằm trong trang nữa; phải trả con
-  // trỏ cho ô MỚI. Tách thành cặp ghi/trả để bọc quanh đúng một lần thay `innerHTML`.
-  function ghiConTro(host) {
-    const cu = host.querySelector ? host.querySelector("#pkQ") : null;
-    if (!cu || document.activeElement !== cu) return null;
-    return { cu: cu, dau: cu.selectionStart, cuoi: cu.selectionEnd };
-  }
-
-  function traConTro(host, nho) {
-    if (!nho) return;
-    const moi = host.querySelector ? host.querySelector("#pkQ") : null;
-    if (!moi || moi === nho.cu) return;
-    try { moi.focus(); } catch (e) {}
-    // Gõ chèn vào GIỮA chuỗi thì con trỏ phải ở lại giữa. Ô mới dựng từ `value=` nên mặc định
-    // con trỏ nhảy xuống cuối, làm mấy chữ gõ tiếp bị lộn chỗ.
-    try {
-      if (nho.dau !== null && nho.dau !== undefined) moi.setSelectionRange(nho.dau, nho.cuoi);
-    } catch (e) {}
-  }
-
-  // A new page starts at its first card. The pager sits under the last row, so without this the
-  // next page opens at its bottom. Only scrolls UP, and stops below the pinned navbar.
-  function lenDauLuoi(host) {
-    try {
-      const than = host.querySelector(".kho-than");
-      const thanh = host.querySelector(".kho-thanh");
-      let sc = than && than.parentElement;
-      while (sc && sc !== document.body && !/(auto|scroll)/.test(getComputedStyle(sc).overflowY)) sc = sc.parentElement;
-      if (!than || !sc) return;
-      const lech = than.getBoundingClientRect().top - sc.getBoundingClientRect().top
-        - (thanh ? thanh.offsetHeight : 0) - 8;
-      if (lech < 0) sc.scrollTop += lech;
-    } catch (e) { /* no layout (node tests): nothing to scroll */ }
-  }
-
-  function veLuoi(el, host) {
-    const d = _kho.dl || { packs: [] };
-    const ds = d.packs || [];
-    const dsLoai = tabKinds(ds);
-    if (!dsLoai.includes(_kho.loai)) _kho.loai = "skill";
-    const cungLoai = ds.filter(g => trongTab(g, _kho.loai));
-    const daCai = cungLoai.filter(g => g.installed);
-    // Đếm bản mới trên MỌI loại, không chỉ tab đang mở. Đây là chỗ sửa cái lỗi nặng nhất của
-    // tầng này: lưới lọc theo `_kho.loai` và tab mặc định là "Kết nối", nên một gói Kỹ năng có
-    // bản mới thì không có gì trong giao diện nói ra - phải tình cờ bấm đúng tab mới thấy.
-    const capNhat = ds.filter(coBanMoi);
-    const capNhatLoai = cungLoai.filter(coBanMoi);
-
-    // Nhóm chỉ liệt kê nhóm THẬT SỰ có hàng trong loại đang xem. Một hàng bấm vào ra lưới rỗng
-    // làm người ta tưởng kho hỏng, trong khi sự thật chỉ là loại đó chưa có mục nào thuộc nhóm.
-    const dem = {};
-    cungLoai.forEach(g => { const k = g.nhom || "Khác"; dem[k] = (dem[k] || 0) + 1; });
-    const tenNhom = Object.keys(dem).sort((a, b) => a.localeCompare(b, "vi"));
-
-    // Gói do người ngoài gửi vào kho. Chủ kho đọc mã trước khi trộn nên chúng KHÔNG phải hàng
-    // lạ, nhưng người cài vẫn có quyền muốn xem riêng - và khi kho lớn dần thì đây là bộ lọc
-    // họ tìm đầu tiên. Chỉ hiện hàng này khi thật sự có hàng cộng đồng.
-    const congDong = cungLoai.filter(g => !g.verified);
-    const laDaCai = _kho.nhom === "Đã cài";
-    const laCongDong = _kho.nhom === "Cộng đồng";
-    const laMoi = _kho.nhom === "Có bản mới";
-    const q = _kho.tim.trim().toLowerCase();
-    if (!SAP[_kho.sap]) _kho.sap = docSap();
-    const matches = g => !q || (nn(g.name, g.id) + " " + nn(g.description) + " " + g.id).toLowerCase().includes(q);
-    const hop = sapXep(cungLoai, _kho.sap).filter(g =>
-      (_kho.nhom === "Tất cả"
-        || (laDaCai ? g.installed
-            : laMoi ? coBanMoi(g)
-            : laCongDong ? !g.verified
-            : (g.nhom || "Khác") === _kho.nhom))
-      && matches(g));
-    // Typed words that find nothing here but would on the All tab: the empty grid offers that search, with the
-    // count, instead of leaving the user to think the Store does not have it.
-    const elsewhere = (q && !hop.length && _kho.loai !== "all") ? ds.filter(matches).length : 0;
-
-    let gioLay = "";
-    try {
-      if (d.fetched_at) {
-        gioLay = new Date(d.fetched_at * 1000)
-          .toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
-      }
-    } catch (e) { gioLay = ""; }
-
-    const soTrang = Math.max(1, Math.ceil(hop.length / MOI_TRANG));
-    const trang = Math.min(Math.max(1, _kho.trang), soTrang);
-    _kho.trang = trang;
-    const hienThi = hop.slice((trang - 1) * MOI_TRANG, trang * MOI_TRANG);
-
-    // The same kinds as a <select> for phones (a dropdown fits a phone better
-    // than six squeezed buttons). Each option keeps its count and its "N new" badge as text.
-    const chonLoai = dsLoai.map(k => {
-      const trong = ds.filter(g => trongTab(g, k));
-      const nMoi = trong.filter(coBanMoi).length;
-      // On a phone this select sits beside the group select, whose first option is also "All": two boxes reading
-      // the same word. So here the All tab is spelled out as "All kinds".
-      return '<option value="' + k + '"' + (k === _kho.loai ? " selected" : "") + '>'
-        + esc(tw(k === "all" ? "store.kind.all_kinds" : LOAI[k].nhan)) + ' (' + trong.length + ')'
-        + (nMoi ? ' · ' + esc(tw("store.tab_new_count", { count: nMoi })) : "") + '</option>';
-    }).join("");
-    const tabLoai = dsLoai.map(k => {
-      const on = k === _kho.loai;
-      const trong = ds.filter(g => trongTab(g, k));
-      const nMoi = trong.filter(coBanMoi).length;
-      return '<button class="kho-tab' + (on ? " on" : "") + '" data-kho-loai="' + k + '">'
-        + esc(tw(LOAI[k].nhan))
-        + ' <span class="kho-dem">' + trong.length + '</span>'
-        // Huy hiệu ngay trên TAB, không chỉ trong lưới: mục đích là thấy được bản mới nằm ở
-        // tab nào mà không phải bấm thử từng tab một.
-        + (nMoi ? ' <span class="kho-dem moi">' + tw("store.tab_new_count", { count: nMoi })
-                  + '</span>' : "")
-        + '</button>';
-    }).join("");
-
-    const hangNhom = (ten, so, on, ngan, nhan) =>
-      '<button class="kho-nav' + (on ? " on" : "") + (ngan ? " ngan" : "") + '" data-kho-nhom="'
-      + esc(ten) + '"><span>' + esc(nhan || ten) + '</span><span class="kho-navdem">' + so + '</span></button>';
-
-    // Băng báo bản mới, đặt TRÊN tabs vì nó nói chuyện của cả kho chứ không riêng tab nào.
-    // Mỗi chip nhảy thẳng sang đúng tab và lọc sẵn, nên từ lúc thấy tới lúc bấm Cập nhật là
-    // một cú bấm.
-    const bangMoi = capNhat.length
-      ? '<div class="kho-bao-moi">' + ic("arrow-up")
-        + '<span><b>' + tw("store.updates_count", { count: capNhat.length }) + '</b> '
-        + tw("store.updates_tail") + '</span>'
-        + dsLoai.filter(k => k !== "repo" && capNhat.some(g => (g.kind || "bundle") === k))
-            .map(k => '<button class="kho-chip" data-kho-moi="' + k + '">'
-              + esc(tw(LOAI[k].nhan)) + ' ('
-              + capNhat.filter(g => (g.kind || "bundle") === k).length + ')</button>').join("")
-        + '</div>'
-      : "";
-
-    // Group filter as a native <select> in the pinned bar, shown on phones in place of the column:
-    // a wrapped row of ten pills pushed the cards a full screen down, and a sideways strip hides
-    // the groups at its end. The select shows every group and costs one row.
-    // One list feeds both: [filter key, count, label, starts the field groups].
-    const dsNhom = [["Tất cả", cungLoai.length, tw("studio.all")], ["Đã cài", daCai.length, tw("ol.installed")]]
-      .concat(capNhatLoai.length ? [["Có bản mới", capNhatLoai.length, tw("cs.upd_have_new")]] : [])
-      .concat(congDong.length ? [["Cộng đồng", congDong.length, tw("store.community")]] : [])
-      .concat(tenNhom.map((t, i) => [t, dem[t], nhanNhom(t), i === 0]));
-    const chonNhom = dsNhom.map(([ten, so, nhan]) => '<option value="' + esc(ten) + '"'
-      + (_kho.nhom === ten ? " selected" : "") + '>' + esc(nhan) + ' (' + so + ')</option>').join("");
-
-    // Refresh and Install from .zip, drawn twice: in the navbar (computer) and beside the search
-    // box (phone), CSS shows one. Hence data attributes rather than ids. The catalog time rides on
-    // the Refresh tooltip: without it "why don't I see the new version" has no answer, but as
-    // text in the navbar it pushed Refresh past the edge.
-    const nutHd = '<button class="mp-btn kho-hd-btn" data-kho-lammoi="1"'
-      + (gioLay ? ' title="' + esc(tw("store.catalog_at", { luc: gioLay })) + '"' : "")
-      + ' aria-label="' + esc(tw("store.refresh")) + '">'
-      + ic("rotate-cw") + '<span>' + tw("store.refresh") + '</span></button>'
-      + '<button class="mp-btn kho-hd-btn" data-kho-zip="1" aria-label="' + esc(tw("store.from_zip")) + '">'
-      + ic("upload-cloud") + '<span>' + tw("store.from_zip") + '</span></button>';
-
-    const nhoConTro = ghiConTro(host);
-    host.innerHTML =
-      (d.stale ? '<div class="conn-guide" style="border-left:3px solid var(--warn,#e0a33e);padding-left:10px;margin-bottom:12px">' + tw("store.stale") + '</div>' : "")
-      + bangMoi
-      // The Store's own navbar: kind tabs on the left, Refresh and Install from .zip on the right,
-      // one row that stays pinned while the cards scroll. On phones the six
-      // tabs need the whole row, so the two buttons move next to the search box as icons.
-      + '<div class="kho-thanh">'
-      + '<div class="kho-tabs">' + tabLoai + '</div>'
-      + '<select class="js-input kho-chon-loai" id="pkLoai" aria-label="' + esc(tw("store.kind_label")) + '">'
-      + chonLoai + '</select>'
-      + '<select class="js-input kho-chon-nhom" id="pkNhom" aria-label="' + esc(tw("studio.groups")) + '">'
-      + chonNhom + '</select>'
-      + '<div class="kho-hd">'
-      + nutHd
-      + '</div></div>'
-      + '<div class="kho-than">'
-      + '<div class="kho-chinh">'
-      + '<div class="cat-tools kho-loc">'
-      // Width comes from CSS, not written here: on a phone this box takes the whole row, and an
-      // inline style cannot be overridden by a media query without !important.
-      + '<input class="js-input kho-tim" id="pkQ" placeholder="'
-      + esc(tw("store.search_ph", { loai: tw(LOAI[_kho.loai].nhan) }))
-      + '" value="' + esc(_kho.tim) + '">'
-      + '<span class="kho-hd kho-hd-dt">' + nutHd + '</span>'
-      + '<label class="kho-sap"><span>' + tw("store.sort_label") + '</span>'
-      + '<select class="js-input" id="pkSap">'
-      + Object.keys(SAP).map(k => '<option value="' + k + '"' + (k === _kho.sap ? " selected" : "") + '>'
-          + esc(tw(SAP[k])) + '</option>').join("")
-      + '</select></label>'
-      + '<span class="prov-meta kho-so-muc">'
-      + (laDaCai ? tw("store.count_installed", { count: hop.length })
-         : laMoi ? tw("store.count_updates", { count: hop.length })
-         : laCongDong ? tw("store.count_community", { count: hop.length })
-         : tw("store.count_items", { count: hop.length })) + '</span>'
-      + '</div>'
-      + '<div class="cat-grid" id="pkGrid">' + hienThi.map(g => theKho(g, _kho.loai === "all")).join("") + '</div>'
-      + (hienThi.length ? "" : '<div class="mp-empty">'
-          + (laDaCai ? tw("store.empty_installed", { loai: esc(tw(LOAI[_kho.loai].nhan)) })
-             : laMoi ? tw("store.empty_updates", { loai: esc(tw(LOAI[_kho.loai].nhan)) })
-             : tw("store.empty_filter"))
-          + (elsewhere
-              ? '<div class="kho-search-all"><button class="kho-btn kho-btn-phu" data-kho-search-all="1">'
-                + esc(tw("store.search_all", { count: elsewhere })) + '</button></div>'
-              : "")
-          + '</div>')
-      + (soTrang > 1
-          ? '<div class="kho-trang"><span class="prov-meta">'
-            + tw("store.paging", { tu: ((trang - 1) * MOI_TRANG + 1),
-                                   den: Math.min(trang * MOI_TRANG, hop.length),
-                                   tong: hop.length })
-            + '</span><span class="kho-trang-so">'
-            + '<button class="kho-so" data-kho-trang="' + (trang - 1) + '"' + (trang === 1 ? " disabled" : "")
-            + ' aria-label="' + esc(tw("store.page_prev")) + '">' + ic("chevron-left") + '</button>'
-            + Array.from({ length: soTrang }, (_, i) =>
-                '<button class="kho-so' + (i + 1 === trang ? " on" : "") + '" data-kho-trang="'
-                + (i + 1) + '">' + (i + 1) + '</button>').join("")
-            + '<button class="kho-so" data-kho-trang="' + (trang + 1) + '"' + (trang === soTrang ? " disabled" : "")
-            + ' aria-label="' + esc(tw("store.page_next")) + '">' + ic("chevron-right") + '</button>'
-            + '</span></div>'
-          : "")
-      + '</div>'
-      // Group column on the RIGHT: the app sidebar is already on the left,
-      // and two menus side by side read as one long menu.
-      + '<div class="kho-cot">'
-      + '<div class="kho-cot-tieu">' + tw("studio.groups") + '</div>'
-      + dsNhom.map(([ten, so, nhan, ngan]) => hangNhom(ten, so, _kho.nhom === ten, !!ngan, nhan)).join("")
-      + '</div>'
-      + '</div>';
-
-    traConTro(host, nhoConTro);
-
-    const lai = () => veLuoi(el, host);
-    const doiLoai = (k, keepSearch) => {
-      _kho.loai = k; _kho.nhom = "Tất cả"; _kho.trang = 1;
-      if (keepSearch !== true) _kho.tim = "";
-      lai();
-    };
-    host.querySelectorAll("[data-kho-loai]").forEach(b => b.onclick = () => doiLoai(b.dataset.khoLoai));
-    const sl = host.querySelector ? host.querySelector("#pkLoai") : null;
-    if (sl) sl.onchange = () => doiLoai(sl.value);
-    host.querySelectorAll("[data-kho-nhom]").forEach(b => b.onclick = () => {
-      _kho.nhom = b.dataset.khoNhom; _kho.trang = 1; lai();
-    });
-    // Chip trên băng báo: nhảy sang tab đó VÀ lọc sẵn còn mỗi gói có bản mới.
-    host.querySelectorAll("[data-kho-moi]").forEach(b => b.onclick = () => {
-      _kho.loai = b.dataset.khoMoi; _kho.nhom = "Có bản mới";
-      _kho.trang = 1; _kho.tim = ""; lai();
-    });
-    // Same typed words, on the All tab.
-    host.querySelectorAll("[data-kho-search-all]").forEach(b => b.onclick = () => doiLoai("all", true));
-    host.querySelectorAll("[data-kho-trang]").forEach(b => b.onclick = () => {
-      _kho.trang = Number(b.dataset.khoTrang); lai(); lenDauLuoi(host);
-    });
-    const ss = host.querySelector ? host.querySelector("#pkSap") : null;
-    if (ss) ss.onchange = () => {
-      _kho.sap = SAP[ss.value] ? ss.value : "de-xuat"; _kho.trang = 1;
-      try { localStorage.setItem("naota.kho.sap", _kho.sap); } catch (e) {}
-      lai();
-    };
-    const sn = host.querySelector ? host.querySelector("#pkNhom") : null;
-    if (sn) sn.onchange = () => { _kho.nhom = sn.value; _kho.trang = 1; lai(); };
-    const o = document.getElementById("pkQ");
-    if (o) {
-      const loc = () => { _kho.tim = o.value; _kho.trang = 1; lai(); };
-      // Bộ gõ tiếng Việt (Gboard telex, bộ gõ sẵn của macOS/iOS) dựng một chữ qua nhiều nhịp
-      // composition. Vẽ lại giữa chừng là ô đang dựng chữ bị vứt đi và dấu thanh mất theo, nên
-      // đợi bộ gõ chốt chữ xong (`compositionend`) rồi mới lọc.
-      o.oninput = (ev) => { if (!(ev && ev.isComposing)) loc(); };
-      o.oncompositionend = loc;
-    }
-    host.querySelectorAll("[data-kho-lammoi]").forEach(b => b.onclick = () => veKho(el, host, true, _kho.loai));
-    host.querySelectorAll("[data-kho-zip]").forEach(b => b.onclick = () => manHinhChon(el, _maxMb));
-    // The active tab in view: on a narrow phone the tab strip can scroll sideways.
-    // Sets scrollLeft by hand: scrollIntoView would also move the page vertically.
-    // One frame later: the page is drawn off screen first and has no width yet.
-    const tabOn = host.querySelector ? host.querySelector(".kho-tab.on") : null;
-    const dai = tabOn && tabOn.parentElement;
-    if (dai && typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
-      if (dai.scrollWidth <= dai.clientWidth) return;
-      const t = tabOn.offsetLeft, w = tabOn.offsetWidth;
-      if (t < dai.scrollLeft) dai.scrollLeft = t;
-      else if (t + w > dai.scrollLeft + dai.clientWidth) dai.scrollLeft = t + w - dai.clientWidth;
-    });
-
-    const theo = {};
-    ds.forEach(g => { theo[g.id] = g; });
-    host.querySelectorAll("[data-kho-act]").forEach(b => b.onclick = () => {
-      const g = theo[b.dataset.khoId];
-      if (!g) return;
-      const act = b.dataset.khoAct;
-      if (act === "cai") return tuUrl(el, g.download.url, g.download.sha256, g);
-      if (act === "go") return hopGo(el, g.id);
-      if (act === "addbrain") {
-        b.disabled = true;
-        return postJson("/packs/add-to-brain", {
-          id: g.replaces_installed || g.id,
-          brain: (typeof currentBrainPath === "function" ? currentBrainPath() : "") || "brain",
-        }).then(r => {
-          if (r && r.ok) veKho(el, host, false, _kho.loai);
-          else { b.disabled = false; alert((r && r.error) || tw("store.add_to_brain_failed")); }
-        });
-      }
-      if (act === "back") {
-        const id = g.replaces_installed || g.id;
-        if (!confirm(tw("store.back_confirm", { name: nn(g.name, g.id), ver: g.previous_version }))) return;
-        b.disabled = true;
-        return postJson("/packs/restore-previous", { id: id }).then(r => {
-          if (r && r.ok) veKho(el, host, false, _kho.loai);
-          else { b.disabled = false; alert((r && r.error) || tw("store.back_failed")); }
-        });
-      }
-      if (act === "tat") {
-        return postJson("/packs/toggle", { id: g.id, enabled: g.enabled === false }).then(r => {
-          if (r && r.ok) veKho(el, host, false, _kho.loai);
-          else alert((r && r.error) || tw("store.toggle_failed"));
-        });
-      }
-      // Connector của app: `core_off` ghi vào sổ, tệp trong system/ không bị đụng.
-      if (act === "coreoff") {
-        return goApp(nn(g.name, g.id), g.id).then(r => {
-          if (r.ok) veKho(el, host, false, _kho.loai);
-          else if (!r.huy) alert(r.error);
-        });
-      }
-      postJson("/connect/core-toggle", { id: g.id, off: false, confirm: true }).then(r => {
-        if (r && r.ok) veKho(el, host, false, _kho.loai);
-        else alert((r && r.error) || tw("store.toggle_failed"));
-      });
-    });
-  }
-
-
-  // ---- Bước 1 của luồng "cài từ tệp": chọn tệp ----
-  //
-  // Trước đây bước này không tồn tại - nút "Cài từ tệp .zip" bấm thẳng vào một <input>
-  // ẩn, nên KHÔNG kéo thả được, mà kéo tệp vừa tải về vào cửa sổ lại đúng là thao tác quen tay
-  // nhất. Tệ hơn: thả trượt ra ngoài thì trình duyệt MỞ tệp zip đó thay cho trang, mất sạch
-  // trạng thái. Giờ có một vùng thả thật, và cả lớp phủ chặn thả trượt.
-  // `tuy` (Plugins page): the same drop zone with other words and another handler, so a
-  // plugin zip is picked exactly like a pack zip. {tieu, phu, tinHtml (an infoBody block),
-  // gioiHan(mb), khiChon(file)}.
-  function manHinhChon(el, maxMb, tuy) {
-    tuy = tuy || {};
-    const m = modal(
-      pkmDau(null, (tuy.tieu || tw("store.from_zip")) + infoBtn(), tuy.phu || tw("store.pick.body"))
-      // Trust note and what the next step shows: behind the (i) on the title; the next screen shows the real warning.
-      + (tuy.tinHtml || infoBody(esc(tw("store.pick.trust"))
-          + (_thuMuc ? "<br><br>" + tw("store.dir_note", { duong: "<code>" + esc(_thuMuc) + "</code>" }) : "")))
-      + '<div class="pkm-than">'
-      + '<label class="pkm-tha" id="pkTha">'
-      + '<input type="file" accept=".zip" id="pkTepHop" style="display:none">'
-      + '<span class="pkm-tha-ico">' + ic("upload-cloud") + '</span>'
-      + '<span class="pkm-tha-t">' + tw("store.pick.drop") + '</span>'
-      + '<span class="pkm-tha-s">' + tw("store.pick.or") + ' <u>' + tw("store.pick.browse")
-      + '</u></span>'
-      + '<span class="pkm-tha-n">' + (tuy.gioiHan ? tuy.gioiHan(maxMb || 25)
-          : tw("store.pick.limit", { mb: (maxMb || 25) })) + '</span>'
-      + '</label>'
-      + '</div>'
-      + '<div class="pkm-chan"><button class="mp-btn" data-act="close">'
-      + tw("common.cancel") + '</button></div>', true);
-
-    const tha = document.getElementById("pkTha");
-    const inp = document.getElementById("pkTepHop");
-    const chon = tuy.khiChon || ((f) => chonTep(el, f));
-    inp.onchange = () => { if (inp.files && inp.files[0]) chon(inp.files[0]); };
-    // Thả TRƯỢT ra ngoài vùng nhận cũng phải bị nuốt: mặc định của trình duyệt là điều hướng
-    // sang chính tệp vừa thả, tức là mất trang và mất luôn việc đang làm.
-    ["dragenter", "dragover", "drop"].forEach(ev =>
-      m.addEventListener(ev, e => e.preventDefault()));
-    ["dragenter", "dragover"].forEach(ev =>
-      tha.addEventListener(ev, () => tha.classList.add("dang-keo")));
-    ["dragleave", "drop"].forEach(ev =>
-      tha.addEventListener(ev, () => tha.classList.remove("dang-keo")));
-    tha.addEventListener("drop", e => {
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) chon(f);
-    });
-  }
-
-  async function chonTep(el, file) {
-    const lai = () => manHinhChon(el, _maxMb);
-    // Chặn ngay ở trình duyệt thay vì tải hết vài chục MB lên rồi mới nghe server từ chối.
-    if (!/\.zip$/i.test(file.name || "")) {
-      manHinhLoi(tw("store.from_zip"), tw("store.not_zip", { ten: (file.name || "?") }), "", lai);
-      return;
-    }
-    dangCho(tw("store.reading.title"), tw("store.reading.body"));
-    const fd = new FormData();
-    fd.append("file", file);
-    let d;
-    try { d = await (await fetch("/packs/inspect", { method: "POST", body: fd })).json(); }
-    catch (e) { d = { ok: false, error: String(e) }; }
-    if (!d || !d.ok) {
-      manHinhLoi(tw("store.from_zip"), (d && d.error) || tw("store.bad_zip"), d && d.stage, lai);
-      return;
-    }
-    manHinhDongY(d, el, lai);
-  }
-
-  // ---- Plugins page: install ONE plugin from a .zip ----
-  //
-  // Same machinery as a pack zip: the drop zone above, `/plugins/inspect` (which runs the pack
-  // zip rules on the server), a confirmation drawn ONLY from that result, then `/plugins/install`
-  // with the inspected sha256. A full store pack zip dropped here gets the PACK confirmation and
-  // `/packs/install`, not a second copy of it.
-  const MM_KEY = { readonly: "cs.pl_mm_readonly", safe: "cs.pl_mm_safe", full: "cs.pl_mm_full" };
-  const PL_FILES_SHOWN = 12;
-
-  // Pure: what the confirmation shows, from the inspect result alone. Exposed for the node test.
-  function pluginZipView(d) {
-    d = d || {};
-    const files = d.files || [];
-    const notes = ["off"];
-    if (d.existing) notes.push("exists");
-    if (d.vault_shadow) notes.push("vault");
-    if (d.user_gate === false) notes.push("gate");
-    return {
-      tools: (d.tools || []).map(x => ({ name: String((x && x.name) || ""),
-                                         mm: MM_KEY[x && x.min_mode] ? x.min_mode : "readonly" })),
-      hooks: (d.hooks || []).map(String),
-      files: files.slice(0, PL_FILES_SHOWN).map(f => String(f.path || "")),
-      moreFiles: Math.max(0, (d.file_count || files.length) - PL_FILES_SHOWN),
-      needsReplace: !!d.existing,
-      zipAskedOn: !!d.enabled_in_zip,
-      notes: notes,
-    };
-  }
-
-  // o = {brain, maxMb, xong(result)}: `xong` redraws the Plugins page after an install.
-  function caiPluginZip(o) {
-    o = o || {};
-    const lai = () => manHinhChon(null, o.maxMb || _maxMb, {
-      tieu: tw("plzip.pick_title"), phu: tw("plzip.pick_body"),
-      tinHtml: infoBody(esc(tw("plzip.pick_trust"))),
-      gioiHan: (mb) => tw("plzip.pick_limit", { mb: mb }),
-      khiChon: (f) => chonTepPlugin(f, o, lai),
-    });
-    lai();
-  }
-
-  async function chonTepPlugin(file, o, lai) {
-    const tieu = tw("plzip.pick_title");
-    if (!/\.zip$/i.test(file.name || "")) {
-      manHinhLoi(tieu, tw("store.not_zip", { ten: (file.name || "?") }), "", lai);
-      return;
-    }
-    dangCho(tieu, tw("plzip.reading"));
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("brain", o.brain || "brain");
-    let d;
-    try { d = await (await fetch("/plugins/inspect", { method: "POST", body: fd })).json(); }
-    catch (e) { d = { ok: false, error: String(e) }; }
-    if (!d || !d.ok) {
-      manHinhLoi(tieu, (d && d.error) || tw("store.bad_zip"), d && d.stage, lai);
-      return;
-    }
-    if (d.kind === "pack") {
-      manHinhDongY(d, document.createElement("div"), lai, {
-        sauKhiCai: (r) => { if (typeof o.xong === "function") o.xong({ kind: "pack", ok: !!(r && r.ok), id: r && r.id }); },
-      });
-      return;
-    }
-    manHinhPlugin(d, o, lai);
-  }
-
-  function manHinhPlugin(d, o, lai) {
-    const v = pluginZipView(d);
-    const oBang = (nhan, gt, phu, rong) =>
-      '<div class="pkm-o' + (rong ? " rong" : "") + '"><div class="pkm-o-nhan">' + nhan + '</div>'
-      + gt + (phu ? '<div class="pkm-o-phu">' + phu + '</div>' : "") + '</div>';
-    const canh = (mau, icon, tieu, than) => '<div class="pkm-canh ' + mau + '"><div class="pkm-canh-tieu">'
-      + ic(icon) + tieu + '</div><div>' + than + '</div></div>';
-    const bang = [
-      oBang(tw("store.inspect.file"), '<div class="pkm-o-gt">'
-        + esc(d.filename || tw("store.inspect.file_fallback"))
-        + ' <span class="nhe">· ' + co(d.size) + '</span></div>'),
-      oBang(tw("store.inspect.sha"),
-        '<div class="pkm-o-ma">' + esc((d.sha256 || "").slice(0, 20)) + '…</div>',
-        tw("store.inspect.sha_note")),
-      oBang(tw("plzip.tools"), '<div class="pkm-o-gt">'
-        + (v.tools.length
-          ? v.tools.map(x => '<div><code>' + esc(x.name) + '</code> <span class="pkm-nhe">· '
-              + esc(tw("cs.pl_minmode", { muc: tw(MM_KEY[x.mm]) })) + '</span></div>').join("")
-          : esc(tw("plzip.no_tools")))
-        + '</div>', v.tools.length ? tw("plzip.tools_note") : "", true),
-      v.hooks.length ? oBang(tw("plzip.hooks"), '<div class="pkm-o-gt">'
-        + v.hooks.map(h => '<code>' + esc(h) + '</code>').join(", ") + '</div>', "", true) : "",
-      oBang(tw("plzip.files"), '<div class="pkm-o-gt">'
-        + esc(tw("plzip.files_sum", { count: d.file_count || v.files.length, size: co(d.unpacked) || "0 B" }))
-        + '</div>', v.files.map(f => '<code>' + esc(f) + '</code>').join(", ")
-        + (v.moreFiles ? " " + esc(tw("plzip.files_more", { count: v.moreFiles })) : ""), true),
-      oBang(tw("plzip.target"), '<div class="pkm-o-ma">' + esc(d.target || "") + '</div>',
-        tw("plzip.target_note"), true),
-    ].filter(Boolean).join("");
-
-    const ghiChu = v.notes.map(k => {
-      if (k === "off") return canh("tin", "info", esc(tw("plzip.off_title")),
-        esc(tw("plzip.off_body")) + (v.zipAskedOn ? " " + esc(tw("plzip.off_zip")) : ""));
-      if (k === "vault") return canh("vang", "info", esc(tw("plzip.vault_title")), esc(tw("plzip.vault_body")));
-      if (k === "gate") return canh("vang", "triangle-alert", esc(tw("plzip.gate_title")),
-        tw("plzip.gate_body", { bien: "<code>NAOTA_ENABLE_USER_PLUGINS=false</code>" }));
-      return "";
-    }).join("");
-
-    // The replace question sits right under the description: it is what keeps Install disabled,
-    // so it must be seen without scrolling.
-    const thayHtml = v.needsReplace
-      ? canh("vang", "info", esc(tw("plzip.exists_title")),
-          esc(tw("plzip.exists_body", { ver: (d.existing && d.existing.version) || "?" })))
-        + '<button class="pkm-gat" id="pzThay" type="button" aria-pressed="false">'
-        + '<span><span class="pkm-gat-t">' + esc(tw("plzip.replace")) + '</span>'
-        + '<span class="pkm-gat-s">' + esc(tw("plzip.replace_note")) + '</span></span>'
-        + '<span class="pkm-cong"><span></span></span></button>'
-      : "";
-
-    modal(
-      pkmDau({ id: d.slug || "", name: d.name || d.slug || "", icon: "puzzle" }, esc(d.name || d.slug)
-          + (d.version ? '<span class="pkm-ver">v' + esc(d.version) + '</span>' : ""),
-        '<code>' + esc(d.slug) + '</code>'
-          + (d.author ? ' · ' + tw("store.inspect.author", { ten: esc(d.author) }) : ""))
-      + '<div class="pkm-than">'
-      + (d.description ? '<p class="pkm-mota">' + esc(d.description) + '</p>' : "")
-      + thayHtml
-      + '<div class="pkm-bang">' + bang + '</div>'
-      // Not foldable, not softened: this is the screen where foreign code is let in.
-      + canh("do", "triangle-alert", esc(tw("plzip.code_title")), esc(tw("plzip.code_body")))
-      + ghiChu
-      + '</div>'
-      + '<div class="pkm-chan"><span class="mp-note" id="pzNote"></span>'
-      + '<button class="mp-btn" id="pzKhac">' + tw("store.pick_other_file") + '</button>'
-      + '<button class="mp-btn primary" id="pzCai"' + (v.needsReplace ? " disabled" : "") + '>'
-      + esc(tw(v.needsReplace ? "plzip.install_replace" : "plzip.install")) + '</button></div>', true);
-
-    // Focus on the LEFT button: an Enter out of habit must not mean "install foreign code".
-    const khac = document.getElementById("pzKhac");
-    if (khac) { khac.focus(); khac.onclick = lai; }
-    const nut = document.getElementById("pzCai");
-    const thay = document.getElementById("pzThay");
-    if (thay) thay.onclick = () => {
-      const on = thay.getAttribute("aria-pressed") !== "true";
-      thay.setAttribute("aria-pressed", on ? "true" : "false");
-      nut.disabled = !on;
-    };
-    const note = document.getElementById("pzNote");
-    nut.onclick = async () => {
-      const replace = !!(thay && thay.getAttribute("aria-pressed") === "true");
-      if (v.needsReplace && !replace) return;
-      nut.disabled = true;
-      note.textContent = tw("store.installing");
-      const r = await postJson("/plugins/install", {
-        staging_id: d.staging_id, consent_sha256: d.sha256, replace: replace,
-        brain: o.brain || "brain",
-      });
-      if (!r || !r.ok) {
-        note.textContent = (r && r.error) || tw("store.install_failed");
-        nut.disabled = false;
-        return;
-      }
-      dong();
-      if (typeof o.xong === "function") o.xong(Object.assign({ kind: "plugin" }, r));
-    };
-  }
-
-  async function hopGo(el, pid) {
-    dangCho(tw("store.rm.title"), tw("store.rm.checking"));
-    let d;
-    try {
-      d = await (await fetch("/packs/uninstall-plan?id=" + encodeURIComponent(pid) + brainQuery("&"))).json();
-    } catch (e) { d = { ok: false, error: String(e) }; }
-    if (!d || !d.ok) {
-      manHinhLoi(tw("store.rm.title"), (d && d.error) || tw("store.rm.read_failed"), d && d.stage);
-      return;
-    }
-    const kn = d.connections || [];
-    const xoa = (d.vault || {}).xoa || [];
-    const vaultBrain = String((d.vault || {}).brain_name || "");
-    const giu = (d.vault || {}).giu || [];
-    modal(pkmDau(d, tw("store.rm.heading", { ten: esc(nn(d.name, d.id)) }),
-                 '<code>' + esc(d.id) + '</code>')
-      + '<div class="pkm-than">'
-      + '<div class="pkm-canh do"><div class="pkm-canh-tieu">' + ic("triangle-alert")
-      + tw("store.rm.lose") + '</div>'
-      + '<ul class="pkm-mat">'
-      + '<li>' + tw("store.rm.files") + ' <span style="opacity:.65">(' + co(d.bytes) + ')</span></li>'
-      + ((d.connectors || []).length
-          ? '<li>' + tw("store.rm.services", { count: d.connectors.length }) + '</li>' : "")
-      // Kết nối theo gói bị xoá THEO, và nói thẳng ra chứ không giấu trong một ô tick: để lại
-      // một hàng kết nối chết vẫn là để lại credential của nó trên đĩa.
-      + (kn.length
-          ? '<li><b>' + tw("store.rm.conns", { count: kn.length }) + '</b>: '
-            + kn.map(x => esc(x.label)).join(", ")
-            + '<div class="pkm-o-phu">' + tw("store.rm.conns_note") + '</div>'
-            + '</li>' : "")
-      + (xoa.length
-          ? '<li>' + (vaultBrain ? tw("store.rm.vault_in", { count: xoa.length, brain: esc(vaultBrain) })
-                                 : tw("store.rm.vault", { count: xoa.length }))
-            + ' <span style="opacity:.65">('
-            + xoa.map(x => esc(x.slug)).join(", ") + ')</span>'
-            // Another brain than the one open: the items go from a place the user is not looking at. Say it.
-            + ((d.vault || {}).other_brain
-                ? '<div class="pkm-o-phu"><b>' + tw("store.rm.vault_other") + '</b></div>' : "")
-            + '</li>' : "")
-      + '</ul></div>'
-      // Thứ người dùng đã sửa thì KHÔNG bị xoá, và phải nói ra - nếu không họ sẽ tưởng mất.
-      + (giu.length
-          ? '<div class="pkm-canh tin"><div class="pkm-canh-tieu">' + ic("check")
-            + tw("store.rm.kept") + '</div><div>' + giu.map(x => esc(x.slug)).join(", ")
-            + '</div></div>' : "")
-      + ((d.plugin_data || []).length
-          ? '<button class="pkm-gat" id="pkData" type="button" aria-pressed="false">'
-            + '<span><span class="pkm-gat-t">' + tw("store.rm.purge") + '</span>'
-            + '<span class="pkm-gat-s">' + tw("store.rm.purge_note") + '</span></span>'
-            + '<span class="pkm-cong"><span></span></span></button>' : "")
-      + '</div>'
-      + '<div class="pkm-chan"><span class="mp-note" id="pkNote2"></span>'
-      + '<button class="mp-btn" data-act="close">' + tw("common.cancel") + '</button>'
-      + '<button class="mp-btn danger" id="pkGoOk">' + tw("proj.remove_short")
-      + '</button></div>', true);
-    const huy = document.querySelector("#packModal .pkm-chan .mp-btn");
-    if (huy) huy.focus();
-    const dl = document.getElementById("pkData");
-    if (dl) dl.onclick = () => dl.setAttribute("aria-pressed",
-      dl.getAttribute("aria-pressed") === "true" ? "false" : "true");
-    const note = document.getElementById("pkNote2");
-    document.getElementById("pkGoOk").onclick = async () => {
-      note.textContent = tw("store.rm.working");
-      const r = await postJson("/packs/uninstall", {
-        id: pid, purge_data: !!(dl && dl.getAttribute("aria-pressed") === "true"),
-      });
-      if (!r || !r.ok) { note.textContent = (r && r.error) || tw("store.rm.failed"); return; }
-      dong();
-      veLai(el);
-    };
-  }
-
-  // A local install with no password: every other page is open, but the Store needs a real session and
-  // none can exist until a password is set (owner report 2026-11-17). The server says so with
-  // `need_password`; this adds the one button that fixes it, straight to the Account page.
-  function showNeedPassword(box) {
-    const btn = document.createElement("button");
-    btn.className = "mp-btn primary";
-    btn.type = "button";
-    btn.id = "pkSetPassword";
-    btn.style.marginTop = "12px";
-    btn.textContent = tw("store.set_password");
-    btn.onclick = () => {
-      const s = window.Alpine && Alpine.store("nav");
-      if (s && s.go) s.go("account");
-    };
-    const msg = box.firstElementChild || box;
-    msg.appendChild(document.createElement("br"));
-    msg.appendChild(btn);
-  }
-
-  // console.js gọi hàm này MỖI LẦN điều hướng vào trang kho, và chỉ lúc đó. Nên đây là chỗ
-  // đúng để chốt đường về của lượt mới: lấy thứ `moKho` vừa đặt (nếu vào bằng tab), hoặc
-  // không có gì (nếu vào từ thanh bên).
-  async function render(el) {
-    _veLuot = _veTrang;
-    _veTrang = null;
-    return veLai(el);
-  }
-
-  async function veLai(el) {
-    el.innerHTML = '<div class="pg-loading pg-page">' + esc(tw("sess.loading")) + '</div>';
-    let d;
-    try { d = await (await fetch("/packs")).json(); }
-    catch (e) {
-      el.innerHTML = '<div class="cview-placeholder">' + tw("cs.cn_load_err") + '</div>';
-      return;
-    }
-    if (d && d.error) {
-      el.innerHTML = '<div class="cview-placeholder">' + esc(d.error) + '</div>';
-      if (d.need_password) showNeedPassword(el);
-      return;
-    }
-    // Bộ lọc loại thì lấy rồi XOÁ NGAY: nó là ý định của MỘT lần bấm tab. Giữ lại thì lần sau
-    // vào kho vẫn thấy lưới bị cắt còn một loại mà không có gì giải thích.
-    //
-    // Nút quay lại thì đọc `_veLuot` - đã chốt ở `render()` cho cả lượt - nên nó sống qua mọi
-    // lần vẽ lại mà không dính sang lượt sau.
-    const loaiDau = _loaiCho;
-    const timDau = _timCho;
-    const onlyUpdates = _openUpdatesNext;
-    const veTrang = _veLuot;
-    _loaiCho = "";
-    _timCho = "";
-    _openUpdatesNext = false;
-
-    el.innerHTML =
-      // Nút quay lại: chỉ hiện khi VÀO TỪ một trang năng lực. Vào thẳng từ thanh bên thì không
-      // có chỗ nào để quay về, và một cái nút dẫn đi đâu đó ngẫu nhiên còn tệ hơn không có.
-      (veTrang
-        ? '<button class="kho-quaylai" id="pkQuayLai">← '
-          + tw("store.back_to", { trang: esc(veTrang.nhan) }) + '</button>'
-        : "")
-      // No heading and no intro here: the page header right above already says
-      // "Naota Store" and what it holds, and the cards explain themselves. Where installs land on
-      // disk moved into the (i) of the Install from .zip dialog, the one place it matters.
-      + '<div class="kho-khoi">'
-      + (d.disabled
-        ? '<div class="conn-guide" style="border-left:3px solid var(--warn,#e0a33e);padding-left:10px;margin-bottom:12px">'
-          + tw("store.disabled_env", { bien: '<code>NAOTA_DISABLE_PACKS</code>' }) + '</div>'
-        : "")
-      + '<div id="pkKho"></div>'
-      + '</div>';
-
-    _maxMb = d.max_mb || 25;
-    _thuMuc = d.dir || "";
-    const nutVe = document.getElementById("pkQuayLai");
-    if (nutVe) nutVe.onclick = () => {
-      const s = window.Alpine && Alpine.store("nav");
-      if (s && s.go) s.go(veTrang.id);
-    };
-    const hostKho = document.getElementById("pkKho");
-    if (hostKho) veKho(el, hostKho, false, loaiDau, timDau, onlyUpdates);
-  }
-
-  // Mở kho với một loại đã lọc sẵn. Tab "Kho cài đặt" trên trang Trợ lý / Kỹ năng / Quy
-  // trình / Plugin gọi hàm này, nên bốn trang KHÔNG ai nhúng một bản sao của lưới kho: chỉ có
-  // một kho, một chỗ sửa, và người dùng học một lần là xong.
-  //
-  // `tim` là từ khoá điền sẵn vào ô tìm. Dùng cho đường "kết nối này đang dừng vì dịch vụ của
-  // nó đã ra kho" trên trang Kết nối: bấm một nút là tới thẳng đúng gói cần cài, thay vì thả
-  // người dùng vào một kho vài chục mục rồi bảo họ tự tìm cái vừa biến mất.
-  // `onlyUpdates` opens on the "Có bản mới" group: only the installed packs with a newer version.
-  function moKho(loai, tuTrang, nhanTrang, tim, onlyUpdates) {
-    _loaiCho = LOAI[loai] ? loai : "";
-    _veTrang = tuTrang ? { id: tuTrang, nhan: nhanTrang || tuTrang } : null;
-    _timCho = tim || "";
-    _openUpdatesNext = !!onlyUpdates;
-    if (window.Alpine && Alpine.store("nav")) Alpine.store("nav").go("packs");
-  }
-
-  // `coBanMoi` và `nutThe` phơi ra để test GỌI THẬT chứ không quét chuỗi: phép so phiên bản là
-  // thứ quyết định người dùng có thấy nút cập nhật hay không, và một canary đọc chữ thì vẫn
-  // xanh y nguyên khi phép so bị đảo ngược. `veKho` phơi ra cùng lý do: ô tìm trong kho
-  // chỉ gõ được đúng một chữ rồi văng con trỏ, và chỉ có gõ THẬT qua đường vẽ lại mới bắt
-  // được lỗi đó.
-  window.NaotaPacks = { render: render, moKho: moKho, LOAI: LOAI, goApp: goApp, hoi: hoi,
-                        coBanMoi: coBanMoi, nutThe: nutThe, theKho: theKho,
-                        ghiConTro: ghiConTro, traConTro: traConTro, veKho: veKho,
-                        caiGoiKho: caiGoiKho, caiPluginZip: caiPluginZip,
-                        showNeedPassword: showNeedPassword,
-                        pluginZipView: pluginZipView };
+	'use strict';
+
+	// ---- Small helpers ----
+
+	// Dashboard icon set. Never emoji: those render differently on every OS and font.
+	const icon = (name, opts) => (window.ic ? window.ic(name, opts) : '');
+
+	const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	const escapeHtml = (value) => String(value || '').replace(/[&<>"']/g, (ch) => HTML_ENTITIES[ch]);
+
+	// The node tests load this file through `new Function`, where there is no window.t and where
+	// `require` (a module variable) is out of reach, so the main module's require is borrowed. Where
+	// this file sits is unknown from there, hence a few candidate paths. A browser has no `process`
+	// and simply ends in the catch.
+	let viDictionary = null;
+	function nodeDictionary() {
+		if (viDictionary) return viDictionary;
+		viDictionary = {};
+		try {
+			const load = process.mainModule.require;
+			const path = load('path');
+			const testDir = path.dirname(process.mainModule.filename);
+			const candidates = [
+				path.join(process.cwd(), 'dashboard/i18n/vi.json'),
+				path.join(testDir, '../../dashboard/i18n/vi.json'),
+				path.join(testDir, 'i18n/vi.json'),
+			];
+			for (const file of candidates) {
+				try {
+					viDictionary = load(file) || {};
+				} catch (e) {
+					continue;
+				}
+				if (Object.keys(viDictionary).length) break;
+			}
+		} catch (e) {
+			/* in a browser there is no process, and no need for it */
+		}
+		return viDictionary;
+	}
+
+	// UI text. In the browser it is window.t (i18n/index.js loads first); under node it is the real
+	// Vietnamese sentence from vi.json, so the Store tests can compare what a card actually says.
+	function tw(key, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		const text = nodeDictionary()[key];
+		if (text == null) return key;
+		return String(text).replace(/\{(\w+)\}/g, (whole, name) =>
+			vars && vars[name] != null ? String(vars[name]) : whole,
+		);
+	}
+
+	// The (i) button and its hidden text come from info-tip.js. Without it (node tests) the text is
+	// drawn inline instead.
+	const infoTip = () => (typeof window !== 'undefined' && window.NaotaInfo) || null;
+	function infoButton() {
+		const tip = infoTip();
+		return tip ? tip.btn(tw('info.more')) : '';
+	}
+	function infoBlock(html) {
+		const tip = infoTip();
+		return tip ? tip.body(html) : `<div class="info-body">${html}</div>`;
+	}
+
+	// A pack's group name is Vietnamese and doubles as the filter key (`data-kho-nhom`), so it is
+	// only translated when drawn (NaotaI18n.catLabel). Names a community pack made up stay as they are.
+	function groupLabel(name) {
+		const i18n = typeof window !== 'undefined' && window.NaotaI18n;
+		if (i18n && typeof i18n.catLabel === 'function') return i18n.catLabel(name);
+		return name || '';
+	}
+
+	// Pack names and descriptions are maps by language: the UI language first, then English, then
+	// whatever exists, so a missing translation shows another language and never an empty line.
+	// The language getter is a function and must be called: reading it bare once made every lookup
+	// miss and quietly showed English names in the Vietnamese UI.
+	function localized(value, fallback) {
+		if (!value) return fallback || '';
+		if (typeof value === 'string') return value;
+		const lang = (window.NaotaI18n && NaotaI18n.lang()) || 'vi';
+		return value[lang] || value.en || Object.values(value)[0] || fallback || '';
+	}
+
+	function sizeLabel(bytes) {
+		const n = Number(bytes || 0);
+		if (!n) return '';
+		const KB = 1024;
+		if (n < KB) return `${n} B`;
+		if (n < KB * KB) return `${Math.round(n / KB)} KB`;
+		return `${(n / KB / KB).toFixed(1)} MB`;
+	}
+
+	const codeList = (names) => names.map((name) => `<code>${escapeHtml(name)}</code>`).join(', ');
+
+	// A network or parse failure comes back as a normal `{ok: false, error}` reply. The symbol lets
+	// the one caller that must tell "no answer at all" apart from "the server said no" do so.
+	const FETCH_FAILED = Symbol('fetch failed');
+	async function fetchJson(url, init) {
+		try {
+			const response = await fetch(url, init);
+			return await response.json();
+		} catch (err) {
+			return { ok: false, error: String(err), [FETCH_FAILED]: true };
+		}
+	}
+
+	const postJson = (url, body) =>
+		fetchJson(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(body || {}),
+		});
+
+	// The brain open right now. `currentBrainPath` is the global app.js exposes, also used by
+	// console.js and chat-render.js, so nobody guesses the brain a second way.
+	const currentBrain = () =>
+		(typeof currentBrainPath === 'function' ? currentBrainPath() : '') || '';
+	const openBrain = () => currentBrain() || 'brain';
+
+	// The open brain as a query string for the Store routes: a pack's assistants and skills live in
+	// ONE brain, and the server says so when that is not this one.
+	function brainQuery(prefix) {
+		const brain = currentBrain();
+		return brain ? `${prefix}brain=${encodeURIComponent(brain)}` : '';
+	}
+
+	function goToPage(id) {
+		const nav = window.Alpine && Alpine.store('nav');
+		if (nav && nav.go) nav.go(id);
+	}
+
+	// ---- Dialog pieces ----
+
+	const DIALOG_ID = 'packModal';
+
+	function closeDialog() {
+		const overlay = document.getElementById(DIALOG_ID);
+		if (!overlay) return;
+		overlay.classList.remove('open');
+		overlay.onclick = null;
+	}
+
+	// One overlay serves every dialog of the page. `sheet` is the install-flow look: a centred card
+	// on a computer, a sheet sliding up on a phone. CSS draws it; this only sets the classes.
+	function openDialog(inner, sheet) {
+		let overlay = document.getElementById(DIALOG_ID);
+		if (!overlay) {
+			overlay = document.createElement('div');
+			overlay.id = DIALOG_ID;
+			document.body.appendChild(overlay);
+		}
+		// The class list is replaced, not extended: a dialog opened right after another must not keep
+		// the previous one's variant.
+		overlay.className = sheet ? 'mp-overlay open pkm-lop' : 'mp-overlay open';
+		const handle = sheet ? '<div class="pkm-nam"></div>' : '';
+		overlay.innerHTML = `<div class="${sheet ? 'mp-box pkm' : 'mp-box'}">${handle}${inner}</div>`;
+		overlay.querySelectorAll('[data-act="close"]').forEach((btn) => (btn.onclick = closeDialog));
+		// A click on the backdrop closes, as every phone sheet does. Safe, because closing only ever
+		// cancels: no path treats "closed" as "agreed".
+		overlay.onclick = (ev) => {
+			if (ev.target === overlay) closeDialog();
+		};
+		return overlay;
+	}
+
+	// Header of an install dialog. Callers pass HTML that is already escaped, since some insert <code>.
+	function dialogHeader(item, titleHtml, subHtml) {
+		const sub = subHtml ? `<div class="pkm-phu">${subHtml}</div>` : '';
+		const closeTitle = escapeHtml(tw('common.close'));
+		return (
+			`<div class="pkm-dau">${item ? avatarHtml(item) : ''}` +
+			`<div class="pkm-chu"><div class="pkm-ten">${titleHtml}</div>${sub}</div>` +
+			`<button class="mp-x" data-act="close" title="${closeTitle}">${icon('x')}</button></div>`
+		);
+	}
+
+	// Coloured callout used all over the install flow: tone is do (red), vang (amber) or tin (info).
+	function warnBox(tone, iconName, titleHtml, bodyHtml, extraHtml) {
+		return (
+			`<div class="pkm-canh ${tone}"><div class="pkm-canh-tieu">${icon(iconName)}${titleHtml}</div>` +
+			`<div>${bodyHtml}</div>${extraHtml || ''}</div>`
+		);
+	}
+
+	// One cell of the "what is in this file" table. A question with no answer gets no cell at all.
+	function factCell(label, valueHtml, noteHtml, wide) {
+		const note = noteHtml ? `<div class="pkm-o-phu">${noteHtml}</div>` : '';
+		return `<div class="${wide ? 'pkm-o rong' : 'pkm-o'}"><div class="pkm-o-nhan">${label}</div>${valueHtml}${note}</div>`;
+	}
+
+	const fileFact = (d) =>
+		factCell(
+			tw('store.inspect.file'),
+			`<div class="pkm-o-gt">${escapeHtml(d.filename || tw('store.inspect.file_fallback'))}` +
+				` <span class="nhe">· ${sizeLabel(d.size)}</span></div>`,
+		);
+	const shaFact = (d) =>
+		factCell(
+			tw('store.inspect.sha'),
+			`<div class="pkm-o-ma">${escapeHtml((d.sha256 || '').slice(0, 20))}…</div>`,
+			tw('store.inspect.sha_note'),
+		);
+
+	// On/off switch drawn as a button with aria-pressed.
+	function switchButton(id, on, titleHtml, noteHtml) {
+		return (
+			`<button class="pkm-gat" id="${id}" type="button" aria-pressed="${on ? 'true' : 'false'}">` +
+			`<span><span class="pkm-gat-t">${titleHtml}</span><span class="pkm-gat-s">${noteHtml}</span></span>` +
+			'<span class="pkm-cong"><span></span></span></button>'
+		);
+	}
+	const isPressed = (btn) => btn.getAttribute('aria-pressed') === 'true';
+	function flipPressed(btn) {
+		const on = !isPressed(btn);
+		btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+		return on;
+	}
+
+	const warnNotice = (html) =>
+		`<div class="conn-guide" style="border-left:3px solid var(--warn,#e0a33e);padding-left:10px;margin-bottom:12px">${html}</div>`;
+
+	function showBusy(title, line) {
+		openDialog(
+			dialogHeader(null, escapeHtml(title), '') +
+				`<div class="pkm-danh"><div class="pkm-quay"></div><div>${escapeHtml(line)}</div></div>`,
+			true,
+		);
+	}
+
+	// A failure shows one red box saying what went wrong, plus the stage when the server gave one.
+	// `retry` leads back to picking another file; without it the owner has to close and start over.
+	// A server reply that is missing or not ok becomes the error dialog (its own message when it
+	// sent one, else `fallback`). True means the caller should stop there.
+	function reportRefusal(reply, title, fallback, retry) {
+		if (reply && reply.ok) return false;
+		showError(title, (reply && reply.error) || fallback, reply && reply.stage, retry);
+		return true;
+	}
+
+	function showError(title, message, stage, retry) {
+		const stageNote = stage
+			? `<div class="pkm-o-phu">${tw('store.err.stage', { buoc: escapeHtml(stage) })}</div>`
+			: '';
+		const retryButton = retry
+			? `<button class="mp-btn" id="pkLai">${tw('store.pick_other_file')}</button>`
+			: '';
+		openDialog(
+			dialogHeader(null, escapeHtml(title), '') +
+				`<div class="pkm-than">${warnBox('do', 'triangle-alert', tw('store.err.title'), escapeHtml(message), stageNote)}</div>` +
+				`<div class="pkm-chan">${retryButton}<button class="mp-btn primary" data-act="close">${tw('common.close')}</button></div>`,
+			true,
+		);
+		const again = document.getElementById('pkLai');
+		if (again) again.onclick = retry;
+	}
+
+	// Shared yes/no question, resolving to a boolean. The browser's confirm() cannot break lines,
+	// bold a word or list what is about to go, and on a phone it is a tiny system box people tap OK
+	// on by reflex. Removing a service with live connections deserves a question one can read.
+	function hoi(o) {
+		return new Promise((resolve) => {
+			let answered = false;
+			const answer = (value) => {
+				closeDialog();
+				if (answered) return;
+				answered = true;
+				resolve(value);
+			};
+			const danger = o.mau === 'do';
+			const head = o.icon ? { id: o.id || '', name: o.ten, icon: o.icon } : null;
+			const title = escapeHtml(o.canhTieu || tw('store.confirm.title'));
+			const box = warnBox(o.mau || 'vang', danger ? 'triangle-alert' : 'info', title, o.than || '');
+			const overlay = openDialog(
+				dialogHeader(head, escapeHtml(o.tieu), o.phu ? escapeHtml(o.phu) : '') +
+					`<div class="pkm-than">${box}${o.themHtml || ''}</div>` +
+					'<div class="pkm-chan">' +
+					`<button class="mp-btn" id="pkHoiKhong">${escapeHtml(o.khong || tw('common.cancel'))}</button>` +
+					`<button class="mp-btn ${danger ? 'danger' : 'primary'}" id="pkHoiCo">${escapeHtml(o.co || tw('store.confirm.yes'))}</button></div>`,
+				true,
+			);
+			// Cancel holds the focus: an Enter pressed out of habit must never mean "yes, remove it".
+			const cancel = document.getElementById('pkHoiKhong');
+			cancel.focus();
+			cancel.onclick = () => answer(false);
+			document.getElementById('pkHoiCo').onclick = () => answer(true);
+			overlay
+				.querySelectorAll('[data-act="close"]')
+				.forEach((btn) => (btn.onclick = () => answer(false)));
+			overlay.onclick = (ev) => {
+				if (ev.target === overlay) answer(false);
+			};
+		});
+	}
+
+	// ---- Kinds of capability: the Store tabs ----
+	//
+	// Key order is the tab order on screen, from what people grasp fastest (assistants) to the most
+	// technical (connections). Each icon is the sidebar icon of the matching page (console.js
+	// VIEW_ICON), so a kind is recognised by a picture already seen every day. `nhan` holds a
+	// dictionary key, not text: this table is built when the file loads, before the dictionary
+	// arrives, so the text is looked up at drawing time.
+	//
+	// `bundle` (a pack of several kinds, also where an unknown kind lands) only gets a tab while the
+	// catalog holds one. Without any tab the CRM bundle once could not be found on this page at all.
+	// `repo` lists every entry that follows its author's GitHub repo, whatever its kind, and `all`
+	// (the owner asked for one tab with everything, easy to search) always comes first.
+	const LOAI = {
+		agent: { nhan: 'store.kind.agent', icon: 'bot', trang: 'workspace' },
+		skill: { nhan: 'store.kind.skill', icon: 'puzzle', trang: 'skills' },
+		workflow: { nhan: 'store.kind.workflow', icon: 'workflow', trang: 'workspace' },
+		tool: { nhan: 'store.kind.tool', icon: 'toolbox', trang: 'plugins' },
+		connector: { nhan: 'store.kind.connector', icon: 'plug', trang: 'mcp' },
+		bundle: { nhan: 'store.kind.bundle', icon: 'package', trang: '' },
+		repo: { nhan: 'store.kind.repo', icon: 'git-branch', trang: '' },
+		all: { nhan: 'store.kind.all', icon: 'package', trang: '' },
+	};
+	const REAL_KINDS = ['agent', 'skill', 'workflow', 'tool', 'connector'];
+	const followsUpstream = (pack) => !!(pack && pack.upstream && pack.upstream.repo);
+
+	function inTab(pack, tab) {
+		if (tab === 'all') return true;
+		if (tab === 'repo') return followsUpstream(pack);
+		return (pack.kind || 'bundle') === tab;
+	}
+
+	// Tabs for this catalog in screen order: All first, Recommended only when something follows an
+	// upstream repo, the five kinds, then Bundle only when the catalog has one.
+	function tabKinds(packs) {
+		const tabs = ['all'];
+		if (packs.some(followsUpstream)) tabs.push('repo');
+		tabs.push(...REAL_KINDS);
+		if (packs.some((pack) => inTab(pack, 'bundle'))) tabs.push('bundle');
+		return tabs;
+	}
+
+	// Filter keys of the group column. They stay Vietnamese on purpose: they double as
+	// `data-kho-nhom` values and as the catalog's own group names; only their labels go through tw().
+	const GROUP_ALL = 'Tất cả';
+	const GROUP_INSTALLED = 'Đã cài';
+	const GROUP_UPDATES = 'Có bản mới';
+	const GROUP_COMMUNITY = 'Cộng đồng';
+	const GROUP_OTHER = 'Khác';
+
+	// ---- Page state ----
+
+	// Size cap of a .zip, as the server reports it (`max_mb` of /packs). Kept here so the file dialog
+	// says the right number even when it reopens after an error, with no reply at hand.
+	let maxZipMb = 25;
+	// Where installs land on disk (`dir` of /packs), told behind the (i) of the .zip dialog.
+	let installDir = '';
+
+	// One-shot intentions of the click that opened the Store (`moKho`): the kind tab, the search
+	// words, and "show only packs with an update". The page reads them once and clears them, so a
+	// later visit from the sidebar does not inherit a filter nobody remembers setting.
+	let pendingKind = '';
+	let pendingSearch = '';
+	let _openUpdatesNext = false;
+
+	// The page that sent the owner here, for the back button. Two variables, because they live for
+	// different spans: `pendingBackPage` belongs to one click and `sessionBackPage` to the whole
+	// visit. The page redraws itself after every install, uninstall or toggle, so the visit's value
+	// must survive those, yet a later visit from the sidebar must not show "Back to Skills" pointing
+	// at a page the owner never came from.
+	let pendingBackPage = null;
+	let sessionBackPage = null;
+
+	// ---- Consent screen before an install, drawn only from the inspect reply ----
+
+	// "2 assistants, 1 skill": what the pack adds to the brain.
+	const VAULT_KEYS = {
+		agents: 'store.vault.agents',
+		workflows: 'store.vault.workflows',
+		skills: 'store.vault.skills',
+	};
+	function vaultSummary(vault) {
+		const lists = vault || {};
+		return Object.entries(VAULT_KEYS)
+			.filter(([field]) => (lists[field] || []).length)
+			.map(([field, key]) => tw(key, { count: lists[field].length }));
+	}
+
+	// A pack channel talks to customers under the shop's name, so before the code warning the owner
+	// reads what it may do, one plain line per power.
+	function channelBox(names) {
+		const powers = [
+			tw('store.inspect.channel.inbox'),
+			tw('store.inspect.channel.customers'),
+			tw('store.inspect.channel.webhook'),
+			tw('store.inspect.channel.code'),
+		];
+		const title = tw('store.inspect.channel.title', { name: codeList(names) });
+		const items = powers.map((line) => `<li>${line}</li>`).join('');
+		return (
+			`<div class="pkm-canh vang"><div class="pkm-canh-tieu">${icon('inbox')}${title}</div>` +
+			`<ul class="pkm-ds">${items}</ul></div>`
+		);
+	}
+
+	// The warning for a pack that runs code cannot be folded and is not softened. `permissions` in a
+	// manifest is only the author's claim, and `min_mode` limits what the MODEL may call, not what the
+	// code may do. (The old "type the pack id" box is gone: the owner found it added a mechanical step
+	// to every update without making anyone read more carefully.)
+	const CODE_FILES_SHOWN = 12;
+	function codeWarning(pyFiles) {
+		let fileNote = '';
+		if (pyFiles.length) {
+			const hidden = pyFiles.length - CODE_FILES_SHOWN;
+			const more = hidden > 0 ? ' ' + tw('store.inspect.code.more', { count: hidden }) : '';
+			const listed = codeList(pyFiles.slice(0, CODE_FILES_SHOWN));
+			fileNote = `<div class="pkm-o-phu">${tw('store.inspect.code.files')} ${listed}${more}</div>`;
+		}
+		return warnBox(
+			'do',
+			'triangle-alert',
+			tw('store.inspect.code.title'),
+			tw('store.inspect.code.body'),
+			fileNote,
+		);
+	}
+
+	// The reading order is fixed, because this is the one screen where the owner lets foreign code
+	// into their server: which pack, which file and fingerprint, what it touches, the warnings, and
+	// only then the buttons.
+	//
+	// `backToPicker` returns to the file picker; an install from the Store has none, and the footer
+	// then offers Cancel instead of "Pick another file".
+	//
+	// `opts` serves entry points outside the Store page, such as "Zalo was just linked, install the
+	// Zalo pack": `batSan` starts the switch on (the owner just wired that very service, and a pack
+	// left off would do nothing), `sauKhiCai(result)` replaces redrawing the Store into `el`.
+	function showConsent(d, el, backToPicker, opts) {
+		opts = opts || {};
+		const runsCode = d.tier === 'code';
+		// The switch follows the pack's tier, not a constant. Code: off, look at the files before letting
+		// them run. Data only: on, since such a pack runs nothing, and one left off after install was a
+		// real trap (a dead connection, the right pack installed, and nothing happened).
+		const startOn = !runsCode || !!opts.batSan;
+		const pyFiles = d.py_files || [];
+		const connectors = d.connectors || [];
+		// Inbox channels the pack adds, by file stem: "channels/zernio.py" becomes "zernio".
+		const channelNames = (d.channels || []).map((file) =>
+			String(file).replace(/^.*\//, '').replace(/\.py$/, ''),
+		);
+		const brainItems = vaultSummary(d.vault);
+
+		const facts = [
+			fileFact(d),
+			shaFact(d),
+			connectors.length
+				? factCell(
+						tw('store.inspect.add_conn'),
+						`<div class="pkm-o-gt">${tw('store.inspect.conn_count', { count: connectors.length })} ${codeList(connectors)}</div>`,
+						tw('store.inspect.conn_note'),
+						true,
+					)
+				: '',
+			// How name clashes and uninstall are handled sits behind the (i) on the label.
+			brainItems.length
+				? factCell(
+						tw('store.inspect.add_vault') + infoButton(),
+						`<div class="pkm-o-gt">${brainItems.join(', ')}</div>` +
+							infoBlock(escapeHtml(tw('store.inspect.vault_note'))),
+						'',
+						true,
+					)
+				: '',
+		].join('');
+
+		const notices = [];
+		if (d.da_cai) {
+			const ver = `<b>${escapeHtml(d.da_cai.version || '?')}</b>`;
+			notices.push(
+				warnBox(
+					'vang',
+					'info',
+					tw('store.inspect.already.title'),
+					tw('store.inspect.already.body', { ver }),
+				),
+			);
+		}
+		// A security fix that declares `replaces` removes the old pack and takes over its plugin data;
+		// the owner has to see which pack goes.
+		if (Array.isArray(d.replaces) && d.replaces.length) {
+			const body = tw('store.inspect.replaces.body', { ids: codeList(d.replaces) });
+			notices.push(warnBox('vang', 'info', tw('store.inspect.replaces.title'), body));
+		}
+		if (d.warning) {
+			notices.push(
+				warnBox('vang', 'info', tw('store.inspect.skipped.title'), escapeHtml(d.warning)),
+			);
+		}
+		// Not reviewed by the Store owner: not blocked (whom to trust is the installer's choice), but said.
+		if (d._tin && d._tin.verified === false) {
+			notices.push(
+				warnBox(
+					'vang',
+					'info',
+					tw('store.inspect.community.title'),
+					tw('store.inspect.community.body'),
+				),
+			);
+		}
+		if (channelNames.length) notices.push(channelBox(channelNames));
+		if (runsCode) notices.push(codeWarning(pyFiles));
+
+		const title =
+			escapeHtml(localized(d.name, d.id)) +
+			(d.version ? `<span class="pkm-ver">v${escapeHtml(d.version)}</span>` : '');
+		const byline =
+			d.author && d.author.name
+				? ' · ' + tw('store.inspect.author', { ten: escapeHtml(d.author.name) })
+				: '';
+		const description = localized(d.description);
+		const enableNote = startOn
+			? tw('store.inspect.enable.on_note')
+			: tw('store.inspect.enable.off_note');
+		const leftButton = backToPicker
+			? `<button class="mp-btn" id="pkKhac">${tw('store.pick_other_file')}</button>`
+			: `<button class="mp-btn" data-act="close">${tw('common.cancel')}</button>`;
+
+		openDialog(
+			dialogHeader(d, title, `<code>${escapeHtml(d.id)}</code>${byline}`) +
+				'<div class="pkm-than">' +
+				(description ? `<p class="pkm-mota">${escapeHtml(description)}</p>` : '') +
+				`<div class="pkm-bang">${facts}</div>` +
+				notices.join('') +
+				switchButton('pkBat', startOn, tw('store.inspect.enable.title'), enableNote) +
+				'</div>' +
+				`<div class="pkm-chan"><span class="mp-note" id="pkNote"></span>${leftButton}` +
+				`<button class="mp-btn primary" id="pkCai">${tw('store.inspect.install_btn')}</button></div>`,
+			true,
+		);
+
+		// The LEFT button takes the focus: Enter by habit must not mean "install foreign code".
+		const left = document.querySelector('#packModal .pkm-chan .mp-btn');
+		if (left) left.focus();
+		const otherFile = document.getElementById('pkKhac');
+		if (otherFile) otherFile.onclick = backToPicker;
+		const enableSwitch = document.getElementById('pkBat');
+		enableSwitch.onclick = () => flipPressed(enableSwitch);
+		const note = document.getElementById('pkNote');
+		document.getElementById('pkCai').onclick = async () => {
+			note.textContent = tw('store.installing');
+			const result = await postJson('/packs/install', {
+				staging_id: d.staging_id,
+				consent_sha256: d.sha256,
+				enable: isPressed(enableSwitch),
+				source: d.source || { kind: 'zip' },
+				brain: openBrain(),
+			});
+			if (!result || !result.ok) {
+				note.textContent = (result && result.error) || tw('store.install_failed');
+				return;
+			}
+			closeDialog();
+			if (typeof opts.sauKhiCai === 'function') opts.sauKhiCai(result);
+			else redrawPage(el);
+			announceRenames(d, result);
+		};
+	}
+
+	// The brain already held an item of the same name (the owner edited the pack's copy, removed the
+	// pack and installed it again), so the pack's copy went in under a new name. Say which, or the
+	// owner looks for the old name on the Partners page and concludes the install did nothing.
+	function announceRenames(d, result) {
+		const renamed = ((result && result.vault) || {}).doi_ten || [];
+		if (!renamed.length) return;
+		const rows = renamed
+			.map((item) => {
+				const names = {
+					goc: `<code>${escapeHtml(item.goc || '')}</code>`,
+					moi: `<code>${escapeHtml(item.slug || '')}</code>`,
+				};
+				return `<li>${tw('store.installed_renamed.row', names)}</li>`;
+			})
+			.join('');
+		openDialog(
+			dialogHeader(
+				d,
+				escapeHtml(tw('store.installed_renamed.title')),
+				escapeHtml(localized(d.name, d.id)),
+			) +
+				`<div class="pkm-than"><p class="pkm-mota">${escapeHtml(tw('store.installed_renamed.body'))}</p><ul>${rows}</ul></div>` +
+				`<div class="pkm-chan"><button class="mp-btn primary" data-act="close">${tw('common.close')}</button></div>`,
+			true,
+		);
+	}
+
+	// From the Store or from a link, the download stops at the INSPECT step and opens the very same
+	// consent screen as an uploaded file: same things to read, same fingerprint check. The road from
+	// the Store must never be shorter than the road from a file.
+	async function installFromUrl(el, url, expectSha, catalogEntry, opts) {
+		showBusy(tw('store.downloading.title'), tw('store.downloading.body'));
+		const d = await postJson('/packs/install-url', { url, expect_sha256: expectSha || '' });
+		if (reportRefusal(d, tw('store.install_from_store'), tw('store.download_failed'))) return;
+		d._tin = catalogEntry || null;
+		showConsent(d, el, null, opts);
+	}
+
+	// Opens the consent screen of ONE Store pack by id, from any page. First user: after the Zalo QR
+	// the app offers `naota.zalo`, since the extra Zalo tools moved out to the Store. It goes through
+	// the regular Store install (download, inspect, show the code, check the fingerprint); there is
+	// no shortcut that installs without this screen.
+	//
+	// Returns "da_cai" (installed and on: nothing opened), "da_tat" (installed but paused: turning it
+	// back on is the owner's call on the Store page), "khong_co" (not in the Store), "need_password",
+	// or "mo" once the screen is open.
+	async function caiGoiKho(id, opts) {
+		opts = opts || {};
+		const catalog = await fetchJson('/packs/store' + brainQuery('?'));
+		// No sign-in password yet: say that, rather than "not found".
+		if (catalog && catalog.need_password) return 'need_password';
+		const packs = (catalog && catalog.packs) || [];
+		const pack = packs.find((p) => p && p.id === id && p.nguon !== 'app');
+		if (!pack || !pack.download || !pack.download.url) return 'khong_co';
+		if (pack.installed) return pack.enabled === false ? 'da_tat' : 'da_cai';
+		const el = opts.el || document.createElement('div');
+		await installFromUrl(el, pack.download.url, pack.download.sha256, pack, opts);
+		return 'mo';
+	}
+
+	// ---- Removing a connector that ships with the app ----
+	//
+	// Three steps, all needed: ask the server what would stop (`plan`), ask the OWNER a readable
+	// question, and only then remove. This once removed straight away whenever the connector had no
+	// connection yet, so one stray tap on the small x of a card made a service vanish with no
+	// question. Both the Store card and the x on the Connections page call this, because two doors
+	// to one action must ask exactly the same thing, which is why it is exported.
+	async function goApp(name, id) {
+		const plan = await postJson('/connect/core-toggle', { id, off: true, plan: true });
+		if (!plan || !plan.ok) {
+			return { ok: false, error: (plan && plan.error) || tw('store.conn.read_failed') };
+		}
+		const live = plan.connections || [];
+		const liveNames = `<b>${live.map((c) => escapeHtml(c.label)).join(', ')}</b>`;
+		const agreed = await hoi({
+			tieu: tw('store.conn.remove_title', { ten: name }),
+			mau: 'do',
+			co: tw('proj.remove_short'),
+			khong: tw('store.conn.keep'),
+			canhTieu: live.length
+				? tw('store.conn.will_stop', { count: live.length })
+				: tw('store.conn.sure'),
+			than: live.length
+				? tw('store.conn.stop_body', { ten: liveNames })
+				: tw('store.conn.gone_body'),
+		});
+		if (!agreed) return { ok: false, huy: true };
+		const done = await postJson('/connect/core-toggle', { id, off: true, confirm: true });
+		return {
+			ok: !!(done && done.ok),
+			error: (done && done.error) || tw('store.conn.remove_failed'),
+		};
+	}
+
+	// ---- Card avatar ----
+	//
+	// A real icon first (bundled connectors all have a logo). Otherwise the kind's icon on a tile
+	// tinted by id: the grid is recognised row by row before any text is read, and neighbouring cards
+	// still differ. Bold two-letter tiles ("Su", "LP") were tried and judged ugly and meaningless.
+	const AVATAR_COLORS = [
+		'#2563eb',
+		'#e8590c',
+		'#0f766e',
+		'#16a34a',
+		'#7c3aed',
+		'#0891b2',
+		'#ca8a04',
+		'#dc2626',
+		'#0d9488',
+		'#db2777',
+	];
+
+	function colorFor(id) {
+		const hash = String(id)
+			.split('')
+			.reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 0);
+		return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+	}
+
+	// Order as in console.js iconInner: an image path or URL (brand logo) becomes <img>, a Lucide
+	// name becomes an SVG, an agent gets the same portrait as on the Partners page (NaotaAvatar), and
+	// everything else the icon of its kind. `icon()` does not understand paths by itself, which is
+	// why the <img> branch exists: without it every brand logo showed as a question mark.
+	function avatarHtml(item) {
+		const src = String((item && item.icon) || '');
+		if (/^(https?:|\/)/.test(src)) {
+			return `<div class="kho-ava kho-ava-img"><img src="${escapeHtml(src)}" alt="" loading="lazy"></div>`;
+		}
+		const kind = (item && item.kind) || 'bundle';
+		const portraits = typeof window !== 'undefined' && window.NaotaAvatar;
+		if (kind === 'agent' && portraits && portraits.html && window.NaotaPet) {
+			try {
+				return `<div class="kho-ava kho-ava-agent">${portraits.html({ slug: item.id || '' }, 40)}</div>`;
+			} catch (e) {
+				/* mascot library not ready: use the kind icon below */
+			}
+		}
+		const knownIcon = src && window.Icons && window.Icons.has && window.Icons.has(src);
+		const iconName = knownIcon ? src : (LOAI[kind] || LOAI.bundle).icon;
+		return `<div class="kho-ava kho-ava-ic" style="--kho-mau:${colorFor(item.id)}">${icon(iconName)}</div>`;
+	}
+
+	// ---- Cards ----
+
+	// An installed pack whose Store version differs. One shared test feeds the button, the card, the
+	// counters and the filter; when it lived only inside the button, nothing else in the UI knew an
+	// update existed. It compares with "differs", not "is greater", on purpose: the Store is the
+	// source of truth, so a version PULLED back (the new one broke) must be reachable too. Bundled
+	// connectors never count, they are not downloaded from anywhere.
+	function coBanMoi(pack) {
+		if (!pack || pack.nguon === 'app' || !pack.installed) return false;
+		const running = pack.installed_version;
+		return !!(running && pack.version && running !== pack.version);
+	}
+
+	// The card's main button. The cases do different things underneath: a Store item installs by
+	// download plus consent and uninstalls through the pack uninstaller, while a bundled connector
+	// downloads nothing and "remove" only writes it into the removed list (`core_off`). Files in
+	// system/ are never touched: read-only under Docker and overwritten by git pull on a native
+	// install. Mixing the two removes the wrong thing or nothing.
+	function nutThe(pack) {
+		const primary = 'kho-btn kho-btn-chinh';
+		const removal = 'kho-btn kho-btn-go';
+		if (pack.nguon === 'app') {
+			if (pack.installed)
+				return { nhan: tw('store.btn.remove_from_naota'), lop: removal, act: 'coreoff' };
+			return { nhan: tw('store.btn.reinstall'), lop: primary, act: 'coreon' };
+		}
+		if (coBanMoi(pack)) {
+			return {
+				nhan: tw('store.btn.update_to', { ver: escapeHtml(pack.version) }),
+				lop: primary,
+				act: 'cai',
+			};
+		}
+		if (pack.installed) {
+			// Installed for another brain with nothing of it in this one: offer to add it here too.
+			if (pack.add_to_brain)
+				return { nhan: tw('store.btn.add_to_brain'), lop: primary, act: 'addbrain', tat: true };
+			return { nhan: tw('store.btn.uninstall'), lop: removal, act: 'go', tat: true };
+		}
+		return { nhan: tw('store.btn.install'), lop: primary, act: 'cai' };
+	}
+
+	function statusLine(iconName, html, extraClass) {
+		return `<div class="kho-daicai${extraClass ? ' ' + extraClass : ''}">${icon(iconName)} ${html}</div>`;
+	}
+
+	// Installed for the machine, but the assistants and skills are only in another brain.
+	function otherBrainLine(pack) {
+		if (!pack.items_brain) return '';
+		return statusLine(
+			'info',
+			tw('store.items_other_brain', { brain: escapeHtml(pack.items_brain) }),
+		);
+	}
+
+	// Status under the description. With an update it gives BOTH numbers: "what am I running" and
+	// "what does the Store have" are separate questions, and both are needed to decide.
+	function installedLine(pack) {
+		if (!pack.installed) {
+			// The owner deleted the pack's agents in the app, so it no longer counts as installed: say
+			// why the card offers Install again.
+			return pack.removed_from_brain ? statusLine('info', tw('store.removed_from_brain')) : '';
+		}
+		let line;
+		if (pack.nguon === 'app' || !pack.installed_version) {
+			line = statusLine('check', tw('store.installed_here'));
+		} else if (coBanMoi(pack)) {
+			const versions = { cai: escapeHtml(pack.installed_version), kho: escapeHtml(pack.version) };
+			line = statusLine('arrow-up', tw('store.running_store_has', versions), 'moi');
+		} else {
+			line = statusLine(
+				'check',
+				tw('store.installed_latest', { ver: escapeHtml(pack.installed_version) }),
+			);
+		}
+		return line + otherBrainLine(pack);
+	}
+
+	// "Follows its author" line: the GitHub repo as a link and the day the Store last took a version
+	// from it. The repo is a plain owner/name, validated server-side.
+	function upstreamLine(pack) {
+		if (!followsUpstream(pack)) return '';
+		const { repo, synced } = pack.upstream;
+		const link =
+			`<a href="https://github.com/${escapeHtml(repo)}" target="_blank" rel="noopener noreferrer">` +
+			`${escapeHtml(repo)}</a>`;
+		const when = synced ? ' · ' + escapeHtml(tw('store.upstream_synced', { ngay: synced })) : '';
+		return `<div class="prov-meta kho-goc">${icon('git-branch')} ${tw('store.upstream_follows')} ${link}${when}</div>`;
+	}
+
+	// One Store card. `showKind`: only the All tab asks the card to name its kind, the one place the
+	// open tab does not already say it.
+	function theKho(pack, showKind) {
+		const kindInfo = LOAI[pack.kind] || LOAI.bundle;
+		const button = nutThe(pack);
+		const id = escapeHtml(pack.id);
+		// No version here for an installed pack: this line shows the STORE's number, which on an
+		// outdated install told the owner they ran the new version. The installed line tells the
+		// version story, in one place, with both numbers.
+		const meta = [
+			pack.id,
+			pack.installed || !pack.version ? '' : 'v' + pack.version,
+			(pack.author && pack.author.name) || '',
+		]
+			.filter(Boolean)
+			.map(escapeHtml)
+			.join(' · ');
+		// At most three lines of description and an ellipsis; a long one also gets the (i) holding
+		// the full text.
+		const description = localized(pack.description);
+		const isLong = description.length > 90;
+		// Chips: no kind chip (the tab says it) and no official/community chip (community packs have
+		// their own filter and their own warning at install). Of the tier only the exception shows:
+		// "runs code". A pack with no group already shows its kind in the group chip, not twice.
+		const kindLabel = escapeHtml(tw(kindInfo.nhan));
+		const chips =
+			(pack.tier === 'code' ? `<span class="kho-chip-ma">${tw('store.tier.code')}</span>` : '') +
+			(showKind === true && pack.nhom ? `<span class="kho-nhom">${kindLabel}</span>` : '') +
+			`<span class="kho-nhom">${escapeHtml(pack.nhom ? groupLabel(pack.nhom) : tw(kindInfo.nhan))}</span>`;
+		// Pausing an installed pack is not uninstalling it: people need it while a pack is being a
+		// nuisance and they do not want to lose its setup yet.
+		const pause = button.tat
+			? `<button class="kho-btn kho-btn-phu" data-kho-act="tat" data-kho-id="${id}">${pack.enabled === false ? tw('cb.bat') : tw('cb.tat')}</button>`
+			: '';
+		return [
+			`<div class="cat-card kho-the" data-loai="${escapeHtml(pack.kind || 'bundle')}"`,
+			` data-nhom="${escapeHtml(pack.nhom || '')}" data-ng="${pack.verified ? '1' : '0'}">`,
+			`<div class="kho-dau">${avatarHtml(pack)}<span class="kho-chips">${chips}</span></div>`,
+			`<div class="kho-ten">${escapeHtml(localized(pack.name, pack.id))}${isLong ? infoButton() : ''}</div>`,
+			`<div class="cat-desc kho-mo-ta">${escapeHtml(description)}</div>`,
+			isLong ? infoBlock(escapeHtml(description)) : '',
+			`<div class="prov-meta">${meta}</div>`,
+			upstreamLine(pack),
+			installedLine(pack),
+			`<div class="kho-nut">${pause}`,
+			`<button class="${button.lop}" data-kho-act="${button.act}" data-kho-id="${id}">${button.nhan}</button>`,
+			backButton(pack),
+			'</div>',
+			'</div>',
+		].join('');
+	}
+
+	// "Back to <version>": the version that ran before the last update stays on the machine
+	// (pack_rollback.py). Pressed again after going back, the same button goes forward.
+	function backButton(pack) {
+		if (!pack.installed || !pack.previous_version || pack.nguon === 'app') return '';
+		return (
+			`<button class="kho-btn kho-btn-phu" data-kho-act="back" data-kho-id="${escapeHtml(pack.id)}"` +
+			` title="${escapeHtml(tw('store.btn.back_hint'))}">` +
+			escapeHtml(tw('store.btn.back_to', { ver: pack.previous_version })) +
+			'</button>'
+		);
+	}
+
+	// ---- Store grid ----
+
+	// Every tab, group or page click only redraws from the catalog already loaded: no network call.
+	const store = { catalog: null, kind: 'all', group: GROUP_ALL, page: 1, query: '', sort: '' };
+
+	// Sort orders that need no server (install counts and stars would). The choice is a per-device
+	// convenience, so it sits in localStorage and the page works without it.
+	const SORT_LABELS = {
+		'de-xuat': 'store.sort.recommended',
+		'moi': 'store.sort.recent',
+		'ten': 'store.sort.name',
+	};
+	const SORT_STORAGE_KEY = 'naota.kho.sap';
+	function savedSort() {
+		try {
+			const value = localStorage.getItem(SORT_STORAGE_KEY);
+			return SORT_LABELS[value] ? value : 'de-xuat';
+		} catch (e) {
+			return 'de-xuat';
+		}
+	}
+
+	// Stable sort: ties keep the catalog order, which is how the Store owner lays it out.
+	// Recommended puts packs that follow their author's repo first.
+	function sortPacks(list, mode) {
+		let compare = (a, b) => Number(followsUpstream(b.pack)) - Number(followsUpstream(a.pack));
+		if (mode === 'moi') {
+			compare = (a, b) => String(b.pack.updated || '').localeCompare(String(a.pack.updated || ''));
+		} else if (mode === 'ten') {
+			const nameOf = (row) => localized(row.pack.name, row.pack.id);
+			compare = (a, b) => nameOf(a).localeCompare(nameOf(b), 'vi');
+		}
+		const rows = list.map((pack, pos) => ({ pack, pos }));
+		rows.sort((a, b) => compare(a, b) || a.pos - b.pos);
+		return rows.map((row) => row.pack);
+	}
+
+	// 18 splits evenly into both the 3 and the 2 column grid, so a full page never ends half empty.
+	const PAGE_SIZE = 18;
+	// A catalog older than this (seconds) is fetched again once in the background. See veKho.
+	const STALE_AFTER_S = 30 * 60;
+
+	async function veKho(el, host, refresh, startKind, startQuery, onlyUpdates) {
+		host.innerHTML = `<div class="mp-empty">${tw('store.catalog_loading')}</div>`;
+		const url = refresh
+			? '/packs/store?refresh=1' + brainQuery('&')
+			: '/packs/store' + brainQuery('?');
+		const catalog = await fetchJson(url);
+		if (catalog && catalog.need_password) {
+			host.innerHTML = `<div class="mp-empty">${escapeHtml(catalog.error || '')}</div>`;
+			showNeedPassword(host);
+			return;
+		}
+		if (!catalog || !catalog.ok) {
+			// An unreachable Store does not break the page: installing from a file still works.
+			const reason = escapeHtml((catalog && catalog.error) || tw('store.catalog_failed_reason'));
+			host.innerHTML =
+				`<div class="mp-empty">${tw('store.catalog_failed', { loi: reason })}` +
+				`<br>${tw('store.catalog_failed_hint')}</div>`;
+			return;
+		}
+		store.catalog = catalog;
+		store.page = 1;
+		store.query = startQuery || '';
+		if (startKind && LOAI[startKind]) store.kind = startKind;
+		store.group = onlyUpdates ? GROUP_UPDATES : GROUP_ALL;
+		drawGrid(el, host);
+
+		// The server caches the catalog for hours. Fine for finding a new pack, silently wrong for
+		// knowing whether an installed one has an update: the page shows this morning's catalog with no
+		// hint, and the owner concludes Naota cannot update. So an old copy is fetched again ONCE in
+		// the background, without touching the server's cache for everyone else. The identity check
+		// keeps a late reply from overwriting something newer (a manual refresh, another page).
+		const ageS = catalog.fetched_at ? Date.now() / 1000 - Number(catalog.fetched_at) : 0;
+		if (refresh || !(ageS > STALE_AFTER_S)) return;
+		fetch('/packs/store?refresh=1' + brainQuery('&'))
+			.then((response) => response.json())
+			.then((fresh) => {
+				if (!fresh || !fresh.ok || store.catalog !== catalog) return;
+				store.catalog = fresh;
+				drawGrid(el, host);
+			})
+			.catch(() => {});
+	}
+
+	// Redrawing the grid replaces host.innerHTML, so the search box is thrown away and rebuilt. Each
+	// typed letter used to drop the caret back to <body>, so only one letter could be typed at a
+	// time. Focusing the OLD box helps nothing (it left the page), so the caret is noted before the
+	// redraw and handed to the NEW box after it.
+	function ghiConTro(host) {
+		const box = host.querySelector ? host.querySelector('#pkQ') : null;
+		if (!box || document.activeElement !== box) return null;
+		return { cu: box, dau: box.selectionStart, cuoi: box.selectionEnd };
+	}
+
+	function traConTro(host, saved) {
+		if (!saved) return;
+		const box = host.querySelector ? host.querySelector('#pkQ') : null;
+		if (!box || box === saved.cu) return;
+		try {
+			box.focus();
+		} catch (e) {}
+		// Typing in the MIDDLE of the words keeps the caret there; a box built from `value=` would
+		// otherwise put it at the end and scramble the next letters.
+		if (saved.dau === null || saved.dau === undefined) return;
+		try {
+			box.setSelectionRange(saved.dau, saved.cuoi);
+		} catch (e) {}
+	}
+
+	// A new page starts at its first card instead of at its bottom, where the pager sits. Only ever
+	// scrolls up, and stops below the pinned bar.
+	function scrollGridToTop(host) {
+		try {
+			const body = host.querySelector('.kho-than');
+			const bar = host.querySelector('.kho-thanh');
+			const scrolls = (node) => /(auto|scroll)/.test(getComputedStyle(node).overflowY);
+			let scroller = body && body.parentElement;
+			while (scroller && scroller !== document.body && !scrolls(scroller))
+				scroller = scroller.parentElement;
+			if (!body || !scroller) return;
+			const barHeight = bar ? bar.offsetHeight : 0;
+			const offset =
+				body.getBoundingClientRect().top - scroller.getBoundingClientRect().top - barHeight - 8;
+			if (offset < 0) scroller.scrollTop += offset;
+		} catch (e) {
+			/* no layout under node: nothing to scroll */
+		}
+	}
+
+	// Rows of the group column (and of the phone select): [filter key, count, label, first field
+	// group]. Only groups holding something in this kind are listed; a row leading to an empty grid
+	// looks like a broken Store. Community packs (sent in by others and reviewed before merging) get
+	// their own row only when there are some.
+	function groupRows(ofKind) {
+		const counts = {};
+		for (const pack of ofKind) {
+			const group = pack.nhom || GROUP_OTHER;
+			counts[group] = (counts[group] || 0) + 1;
+		}
+		const updates = ofKind.filter(coBanMoi).length;
+		const community = ofKind.filter((pack) => !pack.verified).length;
+		const rows = [
+			[GROUP_ALL, ofKind.length, tw('studio.all')],
+			[GROUP_INSTALLED, ofKind.filter((pack) => pack.installed).length, tw('ol.installed')],
+		];
+		if (updates) rows.push([GROUP_UPDATES, updates, tw('cs.upd_have_new')]);
+		if (community) rows.push([GROUP_COMMUNITY, community, tw('store.community')]);
+		Object.keys(counts)
+			.sort((a, b) => a.localeCompare(b, 'vi'))
+			.forEach((group, i) => rows.push([group, counts[group], groupLabel(group), i === 0]));
+		return rows;
+	}
+
+	function matchesGroup(pack) {
+		switch (store.group) {
+			case GROUP_ALL:
+				return true;
+			case GROUP_INSTALLED:
+				return !!pack.installed;
+			case GROUP_UPDATES:
+				return coBanMoi(pack);
+			case GROUP_COMMUNITY:
+				return !pack.verified;
+			default:
+				return (pack.nhom || GROUP_OTHER) === store.group;
+		}
+	}
+
+	const COUNT_KEYS = new Map([
+		[GROUP_INSTALLED, 'store.count_installed'],
+		[GROUP_UPDATES, 'store.count_updates'],
+		[GROUP_COMMUNITY, 'store.count_community'],
+	]);
+
+	function catalogClock(catalog) {
+		if (!catalog.fetched_at) return '';
+		try {
+			return new Date(catalog.fetched_at * 1000).toLocaleTimeString('vi-VN', {
+				hour: '2-digit',
+				minute: '2-digit',
+			});
+		} catch (e) {
+			return '';
+		}
+	}
+
+	function kindCounts(packs, kind) {
+		const inKind = packs.filter((pack) => inTab(pack, kind));
+		return { total: inKind.length, fresh: inKind.filter(coBanMoi).length };
+	}
+
+	// The kinds as a <select> for phones, where a dropdown fits better than six squeezed buttons.
+	// It sits beside the group select whose first option also reads "All", so here the All tab is
+	// spelled "All kinds".
+	function kindOptions(packs, kinds) {
+		return kinds
+			.map((kind) => {
+				const { total, fresh } = kindCounts(packs, kind);
+				const label = escapeHtml(tw(kind === 'all' ? 'store.kind.all_kinds' : LOAI[kind].nhan));
+				const badge = fresh ? ' · ' + escapeHtml(tw('store.tab_new_count', { count: fresh })) : '';
+				const selected = kind === store.kind ? ' selected' : '';
+				return `<option value="${kind}"${selected}>${label} (${total})${badge}</option>`;
+			})
+			.join('');
+	}
+
+	// The new-version badge sits on the TAB itself, so the owner sees which tab holds an update
+	// without trying them one by one.
+	function kindTabs(packs, kinds) {
+		return kinds
+			.map((kind) => {
+				const { total, fresh } = kindCounts(packs, kind);
+				const badge = fresh
+					? ` <span class="kho-dem moi">${tw('store.tab_new_count', { count: fresh })}</span>`
+					: '';
+				const active = kind === store.kind ? ' on' : '';
+				return `<button class="kho-tab${active}" data-kho-loai="${kind}">${escapeHtml(tw(LOAI[kind].nhan))} <span class="kho-dem">${total}</span>${badge}</button>`;
+			})
+			.join('');
+	}
+
+	// Update banner above the tabs, because it concerns the whole Store. Updates are counted over
+	// EVERY kind: when the grid only knew the open tab, an update to a skill went unnoticed unless
+	// someone happened to open the right tab. Each chip jumps to its tab already filtered.
+	function updatesBanner(packs, kinds) {
+		const updates = packs.filter(coBanMoi);
+		if (!updates.length) return '';
+		const countOf = (kind) => updates.filter((pack) => (pack.kind || 'bundle') === kind).length;
+		const chips = kinds
+			.filter((kind) => kind !== 'repo' && countOf(kind) > 0)
+			.map(
+				(kind) =>
+					`<button class="kho-chip" data-kho-moi="${kind}">${escapeHtml(tw(LOAI[kind].nhan))} (${countOf(kind)})</button>`,
+			)
+			.join('');
+		return (
+			`<div class="kho-bao-moi">${icon('arrow-up')}<span><b>${tw('store.updates_count', { count: updates.length })}</b> ` +
+			`${tw('store.updates_tail')}</span>${chips}</div>`
+		);
+	}
+
+	// Refresh and Install from .zip are drawn twice, in the bar (computer) and beside the search box
+	// (phone), and CSS shows one: hence data attributes rather than ids. The catalog time rides on
+	// Refresh's tooltip; as text in the bar it pushed Refresh past the edge.
+	function headerButtons(clock) {
+		const refreshLabel = escapeHtml(tw('store.refresh'));
+		const zipLabel = escapeHtml(tw('store.from_zip'));
+		const tooltip = clock ? ` title="${escapeHtml(tw('store.catalog_at', { luc: clock }))}"` : '';
+		return (
+			`<button class="mp-btn kho-hd-btn" data-kho-lammoi="1"${tooltip} aria-label="${refreshLabel}">` +
+			`${icon('rotate-cw')}<span>${tw('store.refresh')}</span></button>` +
+			`<button class="mp-btn kho-hd-btn" data-kho-zip="1" aria-label="${zipLabel}">` +
+			`${icon('upload-cloud')}<span>${tw('store.from_zip')}</span></button>`
+		);
+	}
+
+	function groupButton([key, count, label, firstField]) {
+		const classes = 'kho-nav' + (store.group === key ? ' on' : '') + (firstField ? ' ngan' : '');
+		return (
+			`<button class="${classes}" data-kho-nhom="${escapeHtml(key)}">` +
+			`<span>${escapeHtml(label || key)}</span><span class="kho-navdem">${count}</span></button>`
+		);
+	}
+
+	function pagerHtml(page, pageCount, total) {
+		if (pageCount <= 1) return '';
+		const range = tw('store.paging', {
+			tu: (page - 1) * PAGE_SIZE + 1,
+			den: Math.min(page * PAGE_SIZE, total),
+			tong: total,
+		});
+		const numbers = Array.from({ length: pageCount }, (_, i) => i + 1)
+			.map(
+				(n) =>
+					`<button class="kho-so${n === page ? ' on' : ''}" data-kho-trang="${n}">${n}</button>`,
+			)
+			.join('');
+		const prev =
+			`<button class="kho-so" data-kho-trang="${page - 1}"${page === 1 ? ' disabled' : ''}` +
+			` aria-label="${escapeHtml(tw('store.page_prev'))}">${icon('chevron-left')}</button>`;
+		const next =
+			`<button class="kho-so" data-kho-trang="${page + 1}"${page === pageCount ? ' disabled' : ''}` +
+			` aria-label="${escapeHtml(tw('store.page_next'))}">${icon('chevron-right')}</button>`;
+		return `<div class="kho-trang"><span class="prov-meta">${range}</span><span class="kho-trang-so">${prev}${numbers}${next}</span></div>`;
+	}
+
+	// Words that find nothing in this tab but would on All: the empty grid offers that search, with
+	// its count, instead of leaving the owner to think the Store lacks it.
+	function emptyHtml(elsewhere) {
+		const kindLabel = escapeHtml(tw(LOAI[store.kind].nhan));
+		let message = tw('store.empty_filter');
+		if (store.group === GROUP_INSTALLED) message = tw('store.empty_installed', { loai: kindLabel });
+		else if (store.group === GROUP_UPDATES)
+			message = tw('store.empty_updates', { loai: kindLabel });
+		const searchAll = elsewhere
+			? '<div class="kho-search-all"><button class="kho-btn kho-btn-phu" data-kho-search-all="1">' +
+				`${escapeHtml(tw('store.search_all', { count: elsewhere }))}</button></div>`
+			: '';
+		return `<div class="mp-empty">${message}${searchAll}</div>`;
+	}
+
+	function drawGrid(el, host) {
+		const catalog = store.catalog || { packs: [] };
+		const packs = catalog.packs || [];
+		const kinds = tabKinds(packs);
+		if (!kinds.includes(store.kind)) store.kind = 'skill';
+		const ofKind = packs.filter((pack) => inTab(pack, store.kind));
+		const rows = groupRows(ofKind);
+
+		const needle = store.query.trim().toLowerCase();
+		const matches = (pack) =>
+			!needle ||
+			`${localized(pack.name, pack.id)} ${localized(pack.description)} ${pack.id}`
+				.toLowerCase()
+				.includes(needle);
+		if (!SORT_LABELS[store.sort]) store.sort = savedSort();
+		const hits = sortPacks(ofKind, store.sort).filter(
+			(pack) => matchesGroup(pack) && matches(pack),
+		);
+		const elsewhere =
+			needle && !hits.length && store.kind !== 'all' ? packs.filter(matches).length : 0;
+
+		const pageCount = Math.max(1, Math.ceil(hits.length / PAGE_SIZE));
+		store.page = Math.min(Math.max(1, store.page), pageCount);
+		const page = store.page;
+		const shown = hits.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+		const buttons = headerButtons(catalogClock(catalog));
+		// Group filter also as a native <select> in the pinned bar for phones: a wrapped row of ten
+		// pills pushed the cards a screen down, and a sideways strip hid the last groups.
+		const groupOptions = rows
+			.map(
+				([key, count, label]) =>
+					`<option value="${escapeHtml(key)}"${store.group === key ? ' selected' : ''}>${escapeHtml(label)} (${count})</option>`,
+			)
+			.join('');
+		const sortOptions = Object.keys(SORT_LABELS)
+			.map(
+				(key) =>
+					`<option value="${key}"${key === store.sort ? ' selected' : ''}>${escapeHtml(tw(SORT_LABELS[key]))}</option>`,
+			)
+			.join('');
+		const countKey = COUNT_KEYS.get(store.group) || 'store.count_items';
+		const searchPlaceholder = escapeHtml(
+			tw('store.search_ph', { loai: tw(LOAI[store.kind].nhan) }),
+		);
+
+		const saved = ghiConTro(host);
+		host.innerHTML = [
+			catalog.stale ? warnNotice(tw('store.stale')) : '',
+			updatesBanner(packs, kinds),
+			// The Store's own bar, pinned while the cards scroll: kind tabs on the left, the two buttons
+			// on the right. On phones the tabs need the whole row and become the select instead.
+			'<div class="kho-thanh">',
+			`<div class="kho-tabs">${kindTabs(packs, kinds)}</div>`,
+			`<select class="js-input kho-chon-loai" id="pkLoai" aria-label="${escapeHtml(tw('store.kind_label'))}">${kindOptions(packs, kinds)}</select>`,
+			`<select class="js-input kho-chon-nhom" id="pkNhom" aria-label="${escapeHtml(tw('studio.groups'))}">${groupOptions}</select>`,
+			`<div class="kho-hd">${buttons}</div>`,
+			'</div>',
+			'<div class="kho-than"><div class="kho-chinh"><div class="cat-tools kho-loc">',
+			// The box width comes from CSS: inline style would beat the phone media query.
+			`<input class="js-input kho-tim" id="pkQ" placeholder="${searchPlaceholder}" value="${escapeHtml(store.query)}">`,
+			`<span class="kho-hd kho-hd-dt">${buttons}</span>`,
+			`<label class="kho-sap"><span>${tw('store.sort_label')}</span><select class="js-input" id="pkSap">${sortOptions}</select></label>`,
+			`<span class="prov-meta kho-so-muc">${tw(countKey, { count: hits.length })}</span>`,
+			'</div>',
+			`<div class="cat-grid" id="pkGrid">${shown.map((pack) => theKho(pack, store.kind === 'all')).join('')}</div>`,
+			shown.length ? '' : emptyHtml(elsewhere),
+			pagerHtml(page, pageCount, hits.length),
+			'</div>',
+			// Group column on the RIGHT: the app sidebar is already on the left, and two menus side by
+			// side read as one long menu.
+			`<div class="kho-cot"><div class="kho-cot-tieu">${tw('studio.groups')}</div>${rows.map(groupButton).join('')}</div>`,
+			'</div>',
+		].join('');
+		traConTro(host, saved);
+		wireGrid(el, host, packs);
+	}
+
+	// Keep the active tab in view when the strip scrolls sideways on a narrow phone. scrollLeft is
+	// set by hand, since scrollIntoView would also move the page vertically, and one frame later,
+	// because the page is drawn off screen first and has no width yet.
+	function keepActiveTabVisible(host) {
+		const active = host.querySelector ? host.querySelector('.kho-tab.on') : null;
+		const strip = active && active.parentElement;
+		if (!strip || typeof requestAnimationFrame !== 'function') return;
+		requestAnimationFrame(() => {
+			if (strip.scrollWidth <= strip.clientWidth) return;
+			const left = active.offsetLeft;
+			const right = left + active.offsetWidth;
+			if (left < strip.scrollLeft) strip.scrollLeft = left;
+			else if (right > strip.scrollLeft + strip.clientWidth)
+				strip.scrollLeft = right - strip.clientWidth;
+		});
+	}
+
+	function wireGrid(el, host, packs) {
+		const redraw = () => drawGrid(el, host);
+		const pick = (selector) => (host.querySelector ? host.querySelector(selector) : null);
+		const onEach = (selector, handler) =>
+			host.querySelectorAll(selector).forEach((node) => (node.onclick = () => handler(node)));
+		const showKind = (kind, keepQuery) => {
+			store.kind = kind;
+			store.group = GROUP_ALL;
+			store.page = 1;
+			if (keepQuery !== true) store.query = '';
+			redraw();
+		};
+
+		onEach('[data-kho-loai]', (btn) => showKind(btn.dataset.khoLoai));
+		const kindSelect = pick('#pkLoai');
+		if (kindSelect) kindSelect.onchange = () => showKind(kindSelect.value);
+		onEach('[data-kho-nhom]', (btn) => {
+			store.group = btn.dataset.khoNhom;
+			store.page = 1;
+			redraw();
+		});
+		// Banner chip: jump to that tab AND keep only the packs with an update.
+		onEach('[data-kho-moi]', (btn) => {
+			store.kind = btn.dataset.khoMoi;
+			store.group = GROUP_UPDATES;
+			store.page = 1;
+			store.query = '';
+			redraw();
+		});
+		// The same typed words, on the All tab.
+		onEach('[data-kho-search-all]', () => showKind('all', true));
+		onEach('[data-kho-trang]', (btn) => {
+			store.page = Number(btn.dataset.khoTrang);
+			redraw();
+			scrollGridToTop(host);
+		});
+		const sortSelect = pick('#pkSap');
+		if (sortSelect) {
+			sortSelect.onchange = () => {
+				store.sort = SORT_LABELS[sortSelect.value] ? sortSelect.value : 'de-xuat';
+				store.page = 1;
+				try {
+					localStorage.setItem(SORT_STORAGE_KEY, store.sort);
+				} catch (e) {}
+				redraw();
+			};
+		}
+		const groupSelect = pick('#pkNhom');
+		if (groupSelect) {
+			groupSelect.onchange = () => {
+				store.group = groupSelect.value;
+				store.page = 1;
+				redraw();
+			};
+		}
+		const searchBox = document.getElementById('pkQ');
+		if (searchBox) {
+			const applySearch = () => {
+				store.query = searchBox.value;
+				store.page = 1;
+				redraw();
+			};
+			// Vietnamese input methods (Gboard telex, the macOS/iOS keyboard) build one letter over
+			// several composition events. Redrawing in the middle throws the half-built letter away
+			// with its tone mark, so filtering waits for the composition to end.
+			searchBox.oninput = (ev) => {
+				if (!(ev && ev.isComposing)) applySearch();
+			};
+			searchBox.oncompositionend = applySearch;
+		}
+		onEach('[data-kho-lammoi]', () => veKho(el, host, true, store.kind));
+		onEach('[data-kho-zip]', () => pickZipDialog(el, maxZipMb));
+		keepActiveTabVisible(host);
+
+		const byId = new Map(packs.map((pack) => [pack.id, pack]));
+		onEach('[data-kho-act]', (btn) => onCardAction(el, host, btn, byId.get(btn.dataset.khoId)));
+	}
+
+	function onCardAction(el, host, button, pack) {
+		if (!pack) return;
+		const reload = () => veKho(el, host, false, store.kind);
+		const reloadOrSay = (fallbackKey) => (reply) => {
+			if (reply && reply.ok) reload();
+			else alert((reply && reply.error) || tw(fallbackKey));
+		};
+		switch (button.dataset.khoAct) {
+			case 'cai':
+				return installFromUrl(el, pack.download.url, pack.download.sha256, pack);
+			case 'go':
+				return confirmUninstall(el, pack.id);
+			case 'addbrain':
+				button.disabled = true;
+				return postJson('/packs/add-to-brain', {
+					id: pack.replaces_installed || pack.id,
+					brain: openBrain(),
+				}).then((reply) => {
+					if (reply && reply.ok) {
+						reload();
+						return;
+					}
+					button.disabled = false;
+					alert((reply && reply.error) || tw('store.add_to_brain_failed'));
+				});
+			case 'back':
+				if (
+					!confirm(
+						tw('store.back_confirm', {
+							name: localized(pack.name, pack.id),
+							ver: pack.previous_version,
+						}),
+					)
+				)
+					return;
+				button.disabled = true;
+				return postJson('/packs/restore-previous', { id: pack.replaces_installed || pack.id }).then(
+					(reply) => {
+						if (reply && reply.ok) {
+							reload();
+							return;
+						}
+						button.disabled = false;
+						alert((reply && reply.error) || tw('store.back_failed'));
+					},
+				);
+			case 'tat':
+				return postJson('/packs/toggle', { id: pack.id, enabled: pack.enabled === false }).then(
+					reloadOrSay('store.toggle_failed'),
+				);
+			// A bundled connector: `core_off` writes the removed list; files in system/ stay untouched.
+			case 'coreoff':
+				return goApp(localized(pack.name, pack.id), pack.id).then((reply) => {
+					if (reply.ok) reload();
+					else if (!reply.huy) alert(reply.error);
+				});
+			default:
+				postJson('/connect/core-toggle', { id: pack.id, off: false, confirm: true }).then(
+					reloadOrSay('store.toggle_failed'),
+				);
+		}
+	}
+
+	// ---- Installing from a file: step 1, pick the file ----
+	//
+	// The .zip button once clicked straight into a hidden <input>, so nothing could be dragged in,
+	// although dropping a freshly downloaded file onto the window is the most natural move. Worse, a
+	// drop that missed made the browser OPEN the zip in place of the page, losing everything. Now
+	// there is a real drop zone and the overlay swallows stray drops.
+	//
+	// `opts` (Plugins page) reuses the same zone with other words and another handler, so a plugin
+	// zip is picked exactly like a pack zip: {title, subtitle, trustHtml, limitText(mb), onPick(file)}.
+	function pickZipDialog(el, maxMb, opts) {
+		opts = opts || {};
+		const mb = maxMb || 25;
+		// Trust note and the install folder sit behind the (i) on the title; the next screen shows the
+		// real warning.
+		const folderNote = installDir
+			? '<br><br>' + tw('store.dir_note', { duong: `<code>${escapeHtml(installDir)}</code>` })
+			: '';
+		const trust = opts.trustHtml || infoBlock(escapeHtml(tw('store.pick.trust')) + folderNote);
+		const limit = opts.limitText ? opts.limitText(mb) : tw('store.pick.limit', { mb });
+		const overlay = openDialog(
+			dialogHeader(
+				null,
+				(opts.title || tw('store.from_zip')) + infoButton(),
+				opts.subtitle || tw('store.pick.body'),
+			) +
+				trust +
+				'<div class="pkm-than"><label class="pkm-tha" id="pkTha">' +
+				'<input type="file" accept=".zip" id="pkTepHop" style="display:none">' +
+				`<span class="pkm-tha-ico">${icon('upload-cloud')}</span>` +
+				`<span class="pkm-tha-t">${tw('store.pick.drop')}</span>` +
+				`<span class="pkm-tha-s">${tw('store.pick.or')} <u>${tw('store.pick.browse')}</u></span>` +
+				`<span class="pkm-tha-n">${limit}</span></label></div>` +
+				`<div class="pkm-chan"><button class="mp-btn" data-act="close">${tw('common.cancel')}</button></div>`,
+			true,
+		);
+
+		const dropZone = document.getElementById('pkTha');
+		const fileInput = document.getElementById('pkTepHop');
+		const onPick = opts.onPick || ((file) => inspectZip(el, file));
+		fileInput.onchange = () => {
+			if (fileInput.files && fileInput.files[0]) onPick(fileInput.files[0]);
+		};
+		// A drop that misses the zone is swallowed too: the browser default navigates to the dropped
+		// file, losing the page and the work in progress.
+		for (const type of ['dragenter', 'dragover', 'drop']) {
+			overlay.addEventListener(type, (ev) => ev.preventDefault());
+		}
+		for (const type of ['dragenter', 'dragover']) {
+			dropZone.addEventListener(type, () => dropZone.classList.add('dang-keo'));
+		}
+		for (const type of ['dragleave', 'drop']) {
+			dropZone.addEventListener(type, () => dropZone.classList.remove('dang-keo'));
+		}
+		dropZone.addEventListener('drop', (ev) => {
+			const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+			if (file) onPick(file);
+		});
+	}
+
+	const isZipName = (file) => /\.zip$/i.test(file.name || '');
+
+	async function inspectZip(el, file) {
+		const retry = () => pickZipDialog(el, maxZipMb);
+		// Refused in the browser rather than after uploading tens of MB for the server to say no.
+		if (!isZipName(file)) {
+			showError(tw('store.from_zip'), tw('store.not_zip', { ten: file.name || '?' }), '', retry);
+			return;
+		}
+		showBusy(tw('store.reading.title'), tw('store.reading.body'));
+		const form = new FormData();
+		form.append('file', file);
+		const d = await fetchJson('/packs/inspect', { method: 'POST', body: form });
+		if (reportRefusal(d, tw('store.from_zip'), tw('store.bad_zip'), retry)) return;
+		showConsent(d, el, retry);
+	}
+
+	// ---- Plugins page: install ONE plugin from a .zip ----
+	//
+	// Same machinery as a pack zip: the drop zone above, `/plugins/inspect` (which applies the pack
+	// zip rules on the server), a confirmation drawn ONLY from that reply, then `/plugins/install`
+	// with the inspected sha256. A full Store pack zip dropped here gets the PACK confirmation and
+	// `/packs/install`; there is no separate plugin copy of that screen.
+	const MIN_MODE_KEYS = {
+		readonly: 'cs.pl_mm_readonly',
+		safe: 'cs.pl_mm_safe',
+		full: 'cs.pl_mm_full',
+	};
+	const PLUGIN_FILES_SHOWN = 12;
+
+	// Pure: what the confirmation shows, from the inspect reply alone. Exported for the node test.
+	function pluginZipView(d) {
+		const info = d || {};
+		const files = info.files || [];
+		const notes = ['off'];
+		if (info.existing) notes.push('exists');
+		if (info.vault_shadow) notes.push('vault');
+		if (info.user_gate === false) notes.push('gate');
+		const tools = (info.tools || []).map((tool) => ({
+			name: String((tool && tool.name) || ''),
+			mm: MIN_MODE_KEYS[tool && tool.min_mode] ? tool.min_mode : 'readonly',
+		}));
+		return {
+			tools,
+			hooks: (info.hooks || []).map(String),
+			files: files.slice(0, PLUGIN_FILES_SHOWN).map((file) => String(file.path || '')),
+			moreFiles: Math.max(0, (info.file_count || files.length) - PLUGIN_FILES_SHOWN),
+			needsReplace: !!info.existing,
+			zipAskedOn: !!info.enabled_in_zip,
+			notes,
+		};
+	}
+
+	// Options: brain, maxMb, and xong(result), which the Plugins page uses to redraw itself once done.
+	function caiPluginZip(o) {
+		const opts = o || {};
+		const openPicker = () =>
+			pickZipDialog(null, opts.maxMb || maxZipMb, {
+				title: tw('plzip.pick_title'),
+				subtitle: tw('plzip.pick_body'),
+				trustHtml: infoBlock(escapeHtml(tw('plzip.pick_trust'))),
+				limitText: (mb) => tw('plzip.pick_limit', { mb }),
+				onPick: (file) => inspectPluginZip(file, opts, openPicker),
+			});
+		openPicker();
+	}
+
+	async function inspectPluginZip(file, opts, retry) {
+		const title = tw('plzip.pick_title');
+		if (!isZipName(file)) {
+			showError(title, tw('store.not_zip', { ten: file.name || '?' }), '', retry);
+			return;
+		}
+		showBusy(title, tw('plzip.reading'));
+		const form = new FormData();
+		form.append('file', file);
+		form.append('brain', opts.brain || 'brain');
+		const d = await fetchJson('/plugins/inspect', { method: 'POST', body: form });
+		if (reportRefusal(d, title, tw('store.bad_zip'), retry)) return;
+		if (d.kind !== 'pack') {
+			showPluginConsent(d, opts, retry);
+			return;
+		}
+		const afterInstall = (r) => {
+			if (typeof opts.xong === 'function')
+				opts.xong({ kind: 'pack', ok: !!(r && r.ok), id: r && r.id });
+		};
+		showConsent(d, document.createElement('div'), retry, { sauKhiCai: afterInstall });
+	}
+
+	function showPluginConsent(d, opts, retry) {
+		const view = pluginZipView(d);
+		const toolRows = view.tools.length
+			? view.tools
+					.map((tool) => {
+						const level = escapeHtml(tw('cs.pl_minmode', { muc: tw(MIN_MODE_KEYS[tool.mm]) }));
+						return `<div><code>${escapeHtml(tool.name)}</code> <span class="pkm-nhe">· ${level}</span></div>`;
+					})
+					.join('')
+			: escapeHtml(tw('plzip.no_tools'));
+		const fileSummary = escapeHtml(
+			tw('plzip.files_sum', {
+				count: d.file_count || view.files.length,
+				size: sizeLabel(d.unpacked) || '0 B',
+			}),
+		);
+		const fileNote =
+			codeList(view.files) +
+			(view.moreFiles ? ' ' + escapeHtml(tw('plzip.files_more', { count: view.moreFiles })) : '');
+		const facts = [
+			fileFact(d),
+			shaFact(d),
+			factCell(
+				tw('plzip.tools'),
+				`<div class="pkm-o-gt">${toolRows}</div>`,
+				view.tools.length ? tw('plzip.tools_note') : '',
+				true,
+			),
+			view.hooks.length
+				? factCell(
+						tw('plzip.hooks'),
+						`<div class="pkm-o-gt">${codeList(view.hooks)}</div>`,
+						'',
+						true,
+					)
+				: '',
+			factCell(tw('plzip.files'), `<div class="pkm-o-gt">${fileSummary}</div>`, fileNote, true),
+			factCell(
+				tw('plzip.target'),
+				`<div class="pkm-o-ma">${escapeHtml(d.target || '')}</div>`,
+				tw('plzip.target_note'),
+				true,
+			),
+		].join('');
+
+		const NOTE_BOXES = {
+			off: () =>
+				warnBox(
+					'tin',
+					'info',
+					escapeHtml(tw('plzip.off_title')),
+					escapeHtml(tw('plzip.off_body')) +
+						(view.zipAskedOn ? ' ' + escapeHtml(tw('plzip.off_zip')) : ''),
+				),
+			vault: () =>
+				warnBox(
+					'vang',
+					'info',
+					escapeHtml(tw('plzip.vault_title')),
+					escapeHtml(tw('plzip.vault_body')),
+				),
+			gate: () =>
+				warnBox(
+					'vang',
+					'triangle-alert',
+					escapeHtml(tw('plzip.gate_title')),
+					tw('plzip.gate_body', { bien: '<code>NAOTA_ENABLE_USER_PLUGINS=false</code>' }),
+				),
+		};
+		const noteHtml = view.notes
+			.map((kind) => (NOTE_BOXES[kind] ? NOTE_BOXES[kind]() : ''))
+			.join('');
+
+		// Placed straight below the description: Install stays disabled until this is answered, so
+		// the owner has to see it without scrolling.
+		const replaceHtml = view.needsReplace
+			? warnBox(
+					'vang',
+					'info',
+					escapeHtml(tw('plzip.exists_title')),
+					escapeHtml(tw('plzip.exists_body', { ver: (d.existing && d.existing.version) || '?' })),
+				) +
+				switchButton(
+					'pzThay',
+					false,
+					escapeHtml(tw('plzip.replace')),
+					escapeHtml(tw('plzip.replace_note')),
+				)
+			: '';
+
+		const title =
+			escapeHtml(d.name || d.slug) +
+			(d.version ? `<span class="pkm-ver">v${escapeHtml(d.version)}</span>` : '');
+		const sub =
+			`<code>${escapeHtml(d.slug)}</code>` +
+			(d.author ? ' · ' + tw('store.inspect.author', { ten: escapeHtml(d.author) }) : '');
+		const installLabel = escapeHtml(
+			tw(view.needsReplace ? 'plzip.install_replace' : 'plzip.install'),
+		);
+		openDialog(
+			dialogHeader({ id: d.slug || '', name: d.name || d.slug || '', icon: 'puzzle' }, title, sub) +
+				'<div class="pkm-than">' +
+				(d.description ? `<p class="pkm-mota">${escapeHtml(d.description)}</p>` : '') +
+				replaceHtml +
+				`<div class="pkm-bang">${facts}</div>` +
+				// Not foldable, not softened: this is where foreign code is let in.
+				warnBox(
+					'do',
+					'triangle-alert',
+					escapeHtml(tw('plzip.code_title')),
+					escapeHtml(tw('plzip.code_body')),
+				) +
+				noteHtml +
+				'</div>' +
+				'<div class="pkm-chan"><span class="mp-note" id="pzNote"></span>' +
+				`<button class="mp-btn" id="pzKhac">${tw('store.pick_other_file')}</button>` +
+				`<button class="mp-btn primary" id="pzCai"${view.needsReplace ? ' disabled' : ''}>${installLabel}</button></div>`,
+			true,
+		);
+
+		// Focus on the LEFT button: an Enter by habit must not mean "install foreign code".
+		const other = document.getElementById('pzKhac');
+		if (other) {
+			other.focus();
+			other.onclick = retry;
+		}
+		const install = document.getElementById('pzCai');
+		const replaceSwitch = document.getElementById('pzThay');
+		if (replaceSwitch) {
+			replaceSwitch.onclick = () => {
+				install.disabled = !flipPressed(replaceSwitch);
+			};
+		}
+		const note = document.getElementById('pzNote');
+		install.onclick = async () => {
+			const replace = !!(replaceSwitch && isPressed(replaceSwitch));
+			if (view.needsReplace && !replace) return;
+			install.disabled = true;
+			note.textContent = tw('store.installing');
+			const reply = await postJson('/plugins/install', {
+				staging_id: d.staging_id,
+				consent_sha256: d.sha256,
+				replace,
+				brain: opts.brain || 'brain',
+			});
+			if (!reply || !reply.ok) {
+				note.textContent = (reply && reply.error) || tw('store.install_failed');
+				install.disabled = false;
+				return;
+			}
+			closeDialog();
+			if (typeof opts.xong === 'function') opts.xong(Object.assign({ kind: 'plugin' }, reply));
+		};
+	}
+
+	// ---- Uninstall ----
+
+	async function confirmUninstall(el, packId) {
+		showBusy(tw('store.rm.title'), tw('store.rm.checking'));
+		const plan = await fetchJson(
+			`/packs/uninstall-plan?id=${encodeURIComponent(packId)}${brainQuery('&')}`,
+		);
+		if (!plan || !plan.ok) {
+			showError(
+				tw('store.rm.title'),
+				(plan && plan.error) || tw('store.rm.read_failed'),
+				plan && plan.stage,
+			);
+			return;
+		}
+		const vault = plan.vault || {};
+		const live = plan.connections || [];
+		const removedItems = vault.xoa || [];
+		const keptItems = vault.giu || [];
+		const brainName = String(vault.brain_name || '');
+		const faint = (html) => ` <span style="opacity:.65">(${html})</span>`;
+
+		const losses = [`<li>${tw('store.rm.files')}${faint(sizeLabel(plan.bytes))}</li>`];
+		if ((plan.connectors || []).length) {
+			losses.push(`<li>${tw('store.rm.services', { count: plan.connectors.length })}</li>`);
+		}
+		// Connections of the pack go WITH it, and that is said plainly rather than hidden behind a
+		// tick box: a dead connection left behind still leaves its credentials on disk.
+		if (live.length) {
+			const names = live.map((c) => escapeHtml(c.label)).join(', ');
+			losses.push(
+				`<li><b>${tw('store.rm.conns', { count: live.length })}</b>: ${names}` +
+					`<div class="pkm-o-phu">${tw('store.rm.conns_note')}</div></li>`,
+			);
+		}
+		if (removedItems.length) {
+			const count = removedItems.length;
+			const head = brainName
+				? tw('store.rm.vault_in', { count, brain: escapeHtml(brainName) })
+				: tw('store.rm.vault', { count });
+			// Another brain than the open one: the items leave a place the owner is not looking at.
+			const elsewhere = vault.other_brain
+				? `<div class="pkm-o-phu"><b>${tw('store.rm.vault_other')}</b></div>`
+				: '';
+			const slugs = removedItems.map((item) => escapeHtml(item.slug)).join(', ');
+			losses.push(`<li>${head}${faint(slugs)}${elsewhere}</li>`);
+		}
+		// What the owner edited is NOT deleted, and that must be said, or they think it is lost.
+		const keptBox = keptItems.length
+			? warnBox(
+					'tin',
+					'check',
+					tw('store.rm.kept'),
+					keptItems.map((item) => escapeHtml(item.slug)).join(', '),
+				)
+			: '';
+		const purge = (plan.plugin_data || []).length
+			? switchButton('pkData', false, tw('store.rm.purge'), tw('store.rm.purge_note'))
+			: '';
+
+		openDialog(
+			dialogHeader(
+				plan,
+				tw('store.rm.heading', { ten: escapeHtml(localized(plan.name, plan.id)) }),
+				`<code>${escapeHtml(plan.id)}</code>`,
+			) +
+				'<div class="pkm-than">' +
+				`<div class="pkm-canh do"><div class="pkm-canh-tieu">${icon('triangle-alert')}${tw('store.rm.lose')}</div>` +
+				`<ul class="pkm-mat">${losses.join('')}</ul></div>` +
+				keptBox +
+				purge +
+				'</div>' +
+				'<div class="pkm-chan"><span class="mp-note" id="pkNote2"></span>' +
+				`<button class="mp-btn" data-act="close">${tw('common.cancel')}</button>` +
+				`<button class="mp-btn danger" id="pkGoOk">${tw('proj.remove_short')}</button></div>`,
+			true,
+		);
+		const cancel = document.querySelector('#packModal .pkm-chan .mp-btn');
+		if (cancel) cancel.focus();
+		const purgeSwitch = document.getElementById('pkData');
+		if (purgeSwitch) purgeSwitch.onclick = () => flipPressed(purgeSwitch);
+		const note = document.getElementById('pkNote2');
+		document.getElementById('pkGoOk').onclick = async () => {
+			note.textContent = tw('store.rm.working');
+			const reply = await postJson('/packs/uninstall', {
+				id: packId,
+				purge_data: !!(purgeSwitch && isPressed(purgeSwitch)),
+			});
+			if (!reply || !reply.ok) {
+				note.textContent = (reply && reply.error) || tw('store.rm.failed');
+				return;
+			}
+			closeDialog();
+			redrawPage(el);
+		};
+	}
+
+	// A local install with no password: every other page opens, but the Store needs a real session,
+	// and none can exist before a password is set. The server says so with `need_password`; this
+	// adds the one button that fixes it, straight to the Account page.
+	function showNeedPassword(box) {
+		const button = document.createElement('button');
+		button.className = 'mp-btn primary';
+		button.type = 'button';
+		button.id = 'pkSetPassword';
+		button.style.marginTop = '12px';
+		button.textContent = tw('store.set_password');
+		button.onclick = () => goToPage('account');
+		const message = box.firstElementChild || box;
+		message.appendChild(document.createElement('br'));
+		message.appendChild(button);
+	}
+
+	// ---- Page entry points ----
+
+	// console.js calls this every time the Store page is navigated to, and only then, which makes it
+	// the right moment to settle the way back for this visit.
+	async function render(el) {
+		sessionBackPage = pendingBackPage;
+		pendingBackPage = null;
+		return redrawPage(el);
+	}
+
+	async function redrawPage(el) {
+		el.innerHTML = `<div class="pg-loading pg-page">${escapeHtml(tw('sess.loading'))}</div>`;
+		const info = await fetchJson('/packs');
+		if (info && info[FETCH_FAILED]) {
+			el.innerHTML = `<div class="cview-placeholder">${tw('cs.cn_load_err')}</div>`;
+			return;
+		}
+		if (info && info.error) {
+			el.innerHTML = `<div class="cview-placeholder">${escapeHtml(info.error)}</div>`;
+			if (info.need_password) showNeedPassword(el);
+			return;
+		}
+		// The click's intentions are taken, then cleared at once. The back button reads the VISIT's
+		// value, settled in render(), so it survives every redraw without leaking into the next visit.
+		const startKind = pendingKind;
+		const startQuery = pendingSearch;
+		const onlyUpdates = _openUpdatesNext;
+		const backPage = sessionBackPage;
+		pendingKind = '';
+		pendingSearch = '';
+		_openUpdatesNext = false;
+
+		// Back button only when the visit came FROM a capability page; from the sidebar there is
+		// nowhere to go back to. No heading or intro: the page header already says "Naota Store".
+		const back = backPage
+			? `<button class="kho-quaylai" id="pkQuayLai">← ${tw('store.back_to', { trang: escapeHtml(backPage.label) })}</button>`
+			: '';
+		const disabledNote = info.disabled
+			? warnNotice(tw('store.disabled_env', { bien: '<code>NAOTA_DISABLE_PACKS</code>' }))
+			: '';
+		el.innerHTML = `${back}<div class="kho-khoi">${disabledNote}<div id="pkKho"></div></div>`;
+
+		maxZipMb = info.max_mb || 25;
+		installDir = info.dir || '';
+		const backButton = document.getElementById('pkQuayLai');
+		if (backButton) backButton.onclick = () => goToPage(backPage.id);
+		const host = document.getElementById('pkKho');
+		if (host) veKho(el, host, false, startKind, startQuery, onlyUpdates);
+	}
+
+	// Opens the Store with a kind already selected. The "Naota Store" tab of the Assistants, Skills,
+	// Workflows and Plugins pages calls this, so none of them embeds a copy of the grid: one Store,
+	// one place to fix, learned once. `query` pre-fills the search box, used by "this connection
+	// stopped because its service moved to the Store" on the Connections page: one click lands on
+	// the right pack instead of a Store of dozens. `onlyUpdates` opens on the "has an update" group.
+	function moKho(kind, fromPage, fromLabel, query, onlyUpdates) {
+		pendingKind = LOAI[kind] ? kind : '';
+		pendingBackPage = fromPage ? { id: fromPage, label: fromLabel || fromPage } : null;
+		pendingSearch = query || '';
+		_openUpdatesNext = !!onlyUpdates;
+		const nav = window.Alpine && Alpine.store('nav');
+		if (nav) nav.go('packs');
+	}
+
+	// coBanMoi and nutThe are exported so tests CALL them rather than grep text: the version check
+	// decides whether the owner sees an update button, and a text canary stays green even when the
+	// comparison is reversed. veKho is exported for the same reason: the one-letter-at-a-time search
+	// bug only shows when typing really goes through the redraw.
+	window.NaotaPacks = {
+		render,
+		moKho,
+		LOAI,
+		goApp,
+		hoi,
+		coBanMoi,
+		nutThe,
+		theKho,
+		ghiConTro,
+		traConTro,
+		veKho,
+		caiGoiKho,
+		caiPluginZip,
+		showNeedPassword,
+		pluginZipView,
+	};
 })();

@@ -339,13 +339,13 @@ expect(
 )
 expect(
     'connector từ gói bị ép readonly một cách tường minh',
-    'con["default_perm"] = "readonly"' in packs_src,
+    "copy['default_perm'] = 'readonly'" in packs_src,
 )
-expect('transport internal nằm trong danh sách cấm', '_TRANSPORT_CAM = ("internal",)' in packs_src)
+expect('transport internal nằm trong danh sách cấm', "_TRANSPORT_CAM = ('internal',)" in packs_src)
 
 catalog_src = server_source('mcp_catalog.py')
-expect('phủ gói bằng setdefault, không phải gán đè', 'by_id.setdefault(cid, con)' in catalog_src)
-expect('khoá cache có gộp chữ ký của kho gói', '_sig_goi()' in catalog_src)
+expect('phủ gói bằng setdefault, không phải gán đè', 'by_id.setdefault(connector_id, connector)' in catalog_src)
+expect('khoá cache có gộp chữ ký của kho gói', '_packs_signature())' in catalog_src)
 
 hub_src = server_source('mcp_hub.py')
 mtime_start = hub_src.index('def _store_mtime')
@@ -357,7 +357,7 @@ expect(
 
 # The pack endpoints live in routes/packs.py (split out); main.py only calls register.
 routes_src = server_source('routes', 'packs.py')
-expect('có endpoint liệt kê gói', '@router.get("/packs")' in routes_src)
+expect('có endpoint liệt kê gói', '@router.get("/packs")' in routes_src or "@router.get('/packs')" in routes_src)
 expect('có endpoint phục vụ ảnh của gói', '/asset/{duong:path}' in routes_src)
 expect('KHÔNG phục vụ SVG (mở thẳng một tab là chạy script)', '.svg' not in routes_src)
 expect('gửi kèm nosniff', 'X-Content-Type-Options' in routes_src)

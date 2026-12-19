@@ -1,7 +1,7 @@
-"""Compose transport contract through real existing components; no dispatch.
+"""The composer role carried through the existing operation components, without dispatch.
 
-Private workspace/CallLedger controls are explicitly synthetic/unexecuted. No
-compose consent service, native/account/model readiness or new bundle is claimed.
+The workspace and CallLedger controls below are synthetic and never executed. Nothing here
+claims a compose consent service, native, account or model readiness, or a new bundle.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -24,10 +24,20 @@ from resonance_store import GoalStore
 import test_improvement_compose_protocol as compose
 import test_improvement_operation_workspace as workspace
 
+OPERATION_ID = 'operation-1'
+
+# Historical request kinds: (kind, role, purpose, candidate_id, parent_id).
+HISTORICAL_KINDS = (
+    ('propose', 'improver', 'improve_propose', None, None),
+    ('repair', 'improver', 'improve_propose', None, 'io_original'),
+    ('semantic', 'semantic_reviewer', 'improve_evaluate', 'isc_original', None),
+)
+
 
 class ComposeRoleContractTests(unittest.TestCase):
     @staticmethod
     def request(data=None):
+        hashed_input = {'task': 'schema control'} if data is None else data
         return {
             'version': 2,
             'experiment_id': 'experiment-one',
@@ -38,59 +48,70 @@ class ComposeRoleContractTests(unittest.TestCase):
             'purpose': 'improve_compose',
             'candidate_id': None,
             'parent_id': None,
-            'input_hash': IM._hash({'task': 'schema control'} if data is None else data),
+            'input_hash': IM._hash(hashed_input),
             'compose_authorization_id': 'ica_explicit_consent',
         }
 
-    def test_closed_new_compose_request_requires_distinct_role_and_consent_identifier(self):
-        value = self.request()
-        self.assertEqual(protocol.operation_request(value), value)
-        malformed = [
-            {**value, **change}
-            for change in (
-                {'version': 1},
-                {'version': True},
-                {'role': 'improver'},
-                {'purpose': 'improve_propose'},
-                {'parent_id': 'io_repair'},
-                {'candidate_id': 'isc_inherited'},
-                {'compose_authorization_id': None},
-                {'compose_authorization_id': '../foreign'},
-                {'owner_ready': True},
-            )
-        ]
-        missing = dict(value)
-        missing.pop('compose_authorization_id')
-        malformed.append(missing)
-        for changed in malformed:
-            with self.subTest(changed=changed), self.assertRaises(ValueError):
-                protocol.operation_request(changed)
+    def workspace_fixture(self):
+        """Start the shared workspace fixture and insist its cleanup succeeds."""
+        fixture = workspace.OperationWorkspaceTests()
+        fixture.setUp()
+        self.addCleanup(
+            lambda: self.assertTrue(fixture.doCleanups(), 'Workspace fixture cleanup failed')
+        )
+        return fixture
+
+    def prepare_receipt(self, area, materialization):
+        receipt = area.prepare(OPERATION_ID, 1, materialization)
+        self.addCleanup(area.cleanup_proven, OPERATION_ID, 1, receipt)
+        return receipt
+
+    def test_closed_new_compose_req_obj_requires_distinct_role_and_consent_identifier(self):
+        valid = self.request()
+        self.assertEqual(protocol.operation_request(valid), valid)
+
+        overrides = (
+            {'version': 1},
+            {'version': True},
+            {'role': 'improver'},
+            {'purpose': 'improve_propose'},
+            {'parent_id': 'io_repair'},
+            {'candidate_id': 'isc_inherited'},
+            {'compose_authorization_id': None},
+            {'compose_authorization_id': '../foreign'},
+            {'owner_ready': True},
+        )
+        rejected = [{**valid, **override} for override in overrides]
+        without_consent = {
+            key: value for key, value in valid.items() if key != 'compose_authorization_id'
+        }
+        rejected.append(without_consent)
+        for candidate in rejected:
+            with self.subTest(changed=candidate), self.assertRaises(ValueError):
+                protocol.operation_request(candidate)
 
     def test_historical_requests_stay_closed_version_one_without_consent_or_role_upgrading(self):
-        for kind, role, purpose, candidate, parent in (
-            ('propose', 'improver', 'improve_propose', None, None),
-            ('repair', 'improver', 'improve_propose', None, 'io_original'),
-            ('semantic', 'semantic_reviewer', 'improve_evaluate', 'isc_original', None),
-        ):
-            value = self.request()
-            value.pop('compose_authorization_id')
-            value.update(
+        for kind, role, purpose, candidate_id, parent_id in HISTORICAL_KINDS:
+            historical = self.request()
+            del historical['compose_authorization_id']
+            historical.update(
                 version=1,
                 kind=kind,
                 role=role,
                 purpose=purpose,
-                candidate_id=candidate,
-                parent_id=parent,
+                candidate_id=candidate_id,
+                parent_id=parent_id,
             )
-            self.assertEqual(protocol.operation_request(value), value)
-            for changes in ({'compose_authorization_id': 'ica_hidden'}, {'version': 2}):
-                with self.subTest(kind=kind, changes=changes), self.assertRaises(ValueError):
-                    protocol.operation_request({**value, **changes})
+            self.assertEqual(protocol.operation_request(historical), historical)
+            # Neither a consent id nor version 2 may be grafted onto an old request.
+            for upgrade in ({'compose_authorization_id': 'ica_hidden'}, {'version': 2}):
+                with self.subTest(kind=kind, changes=upgrade), self.assertRaises(ValueError):
+                    protocol.operation_request({**historical, **upgrade})
 
-    def test_worker_envelope_binds_composer_purpose_input_and_operation_without_extra_authority(
+    def test_worker_envelope_binds_composer_purpose_input_and_operation_without_additional_authority(
         self,
     ):
-        value = {
+        ready_packet = {
             'version': 1,
             'sequence': 1,
             'type': 'worker_ready',
@@ -101,115 +122,120 @@ class ComposeRoleContractTests(unittest.TestCase):
             'input_hash': 'a' * 64,
             'capability_hash': 'c' * 64,
         }
-        parsed, raw = protocol.operation_packet(value)
-        self.assertEqual(parsed, value)
-        self.assertEqual(json.loads(raw), value)
-        for changes in (
+        parsed, wire_text = protocol.operation_packet(ready_packet)
+        self.assertEqual(parsed, ready_packet)
+        self.assertEqual(json.loads(wire_text), ready_packet)
+
+        tampered = (
             {'purpose': 'improve_propose'},
             {'role': 'improver'},
             {'attempt': 3},
             {'native_ready': True},
-        ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                protocol.operation_packet({**value, **changes})
+        )
+        for override in tampered:
+            with self.subTest(changes=override), self.assertRaises(ValueError):
+                protocol.operation_packet({**ready_packet, **override})
 
-    def test_actual_composer_workspace_keeps_input_and_receipt_identity_and_requires_native_format_two(
+    def test_actual_composer_work_area_keeps_input_and_receipt_identity_and_requires_native_format_two(
         self,
     ):
-        f = workspace.OperationWorkspaceTests()
-        f.setUp()
-        self.addCleanup(lambda: self.assertTrue(f.doCleanups(), 'Workspace fixture cleanup failed'))
-        value = workspace.materialization()
-        value.update(version=2, request=self.request(value['data']))
-        self.assertEqual(protocol.operation_materialization(value), value)
+        fixture = self.workspace_fixture()
+        materialization = workspace.materialization()
+        materialization.update(version=2, request=self.request(materialization['data']))
+        self.assertEqual(protocol.operation_materialization(materialization), materialization)
         with self.assertRaises(ValueError):
-            protocol.operation_materialization({**value, 'version': 1})
-        subject = f.workspace()
-        receipt = subject.prepare('operation-1', 1, value)
-        self.addCleanup(subject.cleanup_proven, 'operation-1', 1, receipt)
+            protocol.operation_materialization({**materialization, 'version': 1})
+
+        area = fixture.workspace()
+        receipt = self.prepare_receipt(area, materialization)
         self.assertEqual((receipt['role'], receipt['purpose']), ('composer', 'improve_compose'))
-        self.assertEqual(subject.validate(receipt), value)
-        self.assertEqual(subject.prepare('operation-1', 1, value), receipt)
-        foreign = {**receipt, 'purpose': 'improve_propose'}
+        self.assertEqual(area.validate(receipt), materialization)
+        # Preparing the same operation again hands back the identical receipt.
+        self.assertEqual(area.prepare(OPERATION_ID, 1, materialization), receipt)
         with self.assertRaises((ValueError, PermissionError)):
-            subject.validate(foreign)
+            area.validate({**receipt, 'purpose': 'improve_propose'})
 
     def test_actual_profile_renders_unchanged_upstream_method_and_preserves_exact_authorized_projection(
         self,
     ):
-        f = compose.ComposeProtocolTests()
-        f.setUp()
-        self.addCleanup(f.doCleanups)
-        data = copy.deepcopy(f.data)
+        source = compose.ComposeProtocolTests()
+        source.setUp()
+        self.addCleanup(source.doCleanups)
+        data = copy.deepcopy(source.data)
         manifest = {'version': 2, 'request': self.request(data), 'data': data}
         import improvement_harness2_compose as upstream
 
-        with patch.object(upstream, 'compose_round', wraps=upstream.compose_round) as renderer:
-            result = json.loads(profile.operation_user_prompt(manifest))
-        renderer.assert_called_once()
-        self.assertEqual(renderer.call_args.kwargs, {'t': 1, 'k': 1})
-        self.assertEqual(result['request'], manifest['request'])
-        self.assertEqual(result['compose_task']['evidence_projection'], data)
-        self.assertEqual(result['compose_task']['output_contract']['candidate_limit'], 1)
-        self.assertIn('checkpoint 1 of 1', result['compose_task']['upstream_method'])
+        with patch.object(upstream, 'compose_round', wraps=upstream.compose_round) as round_spy:
+            prompt = json.loads(profile.operation_user_prompt(manifest))
+        round_spy.assert_called_once()
+        self.assertEqual(round_spy.call_args.kwargs, {'t': 1, 'k': 1})
+
+        task = prompt['compose_task']
+        self.assertEqual(prompt['request'], manifest['request'])
+        self.assertEqual(task['evidence_projection'], data)
+        self.assertEqual(task['output_contract']['candidate_limit'], 1)
+        self.assertIn('checkpoint 1 of 1', task['upstream_method'])
         self.assertEqual(manifest['data'], data)
 
-    def test_actual_legacy_worker_refuses_composer_before_verifier_engine_or_ack(self):
+    def test_actual_legacy_worker_refuses_composer_before_verifier_engine_or_receipt(self):
         from improvement_operation_worker import run_request
 
-        f = workspace.OperationWorkspaceTests()
-        f.setUp()
-        self.addCleanup(lambda: self.assertTrue(f.doCleanups(), 'Workspace fixture cleanup failed'))
-        subject = f.workspace()
-        pin = {
+        fixture = self.workspace_fixture()
+        area = fixture.workspace()
+        config_pin = {
             'version': 1,
             'provider': 'anthropic-cli',
             'engine_id': 'claude-sdk',
             'model': 'synthetic-unexecuted',
             'reasoning': 'medium',
-            'cli_path': str(f.root / 'never-launch.exe'),
+            'cli_path': str(fixture.root / 'never-launch.exe'),
             'cli_hash': 'a' * 64,
             'cli_version': 'engineering',
             'sdk_version': '0.2.116',
             'profile_version': 'engineering',
             'profile_hash': 'b' * 64,
         }
-        value = workspace.materialization()
-        value.update(
-            version=2, request=self.request(value['data']), engine_config_hash=IM._hash(pin)
+        materialization = workspace.materialization()
+        materialization.update(
+            version=2,
+            request=self.request(materialization['data']),
+            engine_config_hash=IM._hash(config_pin),
         )
-        receipt = subject.prepare('operation-1', 1, value)
-        self.addCleanup(subject.cleanup_proven, 'operation-1', 1, receipt)
+        receipt = self.prepare_receipt(area, materialization)
 
-        async def control():
+        # Every hook fails the test: the legacy worker must refuse before touching any of them.
+        async def acknowledge():
             self.fail('Legacy composer reached ACK')
 
         async def emit(event):
             self.fail('Legacy composer emitted readiness')
 
-        def forbidden(*args, **kwargs):
+        def forbidden_factory(*args, **kwargs):
             self.fail('Legacy composer reached verifier or engine factory')
 
-        payload = {
+        worker_request = {
             'version': 1,
-            'config_pin': pin,
-            'workspace_root': str(subject.root),
+            'config_pin': config_pin,
+            'workspace_root': str(area.root),
             'receipt': receipt,
             'capability_hash': 'c' * 64,
         }
         with self.assertRaisesRegex(ValueError, 'operation_native_worker_required'):
             asyncio.run(
                 run_request(
-                    payload, control, emit, adapter_factory=forbidden, engine_factory=forbidden
+                    worker_request,
+                    acknowledge,
+                    emit,
+                    adapter_factory=forbidden_factory,
+                    engine_factory=forbidden_factory,
                 )
             )
 
     def test_existing_ledger_reserves_composer_and_usage_keeps_actual_unobserved_attempt(self):
-        with tempfile.TemporaryDirectory(prefix='compose-role-ledger-') as temporary:
-            root = Path(temporary)
-            store = GoalStore(root / 'resonance.sqlite3')
-            ledger = CallLedger(store)
-            identifier = ledger.reserve(
+        with tempfile.TemporaryDirectory(prefix='compose-role-ledger-') as scratch:
+            root = Path(scratch)
+            ledger = CallLedger(GoalStore(root / 'resonance.sqlite3'))
+            call_id = ledger.reserve(
                 purpose='improve_compose',
                 reason_ref='improvement_operation:io_compose:attempt:1',
                 context_ref='improvement:experiment-one',
@@ -218,24 +244,23 @@ class ComposeRoleContractTests(unittest.TestCase):
                 obligation=True,
                 attempt=1,
             )
-            self.assertIsNotNone(identifier)
-            self.assertIsNone(ledger.get(identifier)['engine_at'])
-            self.assertTrue(
-                ledger.mark_engine(identifier, 'synthetic_storage_fixture', 'unexecuted')
-            )
-            self.assertTrue(ledger.settle(identifier, 'ok'))
-            self.assertFalse(ledger.refund(identifier))
+            self.assertIsNotNone(call_id)
+            self.assertIsNone(ledger.get(call_id)['engine_at'])
+            self.assertTrue(ledger.mark_engine(call_id, 'synthetic_storage_fixture', 'unexecuted'))
+            self.assertTrue(ledger.settle(call_id, 'ok'))
+            # A settled call can no longer be refunded.
+            self.assertFalse(ledger.refund(call_id))
+
             with patch.object(usage_store, '_PATH', root / 'usage.json'):
                 self.assertEqual(
                     usage._operation_references('experiment-one', 'io_compose'),
                     ({('improvement_operation:io_compose', 1)}, ['resonance.sqlite3'], 0),
                 )
-                self.assertEqual(
-                    usage._operation_references('foreign-experiment', 'io_compose')[0], set()
-                )
-                self.assertEqual(
-                    usage._operation_references('experiment-one', 'foreign-operation')[0], set()
-                )
+                for experiment, operation in (
+                    ('foreign-experiment', 'io_compose'),
+                    ('experiment-one', 'foreign-operation'),
+                ):
+                    self.assertEqual(usage._operation_references(experiment, operation)[0], set())
 
 
 if __name__ == '__main__':

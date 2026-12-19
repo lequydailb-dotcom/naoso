@@ -199,7 +199,7 @@ setTimeout(() => {
       en['nv.tab.me'],
   );
   const keys = new Set(
-    [...(read('dashboard/tasks-stats.js') + js).matchAll(/"(nv\.sta\.[a-z0-9_]+)"/g)].map(
+    [...(read('dashboard/tasks-stats.js') + js).matchAll(/["'](nv\.sta\.[a-z0-9_]+)["']/g)].map(
       (m) => m[1],
     ),
   );

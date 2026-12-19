@@ -77,9 +77,9 @@ check(
 // ---- 2. the component ----
 check(
   'mouse wheel zooms around the pointer, trackpad pinch (ctrl+wheel) too, page does not scroll',
-  /addEventListener\("wheel", onWheel, \{ passive: false \}\)/.test(PZS) &&
-    /e\.preventDefault\(\)/.test(PZS) &&
-    /e\.ctrlKey \? 0\.01 : 0\.002/.test(PZS),
+  /addEventListener\(['"]wheel['"], onWheel, \{ passive: false \}\)/.test(PZS) &&
+    /evt\.preventDefault\(\)/.test(PZS) &&
+    /evt\.ctrlKey \? 0\.01 : 0\.002/.test(PZS),
 );
 check(
   'pointer events: one pointer pans, two pinch, touch-action none so the phone hands the gestures over',
@@ -89,21 +89,23 @@ check(
 );
 check(
   'double click and double tap zoom in 2x or back to fit',
-  /addEventListener\("dblclick", onDbl\)/.test(PZS) &&
-    /t - lastTap < 320/.test(PZS) &&
+  /\[['"]dblclick['"], onDbl\]/.test(PZS) &&
+    /t - lastTap < DOUBLE_TAP_MS/.test(PZS) &&
+    /DOUBLE_TAP_MS = 320;/.test(PZS) &&
     /zoomBy\(2, px, py\)/.test(PZS),
 );
 check(
   'bar: zoom out, percent, zoom in, fit; labels in both languages',
-  /data-pz="out"/.test(PZS) &&
-    /data-pz="in"/.test(PZS) &&
-    /data-pz="fit"/.test(PZS) &&
+  /data-pz="' \+/.test(PZS) &&
+    /barButton\('out', 'pz\.out'/.test(PZS) &&
+    /barButton\('in', 'pz\.in'/.test(PZS) &&
+    /barButton\('fit', 'pz\.fit'/.test(PZS) &&
     ['pz.in', 'pz.out', 'pz.fit'].every((k) => VI[k] && EN[k]) &&
     /\.nt-pz-bar button \{ width: 36px; height: 36px;/.test(CSS),
 );
 check(
   'refits when the box changes size until the user zooms',
-  /new ResizeObserver/.test(PZS) && /ro\.disconnect\(\)/.test(PZS),
+  /new ResizeObserver/.test(PZS) && /watcher\.disconnect\(\)/.test(PZS),
 );
 
 // ---- 3. wiring ----

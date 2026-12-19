@@ -51,9 +51,9 @@ const lechSac = (a, b) => {
 };
 
 // ---- Đọc bảng màu thẳng từ mã nguồn ----
-const blk = pet.slice(pet.indexOf('var PALETTES = {'), pet.indexOf('// Cỡ pet.'));
+const blk = pet.slice(pet.indexOf('var PALETTES = {'), pet.indexOf('// END OF CATALOGUE'));
 const re =
-  /(\w+):\s*\{ key: "pet\.color\.(\w+)",\s*sun: \["(#\w{6})", "(#\w{6})", "(#\w{6})"\], moon: \["(#\w{6})", "(#\w{6})", "(#\w{6})"\] \}/g;
+  /(\w+): tones\(\s*'pet\.color\.(\w+)',\s*'(#\w{6}) (#\w{6}) (#\w{6})',\s*'(#\w{6}) (#\w{6}) (#\w{6})',?\s*\)/g;
 const bang = [...blk.matchAll(re)].map((m) => ({
   ten: m[1],
   key: m[2],
@@ -136,11 +136,11 @@ const cung = new Set(
 check('màu no sắc phủ ít nhất 5 trong 6 cung của vòng màu', cung.size >= 5, `phủ ${cung.size}/6`);
 
 // ---- 5. Màu mắt ----
-const matBlk = pet.slice(pet.indexOf('var MAU_MAT = {'));
+const matBlk = pet.slice(pet.indexOf('const EYE_COLORS = {'));
 const mats = [
   ...matBlk
     .slice(0, matBlk.indexOf('};'))
-    .matchAll(/(\w+):\s*\{ key: "(pet\.eye\.\w+)",\s*mau: "(#\w{6})" \}/g),
+    .matchAll(/(\w+):\s*\{ key: '(pet\.eye\.\w+)',\s*mau: '(#\w{6})' \}/g),
 ].map((m) => [m[1], m[3], m[2]]);
 check(
   'mỗi màu mắt mang đúng khoá i18n của tên nó',
@@ -152,7 +152,10 @@ check(
   mats.map((m) => m[0]).join(',') === 'den,trang',
   mats.map((m) => m[0]).join(','),
 );
-check('có ô màu mắt tự chọn', /oTuChon\("eye"/.test(pet) && /data-pet-eye-color-hex/.test(pet));
+check(
+  'có ô màu mắt tự chọn',
+  /customSwatch\(\s*'eye'/.test(pet) && /hexField\('eye'/.test(pet) && /\$\{colorAttr\(kind\)\}-hex/.test(pet),
+);
 // Con ngươi phải ĐỌC RA là con ngươi trên thân sáng nhất. Nhạt quá là mặt trống trơn.
 const matNhat = mats.filter(([, hex]) => hls(hex).l > 0.62 && hex.toLowerCase() !== '#ffffff');
 check(
@@ -166,9 +169,10 @@ check(
 // qua chính khoá của màu - đúng cách hàng bảng màu vẫn làm.
 check(
   'nhãn màu mắt tra qua khoá của màu, không viết cứng và không ghép chuỗi',
-  /t\(\(MAU_MAT\[v\.eye\] \|\| MAU_MAT\.den\)\.key\)/.test(pet) &&
-    /t\(MAU_MAT\[k\]\.key\)/.test(pet) &&
-    !/t\("pet\.eye\." \+/.test(consoleJs + pet),
+  /tr\(\(EYE_COLORS\[look\.eye\] \|\| EYE_COLORS\.den\)\.key\)/.test(pet) &&
+    /tr\(EYE_COLORS\[name\]\.key\)/.test(pet) &&
+    !/t\("pet\.eye\." \+/.test(consoleJs) &&
+    !/tr?\(['"]pet\.eye\.['"] \+/.test(pet),
 );
 const thieu = [];
 for (const p of bang)

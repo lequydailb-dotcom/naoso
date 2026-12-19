@@ -1,20 +1,21 @@
-"""Nhật ký hội thoại khách của từng bot, và thống kê CÂU BOT TRẢ LỜI KHÔNG NỔI.
+"""Per-bot log of customer conversations, plus the list of questions the bot could not answer.
 
-Thứ hai mới là lý do module này tồn tại. Nhật ký thì hay, nhưng danh sách câu bot bí là thứ có
-giá trị kinh doanh trực tiếp: nó chỉ ĐÚNG chỗ tài liệu của chủ đang thiếu, bằng lời của chính
-khách hàng. Chủ đọc xong biết cần viết thêm cái gì vào brain, thay vì đoán.
+That list is the real reason this module exists. A log is nice to have, but the questions a bot
+got stuck on point straight at what the owner's documents are missing, in the customer's own
+words, so the owner knows what to add to the brain instead of guessing.
 
-Vì sao là JSONL riêng chứ không nhét vào kho phiên (`sessions`):
+Why a separate JSONL file instead of the shared session store:
 
-  - Kho phiên đã lưu ĐỦ nội dung hội thoại rồi (kênh `bot:<slug>`), nên chép lại là thừa. Thứ
-    thiếu là mấy cờ mà chỉ lúc chạy mới biết: lượt này có tìm được tài liệu không, có chuyển
-    người thật không. Bảng phiên không có chỗ cho chúng, và thêm cột vào bảng dùng chung chỉ
-    để phục vụ một tính năng là cách làm bảng phình ra không kiểm soát được.
-  - Nhật ký này CẮT BỚT theo trần dòng. Dữ liệu tự hết hạn không nên nằm chung với dữ liệu
-    người dùng mong đợi là còn mãi.
+- The session store already keeps the whole conversation (channel `bot:<slug>`); copying it
+  again would be waste. What it lacks are flags only known while a turn runs: were documents
+  found, was the chat passed to a person. Adding columns to a shared table for one feature makes
+  that table grow without control.
+- This log is trimmed to a line ceiling. Data that expires on its own should not sit next to
+  data people expect to keep forever.
 
-Ghi bằng append nên một dòng hỏng không kéo theo dòng khác, và đọc thì bỏ qua dòng hỏng.
+Lines are appended, so one broken line never spoils the others, and reading skips broken lines.
 """
+
 from __future__ import annotations
 
 import json
@@ -29,200 +30,224 @@ from typing import Any, Dict, List
 
 from config import STATE_DIR
 
-THU_MUC = STATE_DIR / "chatbot-logs"
+THU_MUC = STATE_DIR / 'chatbot-logs'
 
-MAX_DONG = 2_000        # trần mỗi bot; quá thì cắt phần cũ nhất
-CAT_XUONG = 1_500       # cắt thì cắt hẳn xuống mức này, đừng cắt một dòng mỗi lần
-MAX_CHU = 2_000         # trần độ dài câu hỏi/câu trả lời lưu lại
+_LINE_CEILING = 2_000  # lines kept per bot before the oldest ones are cut
+_TRIM_TO = 1_500  # a trim goes all the way down to this, not one line at a time
+_TEXT_CEILING = 2_000  # longest question or answer stored
+_CHEAP_SIZE_CHECK = 200_000  # bytes; below this the file cannot exceed the line ceiling
 
-_lock = threading.Lock()
+_write_lock = threading.Lock()
 
 
 def _path(bot_id: str) -> Path:
-    an = re.sub(r"[^A-Za-z0-9_-]", "", str(bot_id or ""))[:64] or "khong-ten"
-    return THU_MUC / f"{an}.jsonl"
+    safe = re.sub(r'[^A-Za-z0-9_-]', '', str(bot_id or ''))[:64]
+    return THU_MUC / ((safe or 'khong-ten') + '.jsonl')
 
 
-def _cat(v: Any) -> str:
-    return str(v or "")[:MAX_CHU]
+def _text(rec: dict, key: str, limit: int | None = None, default: str = '') -> str:
+    value = str(rec.get(key) or default)
+    return value if limit is None else value[:limit]
 
 
-def ghi(bot_id: str, rec: dict) -> None:
-    """Thêm một lượt. Nuốt mọi lỗi: nhật ký hỏng thì cùng lắm mất thống kê, KHÔNG được làm
-    gãy câu trả lời cho khách đang chờ."""
-    try:
-        d = {
-            "ts": time.time(),
-            "chat_id": str(rec.get("chat_id") or ""),
-            "chat_type": str(rec.get("chat_type") or ""),
-            "user_name": str(rec.get("user_name") or "")[:80],
-            "hoi": _cat(rec.get("hoi")),
-            "dap": _cat(rec.get("dap")),
-            # Lý do KỸ THUẬT khi lượt gãy (engine lỗi, hết quota, chưa cấu hình...). Khách chỉ
-            # nhận một câu xin lỗi chung, nên nếu không giữ ở đây thì không còn chỗ nào cho chủ
-            # biết vì sao bot im - đúng ca đã xảy ra thật.
-            "loi": str(rec.get("loi") or "")[:500],
-            "co_tai_lieu": bool(rec.get("co_tai_lieu")),
-            "nguon": [str(x)[:200] for x in (rec.get("nguon") or [])][:8],
-            "chuyen_nguoi": bool(rec.get("chuyen_nguoi")),
-            "bi": bool(rec.get("bi")),
-            # Mức quyền lượt này CHẠY THẬT, không phải mức đang đặt trong cấu hình lúc đọc lại
-            # nhật ký. Hai thứ đó lệch nhau ngay khi chủ hạ mức sau một sự cố, và lúc soi lại
-            # "hôm đó bot làm gì" thì cái cần biết là mức lúc ĐÓ.
-            "muc_quyen": str(rec.get("muc_quyen") or "suggest")[:20],
-            # Lượt chạy được nhưng KHÔNG đúng như chủ đặt. Khác `loi` (lượt gãy hẳn) ở chỗ
-            # người đang hỏi vẫn nhận được câu trả lời tử tế - chỉ chủ mới cần biết là nó chạy
-            # thiếu quyền. Tách hẳn hai trường vì `loi` còn kéo theo bộ đếm bí và gọi người trực.
-            "canh_bao": str(rec.get("canh_bao") or "")[:500],
-            # Bot CHỌN không trả lời tin này (chế độ Tự đánh giá loại, hay Agent viết [IM_LANG]).
-            # Là mã lý do ngắn, rỗng nghĩa là một lượt trả lời bình thường. Cần tách hẳn vì
-            # những dòng này không phải "lượt bot trả lời": để chúng vào `tom_tat` thì mẫu số của
-            # tỉ lệ bí phình lên và thẻ bot báo bot ổn hơn thực tế.
-            "bo_qua": str(rec.get("bo_qua") or "")[:40],
-        }
-        p = _path(bot_id)
-        with _lock:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(d, ensure_ascii=False) + "\n")
-            _cat_bot(p)
-    except Exception as e:
-        print(f"[chatbot log] {e}", file=sys.stderr)
+def _flag(rec: dict, key: str) -> bool:
+    return bool(rec.get(key))
 
 
-def _cat_bot(p: Path) -> None:
-    """Cắt phần cũ khi file quá dài. Gọi trong _lock."""
-    try:
-        if p.stat().st_size < 200_000:
-            return                      # ước lượng rẻ, khỏi đọc file mỗi lượt
-        dong = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        if len(dong) <= MAX_DONG:
-            return
-        tmp = p.with_suffix(".jsonl.tmp")
-        tmp.write_text("\n".join(dong[-CAT_XUONG:]) + "\n", encoding="utf-8")
-        os.replace(tmp, p)
-    except Exception as e:
-        print(f"[chatbot log cắt] {e}", file=sys.stderr)
-
-
-def _nap(bot_id: str) -> List[dict]:
-    p = _path(bot_id)
-    try:
-        raw = p.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return []
-    except Exception as e:
-        print(f"[chatbot log đọc] {e}", file=sys.stderr)
-        return []
-    ra = []
-    for dong in raw.splitlines():
-        dong = dong.strip()
-        if not dong:
-            continue
-        try:
-            ra.append(json.loads(dong))
-        except Exception:
-            continue        # một dòng hỏng không được làm mất cả nhật ký
-    return ra
-
-
-def doc(bot_id: str, limit: int = 50) -> List[dict]:
-    """Các lượt gần nhất, MỚI TRƯỚC."""
-    n = max(1, min(int(limit or 50), 500))
-    return list(reversed(_nap(bot_id)))[:n]
-
-
-def _chuan(s: str) -> str:
-    """Chuẩn hoá câu hỏi để gom trùng: bỏ dấu, bỏ chữ hoa, bỏ dấu câu. "Giá bao nhiêu?" và
-    "gia bao nhieu" là MỘT câu khách hỏi, đếm thành hai thì không thấy được nó hỏi nhiều."""
-    s = unicodedata.normalize("NFD", str(s or "").lower())
-    s = "".join(c for c in s if unicodedata.category(c) != "Mn").replace("đ", "d")
-    return re.sub(r"[^a-z0-9]+", " ", s).strip()
-
-
-def lo_hong(bot_id: str, limit: int = 30) -> List[dict]:
-    """Câu bot trả lời không nổi, gom trùng và xếp theo SỐ LẦN HỎI giảm dần.
-
-    Xếp theo số lần chứ không theo thời gian: thứ đáng viết tài liệu bổ sung trước là thứ
-    nhiều khách hỏi nhất, không phải thứ vừa mới hỏi.
-    """
-    gom: Dict[str, dict] = {}
-    for r in _nap(bot_id):
-        # Lượt GÃY cũng có bi=True (bot đúng là không trả lời được), nhưng nó không phải chỗ
-        # tài liệu thiếu - nó là bot hỏng. Để lẫn vào đây thì danh sách "viết thêm tài liệu"
-        # đầy dòng lỗi kỹ thuật, và chủ đi sửa nhầm chỗ. Lượt gãy xem ở tab Hội thoại.
-        if not r.get("bi") or r.get("loi"):
-            continue
-        k = _chuan(r.get("hoi"))
-        if not k:
-            continue
-        g = gom.setdefault(k, {"hoi": r.get("hoi") or "", "lan": 0, "lan_cuoi": 0.0,
-                               "chuyen_nguoi": 0})
-        g["lan"] += 1
-        # `>=` chứ không phải `>`: đồng hồ hệ thống trên Windows nhảy theo bước ~15ms, nên hai
-        # lượt sát nhau rất hay có ts BẰNG NHAU và lúc đó `>` giữ lại bản CŨ. Bản ghi nằm sau
-        # trong file thì mới hơn - `_nap` đọc theo đúng thứ tự ghi vào - nên khi ts hoà thì lấy
-        # bản sau. Không sửa chỗ này thì "giữ bản gần nhất" đúng hay sai tuỳ may rủi từng lần.
-        if (r.get("ts") or 0) >= g["lan_cuoi"]:
-            g["lan_cuoi"] = r.get("ts") or 0
-            g["hoi"] = r.get("hoi") or g["hoi"]      # giữ bản gần nhất, có dấu đầy đủ hơn
-        if r.get("chuyen_nguoi"):
-            g["chuyen_nguoi"] += 1
-    ra = sorted(gom.values(), key=lambda g: (-g["lan"], -g["lan_cuoi"]))
-    return ra[:max(1, min(int(limit or 30), 200))]
-
-
-def tom_tat(bot_id: str) -> dict:
-    """Vài con số cho thẻ bot. Đọc cả file nên đừng gọi trong vòng lặp danh sách."""
-    tat_ca = _nap(bot_id)
-    if not tat_ca:
-        return {"luot": 0, "bi": 0, "chuyen_nguoi": 0, "ty_le_bi": 0.0, "lan_cuoi": 0.0,
-                "bo_qua": 0}
-    # Dòng bỏ qua (`bo_qua`) không phải lượt trả lời: đếm riêng, không vào luot/bi/ty_le_bi.
-    rs = [r for r in tat_ca if not r.get("bo_qua")]
-    n_bo = len(tat_ca) - len(rs)
-    bi = sum(1 for r in rs if r.get("bi"))
+def _record(rec: dict, now: float) -> Dict[str, Any]:
+    sources = [str(item)[:200] for item in rec.get('nguon') or []]
     return {
-        "luot": len(rs),
-        "bi": bi,
-        "chuyen_nguoi": sum(1 for r in rs if r.get("chuyen_nguoi")),
-        "ty_le_bi": round(100.0 * bi / len(rs), 1) if rs else 0.0,
-        "lan_cuoi": max((r.get("ts") or 0) for r in tat_ca),
-        "bo_qua": n_bo,
+        'ts': now,
+        'chat_id': _text(rec, 'chat_id'),
+        'chat_type': _text(rec, 'chat_type'),
+        'user_name': _text(rec, 'user_name', 80),
+        'hoi': _text(rec, 'hoi', _TEXT_CEILING),
+        'dap': _text(rec, 'dap', _TEXT_CEILING),
+        # Technical cause of a broken turn (engine error, quota, missing setup). The customer only
+        # sees a generic apology, so this is the one place the owner can learn why the bot went
+        # quiet; that exact case has happened.
+        'loi': _text(rec, 'loi', 500),
+        'co_tai_lieu': _flag(rec, 'co_tai_lieu'),
+        'nguon': sources[:8],
+        'chuyen_nguoi': _flag(rec, 'chuyen_nguoi'),
+        'bi': _flag(rec, 'bi'),
+        # The permission level this turn REALLY ran with, not whatever the config says when the
+        # log is read later. They differ as soon as the owner lowers it after an incident, and
+        # reviewing "what did the bot do that day" needs the level of that day.
+        'muc_quyen': _text(rec, 'muc_quyen', 20, 'suggest'),
+        # The turn worked but not the way the owner set it up. Unlike `loi`, the person asking
+        # still got a proper answer; only the owner needs to hear it ran short of permissions.
+        # Kept apart because `loi` also feeds the stuck counter and calls the person on duty.
+        'canh_bao': _text(rec, 'canh_bao', 500),
+        # The bot CHOSE not to answer (Auto-judge dropped it, or the Agent wrote [IM_LANG]): a
+        # short reason code, empty for a normal answered turn. These rows are not answered turns;
+        # counting them in `tom_tat` would inflate the stuck-rate denominator and make the card
+        # look healthier than it is.
+        'bo_qua': _text(rec, 'bo_qua', 40),
     }
 
 
-def xoa(bot_id: str) -> None:
-    """Xoá nhật ký của một bot. Gọi khi xoá bot - giữ lại nhật ký của một bot không còn tồn
-    tại thì không ai đọc được nữa mà vẫn nằm trên đĩa."""
+def ghi(bot_id: str, rec: dict) -> None:
+    """Append one turn. Every error is swallowed: a broken log costs at most some statistics, it
+    must never break the answer a customer is waiting for."""
     try:
-        _path(bot_id).unlink()
+        line = json.dumps(_record(rec, time.time()), ensure_ascii=False) + '\n'
+        target = _path(bot_id)
+        with _write_lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('a', encoding='utf-8') as handle:
+                handle.write(line)
+            _trim(target)
+    except Exception as exc:
+        print(f'[chatbot log] {exc}', file=sys.stderr)
+
+
+def _trim(target: Path) -> None:
+    """Drop the oldest lines once the file is too long. Caller holds _write_lock."""
+    try:
+        # The size check is cheap and spares reading the whole file on every turn.
+        if target.stat().st_size >= _CHEAP_SIZE_CHECK:
+            lines = target.read_text(encoding='utf-8', errors='replace').splitlines()
+            if len(lines) > _LINE_CEILING:
+                scratch = target.with_suffix('.jsonl.tmp')
+                scratch.write_text('\n'.join(lines[-_TRIM_TO:]) + '\n', encoding='utf-8')
+                os.replace(scratch, target)
+    except Exception as exc:
+        print(f'[chatbot log cắt] {exc}', file=sys.stderr)
+
+
+def _nap(bot_id: str) -> List[dict]:
+    """Every logged turn of the bot, oldest first; unreadable lines are skipped."""
+    try:
+        raw = _path(bot_id).read_text(encoding='utf-8', errors='replace')
     except FileNotFoundError:
-        pass
-    except Exception as e:
-        print(f"[chatbot log xoá] {e}", file=sys.stderr)
+        return []
+    except Exception as exc:
+        print(f'[chatbot log đọc] {exc}', file=sys.stderr)
+        return []
+    parsed = (_parse_line(line) for line in raw.splitlines() if line.strip())
+    return [turn for turn in parsed if turn is not _DAMAGED]
+
+
+_DAMAGED = object()
+
+
+def _parse_line(line: str) -> Any:
+    # One damaged line must not cost the whole log: it comes back as _DAMAGED and is dropped.
+    try:
+        return json.loads(line.strip())
+    except Exception:
+        return _DAMAGED
+
+
+def _clamp(value: Any, fallback: int, ceiling: int) -> int:
+    return max(1, min(int(value or fallback), ceiling))
+
+
+def doc(bot_id: str, limit: int = 50) -> List[dict]:
+    """The latest turns, NEWEST first."""
+    turns = _nap(bot_id)
+    turns.reverse()
+    return turns[: _clamp(limit, 50, 500)]
+
+
+def _fold(text: str) -> str:
+    """Question key for grouping: no accents, no case, no punctuation. "Giá bao nhiêu?" and
+    "gia bao nhieu" are ONE question; counting them twice hides how often it is asked."""
+    decomposed = unicodedata.normalize('NFD', str(text or '').lower())
+    bare = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return re.sub(r'[^a-z0-9]+', ' ', bare.replace('đ', 'd')).strip()
+
+
+def lo_hong(bot_id: str, limit: int = 30) -> List[dict]:
+    """Questions the bot could not answer, grouped, MOST ASKED first.
+
+    Ordered by count, not by time: the document worth writing first is the one most customers
+    need, not the one asked a minute ago.
+    """
+    groups: Dict[str, dict] = {}
+    for turn in _nap(bot_id):
+        # A BROKEN turn also has bi=True (the bot really did not answer), but it says nothing
+        # about missing documents: the bot itself failed. Mixed in here, the "write more docs"
+        # list fills with technical errors and the owner fixes the wrong thing. Broken turns are
+        # shown on the Conversations tab.
+        countable = turn.get('bi') and not turn.get('loi')
+        key = _fold(turn.get('hoi')) if countable else ''
+        if not key:
+            continue
+        group = groups.get(key)
+        if group is None:
+            group = {'hoi': turn.get('hoi') or '', 'lan': 0, 'lan_cuoi': 0.0, 'chuyen_nguoi': 0}
+            groups[key] = group
+        group['lan'] += 1
+        stamp = turn.get('ts') or 0
+        # `>=`, not `>`: the Windows clock moves in ~15 ms steps, so close turns often share a
+        # timestamp, and `>` would keep the OLDER one. Later lines in the file are newer (_nap
+        # keeps write order), so on a tie the later wins. The newest wording usually has the
+        # fullest accents too.
+        if stamp >= group['lan_cuoi']:
+            group['lan_cuoi'] = stamp
+            group['hoi'] = turn.get('hoi') or group['hoi']
+        if turn.get('chuyen_nguoi'):
+            group['chuyen_nguoi'] += 1
+    ranked = sorted(groups.values(), key=lambda item: (-item['lan'], -item['lan_cuoi']))
+    return ranked[: _clamp(limit, 30, 200)]
+
+
+def tom_tat(bot_id: str) -> dict:
+    """A few numbers for the bot card. Reads the whole file, so keep it out of list loops."""
+    turns = _nap(bot_id)
+    if not turns:
+        return dict(luot=0, bi=0, chuyen_nguoi=0, ty_le_bi=0.0, lan_cuoi=0.0, bo_qua=0)
+    # Skipped rows (`bo_qua`) are not answered turns: counted on their own, outside luot/bi/rate.
+    answered = [turn for turn in turns if not turn.get('bo_qua')]
+    stuck = len([turn for turn in answered if turn.get('bi')])
+    handed = len([turn for turn in answered if turn.get('chuyen_nguoi')])
+    rate = round(stuck * 100.0 / len(answered), 1) if answered else 0.0
+    return dict(
+        luot=len(answered),
+        bi=stuck,
+        chuyen_nguoi=handed,
+        ty_le_bi=rate,
+        lan_cuoi=max(turn.get('ts') or 0 for turn in turns),
+        bo_qua=len(turns) - len(answered),
+    )
+
+
+def xoa(bot_id: str) -> None:
+    """Delete a bot's log, called when the bot is deleted: nobody can read the log of a bot that
+    no longer exists, so it should not linger on disk."""
+    try:
+        _path(bot_id).unlink(missing_ok=True)
+    except Exception as exc:
+        print(f'[chatbot log xoá] {exc}', file=sys.stderr)
+
+
+def _latest(bot_id: str, key: str) -> str:
+    turns = _nap(bot_id)
+    if not turns:
+        return ''
+    return str(turns[-1].get(key) or '')
 
 
 def loi_gan_nhat(bot_id: str) -> str:
-    """Lý do kỹ thuật của lượt GÃY gần nhất, hoặc '' nếu lượt gần nhất chạy được.
+    """Technical cause of the latest turn when it BROKE, '' when that turn worked.
 
-    Cho thẻ bot ở trang Chatbot. Trạng thái poller (đang chạy / lỗi) KHÔNG nói lên chuyện này:
-    poller vẫn "đang chạy" ngon lành trong khi mọi lượt trả lời đều gãy vì model không gọi
-    được. Nhìn thẻ thấy chấm xanh mà khách thì nhận toàn câu xin lỗi - đúng ca đã xảy ra.
+    For the bot card on the Chatbot page. The poller state says nothing about this: it can be
+    "running" happily while every answer fails because the model cannot be reached, so the card
+    shows a green dot while customers only get apologies, which really happened.
 
-    Chỉ soi lượt GẦN NHẤT: lỗi đã sửa xong thì thẻ phải sạch ngay, không treo cảnh báo cũ.
+    Only the LATEST turn counts: once a fault is fixed the card must clear at once.
     """
-    rs = _nap(bot_id)
-    return str(rs[-1].get("loi") or "") if rs else ""
+    return _latest(bot_id, 'loi')
 
 
 def canh_bao_gan_nhat(bot_id: str) -> str:
-    """Lượt gần nhất chạy được nhưng KHÔNG đúng mức chủ đặt, hoặc '' nếu mọi thứ đúng.
+    """The latest turn worked but NOT at the level the owner set; '' when all is as set.
 
-    Tách khỏi `loi_gan_nhat` vì hai chuyện khác hẳn nhau và sửa khác nhau: `loi` là bot gãy
-    (đổi engine, nạp lại token), còn cái này là bot vẫn trả lời tử tế nhưng chạy thiếu quyền
-    (đổi engine, đấu thêm nguồn, hoặc hạ mức cho khỏi hiểu nhầm). Gộp một chỗ thì thẻ báo sai
-    loại việc, và chủ đi sửa nhầm hướng.
+    Separate from `loi_gan_nhat` because the two are fixed differently: `loi` means the bot broke
+    (switch engine, reload a token), this means it answered properly with fewer permissions
+    (switch engine, connect a source, or lower the level so nobody is misled). One shared field
+    would report the wrong kind of problem and send the owner the wrong way.
     """
-    rs = _nap(bot_id)
-    return str(rs[-1].get("canh_bao") or "") if rs else ""
+    return _latest(bot_id, 'canh_bao')

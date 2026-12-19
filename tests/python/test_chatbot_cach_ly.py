@@ -217,7 +217,7 @@ _ham = _SRC[_SRC.index('async def _bot_tra_loi(') : _SRC.index('def _bot_stream_
 # Lượt gửi đi là `gui` (messages kèm ảnh khách gửi, xem `_bot_gan_anh`), nên canh ngay trong thân hàm.
 check(
     'bot đi đường không tool (_api_stream), không phải đường có tool (_api_stream_mcp)',
-    '_api_stream(prov, api_key, api_model, gui, reasoning)' in _ham,
+    '_api_stream(prov, api_key, api_model, batch, reasoning)' in _ham,
 )
 for cam in (
     '_api_stream_mcp',
@@ -314,7 +314,7 @@ _ren = _SRC[_SRC.index('async def _tg_answer_engine') :]
 _ren = _ren[: _ren.index('return await _bot_tra_loi(')]
 check(
     'rẽ sang đường có tool CHỈ khi mức nằm trong danh sách đã khai',
-    'if _muc in chatbot_store.MUC_CO_TOOL:' in _ren,
+    'if bot_level in chatbot_store.MUC_CO_TOOL:' in _ren,
 )
 
 # _api_stream phục vụ đủ TÁM provider, kể cả hai gói subscription - nên không con nào phải mở

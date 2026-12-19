@@ -470,9 +470,9 @@ check(
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'the chat turn gives a model to each assistant it made, and names it in the receipt line',
-    'if _it.get("kind") == "agent" and _it.get("act") == "new":' in src
+    'if entry.get("kind") != "agent" or entry.get("act") != "new":' in src
     and '_apply_auto_agent_model,' in src
-    and "_it[\"title\"] = f\"{_it.get('title') or _it['id']} · {_am['model']}\"" in src,
+    and "entry[\"title\"] = f\"{entry.get('title') or entry['id']} · {picked['model']}\"" in src,
 )
 
 # A team chat

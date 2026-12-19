@@ -1,5 +1,9 @@
-"""Owner routes for activation (M2E), canaries (M3), routing descriptions (M4), agent procedures (M5), bundles (M6),
-Team trials and recipe transfers (M7), governance, export and import (M8)."""
+"""HTTP routes the owner uses to put improvements into service and take them out again.
+
+Covered here: skill activations (M2E), canaries (M3), routing descriptions (M4), agent procedures (M5),
+bundles (M6), Team trials and recipe transfers (M7), governance plus export and import (M8), self-learning
+runs, and automatic learning from chat.
+"""
 
 from __future__ import annotations
 
@@ -16,54 +20,75 @@ from improvement_blobs import AssetUnavailable
 from improvement_store import ConflictError, SchemaError
 from resonance_store import Principal
 
+# Failures a route turns into a JSON error instead of a 500.
 _ERRORS = (ValueError, PermissionError, AssetUnavailable, SchemaError, OSError, sqlite3.Error)
-# Where an applied overlay is served: the in-process naota_use_skill of API engines in the
-# assistant's own dashboard chat. CLI engines also read .claude/skills natively.
+
+# Which engines see an applied skill overlay: the in-process naota_use_skill of the API engines in the
+# assistant's own dashboard chat. CLI engines read .claude/skills by themselves.
 _COVERAGE = {
     'served': ['api_engines'],
     'not_served': ['claude_code', 'codex', 'grok', 'antigravity'],
 }
-# An agent procedure is prompt text, so every engine gets it on the surfaces the owner chose. Goals and
-# customer chatbots never load the assistant prompt.
+# An agent procedure is prompt text, so every engine receives it on the surfaces the owner picked. Goals and
+# customer chatbots never load the assistant prompt, so they are out.
 _AGENT_COVERAGE = {
     'served': ['dm', 'team', 'kanban', 'workflow'],
     'not_served': ['goals', 'chatbots'],
 }
+_ROUTING_COVERAGE = {
+    'served': ['main_chat_api_engines'],
+    'not_served': ['assistant_chats', 'claude_code', 'codex'],
+}
+_AUTO_LEARNING_RUN = re.compile(r'alr_[0-9a-f]{16}')
 
 
 @dataclass
 class ActivationApiDeps:
-    activations: Callable  # () -> improvement_activation.Activations (write store)
+    # Factory of the write store's improvement_activation.Activations.
+    activations: Callable
     resolve_brain: Callable[[str], str]
-    read_store: Callable = (
-        lambda: True
-    )  # () -> installed read store or None; None means nothing to list
-    owner_session: Callable = (
-        lambda request: None
-    )  # request -> denial Response or None (browser session only)
-    canaries: Callable = None  # () -> improvement_canary.Canaries over the same write store
-    routing: Callable = None  # () -> improvement_routing.Routing over the same write store (M4)
-    agents: Callable = (
-        None  # () -> improvement_agent.AgentProcedures over the same write store (M5)
-    )
-    review_proposals: Callable = (
-        lambda agent_key: []
-    )  # open agent_review ideas of one assistant (drafts)
-    bundles: Callable = None  # () -> improvement_bundle.Bundles over the same write store (M6)
-    team_trials: Callable = None  # () -> improvement_team.TeamTrials (M7)
-    recipe_transfers: Callable = None  # () -> improvement_team.RecipeTransfers (M7)
-    governance: Callable = None  # () -> improvement_library.Governance (M8)
-    imports: Callable = None  # () -> improvement_library.Imports (M8)
+    # Returns the installed read store, or None on a fresh install (nothing to list yet).
+    read_store: Callable = lambda: True
+    # request -> a denial Response, or None when the caller holds an owner browser session.
+    owner_session: Callable = lambda request: None
+    # The remaining factories all work over the same write store; None turns the feature off.
+    canaries: Callable = None  # improvement_canary.Canaries (M3)
+    routing: Callable = None  # improvement_routing.Routing (M4)
+    agents: Callable = None  # improvement_agent.AgentProcedures (M5)
+    # agent_key -> open agent_review ideas (drafts) of that assistant.
+    review_proposals: Callable = lambda agent_key: []
+    bundles: Callable = None  # improvement_bundle.Bundles (M6)
+    team_trials: Callable = None  # improvement_team.TeamTrials (M7)
+    recipe_transfers: Callable = None  # improvement_team.RecipeTransfers (M7)
+    governance: Callable = None  # improvement_library.Governance (M8)
+    imports: Callable = None  # improvement_library.Imports (M8)
     export: Callable = None  # (principal, procedure_ids) -> package (M8)
-    loop_runs: Callable = None  # () -> improvement_loop_runs.LoopRuns (self-learning runs)
-    auto_learning: Callable = None  # () -> auto_learning.AutoLearner (automatic learning from chat)
+    loop_runs: Callable = None  # improvement_loop_runs.LoopRuns (self-learning runs)
+    auto_learning: Callable = None  # auto_learning.AutoLearner (learning from chat on its own)
 
 
 def _fail(error):
-    # A unique pointer race is a version conflict; other SQLite failures are unavailability.
+    """JSON error for a caught failure. Losing a unique-pointer race means someone else changed the
+    version first (a conflict); any other SQLite error means storage is unavailable."""
     if isinstance(error, sqlite3.IntegrityError):
         return _error(ConflictError('activation_scope_busy'))
-    return _error(OSError('storage_unavailable') if isinstance(error, sqlite3.Error) else error)
+    if isinstance(error, sqlite3.Error):
+        return _error(OSError('storage_unavailable'))
+    return _error(error)
+
+
+def _refuse(reason: str):
+    """A fresh-install answer that is an error rather than an empty list."""
+
+    def answer():
+        raise PermissionError(reason)
+
+    return answer
+
+
+def _empty(**fields):
+    """A fresh-install answer: `ok` plus the given empty fields."""
+    return lambda: {'ok': True, **fields}
 
 
 def register(app, deps: ActivationApiDeps):
@@ -71,305 +96,286 @@ def register(app, deps: ActivationApiDeps):
         root = await asyncio.to_thread(deps.resolve_brain, brain)
         return Principal('owner', 'owner', root)
 
-    async def not_bundled(principal, kind, pointer_id):
-        # M6: a bundle member leaves service only with its bundle, so the state is never half new.
-        if deps.bundles is not None and await asyncio.to_thread(deps.read_store) is not None:
-            service = await asyncio.to_thread(deps.bundles)
-            if await asyncio.to_thread(service.member_of, principal, kind, pointer_id):
-                raise ConflictError('bundle_member_revert_with_bundle')
+    async def nothing_installed() -> bool:
+        return await asyncio.to_thread(deps.read_store) is None
 
-    @app.get('/improvement-activations')
-    async def activation_list(brain: str = 'brain', target_id: str | None = None):
+    async def service(factory, label):
+        """Build one store service off the loop. A switched-off feature answers "<label>_unavailable";
+        `label` None means the factory is mandatory and never checked."""
+        if factory is None and label is not None:
+            raise PermissionError(f'{label}_unavailable')
+        return await asyncio.to_thread(factory)
+
+    async def shielded(work):
         try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                # Fresh install: never create the runtime database just to say "nothing applied".
-                return {'ok': True, 'activations': [], 'coverage': _COVERAGE}
-            service = await asyncio.to_thread(deps.activations)
-            # Record suspensions first so the owner sees the pointer the next turn will really use.
-            await asyncio.to_thread(service.reconcile, principal)
-            rows = await asyncio.to_thread(service.list, principal, target_id=target_id)
-            return {'ok': True, 'activations': rows, 'coverage': _COVERAGE}
+            return await work()
         except _ERRORS as error:
             return _fail(error)
 
-    @app.post('/improvement-activations')
-    async def activation_apply(request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
+    async def not_bundled(principal, kind, pointer_id):
+        # M6: a bundle member only leaves service together with its bundle, so state is never half new.
+        if deps.bundles is None or await nothing_installed():
+            return
+        bundle_service = await asyncio.to_thread(deps.bundles)
+        if await asyncio.to_thread(bundle_service.member_of, principal, kind, pointer_id):
+            raise ConflictError('bundle_member_revert_with_bundle')
+
+    def owner_read(brain, factory, label, when_empty, read):
+        """A GET for the owner: resolve the brain, answer `when_empty()` on a fresh install (skipped when
+        None), build the service, then `read(service, principal)`."""
+
+        async def work():
+            principal = await owner(brain)
+            if when_empty is not None and await nothing_installed():
+                return when_empty()
+            return await read(await service(factory, label), principal)
+
+        return shielded(work)
+
+    def owner_write(request, brain, required, factory, label, call, optional=None, before=None):
+        """A POST for the owner: browser-session check, brain, body fields, optional `before(principal)`
+        guard, service, then `call(service, principal, data)` on a worker thread."""
+
+        async def work():
+            denied = deps.owner_session(request)
+            if denied is not None:
                 return denied
             principal = await owner(brain)
-            data = await _body(
-                request, {'candidate_id', 'agent_slug', 'event_key'}, {'allocation_pct'}
-            )
-            service = await asyncio.to_thread(deps.activations)
-            result = await asyncio.to_thread(
-                service.apply,
+            data = await _body(request, required, optional)
+            if before is not None:
+                await before(principal)
+            target = await service(factory, label)
+            return await asyncio.to_thread(call, target, principal, data)
+
+        return shielded(work)
+
+    def run_id_guard(run_id):
+        async def check(_principal):
+            if not _AUTO_LEARNING_RUN.fullmatch(run_id):
+                raise ValueError('invalid_run')
+
+        return check
+
+    # ---- skill activations (M2E) -------------------------------------------------------------
+
+    @app.get('/improvement-activations')
+    async def activation_list(brain: str = 'brain', target_id: str | None = None):
+        async def read(activations, principal):
+            # Reconcile first: the owner then sees the pointer the next turn will actually use.
+            await asyncio.to_thread(activations.reconcile, principal)
+            rows = await asyncio.to_thread(activations.list, principal, target_id=target_id)
+            return {'ok': True, 'activations': rows, 'coverage': _COVERAGE}
+
+        # A fresh install must not create the runtime database just to report "nothing applied".
+        return await owner_read(
+            brain, deps.activations, None, _empty(activations=[], coverage=_COVERAGE), read
+        )
+
+    @app.post('/improvement-activations')
+    async def activation_apply(request: Request, brain: str = 'brain'):
+        def call(activations, principal, data):
+            applied = activations.apply(
                 principal,
                 data['candidate_id'],
                 data['agent_slug'],
                 event_key=data['event_key'],
                 allocation_pct=data.get('allocation_pct'),
             )
-            return {'ok': True, 'activation': result}
-        except _ERRORS as error:
-            return _fail(error)
+            return {'ok': True, 'activation': applied}
+
+        fields = {'candidate_id', 'agent_slug', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.activations, None, call, optional={'allocation_pct'}
+        )
 
     @app.post('/improvement-activations/{activation_id}/revert')
     async def activation_revert(activation_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, {'expected_generation', 'event_key'})
-            await not_bundled(principal, 'skill', activation_id)
-            service = await asyncio.to_thread(deps.activations)
-            result = await asyncio.to_thread(
-                service.revert,
+        def call(activations, principal, data):
+            reverted = activations.revert(
                 principal,
                 activation_id,
                 expected_generation=data['expected_generation'],
                 event_key=data['event_key'],
             )
-            return {'ok': True, 'activation': result}
-        except _ERRORS as error:
-            return _fail(error)
+            return {'ok': True, 'activation': reverted}
 
-    async def canaries():
-        if deps.canaries is None:
-            raise PermissionError('canary_unavailable')
-        return await asyncio.to_thread(deps.canaries)
+        async def guard(principal):
+            await not_bundled(principal, 'skill', activation_id)
 
-    async def write(request, brain, required, optional, call):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, required, optional)
-            return await asyncio.to_thread(call, await canaries(), principal, data)
-        except _ERRORS as error:
-            return _fail(error)
+        return await owner_write(
+            request,
+            brain,
+            {'expected_generation', 'event_key'},
+            deps.activations,
+            None,
+            call,
+            before=guard,
+        )
+
+    # ---- canaries and automatic scopes (M3) --------------------------------------------------
 
     @app.get('/improvement-canaries/{activation_id}')
     async def canary_summary(activation_id: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                raise PermissionError('canary_unavailable')
-            service = await canaries()
-            return {
-                'ok': True,
-                'canary': await asyncio.to_thread(service.summary, principal, activation_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(canaries, principal):
+            summary = await asyncio.to_thread(canaries.summary, principal, activation_id)
+            return {'ok': True, 'canary': summary}
+
+        return await owner_read(brain, deps.canaries, 'canary', _refuse('canary_unavailable'), read)
 
     @app.get('/improvement-pilot-reports/{report_id}')
     async def pilot_report(report_id: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                raise PermissionError('report_unavailable')
-            service = await canaries()
-            return {
-                'ok': True,
-                'pilot': await asyncio.to_thread(service.pilot_report, principal, report_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(canaries, principal):
+            report = await asyncio.to_thread(canaries.pilot_report, principal, report_id)
+            return {'ok': True, 'pilot': report}
+
+        return await owner_read(brain, deps.canaries, 'canary', _refuse('report_unavailable'), read)
 
     @app.post('/improvement-canaries/{activation_id}/verdicts')
     async def canary_verdict(activation_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'verdict': service.verdict(
-                    principal,
-                    activation_id,
-                    data['session_id'],
-                    data['message_id'],
-                    data['verdict'],
-                    reason=data.get('reason', ''),
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(canaries, principal, data):
+            verdict = canaries.verdict(
+                principal,
+                activation_id,
+                data['session_id'],
+                data['message_id'],
+                data['verdict'],
+                reason=data.get('reason', ''),
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'verdict': verdict}
 
-        return await write(
-            request, brain, {'session_id', 'message_id', 'verdict', 'event_key'}, {'reason'}, call
+        fields = {'session_id', 'message_id', 'verdict', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.canaries, 'canary', call, optional={'reason'}
         )
 
     @app.post('/improvement-canaries/{activation_id}/promote')
     async def canary_promote(activation_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'canary': service.promote(
-                    principal,
-                    activation_id,
-                    expected_generation=data['expected_generation'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(canaries, principal, data):
+            promoted = canaries.promote(
+                principal,
+                activation_id,
+                expected_generation=data['expected_generation'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'canary': promoted}
 
-        return await write(request, brain, {'expected_generation', 'event_key'}, set(), call)
+        fields = {'expected_generation', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.canaries, 'canary', call, optional=set()
+        )
 
     @app.get('/improvement-auto-scopes')
     async def auto_scopes(brain: str = 'brain', target_id: str | None = None):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'grants': []}
-            service = await canaries()
-            return {
-                'ok': True,
-                'grants': await asyncio.to_thread(service.grants, principal, target_id=target_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(canaries, principal):
+            grants = await asyncio.to_thread(canaries.grants, principal, target_id=target_id)
+            return {'ok': True, 'grants': grants}
+
+        return await owner_read(brain, deps.canaries, 'canary', _empty(grants=[]), read)
 
     @app.post('/improvement-auto-scopes')
     async def auto_scope_grant(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'grant': service.grant(
-                    principal,
-                    data['target_id'],
-                    data['agent_slug'],
-                    data['allocation_pct'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(canaries, principal, data):
+            granted = canaries.grant(
+                principal,
+                data['target_id'],
+                data['agent_slug'],
+                data['allocation_pct'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'grant': granted}
 
-        return await write(
-            request, brain, {'target_id', 'agent_slug', 'allocation_pct', 'event_key'}, set(), call
+        fields = {'target_id', 'agent_slug', 'allocation_pct', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.canaries, 'canary', call, optional=set()
         )
 
     @app.post('/improvement-auto-scopes/{grant_id}/revoke')
     async def auto_scope_revoke(grant_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'grant': service.revoke_grant(
-                    principal,
-                    grant_id,
-                    expected_generation=data['expected_generation'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(canaries, principal, data):
+            revoked = canaries.revoke_grant(
+                principal,
+                grant_id,
+                expected_generation=data['expected_generation'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'grant': revoked}
 
-        return await write(request, brain, {'expected_generation', 'event_key'}, set(), call)
+        fields = {'expected_generation', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.canaries, 'canary', call, optional=set()
+        )
 
-    async def routing():
-        if deps.routing is None:
-            raise PermissionError('routing_unavailable')
-        return await asyncio.to_thread(deps.routing)
+    # ---- routing descriptions (M4) -----------------------------------------------------------
 
     @app.get('/improvement-routing')
     async def routing_list(target_id: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'candidates': [], 'overlays': []}
-            service = await routing()
-            await asyncio.to_thread(service.reconcile, principal)
+        async def read(routing, principal):
+            await asyncio.to_thread(routing.reconcile, principal)
+            candidates = await asyncio.to_thread(routing.candidates, principal, target_id=target_id)
+            overlays = await asyncio.to_thread(routing.overlays, principal, target_id=target_id)
             return {
                 'ok': True,
-                'candidates': await asyncio.to_thread(
-                    service.candidates, principal, target_id=target_id
-                ),
-                'overlays': await asyncio.to_thread(
-                    service.overlays, principal, target_id=target_id
-                ),
-                'coverage': {
-                    'served': ['main_chat_api_engines'],
-                    'not_served': ['assistant_chats', 'claude_code', 'codex'],
-                },
+                'candidates': candidates,
+                'overlays': overlays,
+                'coverage': _ROUTING_COVERAGE,
             }
-        except _ERRORS as error:
-            return _fail(error)
 
-    async def routing_write(request, brain, required, call):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, required)
-            return await asyncio.to_thread(call, await routing(), principal, data)
-        except _ERRORS as error:
-            return _fail(error)
+        return await owner_read(
+            brain, deps.routing, 'routing', _empty(candidates=[], overlays=[]), read
+        )
 
     @app.post('/improvement-routing/evaluate')
     async def routing_evaluate(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'routing': service.evaluate(
-                    principal,
-                    data['target_id'],
-                    data['description'],
-                    data['cases'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(routing, principal, data):
+            evaluation = routing.evaluate(
+                principal,
+                data['target_id'],
+                data['description'],
+                data['cases'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'routing': evaluation}
 
-        return await routing_write(
-            request, brain, {'target_id', 'description', 'cases', 'event_key'}, call
-        )
+        fields = {'target_id', 'description', 'cases', 'event_key'}
+        return await owner_write(request, brain, fields, deps.routing, 'routing', call)
 
     @app.post('/improvement-routing/{candidate_id}/apply')
     async def routing_apply(candidate_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'overlay': service.apply(principal, candidate_id, event_key=data['event_key']),
-            }
+        def call(routing, principal, data):
+            overlay = routing.apply(principal, candidate_id, event_key=data['event_key'])
+            return {'ok': True, 'overlay': overlay}
 
-        return await routing_write(request, brain, {'event_key'}, call)
+        return await owner_write(request, brain, {'event_key'}, deps.routing, 'routing', call)
 
     @app.post('/improvement-routing-overlays/{overlay_id}/revert')
     async def routing_revert(overlay_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'overlay': service.revert(
-                    principal,
-                    overlay_id,
-                    expected_generation=data['expected_generation'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(routing, principal, data):
+            overlay = routing.revert(
+                principal,
+                overlay_id,
+                expected_generation=data['expected_generation'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'overlay': overlay}
 
-        return await routing_write(request, brain, {'expected_generation', 'event_key'}, call)
+        fields = {'expected_generation', 'event_key'}
+        return await owner_write(request, brain, fields, deps.routing, 'routing', call)
 
-    async def agents():
-        if deps.agents is None:
-            raise PermissionError('agent_procedures_unavailable')
-        return await asyncio.to_thread(deps.agents)
+    # ---- agent procedures (M5) ---------------------------------------------------------------
 
     @app.get('/improvement-agent-procedures')
     async def agent_procedure_list(agent: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {
-                    'ok': True,
-                    'procedures': [],
-                    'overlays': [],
-                    'review_proposals': [],
-                    'coverage': _AGENT_COVERAGE,
-                }
-            service = await agents()
-            await asyncio.to_thread(service.reconcile, principal)
-            procedures = await asyncio.to_thread(service.procedures, principal, agent)
-            keys = {row['agent_key'] for row in procedures}
-            overlays = [
-                row
-                for row in await asyncio.to_thread(service.overlays, principal)
-                if row['agent_key'] in keys
-            ]
-            key = await asyncio.to_thread(service.key, principal, agent)
-            proposals = await asyncio.to_thread(deps.review_proposals, key) if key else []
+        async def read(procedures_service, principal):
+            await asyncio.to_thread(procedures_service.reconcile, principal)
+            procedures = await asyncio.to_thread(procedures_service.procedures, principal, agent)
+            agent_keys = {row['agent_key'] for row in procedures}
+            every_overlay = await asyncio.to_thread(procedures_service.overlays, principal)
+            overlays = [row for row in every_overlay if row['agent_key'] in agent_keys]
+            agent_key = await asyncio.to_thread(procedures_service.key, principal, agent)
+            proposals = []
+            if agent_key:
+                proposals = await asyncio.to_thread(deps.review_proposals, agent_key)
             return {
                 'ok': True,
                 'procedures': procedures,
@@ -377,160 +383,121 @@ def register(app, deps: ActivationApiDeps):
                 'review_proposals': proposals,
                 'coverage': _AGENT_COVERAGE,
             }
-        except _ERRORS as error:
-            return _fail(error)
 
-    async def agent_write(request, brain, required, call):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, required)
-            return await asyncio.to_thread(call, await agents(), principal, data)
-        except _ERRORS as error:
-            return _fail(error)
+        when_empty = _empty(
+            procedures=[], overlays=[], review_proposals=[], coverage=_AGENT_COVERAGE
+        )
+        return await owner_read(brain, deps.agents, 'agent_procedures', when_empty, read)
 
     @app.post('/improvement-agent-procedures')
     async def agent_procedure_stage(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'procedure': service.stage(
-                    principal, data['agent'], data['text'], event_key=data['event_key']
-                ),
-            }
+        def call(procedures_service, principal, data):
+            staged = procedures_service.stage(
+                principal, data['agent'], data['text'], event_key=data['event_key']
+            )
+            return {'ok': True, 'procedure': staged}
 
-        return await agent_write(request, brain, {'agent', 'text', 'event_key'}, call)
+        fields = {'agent', 'text', 'event_key'}
+        return await owner_write(request, brain, fields, deps.agents, 'agent_procedures', call)
 
     @app.post('/improvement-agent-procedures/{procedure_id}/apply')
     async def agent_procedure_apply(procedure_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'overlay': service.apply(
-                    principal,
-                    procedure_id,
-                    data['surfaces'],
-                    owner_confirmed=data['owner_confirmed'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(procedures_service, principal, data):
+            overlay = procedures_service.apply(
+                principal,
+                procedure_id,
+                data['surfaces'],
+                owner_confirmed=data['owner_confirmed'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'overlay': overlay}
 
-        return await agent_write(request, brain, {'surfaces', 'owner_confirmed', 'event_key'}, call)
+        fields = {'surfaces', 'owner_confirmed', 'event_key'}
+        return await owner_write(request, brain, fields, deps.agents, 'agent_procedures', call)
 
     @app.post('/improvement-agent-overlays/{overlay_id}/revert')
     async def agent_overlay_revert(overlay_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
+        async def bundle_check():
+            denied = deps.owner_session(request)
+            if denied is not None:
                 return denied
             await not_bundled(await owner(brain), 'procedure', overlay_id)
-        except _ERRORS as error:
-            return _fail(error)
+            return None
 
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'overlay': service.revert(
-                    principal,
-                    overlay_id,
-                    expected_generation=data['expected_generation'],
-                    event_key=data['event_key'],
-                ),
-            }
+        stopped = await shielded(bundle_check)
+        if stopped is not None:
+            return stopped
 
-        return await agent_write(request, brain, {'expected_generation', 'event_key'}, call)
+        def call(procedures_service, principal, data):
+            overlay = procedures_service.revert(
+                principal,
+                overlay_id,
+                expected_generation=data['expected_generation'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'overlay': overlay}
 
-    async def bundles():
-        if deps.bundles is None:
-            raise PermissionError('bundles_unavailable')
-        return await asyncio.to_thread(deps.bundles)
+        fields = {'expected_generation', 'event_key'}
+        return await owner_write(request, brain, fields, deps.agents, 'agent_procedures', call)
+
+    # ---- bundles (M6) ------------------------------------------------------------------------
 
     @app.get('/improvement-agent-bundles')
     async def bundle_list(agent: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'bundles': []}
-            service = await bundles()
-            await asyncio.to_thread(service.reconcile, principal)
-            key = await asyncio.to_thread((await agents()).key, principal, agent)
-            rows = await asyncio.to_thread(service.list, principal, agent_key=key) if key else []
+        async def read(bundles, principal):
+            await asyncio.to_thread(bundles.reconcile, principal)
+            procedures_service = await service(deps.agents, 'agent_procedures')
+            agent_key = await asyncio.to_thread(procedures_service.key, principal, agent)
+            rows = []
+            if agent_key:
+                rows = await asyncio.to_thread(bundles.list, principal, agent_key=agent_key)
             return {'ok': True, 'bundles': rows}
-        except _ERRORS as error:
-            return _fail(error)
 
-    async def bundle_write(request, brain, required, call):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, required)
-            return await asyncio.to_thread(call, await bundles(), principal, data)
-        except _ERRORS as error:
-            return _fail(error)
+        return await owner_read(brain, deps.bundles, 'bundles', _empty(bundles=[]), read)
 
     @app.post('/improvement-agent-bundles')
     async def bundle_apply(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'bundle': service.apply(
-                    principal,
-                    data['agent'],
-                    data['manifest'],
-                    owner_confirmed=data['owner_confirmed'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(bundles, principal, data):
+            bundle = bundles.apply(
+                principal,
+                data['agent'],
+                data['manifest'],
+                owner_confirmed=data['owner_confirmed'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'bundle': bundle}
 
-        return await bundle_write(
-            request, brain, {'agent', 'manifest', 'owner_confirmed', 'event_key'}, call
-        )
+        fields = {'agent', 'manifest', 'owner_confirmed', 'event_key'}
+        return await owner_write(request, brain, fields, deps.bundles, 'bundles', call)
 
     @app.post('/improvement-agent-bundles/{bundle_id}/revert')
     async def bundle_revert(bundle_id: str, request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'bundle': service.revert(
-                    principal,
-                    bundle_id,
-                    expected_generation=data['expected_generation'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(bundles, principal, data):
+            bundle = bundles.revert(
+                principal,
+                bundle_id,
+                expected_generation=data['expected_generation'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'bundle': bundle}
 
-        return await bundle_write(request, brain, {'expected_generation', 'event_key'}, call)
+        fields = {'expected_generation', 'event_key'}
+        return await owner_write(request, brain, fields, deps.bundles, 'bundles', call)
 
-    async def m7(factory, name):
-        if factory is None:
-            raise PermissionError(name + '_unavailable')
-        return await asyncio.to_thread(factory)
-
-    async def m7_write(request, brain, required, factory, name, call, optional=None):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, required, optional)
-            return await asyncio.to_thread(call, await m7(factory, name), principal, data)
-        except _ERRORS as error:
-            return _fail(error)
+    # ---- Team trials and recipe transfers (M7) -----------------------------------------------
 
     @app.post('/improvement-team-pins')
     async def team_pin(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'pin': service.pin(
-                    principal,
-                    data['team_id'],
-                    task_id=data.get('task_id', ''),
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(trials, principal, data):
+            pinned = trials.pin(
+                principal,
+                data['team_id'],
+                task_id=data.get('task_id', ''),
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'pin': pinned}
 
-        return await m7_write(
+        return await owner_write(
             request,
             brain,
             {'team_id', 'event_key'},
@@ -542,249 +509,189 @@ def register(app, deps: ActivationApiDeps):
 
     @app.get('/improvement-team-trials')
     async def team_trial_list(team_id: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'trials': []}
-            service = await m7(deps.team_trials, 'team_trials')
+        async def read(trials, principal):
             return {
                 'ok': True,
-                'trials': await asyncio.to_thread(service.trials, principal, team_id),
+                'trials': await asyncio.to_thread(trials.trials, principal, team_id),
             }
-        except _ERRORS as error:
-            return _fail(error)
+
+        return await owner_read(brain, deps.team_trials, 'team_trials', _empty(trials=[]), read)
 
     @app.post('/improvement-team-trials')
     async def team_trial_record(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'trial': service.record(
-                    principal,
-                    data['baseline_pin_id'],
-                    data['candidate_pin_id'],
-                    data['change'],
-                    data['arms'],
-                    event_key=data['event_key'],
-                ),
-            }
+        def call(trials, principal, data):
+            recorded = trials.record(
+                principal,
+                data['baseline_pin_id'],
+                data['candidate_pin_id'],
+                data['change'],
+                data['arms'],
+                event_key=data['event_key'],
+            )
+            return {'ok': True, 'trial': recorded}
 
-        return await m7_write(
-            request,
-            brain,
-            {'baseline_pin_id', 'candidate_pin_id', 'change', 'arms', 'event_key'},
-            deps.team_trials,
-            'team_trials',
-            call,
-        )
+        fields = {'baseline_pin_id', 'candidate_pin_id', 'change', 'arms', 'event_key'}
+        return await owner_write(request, brain, fields, deps.team_trials, 'team_trials', call)
 
     @app.get('/improvement-recipe-transfers')
     async def recipe_transfer_list(kind: str, ref: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'transfers': []}
-            service = await m7(deps.recipe_transfers, 'recipe_transfers')
-            return {
-                'ok': True,
-                'transfers': await asyncio.to_thread(
-                    service.for_target, principal, {'kind': kind, 'ref': ref}
-                ),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(transfers, principal):
+            target = {'kind': kind, 'ref': ref}
+            found = await asyncio.to_thread(transfers.for_target, principal, target)
+            return {'ok': True, 'transfers': found}
+
+        return await owner_read(
+            brain, deps.recipe_transfers, 'recipe_transfers', _empty(transfers=[]), read
+        )
 
     @app.post('/improvement-recipe-transfers')
     async def recipe_transfer_propose(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'transfer': service.propose(
-                    principal, data['recipe_id'], data['target'], event_key=data['event_key']
-                ),
-            }
+        def call(transfers, principal, data):
+            proposed = transfers.propose(
+                principal, data['recipe_id'], data['target'], event_key=data['event_key']
+            )
+            return {'ok': True, 'transfer': proposed}
 
-        return await m7_write(
-            request,
-            brain,
-            {'recipe_id', 'target', 'event_key'},
-            deps.recipe_transfers,
-            'recipe_transfers',
-            call,
+        fields = {'recipe_id', 'target', 'event_key'}
+        return await owner_write(
+            request, brain, fields, deps.recipe_transfers, 'recipe_transfers', call
         )
 
-    # M8: every live improvement of the brain, and the owner's one-step pause of all of them (spec 18.2).
+    # ---- governance (M8): every live improvement, and one switch that pauses them all (spec 18.2)
+
     @app.get('/improvement-governance')
     async def governance_view(brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'live': []}
-            service = await m7(deps.governance, 'governance')
-            await asyncio.to_thread(service.reconcile, principal)
-            return {
-                'ok': True,
-                'live': await asyncio.to_thread(service.live, principal),
-                'grants': await asyncio.to_thread(service.grants, principal),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(governance, principal):
+            await asyncio.to_thread(governance.reconcile, principal)
+            live = await asyncio.to_thread(governance.live, principal)
+            grants = await asyncio.to_thread(governance.grants, principal)
+            return {'ok': True, 'live': live, 'grants': grants}
+
+        return await owner_read(brain, deps.governance, 'governance', _empty(live=[]), read)
 
     @app.post('/improvement-governance/suspend-all')
     async def governance_suspend_all(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {'ok': True, **service.suspend_all(principal, event_key=data['event_key'])}
+        def call(governance, principal, data):
+            return {'ok': True, **governance.suspend_all(principal, event_key=data['event_key'])}
 
-        return await m7_write(request, brain, {'event_key'}, deps.governance, 'governance', call)
+        return await owner_write(request, brain, {'event_key'}, deps.governance, 'governance', call)
 
     @app.post('/improvement-export')
     async def improvement_export(request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
+        async def work():
+            denied = deps.owner_session(request)
+            if denied is not None:
                 return denied
             principal = await owner(brain)
             data = await _body(request, {'procedure_ids', 'event_key'})
             if deps.export is None:
                 raise PermissionError('export_unavailable')
-            return {
-                'ok': True,
-                'package': await asyncio.to_thread(deps.export, principal, data['procedure_ids']),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+            package = await asyncio.to_thread(deps.export, principal, data['procedure_ids'])
+            return {'ok': True, 'package': package}
 
-    # Self-learning runs: the owner starts one for a user skill with examples; nothing changes until Apply.
+        return await shielded(work)
+
+    # ---- self-learning runs: started by the owner for a user skill with examples; nothing
+    # changes until Apply.
+
     @app.get('/improvement-loops')
     async def loop_status(slug: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            service = await m7(deps.loop_runs, 'loop_runs')
-            return {'ok': True, **await asyncio.to_thread(service.status, principal.brain_id, slug)}
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(runs, principal):
+            return {'ok': True, **await asyncio.to_thread(runs.status, principal.brain_id, slug)}
+
+        return await owner_read(brain, deps.loop_runs, 'loop_runs', None, read)
 
     @app.post('/improvement-loops')
     async def loop_start(request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            data = await _body(request, {'slug', 'event_key'})
-            service = await m7(deps.loop_runs, 'loop_runs')
-            return {
-                'ok': True,
-                'run': await asyncio.to_thread(
-                    service.start, principal.brain_id, data['slug'], event_key=data['event_key']
-                ),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        def call(runs, principal, data):
+            started = runs.start(principal.brain_id, data['slug'], event_key=data['event_key'])
+            return {'ok': True, 'run': started}
+
+        return await owner_write(
+            request, brain, {'slug', 'event_key'}, deps.loop_runs, 'loop_runs', call
+        )
 
     @app.get('/improvement-loops/{run_id}')
     async def loop_get(run_id: str, brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            service = await m7(deps.loop_runs, 'loop_runs')
+        async def read(runs, principal):
             return {
                 'ok': True,
-                'run': await asyncio.to_thread(service.get, principal.brain_id, run_id),
+                'run': await asyncio.to_thread(runs.get, principal.brain_id, run_id),
             }
-        except _ERRORS as error:
-            return _fail(error)
+
+        return await owner_read(brain, deps.loop_runs, 'loop_runs', None, read)
 
     @app.post('/improvement-loops/{run_id}/cancel')
     async def loop_cancel(run_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            await _body(request, {'event_key'})
-            service = await m7(deps.loop_runs, 'loop_runs')
-            return {
-                'ok': True,
-                'run': await asyncio.to_thread(service.cancel, principal.brain_id, run_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        def call(runs, principal, _data):
+            return {'ok': True, 'run': runs.cancel(principal.brain_id, run_id)}
+
+        return await owner_write(request, brain, {'event_key'}, deps.loop_runs, 'loop_runs', call)
 
     @app.post('/improvement-loops/{run_id}/apply')
     async def loop_apply(run_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            await _body(request, {'event_key'})
-            service = await m7(deps.loop_runs, 'loop_runs')
-            return {
-                'ok': True,
-                'applied': await asyncio.to_thread(service.apply, principal.brain_id, run_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        def call(runs, principal, _data):
+            return {'ok': True, 'applied': runs.apply(principal.brain_id, run_id)}
 
-    # Automatic learning from chat: what Naota changed on its own, and undo.
+        return await owner_write(request, brain, {'event_key'}, deps.loop_runs, 'loop_runs', call)
+
+    # ---- learning from chat: what Naota changed by itself, and how to undo it -----------------
+
     @app.get('/auto-learning')
     async def auto_learning_view(brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            service = await m7(deps.auto_learning, 'auto_learning')
-            history = await asyncio.to_thread(service.history, principal.brain_id)
-            stats = await asyncio.to_thread(service.stats, principal.brain_id)
+        async def read(learner, principal):
+            history = await asyncio.to_thread(learner.history, principal.brain_id)
+            stats = await asyncio.to_thread(learner.stats, principal.brain_id)
             return {'ok': True, 'history': history, 'stats': stats}
-        except _ERRORS as error:
-            return _fail(error)
+
+        return await owner_read(brain, deps.auto_learning, 'auto_learning', None, read)
 
     @app.post('/auto-learning/{run_id}/apply')
     async def auto_learning_apply(run_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            await _body(request, {'event_key'})
-            if not re.fullmatch(r'alr_[0-9a-f]{16}', run_id):
-                raise ValueError('invalid_run')
-            service = await m7(deps.auto_learning, 'auto_learning')
-            return {
-                'ok': True,
-                **await asyncio.to_thread(service.apply_proposal, principal.brain_id, run_id),
-            }
-        except _ERRORS as error:
-            return _fail(error)
+        def call(learner, principal, _data):
+            return {'ok': True, **learner.apply_proposal(principal.brain_id, run_id)}
+
+        return await owner_write(
+            request,
+            brain,
+            {'event_key'},
+            deps.auto_learning,
+            'auto_learning',
+            call,
+            before=run_id_guard(run_id),
+        )
 
     @app.post('/auto-learning/{run_id}/undo')
     async def auto_learning_undo(run_id: str, request: Request, brain: str = 'brain'):
-        try:
-            if (denied := deps.owner_session(request)) is not None:
-                return denied
-            principal = await owner(brain)
-            await _body(request, {'event_key'})
-            if not re.fullmatch(r'alr_[0-9a-f]{16}', run_id):
-                raise ValueError('invalid_run')
-            service = await m7(deps.auto_learning, 'auto_learning')
-            return {'ok': True, **await asyncio.to_thread(service.undo, principal.brain_id, run_id)}
-        except _ERRORS as error:
-            return _fail(error)
+        def call(learner, principal, _data):
+            return {'ok': True, **learner.undo(principal.brain_id, run_id)}
+
+        return await owner_write(
+            request,
+            brain,
+            {'event_key'},
+            deps.auto_learning,
+            'auto_learning',
+            call,
+            before=run_id_guard(run_id),
+        )
+
+    # ---- imports (M8) ------------------------------------------------------------------------
 
     @app.get('/improvement-imports')
     async def import_list(brain: str = 'brain'):
-        try:
-            principal = await owner(brain)
-            if await asyncio.to_thread(deps.read_store) is None:
-                return {'ok': True, 'imports': []}
-            service = await m7(deps.imports, 'imports')
-            return {'ok': True, 'imports': await asyncio.to_thread(service.list, principal)}
-        except _ERRORS as error:
-            return _fail(error)
+        async def read(imports, principal):
+            return {'ok': True, 'imports': await asyncio.to_thread(imports.list, principal)}
+
+        return await owner_read(brain, deps.imports, 'imports', _empty(imports=[]), read)
 
     @app.post('/improvement-imports')
     async def import_stage(request: Request, brain: str = 'brain'):
-        def call(service, principal, data):
-            return {
-                'ok': True,
-                'items': service.stage(principal, data['package'], event_key=data['event_key']),
-            }
+        def call(imports, principal, data):
+            staged = imports.stage(principal, data['package'], event_key=data['event_key'])
+            return {'ok': True, 'items': staged}
 
-        return await m7_write(
+        return await owner_write(
             request, brain, {'package', 'event_key'}, deps.imports, 'imports', call
         )
 

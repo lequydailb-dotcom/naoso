@@ -1,11 +1,11 @@
-"""/files/raw sends the file name, accented names included, and knows the Office types.
+"""/files/raw must keep the real file name (accents included) and send proper Office types.
 
-    python tests/run.py files_raw_filename
+Run with: python tests/run.py files_raw_filename
 
-Reported from a Windows Server install: /files/raw answered with a bare
-`Content-Disposition: inline`, so a browser unable to display an .xlsx saved it as "raw" without
-an extension; and on systems with no mime.types file, .xlsx/.docx/.pptx went out as
-application/octet-stream. A name such as "Báo cáo.xlsx" must still yield a valid ASCII header.
+Found on a Windows Server install. The route replied with a plain `Content-Disposition: inline`,
+so a browser unable to display an .xlsx stored it as "raw" without any extension. On top of that,
+without a system mime.types file, .xlsx/.docx/.pptx were sent as application/octet-stream. A
+Vietnamese name such as "Báo cáo.xlsx" still has to produce a header that is pure ASCII.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,69 +23,68 @@ except Exception:
 
 import main  # noqa: E402
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond, extra=''):
-    note = '  [' + str(extra) + ']' if extra and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + note)
-    if not cond:
-        _failures.append(name)
+def check(label, passed, detail=''):
+    if passed:
+        print('ok   ' + label)
+        return
+    print('FAIL ' + label + (f'  [{detail}]' if detail else ''))
+    failed_checks.append(label)
 
 
-scratch = Path(tempfile.mkdtemp(prefix='naota-files-raw-brain-'))
-OFFICE_PREFIX = 'application/vnd.openxmlformats-officedocument.'
+SAMPLE_DIR = Path(tempfile.mkdtemp(prefix='naota-files-raw-brain-'))
+XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 
-def serve(name, dl=False):
-    """Serve a small zip-looking file called `name` through the real response builder."""
-    target = scratch / name
+def fetch(file_name, download=False):
+    """Write a tiny zip-looking file and ask the /files/raw handler to serve it."""
+    target = SAMPLE_DIR / file_name
     target.write_bytes(b'PK\x03\x04 test')
     with patch.object(main, '_safe_serve_path', lambda brain, path: target):
-        return main.raw_file_response('brain', name, dl=dl)
+        return main.raw_file_response('brain', file_name, dl=download)
 
 
-def disposition(name, dl=False):
-    return serve(name, dl=dl).headers.get('content-disposition', '')
+def disposition(response):
+    return response.headers.get('content-disposition', '')
 
 
-sheet = serve('bang-tinh.xlsx')
-sheet_disposition = sheet.headers.get('content-disposition', '')
-expect(
-    'inline keeps the file name',
-    sheet_disposition.startswith('inline') and 'filename="bang-tinh.xlsx"' in sheet_disposition,
-    sheet_disposition,
+sheet = fetch('bang-tinh.xlsx')
+header = disposition(sheet)
+check(
+    'an inline reply still names the file',
+    header.startswith('inline') and 'filename="bang-tinh.xlsx"' in header,
+    header,
 )
-expect(
-    '.xlsx has its Office type',
-    sheet.headers.get('content-type') == OFFICE_PREFIX + 'spreadsheetml.sheet',
+check(
+    'an .xlsx goes out with the spreadsheet type',
+    sheet.headers.get('content-type') == XLSX_TYPE,
     sheet.headers.get('content-type'),
 )
-expect('nosniff stays', sheet.headers.get('x-content-type-options') == 'nosniff')
-for ext, subtype in (
-    ('.docx', 'wordprocessingml.document'),
-    ('.pptx', 'presentationml.presentation'),
-):
-    served_type = serve('tep' + ext).headers.get('content-type', '')
-    expect(ext + ' has its Office type', subtype in served_type)
+check('the nosniff header is kept', sheet.headers.get('x-content-type-options') == 'nosniff')
 
-for name in ('Báo cáo.xlsx', 'á.pdf'):
-    header = disposition(name)
-    expect('accented name gives an ASCII header: ' + name, header.isascii(), header)
-    expect(
-        '... with the UTF-8 name (RFC 5987): ' + name,
+OFFICE_TYPES = {
+    '.docx': 'wordprocessingml.document',
+    '.pptx': 'presentationml.presentation',
+}
+for suffix, type_fragment in OFFICE_TYPES.items():
+    served_type = fetch('tep' + suffix).headers.get('content-type', '')
+    check(f'an {suffix} goes out with its Office type', type_fragment in served_type)
+
+for accented in ('Báo cáo.xlsx', 'á.pdf'):
+    header = disposition(fetch(accented))
+    check('the header stays ASCII for the accented name ' + accented, header.isascii(), header)
+    check(
+        '... and carries the RFC 5987 UTF-8 name for ' + accented,
         header.startswith('inline') and "filename*=utf-8''" in header,
         header,
     )
 
-download_header = disposition('bang-tinh.xlsx', dl=True)
-expect(
-    'CANARY: dl=1 still forces a download',
-    download_header.startswith('attachment'),
-    download_header,
-)
+header = disposition(fetch('bang-tinh.xlsx', download=True))
+check('CANARY: asking for dl=1 still means a download', header.startswith('attachment'), header)
 
-if _failures:
-    print(f'\n{len(_failures)} FAIL')
+if failed_checks:
+    print(f'\n{len(failed_checks)} FAIL')
     sys.exit(1)
 print('\nOK - test_files_raw_filename: all passed')

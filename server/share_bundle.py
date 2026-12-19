@@ -1,338 +1,488 @@
+"""Export and import Naota capabilities (agent / skill / workflow) as a .zip bundle, so they can
+be SHARED between brains and between people.
+
+A "naota-bundle" is one .zip file:
+  naota-bundle.json          manifest (kind, primary, items, app_version)
+  agents/<slug>.md           an agent (one file)
+  workflows/<slug>.md        a workflow (one file)
+  skills/<slug>/...          a skill (the whole folder: SKILL.md plus its assets)
+
+Dependencies travel WITH the bundle so the receiver can run it straight away:
+  workflow -> the agents it names (step.agent and verify_agent) -> those agents' skills
+  agent    -> the agent's skills
+SYSTEM skills (naota-builder, ingest, query, lint...) are never packed: every app already has them.
+
+Import reads a .zip bundle (or a single .md for an agent or workflow) and writes into the right
+brain folder. Safety rails:
+  - no zip-slip / path traversal: only agents/, workflows/ and skills/ are accepted, and any
+    '..' or absolute path is refused;
+  - limits on the file count, the total extracted size and each file's size (zip bombs);
+  - an existing slug is SKIPPED unless overwrite=True (slugs are kept as they are, so a
+    workflow's references to its agents never break).
+
+This module only touches files inside the folders it is given; it never imports main or mcp
+(that would make an import cycle).
 """
-share_bundle.py - Xuất/Nhập năng lực Naota (agent / skill / workflow) dưới dạng gói .zip để
-CHIA SẺ giữa các brain / người dùng.
 
-Gói "naota-bundle" = 1 file .zip:
-  naota-bundle.json          - manifest (kind, primary, items, app_version)
-  agents/<slug>.md           - agent (1 file)
-  workflows/<slug>.md        - workflow (1 file)
-  skills/<slug>/...          - skill (cả thư mục: SKILL.md + asset)
-
-Gói KÈM PHỤ THUỘC để bên nhận chạy được ngay:
-  workflow -> các agent nó tham chiếu (step.agent + verify_agent) -> skill của các agent đó
-  agent    -> skill của agent
-Skill HỆ THỐNG (naota-builder/ingest/query/lint...) KHÔNG gói (bên nhận đã có sẵn theo app).
-
-Nhập: đọc gói .zip (hoặc 1 file .md lẻ cho agent/workflow), ghi vào đúng thư mục brain. Rào an toàn:
-  - chống zip-slip / path traversal (chỉ nhận agents/ workflows/ skills/, chặn '..', path tuyệt đối).
-  - giới hạn số file + tổng dung lượng giải nén + kích thước mỗi file (chống zip bomb).
-  - trùng slug -> BỎ QUA trừ khi overwrite=True (giữ nguyên slug để tham chiếu workflow->agent không gãy).
-
-Module CHỈ thao tác file trong các thư mục được truyền vào; không import main/mcp (tránh vòng import).
-"""
 from __future__ import annotations
 
-import localefmt   # múi giờ theo cấu hình, thay UTC+7 nhúng cứng
+import contextlib
 import io
 import json
 import re
 import unicodedata
 import zipfile
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import fastyaml
+import localefmt  # timestamps in the configured time zone, not a hard-coded UTC+7
 
 _MAX_FILES = 300
-_MAX_TOTAL = 20 * 1024 * 1024      # tổng giải nén 20MB
-_MAX_ONE = 5 * 1024 * 1024         # mỗi file 5MB
-_ALLOWED_TOP = ("agents/", "workflows/", "skills/")
+_MAX_TOTAL = 20 << 20  # 20 MB extracted in total
+_MAX_ONE = 5 << 20  # 5 MB per file
+_ALLOWED_TOP = ('agents/', 'workflows/', 'skills/')
+_MANIFEST = 'naota-bundle.json'
+_SKILL_FILE = 'SKILL.md'
+_MAC_JUNK_DIR = '__MACOSX/'
+_RESERVED_AGENT = 'naota-core'
+_NOTHING = (None, None)  # build_bundle's answer when there is nothing to pack
+
+
+def _load_meta(frontmatter: str) -> dict:
+    """The frontmatter as a dict; {} when it does not parse or is not a mapping."""
+    loaded = {}
+    with contextlib.suppress(Exception):
+        loaded = fastyaml.safe_load(frontmatter) or {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def _parse(text: str):
-    """(meta dict, body) từ file .md có frontmatter YAML."""
-    parts = fastyaml.split_frontmatter(text)
-    if parts:
-        try:
-            meta = fastyaml.safe_load(parts[0]) or {}
-        except Exception:
-            meta = {}
-        return (meta if isinstance(meta, dict) else {}), parts[1]
-    return {}, (text or "")
+    """(meta dict, body) of a .md file with YAML frontmatter."""
+    split = fastyaml.split_frontmatter(text)
+    if split:
+        return _load_meta(split[0]), split[1]
+    return {}, text or ''
 
 
 def slugify(name: str) -> str:
-    """ascii-slug không dấu (khớp cách main.py sinh slug).
+    """ASCII slug without diacritics (the same way main.py makes slugs).
 
-    "đ" không tách dấu được trong Unicode (nó là một chữ riêng, không phải d + dấu), nên phải đổi
-    tay TRƯỚC khi lọc ASCII; thiếu bước này "Chốt đơn" thành `chot-on`, lệch với `_ascii_slug` của main.py vốn đã đổi đ → d."""
-    s = str(name or "").replace("đ", "d").replace("Đ", "D")
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
-    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()
-    return s
-
-
-def _safe_name(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(s or "bundle")).strip("-") or "bundle"
+    Unicode cannot split "đ" into a letter plus a mark (it is a letter of its own, not d plus a
+    mark), so it is replaced by hand BEFORE the ASCII filter; without that "Chốt đơn" becomes
+    `chot-on`, unlike `_ascii_slug` in main.py, which already turns đ into d."""
+    plain = str(name or '').replace('đ', 'd').replace('Đ', 'D')
+    ascii_only = unicodedata.normalize('NFKD', plain).encode('ascii', 'ignore').decode()
+    return re.sub(r'[^a-zA-Z0-9]+', '-', ascii_only).strip('-').lower()
 
 
-def _valid_slug(s: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", s or "")) and ".." not in (s or "")
+def _safe_name(label: str) -> str:
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '-', str(label or 'bundle')).strip('-')
+    return cleaned or 'bundle'
 
 
-def _valid_file_slug(s: str) -> bool:
-    """Trợ lý / quy trình là một file .md phẳng, tên có thể có dấu ("mây-work"). Xem skill_router."""
-    import skill_router
-    return skill_router.valid_file_slug(s)
+def _valid_slug(slug: str) -> bool:
+    text = slug or ''
+    return bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', text)) and '..' not in text
 
 
-# ────────────────────────── XUẤT ──────────────────────────
+def _valid_file_slug(slug: str) -> bool:
+    """Agents and workflows are one flat .md file whose name may carry diacritics ("mây-work").
+    See skill_router."""
+    from skill_router import valid_file_slug
 
-def build_bundle(kind, slug, *, agents_dir, workflows_dir, skills_root,
-                 include_deps=True, system_slugs=frozenset(), app_version=""):
-    """Trả (zip_bytes, filename) cho MỘT hoặc NHIỀU năng lực cùng loại + phụ thuộc.
+    return valid_file_slug(slug)
 
-    `slug` nhận str (một cái, như cũ) hoặc list/tuple (chọn nhiều - trang Studio
-    thêm chọn tất cả / tải về đã chọn). Nhiều cái vẫn ra MỘT gói naota-bundle duy nhất:
-    manifest.items đã là danh sách từ đầu nên phía NHẬP không cần biết gì mới - gói 5
-    workflow nhập y như gói 1 workflow kèm 4 phụ thuộc. (None, None) nếu không có gì.
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding='utf-8', errors='replace')
+
+
+# ----- export -----
+
+
+class _Packer:
+    """Collects the files and manifest items of one bundle, following dependencies."""
+
+    def __init__(self, agents_dir, workflows_dir, skills_root, include_deps, system_slugs):
+        self.agents_dir = Path(agents_dir)
+        self.workflows_dir = Path(workflows_dir)
+        self.skills_root = Path(skills_root)
+        self.include_deps = include_deps
+        self.system_slugs = system_slugs
+        self.files: dict[str, bytes] = {}
+        self.items: list[dict] = []
+        self.seen = {'agent': set(), 'skill': set(), 'workflow': set()}
+
+    def skill(self, wanted):
+        slug = str(wanted or '')
+        if not _valid_slug(slug) or slug in self.seen['skill'] or slug in self.system_slugs:
+            return
+        folder = self.skills_root / slug
+        skill_md = folder / _SKILL_FILE
+        if not skill_md.is_file():
+            return
+        self.seen['skill'].add(slug)
+        for path in sorted(folder.rglob('*')):
+            if path.is_file():
+                inside = path.relative_to(self.skills_root).as_posix()  # <slug>/...
+                self.files[f'skills/{inside}'] = path.read_bytes()
+        meta, _body = _parse(_read_text(skill_md))
+        self.items.append({'type': 'skill', 'slug': slug, 'name': meta.get('name', slug)})
+
+    def _single_file(self, kind, folder, top, wanted):
+        """Pack one flat .md (agent or workflow); its frontmatter, or None when skipped."""
+        slug = str(wanted or '')
+        if not _valid_file_slug(slug) or slug in self.seen[kind]:
+            return None
+        path = folder / f'{slug}.md'
+        if not path.is_file():
+            return None
+        self.seen[kind].add(slug)
+        text = _read_text(path)
+        self.files[f'{top}{slug}.md'] = text.encode('utf-8')
+        meta, _body = _parse(text)
+        self.items.append({'type': kind, 'slug': slug, 'name': meta.get('name', slug)})
+        return meta
+
+    def agent(self, wanted):
+        meta = self._single_file('agent', self.agents_dir, 'agents/', wanted)
+        if meta is not None and self.include_deps:
+            for skill_slug in meta.get('skills') or []:
+                self.skill(skill_slug)
+
+    def workflow(self, wanted):
+        meta = self._single_file('workflow', self.workflows_dir, 'workflows/', wanted)
+        if meta is None or not self.include_deps:
+            return
+        for step in meta.get('steps') or []:
+            if isinstance(step, dict):
+                self.agent(step.get('agent'))
+                self.agent(step.get('verify_agent'))
+
+
+def _requested_slugs(slug) -> list[str]:
+    """`slug` as a list: one string, or a list/tuple of them, blanks dropped."""
+    raw = [slug] if isinstance(slug, str) else list(slug or [])
+    return [str(one) for one in raw if str(one or '').strip()]
+
+
+def _zip_bytes(manifest: dict, files: dict) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(_MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=1))
+        for arcname, content in files.items():
+            archive.writestr(arcname, content)
+    return buffer.getvalue()
+
+
+def build_bundle(
+    kind,
+    slug,
+    *,
+    agents_dir,
+    workflows_dir,
+    skills_root,
+    include_deps=True,
+    system_slugs=frozenset(),
+    app_version='',
+):
+    """(zip_bytes, filename) for ONE or SEVERAL capabilities of one kind, with dependencies.
+
+    `slug` is a str (one capability, as before) or a list/tuple (multiple choice: the Studio
+    page's select all / download selected). Several still make ONE naota-bundle: manifest.items
+    has been a list from the start, so the IMPORT side needs nothing new - a bundle of 5
+    workflows imports exactly like one workflow with 4 dependencies. (None, None) when there is
+    nothing to pack.
     """
-    slugs = [str(s) for s in ([slug] if isinstance(slug, str) else list(slug or [])) if str(s or "").strip()]
+    slugs = _requested_slugs(slug)
     if not slugs:
-        return None, None
-    agents_dir, workflows_dir, skills_root = Path(agents_dir), Path(workflows_dir), Path(skills_root)
-    files: dict[str, bytes] = {}
-    items: list[dict] = []
-    seen = {"agent": set(), "skill": set(), "workflow": set()}
+        return _NOTHING
+    packer = _Packer(agents_dir, workflows_dir, skills_root, include_deps, system_slugs)
+    pack_one = {'agent': packer.agent, 'skill': packer.skill, 'workflow': packer.workflow}.get(
+        kind, lambda _slug: None
+    )
+    for one in slugs:
+        pack_one(one)
+    if not packer.files:
+        return _NOTHING
 
-    def add_skill(sslug):
-        sslug = str(sslug or "")
-        if not _valid_slug(sslug) or sslug in seen["skill"] or sslug in system_slugs:
-            return
-        smd = skills_root / sslug / "SKILL.md"
-        if not smd.is_file():
-            return
-        seen["skill"].add(sslug)
-        d = skills_root / sslug
-        for f in sorted(d.rglob("*")):
-            if f.is_file():
-                rel = f.relative_to(skills_root).as_posix()   # <slug>/...
-                files[f"skills/{rel}"] = f.read_bytes()
-        meta, _ = _parse(smd.read_text(encoding="utf-8", errors="replace"))
-        items.append({"type": "skill", "slug": sslug, "name": meta.get("name", sslug)})
-
-    def add_agent(aslug):
-        aslug = str(aslug or "")
-        if not _valid_file_slug(aslug) or aslug in seen["agent"]:
-            return
-        p = agents_dir / f"{aslug}.md"
-        if not p.is_file():
-            return
-        seen["agent"].add(aslug)
-        text = p.read_text(encoding="utf-8", errors="replace")
-        files[f"agents/{aslug}.md"] = text.encode("utf-8")
-        meta, _ = _parse(text)
-        items.append({"type": "agent", "slug": aslug, "name": meta.get("name", aslug)})
-        if include_deps:
-            for sk in (meta.get("skills") or []):
-                add_skill(sk)
-
-    def add_workflow(wslug):
-        wslug = str(wslug or "")
-        if not _valid_file_slug(wslug) or wslug in seen["workflow"]:
-            return
-        p = workflows_dir / f"{wslug}.md"
-        if not p.is_file():
-            return
-        seen["workflow"].add(wslug)
-        text = p.read_text(encoding="utf-8", errors="replace")
-        files[f"workflows/{wslug}.md"] = text.encode("utf-8")
-        meta, _ = _parse(text)
-        items.append({"type": "workflow", "slug": wslug, "name": meta.get("name", wslug)})
-        if include_deps:
-            for st in (meta.get("steps") or []):
-                if isinstance(st, dict):
-                    add_agent(st.get("agent"))
-                    add_agent(st.get("verify_agent"))
-
-    adder = {"agent": add_agent, "skill": add_skill, "workflow": add_workflow}.get(kind, lambda _s: None)
-    for s in slugs:
-        adder(s)
-    if not files:
-        return None, None
-
-    # primary = cái ĐẦU TIÊN tìm thấy - giữ nguyên hình dạng manifest v1 để gói chọn-nhiều
-    # mở được bằng mọi bản Naota cũ (import chỉ đọc items + file, không đọc primary).
-    goc = [i for i in items if i["type"] == kind and i["slug"] in slugs]
-    prim = goc[0] if goc else None
-    manifest = {
-        "format": "naota-bundle", "version": 1, "kind": kind,
-        "primary": {"type": kind, "slug": (prim or {}).get("slug", slugs[0]),
-                    "name": (prim or {}).get("name", slugs[0])},
-        "items": items, "app_version": app_version,
-        "created": localefmt.now().isoformat(timespec="seconds"),
-    }
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("naota-bundle.json", json.dumps(manifest, ensure_ascii=False, indent=1))
-        for arc, data in files.items():
-            z.writestr(arc, data)
-    ten = (f"{_safe_name((prim or {}).get('name') or slugs[0])}.naota.zip" if len(goc) <= 1
-           else f"naota-{kind}-x{len(goc)}.naota.zip")
-    return buf.getvalue(), ten
+    # primary = the FIRST one found. The v1 manifest shape is kept so a multi-choice bundle
+    # opens in every older Naota (import reads only items and files, never primary).
+    chosen = [item for item in packer.items if item['type'] == kind and item['slug'] in slugs]
+    primary = chosen[0] if chosen else {}
+    manifest = dict(
+        format='naota-bundle',
+        version=1,
+        kind=kind,
+        primary={
+            'type': kind,
+            'slug': primary.get('slug', slugs[0]),
+            'name': primary.get('name', slugs[0]),
+        },
+        items=packer.items,
+        app_version=app_version,
+        created=localefmt.now().isoformat(timespec='seconds'),
+    )
+    content = _zip_bytes(manifest, packer.files)
+    if len(chosen) <= 1:
+        filename = f'{_safe_name(primary.get("name") or slugs[0])}.naota.zip'
+    else:
+        filename = f'naota-{kind}-x{len(chosen)}.naota.zip'
+    return content, filename
 
 
-# ────────────────────────── NHẬP ──────────────────────────
+# ----- import -----
+
+
+def _flat_md_slug(rel):
+    """Slug of `rel` when it is a plain `<slug>.md` with a valid file slug, else None."""
+    stem = rel[:-3]
+    flat_md = '/' not in rel and rel.endswith('.md') and _valid_file_slug(stem)
+    return stem if flat_md else None
+
 
 def _dst_for(arc, agents_dir, workflows_dir, skills_root):
-    """(target_path, type, slug) cho 1 arcname hợp lệ; None nếu bỏ qua/không hợp lệ."""
-    top = next((t for t in _ALLOWED_TOP if arc.startswith(t)), None)
-    if not top:
+    """(target_path, type, slug) for one valid arcname; None when it is skipped or invalid."""
+    top = next((prefix for prefix in _ALLOWED_TOP if arc.startswith(prefix)), None)
+    rel = arc.removeprefix(top) if top else ''
+    if rel == '' or rel.endswith('/'):
         return None
-    rel = arc[len(top):]
-    if not rel or rel.endswith("/"):
-        return None
-    if top == "agents/":
-        if "/" in rel or not rel.endswith(".md") or not _valid_file_slug(rel[:-3]):
-            return None
-        return Path(agents_dir) / rel, "agent", rel[:-3]
-    if top == "workflows/":
-        if "/" in rel or not rel.endswith(".md") or not _valid_file_slug(rel[:-3]):
-            return None
-        return Path(workflows_dir) / rel, "workflow", rel[:-3]
-    # skills/<slug>/...
-    slug = rel.split("/")[0]
-    if not _valid_slug(slug):
-        return None
-    return Path(skills_root) / rel, "skill", slug
+    flat = {'agents/': (agents_dir, 'agent'), 'workflows/': (workflows_dir, 'workflow')}
+    if top in flat:
+        folder, kind = flat[top]
+        slug = _flat_md_slug(rel)
+        return None if slug is None else (Path(folder) / rel, kind, slug)
+    # Everything else lives under skills/<slug>/.
+    slug, _sep, _rest = rel.partition('/')
+    return (Path(skills_root) / rel, 'skill', slug) if _valid_slug(slug) else None
 
 
-def import_bundle(data: bytes, filename, *, agents_dir, workflows_dir, skills_root, overwrite=False):
-    """Nhập 1 gói .zip (hoặc .md lẻ). Trả {imported, skipped, errors} (mỗi cái list 'type:slug')."""
-    res = {"imported": [], "skipped": [], "errors": []}
-    imp, skp = set(), set()
-    name = (filename or "").lower()
-    is_zip = data[:2] == b"PK" or name.endswith(".zip")
+def _utf8(data: bytes) -> str | None:
+    with contextlib.suppress(Exception):
+        return data.decode('utf-8')
+    return None
 
-    def write_one(target: Path, blob: bytes, typ, slug, arc=None):
-        key = f"{typ}:{slug}"
+
+def _skill_meta(archive, arc) -> dict:
+    """Frontmatter of the SKILL.md at `arc`; {} when it cannot be read."""
+    with contextlib.suppress(Exception):
+        return _parse(archive.read(arc).decode('utf-8', 'replace'))[0]
+    return {}
+
+
+class _Importer:
+    """One import run: the folders, the overwrite choice and what happened so far."""
+
+    def __init__(self, agents_dir, workflows_dir, skills_root, overwrite):
+        self.agents_dir = agents_dir
+        self.workflows_dir = workflows_dir
+        self.skills_root = skills_root
+        self.overwrite = overwrite
+        self.errors: list[str] = []
+        self.imported: set[str] = set()
+        self.skipped: set[str] = set()
+
+    def result(self) -> dict:
+        only_skipped = self.skipped - self.imported
+        return dict(
+            imported=sorted(self.imported), skipped=sorted(only_skipped), errors=self.errors
+        )
+
+    def fail(self, vi: str, en: str) -> None:
+        self.errors.append(localefmt.chu(vi, en))
+
+    def write(self, target: Path, blob: bytes, kind, slug, arc=None):
+        key = f'{kind}:{slug}'
         # Naota Core is the platform's system assistant: its slug is reserved, and a bundled
         # `agents/naota-core.md` would only shadow it.
-        if typ == "agent" and str(slug).lower() == "naota-core":
-            skp.add(key); return
+        if kind == 'agent' and str(slug).lower() == _RESERVED_AGENT:
+            self.skipped.add(key)
+            return
         try:
-            if target.exists() and not overwrite:
-                skp.add(key); return
+            if target.exists() and not self.overwrite:
+                self.skipped.add(key)
+                return
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(target.suffix + ".tmp")
-            tmp.write_bytes(blob)
-            tmp.replace(target)
-            imp.add(key)
-        except Exception as e:
-            res["errors"].append(f"{arc or key}: {type(e).__name__}: {e}")
+            staging = target.with_suffix(target.suffix + '.tmp')
+            staging.write_bytes(blob)
+            staging.replace(target)
+            self.imported.add(key)
+        except Exception as error:
+            self.errors.append(f'{arc or key}: {type(error).__name__}: {error}')
 
-    if not is_zip:
-        # 1 file .md lẻ → agent hoặc workflow
-        try:
-            text = data.decode("utf-8")
-        except Exception:
-            res["errors"].append(localefmt.chu("File không đọc được (cần .zip hoặc .md UTF-8).",
-                                               "The file cannot be read (needs a .zip or a UTF-8 .md)."))
-            return res
-        meta, _ = _parse(text)
-        typ = str(meta.get("type") or "").lower()
-        if typ in ("agent", "workflow"):
-            slug = slugify(meta.get("slug") or meta.get("name") or Path(name).stem)
-            if not _valid_file_slug(slug):
-                res["errors"].append(localefmt.chu("Không xác định được slug hợp lệ từ file.",
-                                                   "Could not work out a valid slug from the file."))
-                return res
-            target = (Path(agents_dir) if typ == "agent" else Path(workflows_dir)) / f"{slug}.md"
-            write_one(target, data, typ, slug)
-        elif meta.get("name") and (name.endswith("skill.md") or "group" in meta or "description" in meta):
-            # SKILL.md lẻ (skill Claude chưa nén) → tạo skills/<slug>/SKILL.md
-            slug = slugify(meta.get("name"))
-            if not _valid_slug(slug):
-                res["errors"].append(localefmt.chu("Không xác định được tên skill hợp lệ từ file SKILL.md.",
-                                                   "Could not work out a valid skill name from SKILL.md."))
-                return res
-            write_one(Path(skills_root) / slug / "SKILL.md", data, "skill", slug)
-        else:
-            res["errors"].append(localefmt.chu("File .md không rõ là agent/skill/workflow. Skill nên nhập bằng gói .zip / .skill.",
-                                               "The .md file is not clearly an agent/skill/workflow. Import skills as a .zip / .skill bundle."))
-            return res
-    else:
-        try:
-            z = zipfile.ZipFile(io.BytesIO(data))
-        except Exception as e:
-            res["errors"].append(localefmt.chu(f"Không mở được file .zip: {e}", f"Could not open the .zip file: {e}"))
-            return res
-        infos = [i for i in z.infolist() if not i.is_dir()]
-        if len(infos) > _MAX_FILES:
-            res["errors"].append(localefmt.chu(f"Gói có quá nhiều file (>{_MAX_FILES}).", f"The bundle has too many files (>{_MAX_FILES})."))
-            return res
-        if sum(i.file_size for i in infos) > _MAX_TOTAL:
-            res["errors"].append(localefmt.chu("Gói giải nén quá lớn (>20MB).", "The bundle is too large when extracted (>20MB)."))
-            return res
-        def _bad(arc, i):   # rào chung: kích thước + path traversal
-            if i.file_size > _MAX_ONE:
-                res["errors"].append(f"{arc}: " + localefmt.chu("file quá lớn (>5MB).", "file too large (>5MB).")); return True
-            if arc.startswith("/") or ".." in arc.split("/") or ":" in arc:
-                res["errors"].append(f"{arc}: " + localefmt.chu("đường dẫn không hợp lệ.", "invalid path.")); return True
-            return False
+    def skill_exists(self, slug) -> bool:
+        """The skill folder is already there and must not be overwritten."""
+        return (Path(self.skills_root) / slug).exists() and not self.overwrite
 
-        arcs = [i.filename.replace("\\", "/") for i in infos]
-        is_naota = "naota-bundle.json" in arcs or any(a.startswith(_ALLOWED_TOP) for a in arcs)
+    # ----- a single .md file -----
 
-        if is_naota:
-            skip_skill = set()   # slug skill đã có (bỏ qua cả thư mục khi không ghi đè)
-            for i in infos:
-                arc = i.filename.replace("\\", "/")
-                if arc == "naota-bundle.json" or _bad(arc, i):
+    def single_md(self, data: bytes, name: str):
+        text = _utf8(data)
+        if text is None:
+            self.fail(
+                'File không đọc được (cần .zip hoặc .md UTF-8).',
+                'The file cannot be read (needs a .zip or a UTF-8 .md).',
+            )
+            return
+        meta, _body = _parse(text)
+        kind = str(meta.get('type') or '').lower()
+        if kind in ('agent', 'workflow'):
+            wanted = meta.get('slug') or meta.get('name') or Path(name).stem
+            slug = slugify(wanted)
+            if _valid_file_slug(slug):
+                folder = self.agents_dir if kind == 'agent' else self.workflows_dir
+                self.write(Path(folder) / f'{slug}.md', data, kind, slug)
+            else:
+                self.fail(
+                    'Không xác định được slug hợp lệ từ file.',
+                    'Could not work out a valid slug from the file.',
+                )
+            return
+        looks_like_skill = name.endswith('skill.md') or 'group' in meta or 'description' in meta
+        if not (meta.get('name') and looks_like_skill):
+            self.fail(
+                'File .md không rõ là agent/skill/workflow. Skill nên nhập bằng gói .zip / .skill.',
+                'The .md file is not clearly an agent/skill/workflow. Import skills as a .zip / '
+                '.skill bundle.',
+            )
+            return
+        # A lone SKILL.md (an unpacked Claude skill) -> skills/<slug>/SKILL.md
+        slug = slugify(meta['name'])
+        if _valid_slug(slug):
+            self.write(Path(self.skills_root) / slug / _SKILL_FILE, data, 'skill', slug)
+            return
+        self.fail(
+            'Không xác định được tên skill hợp lệ từ file SKILL.md.',
+            'Could not work out a valid skill name from SKILL.md.',
+        )
+
+    # ----- a .zip file -----
+
+    def refused(self, arc, info) -> bool:
+        """Shared rail for every member: its size and path traversal. Records why it was refused."""
+        if info.file_size > _MAX_ONE:
+            self.errors.append(
+                f'{arc}: ' + localefmt.chu('file quá lớn (>5MB).', 'file too large (>5MB).')
+            )
+            return True
+        unsafe = arc.startswith('/') or '..' in arc.split('/') or ':' in arc
+        if unsafe:
+            self.errors.append(
+                f'{arc}: ' + localefmt.chu('đường dẫn không hợp lệ.', 'invalid path.')
+            )
+        return unsafe
+
+    def naota_bundle(self, archive, members):
+        existing_skills = set()  # skill slugs already present (the whole folder is skipped)
+        for info in members:
+            arc = info.filename.replace('\\', '/')
+            if arc == _MANIFEST or self.refused(arc, info):
+                continue
+            destination = _dst_for(arc, self.agents_dir, self.workflows_dir, self.skills_root)
+            if not destination:
+                continue  # a file outside agents/workflows/skills is ignored quietly
+            target, kind, slug = destination
+            if kind == 'skill':
+                if slug in existing_skills:
+                    self.skipped.add(f'skill:{slug}')
                     continue
-                dst = _dst_for(arc, agents_dir, workflows_dir, skills_root)
-                if not dst:
-                    continue   # file ngoài agents/workflows/skills → bỏ qua im lặng
-                target, typ, slug = dst
-                if typ == "skill":
-                    if slug in skip_skill:
-                        skp.add(f"skill:{slug}"); continue
-                    if (Path(skills_root) / slug).exists() and not overwrite:
-                        skip_skill.add(slug); skp.add(f"skill:{slug}"); continue
-                write_one(target, z.read(i), typ, slug, arc=arc)
+                if self.skill_exists(slug):
+                    existing_skills.add(slug)
+                    self.skipped.add(f'skill:{slug}')
+                    continue
+            self.write(target, archive.read(info), kind, slug, arc=arc)
+
+    def one_skill(self, archive, members, skill_md_arc):
+        """Import the skill whose SKILL.md is `skill_md_arc`, with everything beside and below it."""
+        prefix = skill_md_arc[: -len(_SKILL_FILE)]  # "" (the root) or ".../folder/"
+        skill_meta = _skill_meta(archive, skill_md_arc)
+        folder_name = prefix.rstrip('/').rsplit('/', 1)[-1]
+        slug = slugify(skill_meta.get('name') or '') or slugify(folder_name)
+        if not _valid_slug(slug):
+            self.fail(
+                "Không xác định được tên skill hợp lệ từ gói (thiếu 'name' trong SKILL.md).",
+                "Could not work out a valid skill name from the bundle (no 'name' in SKILL.md).",
+            )
+            return
+        if self.skill_exists(slug):
+            self.skipped.add(f'skill:{slug}')
+            return
+        for info in members:
+            arc = info.filename.replace('\\', '/')
+            if not arc.startswith(prefix) or self.refused(arc, info):
+                continue
+            rel = arc.removeprefix(prefix)
+            leaf = rel.rsplit('/', 1)[-1]
+            if not rel or _MAC_JUNK_DIR in arc or leaf in ('.DS_Store',):
+                continue  # junk left by the Mac archiver
+            self.write(
+                Path(self.skills_root) / slug / rel, archive.read(info), 'skill', slug, arc=arc
+            )
+
+    def claude_skills(self, archive, members, arcs):
+        """A CLAUDE-style skill bundle (.skill / .zip): SKILL.md at the root or in a subfolder.
+
+        One bundle may hold SEVERAL sibling skill folders (another tool's whole skills folder
+        zipped up, or a multi-choice bundle the user unzipped and zipped again); earlier only the
+        first skill was imported and the rest were lost without a word."""
+        skill_mds = sorted(
+            (
+                arc
+                for arc in arcs
+                if arc.rsplit('/', 1)[-1] == _SKILL_FILE and _MAC_JUNK_DIR not in arc
+            ),
+            key=lambda arc: (arc.count('/'), arc),
+        )
+        if not skill_mds:
+            self.fail(
+                'Gói .zip không phải naota-bundle và không có SKILL.md - không rõ nhập gì.',
+                'The .zip is not a naota-bundle and has no SKILL.md - unclear what to import.',
+            )
+            return
+        # A SKILL.md at the very root means the whole bundle is ONE skill. Otherwise every
+        # SKILL.md at the shallowest depth is a sibling skill; a deeper SKILL.md belongs to the
+        # folder above it.
+        depth = skill_mds[0].count('/')
+        tops = (
+            skill_mds[:1] if depth == 0 else [arc for arc in skill_mds if arc.count('/') == depth]
+        )
+        for skill_md_arc in tops:
+            self.one_skill(archive, members, skill_md_arc)
+
+    def zip_file(self, data: bytes):
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except Exception as error:
+            self.fail(f'Không mở được file .zip: {error}', f'Could not open the .zip file: {error}')
+            return
+        members = [info for info in archive.infolist() if not info.is_dir()]
+        if len(members) > _MAX_FILES:
+            self.fail(
+                f'Gói có quá nhiều file (>{_MAX_FILES}).',
+                f'The bundle has too many files (>{_MAX_FILES}).',
+            )
+            return
+        if sum(info.file_size for info in members) > _MAX_TOTAL:
+            self.fail(
+                'Gói giải nén quá lớn (>20MB).', 'The bundle is too large when extracted (>20MB).'
+            )
+            return
+        arcs = [info.filename.replace('\\', '/') for info in members]
+        if _MANIFEST in arcs or any(arc.startswith(_ALLOWED_TOP) for arc in arcs):
+            self.naota_bundle(archive, members)
         else:
-            # Gói SKILL kiểu CLAUDE (.skill / .zip): SKILL.md ở gốc hoặc trong thư mục con. Một gói
-            # có thể chứa NHIỀU thư mục skill cùng cấp (nén nguyên thư mục skills của công cụ khác,
-            # hay gói "chọn nhiều" mà người dùng giải nén rồi nén lại): trước đây chỉ skill
-            # đứng đầu được nhập, phần còn lại mất im lặng.
-            cand = sorted([a for a in arcs if a.rsplit("/", 1)[-1] == "SKILL.md" and "__MACOSX/" not in a],
-                          key=lambda a: (a.count("/"), a))
-            if not cand:
-                res["errors"].append(localefmt.chu("Gói .zip không phải naota-bundle và không có SKILL.md - không rõ nhập gì.",
-                                                   "The .zip is not a naota-bundle and has no SKILL.md - unclear what to import."))
-                return res
-            sau = cand[0].count("/")
-            # SKILL.md ngay ở gốc gói = cả gói là MỘT skill. Ngược lại mọi SKILL.md CÙNG CẤP nông
-            # nhất là các skill anh em; SKILL.md nằm sâu hơn thuộc về thư mục cha của nó.
-            goc_skill = cand[:1] if sau == 0 else [a for a in cand if a.count("/") == sau]
+            self.claude_skills(archive, members, arcs)
 
-            def nhap_mot_skill(smd_arc):
-                prefix = smd_arc[:-len("SKILL.md")]   # "" (gốc) hoặc ".../thu-muc/"
-                try:
-                    sk_meta, _ = _parse(z.read(smd_arc).decode("utf-8", "replace"))
-                except Exception:
-                    sk_meta = {}
-                slug = slugify(sk_meta.get("name") or "") or slugify(prefix.rstrip("/").rsplit("/", 1)[-1])
-                if not _valid_slug(slug):
-                    res["errors"].append(localefmt.chu("Không xác định được tên skill hợp lệ từ gói (thiếu 'name' trong SKILL.md).",
-                                                       "Could not work out a valid skill name from the bundle (no 'name' in SKILL.md)."))
-                    return
-                if (Path(skills_root) / slug).exists() and not overwrite:
-                    skp.add(f"skill:{slug}")
-                    return
-                for i in infos:
-                    arc = i.filename.replace("\\", "/")
-                    if not arc.startswith(prefix) or _bad(arc, i):
-                        continue
-                    rel = arc[len(prefix):]
-                    base = rel.rsplit("/", 1)[-1]
-                    if not rel or "__MACOSX/" in arc or base in (".DS_Store",):
-                        continue   # bỏ rác của trình nén Mac
-                    write_one(Path(skills_root) / slug / rel, z.read(i), "skill", slug, arc=arc)
 
-            for smd_arc in goc_skill:
-                nhap_mot_skill(smd_arc)
-
-    res["imported"] = sorted(imp)
-    res["skipped"] = sorted(skp - imp)
-    return res
+def import_bundle(
+    data: bytes, filename, *, agents_dir, workflows_dir, skills_root, overwrite=False
+):
+    """Import one .zip bundle (or a lone .md). Returns {imported, skipped, errors}, each a list
+    of 'type:slug'."""
+    importer = _Importer(agents_dir, workflows_dir, skills_root, overwrite)
+    lowered_name = (filename or '').lower()
+    if data[:2] == b'PK' or lowered_name.endswith('.zip'):
+        importer.zip_file(data)
+    else:
+        importer.single_md(data, lowered_name)
+    return importer.result()

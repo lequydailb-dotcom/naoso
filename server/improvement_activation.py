@@ -1,20 +1,20 @@
-"""M2E manual skill activation: apply or revert one owner-chosen scope, resolve it at read time.
+"""Owner-applied skill overlays (M2E): one candidate, one assistant chat, resolved when read.
 
-The owner applies the exact bytes of an authorized skill candidate to one context: the
-assistant's own chat (`dm:<agent_key>`). Nothing is written to the canonical file. The
-pointer lives in `improvement_activations`; the bytes are the candidate's encrypted,
-content-addressed blob, so a committed pointer can never see half-written content.
+What the owner applies is the exact byte content of an authorized skill candidate, and it only
+reaches one place: that assistant's own chat (`dm:<agent_key>`). The canonical SKILL.md on disk is
+never rewritten. The table `improvement_activations` holds a pointer, and the content is the
+candidate's encrypted blob addressed by hash, so a committed pointer never meets partial bytes.
 
-Read time (`effective_skill_asset`) serves the overlay only when all of these still hold:
-the turn belongs to that assistant, the read comes from an in-process engine (CLI engines
-also read `.claude/skills` natively, which this cannot cover), the target is live, the
-owner's exact-diff authority is still active, and the canonical file still has the exact
-bytes the candidate was built on. Any drift serves the canonical skill; `reconcile` then
-records the suspension. A disabled or deleted skill is never revived by an overlay.
+`effective_skill_asset` hands out the overlay only while every condition still holds: the turn is
+that assistant's dashboard chat, the caller is an in-process engine (CLI engines also load
+`.claude/skills` by themselves, which an overlay cannot reach), the target is live, the owner's
+exact-diff grant is active, and the canonical file still carries the bytes the candidate started
+from. Anything else gets the canonical skill, and `reconcile` writes the suspension down later.
+A skill that was disabled or deleted is never brought back through an overlay.
 
-Evidence level: `qualified` only when a final comparison passed the pinned numeric gate;
-otherwise `manual_trial`, which the UI labels as an unproven manual try. A candidate any
-comparison rejected cannot be applied.
+Evidence: `qualified` needs a final comparison that cleared the pinned numeric gate; everything
+else is `manual_trial`, shown in the UI as an unproven manual try. A candidate that any
+comparison rejected is refused outright.
 """
 
 from __future__ import annotations
@@ -35,9 +35,6 @@ import improvement_store as IM
 from improvement_blobs import AssetUnavailable
 
 SELECTOR_CONTEXT = 'dm'
-_AGENT_KEY = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
-_IDENTIFIER = re.compile(r'iac_[0-9a-f]{32}')
-_CANONICAL = re.compile(r'skills/([a-z0-9][a-z0-9_-]{0,127})/SKILL\.md')
 SUSPEND_REASONS = (
     'canonical_changed',
     'source_unavailable',
@@ -46,129 +43,196 @@ SUSPEND_REASONS = (
     'candidate_rejected',
 )
 
+_AGENT_KEY_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
+_ACTIVATION_ID = re.compile(r'iac_[0-9a-f]{32}')
+_SKILL_PATH = re.compile(r'skills/([a-z0-9][a-z0-9_-]{0,127})/SKILL\.md')
+_CANDIDATE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+
+# Columns copied straight from an activation row into its public view.
+_PUBLIC_COLUMNS = (
+    'target_id',
+    'candidate_id',
+    'experiment_id',
+    'canonical_ref',
+    'base_hash',
+    'content_hash',
+    'scope_hash',
+    'evidence_level',
+    'state',
+    'reason',
+    'generation',
+    'created_at',
+    'updated_at',
+)
+
+_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
+
+_ARM_REPORTS = (
+    'SELECT r.id,r.report_hash,r.blob_hash,c.kind FROM improvement_comparison_reports r '
+    'JOIN improvement_comparisons c ON c.id=r.comparison_id AND c.brain_id=r.brain_id '
+    'WHERE r.brain_id=? AND c.experiment_id=? AND c.ordinal=? ORDER BY r.created_at,r.id'
+)
+_ARM_REPORT_HASHES = (
+    'SELECT r.id,r.report_hash FROM improvement_comparison_reports r '
+    'JOIN improvement_comparisons c ON c.id=r.comparison_id AND c.brain_id=r.brain_id '
+    'JOIN improvement_experiment_arms a ON a.experiment_id=c.experiment_id AND a.brain_id=c.brain_id '
+    'AND a.ordinal=c.ordinal WHERE r.brain_id=? AND a.candidate_id=? ORDER BY r.id'
+)
+_SELECTION = (
+    'SELECT s.choice,a.candidate_id FROM improvement_experiment_selections s '
+    'LEFT JOIN improvement_experiment_arms a ON a.experiment_id=s.experiment_id AND a.brain_id=s.brain_id '
+    'AND a.ordinal=s.ordinal WHERE s.experiment_id=? AND s.brain_id=?'
+)
+_ACTIVE_GRANT = (
+    'SELECT 1 FROM improvement_candidate_authorities a JOIN improvement_candidate_authority_grants g '
+    'ON g.authority_id=a.id AND g.brain_id=a.brain_id WHERE a.brain_id=? AND a.candidate_id=? '
+    "AND a.kind='exact_diff' AND g.status='active'"
+)
+_SUSPEND = (
+    "UPDATE improvement_activations SET state='suspended',reason=?,generation=generation+1,"
+    "updated_at=? WHERE id=? AND brain_id=? AND state='active' AND generation=?"
+)
+_LIVE_OVERLAY = (
+    'SELECT a.*,t.identity FROM improvement_activations a JOIN improvement_targets t '
+    'ON t.id=a.target_id AND t.brain_id=a.brain_id WHERE a.brain_id=? AND a.canonical_ref=? '
+    "AND a.scope_hash=? AND t.status='live' AND a.state='active' AND EXISTS("
+    'SELECT 1 FROM improvement_candidate_authorities c JOIN improvement_candidate_authority_grants g '
+    'ON g.authority_id=c.id AND g.brain_id=c.brain_id WHERE c.brain_id=a.brain_id '
+    "AND c.candidate_id=a.candidate_id AND c.kind='exact_diff' AND g.status='active')"
+)
+_EXPOSURE_INSERT = 'INSERT OR IGNORE INTO improvement_canary_exposures VALUES(?,?,?,?,?,?,?)'
+
+
+def _skills():
+    """skill_router, loaded on first use rather than at import time (it pulls in much more)."""
+    import skill_router
+
+    return skill_router
+
 
 def selector(agent_key: str, agent_slug: str = '') -> dict:
-    if type(agent_key) is not str or not _AGENT_KEY.fullmatch(agent_key):
+    """The stored description of the chat an activation targets."""
+    if type(agent_key) is not str or not _AGENT_KEY_PATTERN.fullmatch(agent_key):
         raise ValueError('invalid_activation_agent')
-    return {
-        'context': SELECTOR_CONTEXT,
-        'agent_key': agent_key,
-        'agent_slug': str(agent_slug or '')[:128],
-    }
+    slug_label = str(agent_slug or '')
+    return dict(context=SELECTOR_CONTEXT, agent_key=agent_key, agent_slug=slug_label[:128])
 
 
 def scope_hash(agent_key: str) -> str:
-    """The scope is the assistant identity alone; the display slug never changes it."""
-    return IM._hash({'context': SELECTOR_CONTEXT, 'agent_key': selector(agent_key)['agent_key']})
+    """Hash of who the overlay is for. Only the assistant key counts, never the display slug."""
+    checked = selector(agent_key)
+    return IM._hash({'context': SELECTOR_CONTEXT, 'agent_key': checked['agent_key']})
+
+
+def _passes_numeric_gate(row, summary) -> bool:
+    if row['kind'] != 'final' or summary.get('mechanical_verdict') != 'eligible':
+        return False
+    pilot = summary.get('pilot') or {}
+    return pilot.get('numeric_gate') is True
 
 
 def apply_evidence(reports: list) -> tuple[str, dict]:
-    """Pure evidence policy for one candidate arm. Rows are host-read report summaries."""
-    level, refs = 'manual_trial', []
-    for row in reports:
-        summary = row['summary']
-        refs.append(
+    """Decide the evidence level of one candidate arm from report summaries the host read.
+
+    Raises PermissionError as soon as any report rejected the candidate."""
+    summaries = []
+    qualified = False
+    for report in reports:
+        summary = report['summary']
+        verdict = summary.get('mechanical_verdict')
+        summaries.append(
             {
-                'report_id': row['report_id'],
-                'kind': row['kind'],
-                'mechanical_verdict': summary.get('mechanical_verdict'),
+                'report_id': report['report_id'],
+                'kind': report['kind'],
+                'mechanical_verdict': verdict,
                 'complete': bool(summary.get('complete')),
             }
         )
-        if summary.get('mechanical_verdict') == 'rejected':
+        if verdict == 'rejected':
             raise PermissionError('candidate_rejected_by_evidence')
-        if (
-            row['kind'] == 'final'
-            and summary.get('mechanical_verdict') == 'eligible'
-            and (summary.get('pilot') or {}).get('numeric_gate') is True
-        ):
-            level = 'qualified'
-    # Business acceptance is a separate owner decision; a numeric gate never claims it.
-    return level, {'reports': refs, 'business_eligibility': 'unverified'}
+        if _passes_numeric_gate(report, summary):
+            qualified = True
+    # Whether the change is good for the business stays the owner's call; a gate never says so.
+    evidence = {'reports': summaries, 'business_eligibility': 'unverified'}
+    return ('qualified' if qualified else 'manual_trial'), evidence
 
 
-def _canary(connection, activation_id):
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='improvement_canaries'"
-    ).fetchone():
+def _table_present(db, name: str) -> bool:
+    return db.execute(_TABLE_EXISTS, (name,)).fetchone() is not None
+
+
+def _activation_table_exists(db) -> bool:
+    return _table_present(db, 'improvement_activations')
+
+
+def _canary_state(db, activation_id):
+    """The canary row tied to an activation, or None (also when that table does not exist yet)."""
+    if not _table_present(db, 'improvement_canaries'):
         return None
-    row = connection.execute(
+    found = db.execute(
         'SELECT allocation_pct,started_at,state,reason,generation FROM improvement_canaries '
         'WHERE activation_id=?',
         (activation_id,),
     ).fetchone()
-    return dict(row) if row is not None else None
+    if found is None:
+        return None
+    return dict(found)
 
 
-def _end_canary(connection, brain, activation_id, reason, now):
-    if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='improvement_canaries'"
-    ).fetchone():
-        connection.execute(
-            "UPDATE improvement_canaries SET state='ended',reason=?,generation=generation+1,updated_at=? "
-            "WHERE activation_id=? AND brain_id=? AND state='canary'",
-            (reason, now, activation_id, brain),
-        )
-
-
-def _public(row) -> dict:
-    result = {
-        key: row[key]
-        for key in (
-            'target_id',
-            'candidate_id',
-            'experiment_id',
-            'canonical_ref',
-            'base_hash',
-            'content_hash',
-            'scope_hash',
-            'evidence_level',
-            'state',
-            'reason',
-            'generation',
-            'created_at',
-            'updated_at',
-        )
-    }
-    result['activation_id'] = row['id']
-    result['selector'] = json.loads(row['selector_json'])
-    result['evidence'] = json.loads(row['evidence_json'])
-    return result
-
-
-def _slug(canonical_ref: str) -> str:
-    match = _CANONICAL.fullmatch(canonical_ref or '')
-    if not match:
-        raise PermissionError('activation_target_unsupported')
-    return match.group(1)
-
-
-def _file_identity(root, canonical_ref: str) -> str:
-    """Same identity improvement_assets.capture_source pins: a recreated file is a new target."""
-    info = (Path(root) / canonical_ref).stat()
-    return hashlib.sha256(f':{info.st_dev}:{info.st_ino}'.encode('utf-8')).hexdigest()
-
-
-def _source_gone(root, slug: str) -> bool:
-    """Stable absence only: the disabled marker exists or the canonical file is missing.
-    A transient read failure (an editor save, a Windows lock) is not proof of anything."""
-    root = Path(root)
-    return (root / 'skills' / '.disabled' / slug / 'SKILL.md').is_file() or not (
-        root / 'skills' / slug / 'SKILL.md'
-    ).exists()
-
-
-def _has_table(connection) -> bool:
-    return (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='improvement_activations'"
-        ).fetchone()
-        is not None
+def _close_canary(db, brain_id, activation_id, reason, now):
+    if not _table_present(db, 'improvement_canaries'):
+        return
+    db.execute(
+        "UPDATE improvement_canaries SET state='ended',reason=?,generation=generation+1,"
+        "updated_at=? WHERE activation_id=? AND brain_id=? AND state='canary'",
+        (reason, now, activation_id, brain_id),
     )
 
 
+def _activation_view(row) -> dict:
+    view = dict(zip(_PUBLIC_COLUMNS, (row[column] for column in _PUBLIC_COLUMNS)))
+    view.update(
+        activation_id=row['id'],
+        selector=json.loads(row['selector_json']),
+        evidence=json.loads(row['evidence_json']),
+    )
+    return view
+
+
+def _slug(canonical_ref: str) -> str:
+    """Skill folder name of a supported target path; anything else is refused."""
+    parsed = _SKILL_PATH.fullmatch(canonical_ref or '')
+    if parsed is None:
+        raise PermissionError('activation_target_unsupported')
+    return parsed.group(1)
+
+
+def _file_identity(root, canonical_ref: str) -> str:
+    """Device and inode digest, the same one improvement_assets.capture_source records, so a file
+    that was deleted and created again counts as a different target."""
+    stat = Path(root, canonical_ref).stat()
+    marker = ':' + str(stat.st_dev) + ':' + str(stat.st_ino)
+    return hashlib.sha256(marker.encode('utf-8')).hexdigest()
+
+
+def _source_gone(root, slug: str) -> bool:
+    """True only for a lasting absence: a disabled marker, or no canonical file at all.
+
+    A read that fails for a moment (an editor mid-save, a Windows lock) proves nothing."""
+    skills = Path(root) / 'skills'
+    if (skills / '.disabled' / slug / 'SKILL.md').is_file():
+        return True
+    return not (skills / slug / 'SKILL.md').exists()
+
+
+def _read_only(db_path: Path):
+    uri = db_path.resolve().as_uri() + '?mode=ro'
+    return sqlite3.connect(uri, uri=True, timeout=5)
+
+
 class Activations:
-    """Owner commands over activation pointers; every write is CAS + idempotent by event key."""
+    """Owner commands on activation pointers. Each write checks state first (compare and set)
+    and replays the stored answer when the same event key comes again."""
 
     def __init__(
         self,
@@ -179,90 +243,76 @@ class Activations:
     ):
         if type(assets) is not IM.ImprovementStore:
             raise TypeError('concrete_activation_assets_required')
-        self.assets, self.store, self.blobs = assets, assets.store, assets.blobs
-        self.agent_key, self.clock = agent_key, clock
+        self.assets = assets
+        self.store = assets.store
+        self.blobs = assets.blobs
+        self.agent_key = agent_key
+        self.clock = clock
 
-    # -- reads -----------------------------------------------------------------------------------
-
-    def _available(self) -> bool:
+    def _schema_ready(self) -> bool:
         return IM._schema_version(self.store) >= 11
 
+    def _fetch_activation(self, db, activation_id):
+        return db.execute(
+            'SELECT * FROM improvement_activations WHERE id=?', (activation_id,)
+        ).fetchone()
+
+    # Reading
+
     def list(self, principal, *, target_id: str | None = None) -> list:
-        brain = IM._brain(principal)
-        if not self._available():
+        brain_id = IM._brain(principal)
+        if not self._schema_ready():
             return []
-        query, args = 'SELECT * FROM improvement_activations WHERE brain_id=?', [brain]
-        if target_id is not None:
-            query, args = query + ' AND target_id=?', args + [str(target_id)]
-        with closing(self.store._conn()) as connection:
-            rows = connection.execute(
-                query + ' ORDER BY created_at DESC,id DESC LIMIT 200', args
-            ).fetchall()
-            return [{**_public(row), 'canary': _canary(connection, row['id'])} for row in rows]
+        by_target = target_id is not None
+        params = [brain_id, str(target_id)] if by_target else [brain_id]
+        sql = (
+            'SELECT * FROM improvement_activations WHERE brain_id=?'
+            + (' AND target_id=?' if by_target else '')
+            + ' ORDER BY created_at DESC,id DESC LIMIT 200'
+        )
+        with closing(self.store._conn()) as db:
+            found = db.execute(sql, params).fetchall()
+            return [
+                dict(_activation_view(row), canary=_canary_state(db, row['id'])) for row in found
+            ]
 
-    def _reports(self, connection, brain, candidate) -> list:
-        arm = connection.execute(
+    def _reports(self, db, brain_id, candidate) -> list:
+        """Every published report of the candidate's arm, decrypted and checked against its hash."""
+        arm_row = db.execute(
             'SELECT ordinal FROM improvement_experiment_arms WHERE brain_id=? AND candidate_id=?',
-            (brain, candidate['id']),
+            (brain_id, candidate['id']),
         ).fetchone()
-        if arm is None:
+        if arm_row is None:
             return []
-        rows = connection.execute(
-            'SELECT r.id,r.report_hash,r.blob_hash,c.kind FROM improvement_comparison_reports r '
-            'JOIN improvement_comparisons c ON c.id=r.comparison_id AND c.brain_id=r.brain_id '
-            'WHERE r.brain_id=? AND c.experiment_id=? AND c.ordinal=? ORDER BY r.created_at,r.id',
-            (brain, candidate['experiment_id'], arm['ordinal']),
-        ).fetchall()
-        reports = []
-        for row in rows:
-            report = json.loads(self.blobs.read(brain, row['blob_hash']).decode('utf-8'))
-            if IM._hash(report) != row['report_hash']:
+        params = (brain_id, candidate['experiment_id'], arm_row['ordinal'])
+        loaded = []
+        for ref in db.execute(_ARM_REPORTS, params).fetchall():
+            report = json.loads(self.blobs.read(brain_id, ref['blob_hash']).decode('utf-8'))
+            if ref['report_hash'] != IM._hash(report):
                 raise AssetUnavailable('activation_report_changed')
-            reports.append(
-                {'report_id': row['id'], 'kind': row['kind'], 'summary': report['summary']}
-            )
-        return reports
+            loaded.append(dict(report_id=ref['id'], kind=ref['kind'], summary=report['summary']))
+        return loaded
 
     @staticmethod
-    def _report_refs(connection, brain, candidate) -> list:
-        """Cheap SQL-only fingerprint of the arm's published reports, for in-transaction rechecks."""
-        return [
-            tuple(row)
-            for row in connection.execute(
-                'SELECT r.id,r.report_hash FROM improvement_comparison_reports r '
-                'JOIN improvement_comparisons c ON c.id=r.comparison_id AND c.brain_id=r.brain_id '
-                'JOIN improvement_experiment_arms a ON a.experiment_id=c.experiment_id AND a.brain_id=c.brain_id '
-                'AND a.ordinal=c.ordinal WHERE r.brain_id=? AND a.candidate_id=? ORDER BY r.id',
-                (brain, candidate['id']),
-            )
-        ]
+    def _report_refs(db, brain_id, candidate) -> list:
+        """(id, hash) pairs of the arm's reports: SQL only, cheap enough to repeat in a write."""
+        found = db.execute(_ARM_REPORT_HASHES, (brain_id, candidate['id']))
+        return list(map(tuple, found))
 
     @staticmethod
-    def _selection_refuses(connection, brain, candidate) -> bool:
-        """The owner already closed the experiment on another choice (keep_base or the other arm)."""
-        row = connection.execute(
-            'SELECT s.choice,a.candidate_id FROM improvement_experiment_selections s '
-            'LEFT JOIN improvement_experiment_arms a ON a.experiment_id=s.experiment_id AND a.brain_id=s.brain_id '
-            'AND a.ordinal=s.ordinal WHERE s.experiment_id=? AND s.brain_id=?',
-            (candidate['experiment_id'], brain),
-        ).fetchone()
-        return row is not None and (
-            row['choice'] != 'candidate' or row['candidate_id'] != candidate['id']
-        )
+    def _selection_refuses(db, brain_id, candidate) -> bool:
+        """True when the owner already settled the experiment on something else
+        (keeping the base, or the other arm)."""
+        chosen = db.execute(_SELECTION, (candidate['experiment_id'], brain_id)).fetchone()
+        if chosen is None:
+            return False
+        return chosen['choice'] != 'candidate' or chosen['candidate_id'] != candidate['id']
 
     @staticmethod
-    def _authority_active(connection, brain, candidate_id) -> bool:
-        return (
-            connection.execute(
-                'SELECT 1 FROM improvement_candidate_authorities a JOIN improvement_candidate_authority_grants g '
-                'ON g.authority_id=a.id AND g.brain_id=a.brain_id WHERE a.brain_id=? AND a.candidate_id=? '
-                "AND a.kind='exact_diff' AND g.status='active'",
-                (brain, candidate_id),
-            ).fetchone()
-            is not None
-        )
+    def _authority_active(db, brain_id, candidate_id) -> bool:
+        return db.execute(_ACTIVE_GRANT, (brain_id, candidate_id)).fetchone() is not None
 
-    # -- commands --------------------------------------------------------------------------------
+    # Writing
 
     def apply(
         self,
@@ -273,265 +323,259 @@ class Activations:
         event_key: str,
         allocation_pct: int | None = None,
     ) -> dict:
-        """Apply to one assistant chat. With `allocation_pct` (1..99) it is an M3 canary: only that share
-        of the assistant's chat sessions sees the candidate; the rest is the matched control group."""
-        import skill_router as SR
+        """Turn the candidate on for one assistant's chat.
 
-        brain = IM._brain(principal)
-        if type(candidate_id) is not str or not re.fullmatch(
-            r'[A-Za-z0-9_.:-]{1,128}', candidate_id
-        ):
+        `allocation_pct` (1 to 99) makes it an M3 canary: that share of the assistant's chat
+        sessions gets the candidate and the remaining sessions form the control group."""
+        SR = _skills()
+        brain_id = IM._brain(principal)
+        if type(candidate_id) is not str or not _CANDIDATE_ID.fullmatch(candidate_id):
             raise ValueError('invalid_candidate')
-        if type(agent_slug) is not str or not SR.valid_file_slug(agent_slug):
+        if not (type(agent_slug) is str and SR.valid_file_slug(agent_slug)):
             raise ValueError('invalid_activation_agent')
-        if allocation_pct is not None and (
-            type(allocation_pct) is not int or not 1 <= allocation_pct <= 99
-        ):
+        canary = allocation_pct is not None
+        if canary and not (type(allocation_pct) is int and 1 <= allocation_pct <= 99):
             raise ValueError('invalid_canary_allocation')
         payload = {'candidate_id': candidate_id, 'agent_slug': agent_slug}
-        if allocation_pct is not None:
+        if canary:
             payload['allocation_pct'] = allocation_pct
         IM.ensure(self.store)
-        with closing(self.store._conn()) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'activation_apply', payload)
-            if replay is not None:
-                return replay
-            if self.assets._policy(connection, brain)['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            candidate = connection.execute(
+
+        # First pass, read only: everything that can be refused cheaply.
+        with closing(self.store._conn()) as db:
+            earlier = self.assets._replay(db, brain_id, event_key, 'activation_apply', payload)
+            if earlier is not None:
+                return earlier
+            self._require_enabled(db, brain_id)
+            candidate = db.execute(
                 'SELECT * FROM improvement_skill_candidates WHERE id=? AND brain_id=?',
-                (candidate_id, brain),
+                (candidate_id, brain_id),
             ).fetchone()
             if candidate is None:
                 raise PermissionError('candidate_unavailable')
-            if candidate['content_hash'] == candidate['base_hash']:
+            if candidate['base_hash'] == candidate['content_hash']:
                 raise ValueError('keep_base_not_applicable')
-            if not self._authority_active(connection, brain, candidate_id):
+            if not self._authority_active(db, brain_id, candidate_id):
                 raise PermissionError('candidate_authority_required')
-            target = self.assets._target(connection, brain, candidate['target_id'])
+            target = self.assets._target(db, brain_id, candidate['target_id'])
             if target['kind'] != 'skill' or target['status'] != 'live':
                 raise PermissionError('target_unavailable')
-            if self._selection_refuses(connection, brain, candidate):
+            if self._selection_refuses(db, brain_id, candidate):
                 raise PermissionError('experiment_closed_on_other_choice')
-            refs = self._report_refs(connection, brain, candidate)
-            level, evidence = apply_evidence(self._reports(connection, brain, candidate))
-        # Resolve the assistant only after the cheap checks: the host resolver never mints an
-        # identity for a slug without an agent file.
-        agent_key = str(self.agent_key(brain, agent_slug) or '')
-        chosen = selector(agent_key, agent_slug)
-        scope = scope_hash(agent_key)
+            report_refs = self._report_refs(db, brain_id, candidate)
+            level, evidence = apply_evidence(self._reports(db, brain_id, candidate))
+
+        # The host resolver is asked only now, after the cheap refusals; it never invents an
+        # identity for a slug that has no agent file.
+        agent_key = str(self.agent_key(brain_id, agent_slug) or '')
+        target_selector = selector(agent_key, agent_slug)
+        scope_key = scope_hash(agent_key)
         slug = _slug(target['canonical_ref'])
-        overlay = self.blobs.read(brain, candidate['content_hash'])
-        canonical = SR.read_skill_asset(Path(brain), slug)
-        if canonical is None or canonical.relative_path != target['canonical_ref']:
+        overlay_bytes = self.blobs.read(brain_id, candidate['content_hash'])
+        disk_skill = SR.read_skill_asset(Path(brain_id), slug)
+        if disk_skill is None or disk_skill.relative_path != target['canonical_ref']:
             raise PermissionError('skill_unavailable')
-        if (
-            canonical.content_hash != candidate['base_hash']
-            or _file_identity(brain, target['canonical_ref']) != target['identity']
-        ):
-            # The owner edited or replaced the skill since the candidate was built: rebase, never merge.
+        base_moved = disk_skill.content_hash != candidate['base_hash']
+        if base_moved or _file_identity(brain_id, target['canonical_ref']) != target['identity']:
+            # The skill was edited or replaced after the candidate was made: it needs a rebase.
             raise IM.ConflictError('candidate_base_changed')
-        if SR._frontmatter_header(overlay[:16384])[1] != canonical.frontmatter_hash:
+        if disk_skill.frontmatter_hash != SR._frontmatter_header(overlay_bytes[:16384])[1]:
             raise PermissionError('activation_surface_body_only')
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'activation_apply', payload)
-            if replay is not None:
-                return replay
-            if self.assets._policy(connection, brain)['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            current = self.assets._target(connection, brain, candidate['target_id'])
-            if (
-                current['status'] != 'live'
-                or not self._authority_active(connection, brain, candidate_id)
-                or self._report_refs(connection, brain, candidate) != refs
-                or self._selection_refuses(connection, brain, candidate)
-            ):
+
+        # Second pass inside the write transaction: confirm nothing moved, then commit.
+        with self.store._Tx(self.store) as db:
+            earlier = self.assets._replay(db, brain_id, event_key, 'activation_apply', payload)
+            if earlier is not None:
+                return earlier
+            self._require_enabled(db, brain_id)
+            fresh_target = self.assets._target(db, brain_id, candidate['target_id'])
+            basis_kept = (
+                fresh_target['status'] == 'live'
+                and self._authority_active(db, brain_id, candidate_id)
+                and self._report_refs(db, brain_id, candidate) == report_refs
+                and not self._selection_refuses(db, brain_id, candidate)
+            )
+            if not basis_kept:
                 raise IM.ConflictError('activation_basis_changed')
-            # Last observation inside the write transaction: a stale pointer is never committed.
-            final = SR.read_skill_asset(Path(brain), slug)
-            if final is None or final.content_hash != candidate['base_hash']:
+            # Look at the file one last time while holding the lock, so a stale pointer never lands.
+            latest = SR.read_skill_asset(Path(brain_id), slug)
+            if latest is None or latest.content_hash != candidate['base_hash']:
                 raise IM.ConflictError('candidate_base_changed')
-            busy = connection.execute(
+            occupied = db.execute(
                 'SELECT id FROM improvement_activations WHERE brain_id=? AND target_id=? '
                 "AND scope_hash=? AND state='active'",
-                (brain, target['id'], scope),
+                (brain_id, target['id'], scope_key),
             ).fetchone()
-            if busy is not None:
+            if occupied is not None:
                 raise IM.ConflictError('activation_scope_busy')
-            now = self.clock()
-            identifier = 'iac_' + secrets.token_hex(16)
-            connection.execute(
-                'INSERT INTO improvement_activations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    identifier,
-                    brain,
-                    target['id'],
-                    candidate_id,
-                    candidate['experiment_id'],
-                    target['canonical_ref'],
-                    candidate['base_hash'],
-                    candidate['content_hash'],
-                    canonical.frontmatter_hash,
-                    IM._json(chosen),
-                    scope,
-                    level,
-                    IM._json(evidence),
-                    'active',
-                    'owner_apply',
+            stamp = self.clock()
+            activation_id = 'iac_' + secrets.token_hex(16)
+            values = [
+                activation_id,
+                brain_id,
+                target['id'],
+                candidate_id,
+                candidate['experiment_id'],
+                target['canonical_ref'],
+                candidate['base_hash'],
+                candidate['content_hash'],
+                disk_skill.frontmatter_hash,
+                IM._json(target_selector),
+                scope_key,
+                level,
+                IM._json(evidence),
+                'active',
+                'owner_apply',
+                1,
+                principal.by,
+                stamp,
+                stamp,
+            ]
+            marks = ','.join('?' * len(values))
+            db.execute(f'INSERT INTO improvement_activations VALUES({marks})', values)
+            if canary:
+                salt = secrets.token_hex(16)
+                canary_row = (
+                    activation_id,
+                    brain_id,
+                    allocation_pct,
+                    salt,
+                    stamp,
+                    'canary',
+                    'started',
                     1,
-                    principal.by,
-                    now,
-                    now,
-                ),
-            )
-            if allocation_pct is not None:
-                connection.execute(
-                    'INSERT INTO improvement_canaries VALUES(?,?,?,?,?,?,?,?,?)',
-                    (
-                        identifier,
-                        brain,
-                        allocation_pct,
-                        secrets.token_hex(16),
-                        now,
-                        'canary',
-                        'started',
-                        1,
-                        now,
-                    ),
+                    stamp,
                 )
-            row = connection.execute(
-                'SELECT * FROM improvement_activations WHERE id=?', (identifier,)
-            ).fetchone()
-            result = {**_public(row), 'canary': _canary(connection, identifier)}
-            self.assets._event(
-                connection, principal, event_key, 'activation_apply', payload, result
-            )
-            return result
+                db.execute('INSERT INTO improvement_canaries VALUES(?,?,?,?,?,?,?,?,?)', canary_row)
+            stored = self._fetch_activation(db, activation_id)
+            outcome = dict(_activation_view(stored), canary=_canary_state(db, activation_id))
+            self.assets._event(db, principal, event_key, 'activation_apply', payload, outcome)
+            return outcome
+
+    def _require_enabled(self, db, brain_id) -> None:
+        if self.assets._policy(db, brain_id)['mode'] == 'off':
+            raise PermissionError('improvement_disabled')
 
     def revert(
         self, principal, activation_id: str, *, expected_generation: int, event_key: str
     ) -> dict:
-        brain = IM._brain(principal)
-        if type(activation_id) is not str or not _IDENTIFIER.fullmatch(activation_id):
+        brain_id = IM._brain(principal)
+        if type(activation_id) is not str or not _ACTIVATION_ID.fullmatch(activation_id):
             raise ValueError('invalid_activation')
-        if type(expected_generation) is not int or expected_generation < 1:
+        if not (type(expected_generation) is int and expected_generation >= 1):
             raise ValueError('invalid_activation_generation')
-        if not self._available():
+        if not self._schema_ready():
             raise PermissionError('activation_unavailable')
         payload = {'activation_id': activation_id, 'expected_generation': expected_generation}
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'activation_revert', payload)
-            if replay is not None:
-                return replay
-            row = connection.execute(
+        with self.store._Tx(self.store) as db:
+            earlier = self.assets._replay(db, brain_id, event_key, 'activation_revert', payload)
+            if earlier is not None:
+                return earlier
+            current = db.execute(
                 'SELECT * FROM improvement_activations WHERE id=? AND brain_id=?',
-                (activation_id, brain),
+                (activation_id, brain_id),
             ).fetchone()
-            if row is None:
+            if current is None:
                 raise PermissionError('activation_unavailable')
-            if row['generation'] != expected_generation:
+            if current['generation'] != expected_generation:
                 raise IM.ConflictError('stale_activation')
-            if row['state'] != 'active':
+            if current['state'] != 'active':
                 raise IM.ConflictError('activation_not_active')
-            # Revert only moves the pointer: the canonical file was never touched, so the
-            # owner's own later edits survive and nothing is replayed.
-            now = time.time()
-            connection.execute(
+            # Only the pointer moves. The canonical file was never written, so whatever the
+            # owner changed in it afterwards stays and nothing has to be replayed.
+            stamp = time.time()
+            db.execute(
                 "UPDATE improvement_activations SET state='reverted',reason='owner_revert',"
                 'generation=generation+1,updated_at=? WHERE id=? AND brain_id=?',
-                (now, activation_id, brain),
+                (stamp, activation_id, brain_id),
             )
-            _end_canary(connection, brain, activation_id, 'owner_revert', now)
-            result = _public(
-                connection.execute(
-                    'SELECT * FROM improvement_activations WHERE id=?', (activation_id,)
-                ).fetchone()
-            )
-            self.assets._event(
-                connection, principal, event_key, 'activation_revert', payload, result
-            )
-            return result
+            _close_canary(db, brain_id, activation_id, 'owner_revert', stamp)
+            outcome = _activation_view(self._fetch_activation(db, activation_id))
+            self.assets._event(db, principal, event_key, 'activation_revert', payload, outcome)
+            return outcome
 
-    def _suspend(self, brain, row, reason) -> bool:
-        with self.store._Tx(self.store) as connection:
-            now = time.time()
-            changed = bool(
-                connection.execute(
-                    "UPDATE improvement_activations SET state='suspended',reason=?,generation=generation+1,updated_at=? "
-                    "WHERE id=? AND brain_id=? AND state='active' AND generation=?",
-                    (reason, now, row['id'], brain, row['generation']),
-                ).rowcount
-            )
-            if changed:
-                _end_canary(connection, brain, row['id'], reason, now)
-            return changed
+    def _suspend(self, brain_id, row, reason) -> bool:
+        with self.store._Tx(self.store) as db:
+            stamp = time.time()
+            params = (reason, stamp, row['id'], brain_id, row['generation'])
+            updated = db.execute(_SUSPEND, params).rowcount > 0
+            if updated:
+                _close_canary(db, brain_id, row['id'], reason, stamp)
+            return updated
+
+    def _suspend_all(self, brain_id, found) -> list:
+        """Suspend each (row, reason) pair and report the ones that really changed."""
+        done = []
+        for row, reason in found:
+            if self._suspend(brain_id, row, reason):
+                done.append({'activation_id': row['id'], 'reason': reason})
+        return done
+
+    def _drift_reason(self, db, brain_id, row, SR):
+        """Why one active pointer should be suspended, or None to leave it for now."""
+        slug = _slug(row['canonical_ref'])
+        if row['target_status'] != 'live':
+            return 'target_retired'
+        if not self._authority_active(db, brain_id, row['candidate_id']):
+            return 'authority_revoked'
+        if _source_gone(brain_id, slug):
+            return 'source_unavailable'
+        candidate = {'id': row['candidate_id'], 'experiment_id': row['experiment_id']}
+        try:
+            apply_evidence(self._reports(db, brain_id, candidate))
+        except PermissionError:
+            return 'candidate_rejected'
+        disk_skill = SR.read_skill_asset(Path(brain_id), slug)
+        if disk_skill is None:
+            return None  # a passing read failure says nothing about change or absence
+        try:
+            same_file = _file_identity(brain_id, row['canonical_ref']) == row['identity']
+        except OSError:
+            return None
+        if disk_skill.content_hash != row['base_hash'] or not same_file:
+            return 'canonical_changed'
+        return None
 
     def reconcile(self, principal) -> list:
-        """Record suspensions for pointers whose basis changed for good. Read time already refuses
-        them; a transient read failure suspends nothing (the next reconcile decides again)."""
-        import skill_router as SR
+        """Write down the suspension of every pointer whose basis is gone for good.
 
-        brain = IM._brain(principal)
-        if not self._available():
+        Reads already refuse such pointers; a read error now suspends nothing and the next
+        reconcile looks again."""
+        SR = _skills()
+        brain_id = IM._brain(principal)
+        if not self._schema_ready():
             return []
-        with closing(self.store._conn()) as connection:
-            rows = connection.execute(
+        found = []
+        with closing(self.store._conn()) as db:
+            active = db.execute(
                 'SELECT a.*,t.status AS target_status,t.identity FROM improvement_activations a '
                 'JOIN improvement_targets t ON t.id=a.target_id AND t.brain_id=a.brain_id '
                 "WHERE a.brain_id=? AND a.state='active'",
-                (brain,),
+                (brain_id,),
             ).fetchall()
-            pending = []
-            for row in rows:
-                candidate = {'id': row['candidate_id'], 'experiment_id': row['experiment_id']}
-                slug = _slug(row['canonical_ref'])
-                if row['target_status'] != 'live':
-                    pending.append((row, 'target_retired'))
-                elif not self._authority_active(connection, brain, row['candidate_id']):
-                    pending.append((row, 'authority_revoked'))
-                elif _source_gone(brain, slug):
-                    pending.append((row, 'source_unavailable'))
-                else:
-                    try:
-                        apply_evidence(self._reports(connection, brain, candidate))
-                    except PermissionError:
-                        pending.append((row, 'candidate_rejected'))
-                        continue
-                    canonical = SR.read_skill_asset(Path(brain), slug)
-                    if canonical is None:
-                        continue  # transient: neither proof of change nor of absence
-                    try:
-                        replaced = _file_identity(brain, row['canonical_ref']) != row['identity']
-                    except OSError:
-                        continue
-                    if canonical.content_hash != row['base_hash'] or replaced:
-                        pending.append((row, 'canonical_changed'))
-        return [
-            {'activation_id': row['id'], 'reason': reason}
-            for row, reason in pending
-            if self._suspend(brain, row, reason)
-        ]
+            for row in active:
+                reason = self._drift_reason(db, brain_id, row, SR)
+                if reason is not None:
+                    found.append((row, reason))
+        return self._suspend_all(brain_id, found)
 
     def suspend_source(self, principal, slug: str, reason: str = 'source_unavailable') -> list:
-        """Called by the skill toggle/delete routes: disabling a skill invalidates its overlays at once,
-        so turning it back on later never revives them."""
-        brain = IM._brain(principal)
-        if reason not in SUSPEND_REASONS or not self._available():
+        """Used by the skill toggle and delete routes. Disabling a skill drops its overlays right
+        away, so switching the skill back on later does not bring them back."""
+        brain_id = IM._brain(principal)
+        if reason not in SUSPEND_REASONS or not self._schema_ready():
             return []
-        with closing(self.store._conn()) as connection:
-            rows = connection.execute(
+        canonical_ref = f'skills/{slug}/SKILL.md'
+        with closing(self.store._conn()) as db:
+            active = db.execute(
                 'SELECT * FROM improvement_activations WHERE brain_id=? AND canonical_ref=? '
                 "AND state='active'",
-                (brain, f'skills/{slug}/SKILL.md'),
+                (brain_id, canonical_ref),
             ).fetchall()
-        return [
-            {'activation_id': row['id'], 'reason': reason}
-            for row in rows
-            if self._suspend(brain, row, reason)
-        ]
+        return self._suspend_all(brain_id, [(row, reason) for row in active])
 
 
-# -- read time -----------------------------------------------------------------------------------
+# Resolution at read time
 
 _SOURCES: list = [None]
 _CLI_TRANSPORT: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -540,167 +584,173 @@ _CLI_TRANSPORT: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 def configure(database, blobs) -> None:
-    """Point read-time resolution at the runtime database and blob store. Unconfigured means canonical only."""
-    _SOURCES[0] = None if database is None else (Path(database), blobs)
+    """Tell the resolver which runtime database and blob store to use. None disables overlays."""
+    _SOURCES[0] = (Path(database), blobs) if database is not None else None
 
 
 @contextmanager
 def cli_transport():
-    """Mark hub requests from CLI engines: they also load skills natively, so no overlay is served."""
-    token = _CLI_TRANSPORT.set(True)
+    """Wrap hub calls made by CLI engines. They load skills on their own, so no overlay applies."""
+    marker = _CLI_TRANSPORT.set(True)
     try:
         yield
     finally:
-        _CLI_TRANSPORT.reset(token)
+        _CLI_TRANSPORT.reset(marker)
 
 
-def _turn() -> tuple[str, str, int]:
-    """(agent key, session id, message id) of a dashboard chat turn; nested Team or Kanban work
-    never inherits the chat's assistant."""
+def _chat_turn() -> tuple[str, str, int]:
+    """Assistant key, session id and message id of the current dashboard chat turn.
+
+    Team and Kanban work started from a chat does not inherit that chat's assistant."""
     import turn_context
 
-    turn = turn_context.current() or {}
-    if turn.get('kenh') != 'dashboard' or turn.get('team_gate') or turn.get('job'):
+    chat = turn_context.current() or {}
+    in_chat = chat.get('kenh') == 'dashboard' and not chat.get('team_gate') and not chat.get('job')
+    if not in_chat:
         return '', '', 0
-    agent = turn.get('agent') or {}
-    return (
-        str(agent.get('key') or ''),
-        str(turn.get('session_id') or ''),
-        int(turn.get('message_id') or 0),
-    )
+    agent_key = (chat.get('agent') or {}).get('key') or ''
+    return str(agent_key), str(chat.get('session_id') or ''), int(chat.get('message_id') or 0)
 
 
-_EXPOSURE_SQL = 'INSERT OR IGNORE INTO improvement_canary_exposures VALUES(?,?,?,?,?,?,?)'
+def _same_database(db, db_path) -> bool:
+    attached = db.execute('PRAGMA database_list').fetchall()
+    if not attached or not attached[0][2]:
+        return False
+    return Path(attached[0][2]).resolve() == Path(db_path).resolve()
 
 
-def _record_exposure(
-    database, brain, activation_id, session_id, message_id, chosen, content_hash, connection=None
+def _log_exposure(
+    db_path, brain_id, activation_id, session_id, message_id, chosen, content_hash, db=None
 ) -> bool:
-    """One row per chat message for both arms; a duplicate read of the same message never counts twice.
+    """Store one exposure row per chat message, for either arm; reading the same message twice
+    adds nothing.
 
-    A caller that already holds a write transaction on this database passes its connection: a second
-    writer would only wait on that same lock and lose the row. Returns whether the row is durable or
-    will be with the caller's commit; the resolver serves the candidate only when it is."""
-    row = (activation_id, brain, session_id, message_id, chosen, content_hash, time.time())
-    if connection is not None:
-        databases = connection.execute('PRAGMA database_list').fetchall()
-        if (
-            not databases
-            or not databases[0][2]
-            or Path(databases[0][2]).resolve() != Path(database).resolve()
-        ):
+    A caller already inside a write transaction on this database must pass that connection,
+    because a second writer would just block on the same lock and drop the row. The return value
+    says whether the row is saved (or will be, with the caller's commit); the candidate is served
+    only when it is."""
+    exposure = (activation_id, brain_id, session_id, message_id, chosen, content_hash, time.time())
+    if db is not None:
+        if not _same_database(db, db_path):
             return False
-        connection.execute(_EXPOSURE_SQL, row)
+        db.execute(_EXPOSURE_INSERT, exposure)
         return True
-    own = sqlite3.connect(database, timeout=1)
-    with closing(own):
-        own.execute('PRAGMA foreign_keys=ON')
-        own.execute(_EXPOSURE_SQL, row)
-        own.commit()
+    with closing(sqlite3.connect(db_path, timeout=1)) as writer:
+        writer.execute('PRAGMA foreign_keys=ON')
+        writer.execute(_EXPOSURE_INSERT, exposure)
+        writer.commit()
     return True
 
 
-def _overlay(root, slug, canonical, connection=None):
-    sources = _SOURCES[0]
-    if sources is None or _CLI_TRANSPORT.get():
-        return None
-    agent_key, session_id, message_id = _turn()
-    if not agent_key or not _AGENT_KEY.fullmatch(agent_key):
-        return None
-    database, blobs = sources
-    if not database.is_file():
-        return None
-    brain = str(Path(root).resolve(strict=True))
-    canonical_ref = f'skills/{slug}/SKILL.md'
-    if canonical.relative_path != canonical_ref:
-        return None
-    writer = connection
-    connection = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
-    connection.row_factory = sqlite3.Row
-    with closing(connection):
-        if not _has_table(connection):
-            return None
-        row = connection.execute(
-            'SELECT a.*,t.identity FROM improvement_activations a JOIN improvement_targets t '
-            'ON t.id=a.target_id AND t.brain_id=a.brain_id WHERE a.brain_id=? AND a.canonical_ref=? '
-            "AND a.scope_hash=? AND a.state='active' AND t.status='live' AND EXISTS("
-            'SELECT 1 FROM improvement_candidate_authorities c JOIN improvement_candidate_authority_grants g '
-            'ON g.authority_id=c.id AND g.brain_id=c.brain_id WHERE c.brain_id=a.brain_id '
-            "AND c.candidate_id=a.candidate_id AND c.kind='exact_diff' AND g.status='active')",
-            (brain, canonical_ref, scope_hash(agent_key)),
+def _salt_for(db_path, activation_id) -> str:
+    with closing(_read_only(db_path)) as reader:
+        found = reader.execute(
+            'SELECT salt FROM improvement_canaries WHERE activation_id=?', (activation_id,)
         ).fetchone()
-        if row is not None:
-            import improvement_bundle
+        return found[0]
 
-            if not improvement_bundle.allows(
-                connection, root, brain, agent_key, 'skill', row['id']
-            ):
-                return None  # M6: a bundle member serves only with its whole bundle
-        canary = _canary(connection, row['id']) if row is not None else None
-    if (
-        row is None
-        or row['base_hash'] != canonical.content_hash
-        or row['frontmatter_hash'] != canonical.frontmatter_hash
-        or _file_identity(root, canonical_ref) != row['identity']
-    ):
+
+def _lookup_pointer(root, db_path, brain_id, canonical_ref, agent_key):
+    """(row, canary) of the live pointer for this scope, or (None, None).
+
+    A pointer that belongs to a bundle counts only when its whole bundle may serve (M6)."""
+    reader = _read_only(db_path)
+    reader.row_factory = sqlite3.Row
+    with closing(reader):
+        if not _activation_table_exists(reader):
+            return None, None
+        params = (brain_id, canonical_ref, scope_hash(agent_key))
+        row = reader.execute(_LIVE_OVERLAY, params).fetchone()
+        if row is None:
+            return None, None
+        import improvement_bundle
+
+        if not improvement_bundle.allows(reader, root, brain_id, agent_key, 'skill', row['id']):
+            return None, None
+        return row, _canary_state(reader, row['id'])
+
+
+def _canary_serves(db_path, brain_id, row, canary, disk_skill, writer, session_id, message_id):
+    """Pick this session's arm and log the exposure. True only for the canary arm, once logged."""
+    from improvement_canary import arm
+
+    if message_id <= 0 or not session_id:
+        return False  # nothing to judge later: stay on the control arm and log nothing
+    chosen = arm(canary['allocation_pct'], _salt_for(db_path, row['id']), session_id)
+    served_hash = row['content_hash'] if chosen == 'canary' else disk_skill.content_hash
+    try:
+        logged = _log_exposure(
+            db_path,
+            brain_id,
+            row['id'],
+            session_id,
+            message_id,
+            chosen,
+            served_hash,
+            db=writer,
+        )
+    except sqlite3.Error as exc:
+        print(f'[improvement canary] exposure not recorded: {exc}', file=sys.stderr)
+        logged = False
+    # A canary message sees the candidate only together with its exposure row.
+    return chosen == 'canary' and logged
+
+
+def _resolve_overlay(root, slug, disk_skill, db=None):
+    """The overlay asset this turn may see, or None for the canonical skill."""
+    configured = _SOURCES[0]
+    if configured is None or _CLI_TRANSPORT.get():
+        return None
+    agent_key, session_id, message_id = _chat_turn()
+    if not agent_key or not _AGENT_KEY_PATTERN.fullmatch(agent_key):
+        return None
+    db_path, blob_store = configured
+    if not db_path.is_file():
+        return None
+    brain_id = str(Path(root).resolve(strict=True))
+    canonical_ref = f'skills/{slug}/SKILL.md'
+    if disk_skill.relative_path != canonical_ref:
+        return None
+    row, canary = _lookup_pointer(root, db_path, brain_id, canonical_ref, agent_key)
+    if row is None:
+        return None
+    unchanged = (
+        row['base_hash'] == disk_skill.content_hash
+        and row['frontmatter_hash'] == disk_skill.frontmatter_hash
+        and _file_identity(root, canonical_ref) == row['identity']
+    )
+    if not unchanged:
         return None
     if canary is not None and canary['state'] != 'promoted':
         if canary['state'] != 'canary':
             return None
-        from improvement_canary import arm
-
-        if not session_id or message_id <= 0:
-            return None  # no message to judge: fail closed to the control arm, record nothing
-        salt = _canary_salt(database, row['id'])
-        chosen = arm(canary['allocation_pct'], salt, session_id)
-        try:
-            recorded = _record_exposure(
-                database,
-                brain,
-                row['id'],
-                session_id,
-                message_id,
-                chosen,
-                row['content_hash'] if chosen == 'canary' else canonical.content_hash,
-                connection=writer,
-            )
-        except sqlite3.Error as error:
-            print(f'[improvement canary] exposure not recorded: {error}', file=sys.stderr)
-            recorded = False
-        # The candidate reaches a canary message only together with its exposure row.
-        if chosen != 'canary' or not recorded:
+        if not _canary_serves(
+            db_path, brain_id, row, canary, disk_skill, db, session_id, message_id
+        ):
             return None
-    raw = blobs.read(brain, row['content_hash'])
-    import skill_router as SR
-
+    content = blob_store.read(brain_id, row['content_hash'])
+    SR = _skills()
     return SR.SkillAsset(
-        canonical.slug,
-        canonical.relative_path,
-        raw,
+        disk_skill.slug,
+        disk_skill.relative_path,
+        content,
         row['content_hash'],
-        canonical.frontmatter_hash,
+        disk_skill.frontmatter_hash,
     )
 
 
-def _canary_salt(database, activation_id) -> str:
-    connection = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
-    with closing(connection):
-        return connection.execute(
-            'SELECT salt FROM improvement_canaries WHERE activation_id=?', (activation_id,)
-        ).fetchone()[0]
-
-
 def effective_skill_asset(root, slug, *, connection=None):
-    """The skill bytes this turn should see: the scope's active overlay, else the canonical read.
-    `connection`: the caller's open write transaction on the runtime database, if any."""
-    import skill_router as SR
-
-    canonical = SR.read_skill_asset(root, slug)
-    if canonical is None:
+    """The skill this turn should read: the scope's active overlay if one applies, else the
+    canonical file. `connection` is the caller's open write transaction on the runtime
+    database, when it has one."""
+    SR = _skills()
+    disk_skill = SR.read_skill_asset(root, slug)
+    if disk_skill is None:
         return None
     try:
-        return _overlay(root, slug, canonical, connection) or canonical
-    except (OSError, ValueError, sqlite3.Error, AssetUnavailable, RuntimeError) as error:
-        # An unreadable pointer falls back to the canonical skill: never worse than baseline.
-        print(f'[improvement activation] {type(error).__name__}: {error}', file=sys.stderr)
-        return canonical
+        overlay = _resolve_overlay(root, slug, disk_skill, connection)
+    except (OSError, ValueError, sqlite3.Error, AssetUnavailable, RuntimeError) as exc:
+        # A pointer that cannot be read falls back to the canonical skill, never below baseline.
+        print(f'[improvement activation] {type(exc).__name__}: {exc}', file=sys.stderr)
+        return disk_skill
+    return overlay or disk_skill

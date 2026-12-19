@@ -1,32 +1,30 @@
-"""Thông báo đẩy của trình duyệt (Web Push) - tự mã hoá, KHÔNG thêm thư viện ngoài.
+"""Browser push notifications (Web Push), encrypted here with no extra dependency.
 
-Vì sao tự viết thay vì cài `pywebpush`
-======================================
-`pywebpush` kéo theo `http-ece`, mà gói đó chỉ phát hành dạng mã nguồn và phải BIÊN DỊCH
-lúc cài. Naota là app tự cài trên máy người dùng và trên VPS bằng một dòng
-`pip install -r requirements.txt`; thêm một gói có thể gãy lúc build nghĩa là có máy cài
-Naota không lên được nữa - trả giá quá đắt cho một tính năng phụ. Toàn bộ phép mã hoá dưới
-đây chỉ cần `cryptography`, thứ Naota vốn đã có sẵn trong requirements.
+Why not `pywebpush`: it pulls in `http-ece`, which ships as source only and must compile at
+install time. NAOTA installs itself on owners' machines and VPSs with one
+`pip install -r requirements.txt`, and a package that can fail to build would leave some machines
+unable to install NAOTA at all; far too high a price for a side feature. Everything below needs
+only `cryptography`, which NAOTA already requires.
 
-Chuẩn áp dụng
-=============
-- RFC 8291 (Message Encryption for Web Push), bản `aes128gcm`.
-- RFC 8188 (khung dữ liệu aes128gcm: salt | rs | idlen | keyid | ciphertext).
-- RFC 8292 (VAPID): tự giới thiệu với dịch vụ đẩy bằng JWT ES256 ký bằng khoá riêng của
-  chính máy này. Khoá sinh MỘT LẦN rồi giữ ở STATE_DIR - đổi khoá là mọi đăng ký cũ chết,
-  nên nó phải sống qua các lần cập nhật Naota.
+Standards followed:
+- RFC 8291, message encryption for Web Push, `aes128gcm` flavour.
+- RFC 8188, the aes128gcm frame: salt | rs | idlen | keyid | ciphertext.
+- RFC 8292, VAPID: the server introduces itself to the push service with an ES256 JWT signed by
+  this machine's own key. The key is created ONCE and kept in STATE_DIR: a new key kills every
+  existing subscription, so it has to survive NAOTA updates.
 
-Bước dẫn khoá (đã đối chiếu với thư viện tham chiếu `http_ece`):
-    ecdh   = ECDH(khoá_riêng_tạm, p256dh_của_trình_duyệt)
-    ikm    = HKDF(salt=auth, info=b"WebPush: info\\x00" + ua_pub + as_pub, len=32)(ecdh)
-    cek    = HKDF(salt=salt, info=b"Content-Encoding: aes128gcm\\x00", len=16)(ikm)
-    nonce  = HKDF(salt=salt, info=b"Content-Encoding: nonce\\x00",      len=12)(ikm)
+Key schedule (checked against the `http_ece` reference library), all HKDF-SHA256:
+    shared = ECDH(ephemeral private key, browser p256dh)
+    ikm    = HKDF(shared, salt=auth, info="WebPush: info\\0" || ua_pub || as_pub, L=32)
+    cek    = HKDF(ikm, salt=salt, info="Content-Encoding: aes128gcm\\0", L=16)
+    nonce  = HKDF(ikm, salt=salt, info="Content-Encoding: nonce\\0", L=12)
 
-Giới hạn thật, nói trước cho khỏi mất công dò:
-- Web Push CHỈ chạy trong secure context: https, hoặc localhost. Naota chạy trần bằng IP
-  qua http trong mạng LAN thì trình duyệt không cho đăng ký, không có cách nào lách.
-- iOS chỉ đẩy được khi người dùng đã "Thêm vào MH chính" (PWA đã cài), từ iOS 16.4.
+Hard limits, stated up front:
+- Web Push only works in a secure context (https or localhost). A NAOTA reached over plain http
+  by LAN IP cannot register a browser, and there is no way around that.
+- iOS (16.4 and later) only receives pushes once the site was added to the Home Screen.
 """
+
 from __future__ import annotations
 
 import base64
@@ -39,374 +37,458 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-# `cryptography` (about 20 ms) loads in the functions that sign or encrypt, not at `import main`.
-
 from config import STATE_DIR
 
-VAPID_FILE = STATE_DIR / "vapid.json"
-SUBS_FILE = STATE_DIR / "push_subs.json"
+# `cryptography` costs about 20 ms to import, so it is imported inside the functions that sign
+# or encrypt rather than when main.py imports this module.
+
+VAPID_FILE = STATE_DIR / 'vapid.json'
+SUBS_FILE = STATE_DIR / 'push_subs.json'
 _LOCK = threading.RLock()
 
-# Dịch vụ đẩy chỉ bảo đảm nhận nổi 4096 byte SAU khi mã hoá. Phần bọc (salt 16 + rs 4 +
-# idlen 1 + khoá 65 + thẻ GCM 16 + byte đệm 1) ăn mất 103 byte, nên chừa rộng tay.
+# Push services only promise to accept 4096 bytes AFTER encryption. The wrapping (salt 16, rs 4,
+# idlen 1, key 65, GCM tag 16, padding delimiter 1) takes 103 bytes, so leave a wide margin.
 MAX_PLAINTEXT = 3000
-TTL_GIAY = 24 * 3600          # trình duyệt tắt máy vẫn nhận được khi bật lại trong ngày
-_JWT_SONG_GIAY = 12 * 3600    # RFC 8292 khuyến nghị tối đa 24h; 12h cho thoải mái lệch giờ
+# A browser on a machine that was switched off still gets the notice when it comes back that day.
+PUSH_TTL_SECONDS = 24 * 3600
+# RFC 8292 allows at most 24 hours; 12 leaves room for clock skew.
+_JWT_LIFETIME = 12 * 3600
+_RECORD_SIZE = 4096
+_DEFAULT_CONTACT = 'mailto:naota@users.noreply.github.com'
+_COMPACT = (',', ':')
 
 
 def b64u(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
 
 
 def b64u_giai(s) -> bytes:
-    t = str(s or "").strip().replace("-", "+").replace("_", "/")
-    return base64.b64decode(t + "=" * (-len(t) % 4))
+    """Decode base64url or plain base64, with or without padding."""
+    standard = str(s or '').strip().translate(str.maketrans('-_', '+/'))
+    padding = '=' * (-len(standard) % 4)
+    return base64.b64decode(standard + padding)
 
 
-# ============================================================
-# Khoá VAPID - sinh một lần, sống mãi ở STATE_DIR
-# ============================================================
-def _sinh_vapid() -> dict:
+def _write_json_atomic(path: Path, data: dict, private: bool = False) -> None:
+    """Write data atomically through a temp file; optionally readable by the owner only."""
+    staging = path.with_suffix('.json.tmp')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    if private:
+        try:
+            os.chmod(staging, 0o600)
+        except OSError:
+            pass
+    staging.replace(path)
+
+
+def _warn_write(path: Path, exc: Exception) -> None:
+    print(f'[webpush] ghi {path.name} lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+
+
+# ---- VAPID key pair: made once, then kept in STATE_DIR ----
+
+
+def _uncompressed_point(public_key) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+
+    return public_key.public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+
+
+def _new_vapid_pair() -> dict:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    pk = ec.generate_private_key(ec.SECP256R1())
-    pem = pk.private_bytes(serialization.Encoding.PEM,
-                           serialization.PrivateFormat.PKCS8,
-                           serialization.NoEncryption()).decode("ascii")
-    pub = pk.public_key().public_bytes(serialization.Encoding.X962,
-                                       serialization.PublicFormat.UncompressedPoint)
-    return {"private_pem": pem, "public": b64u(pub), "created": time.time()}
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    pkcs8 = serialization.PrivateFormat.PKCS8
+    pem_bytes = key.private_bytes(serialization.Encoding.PEM, pkcs8, serialization.NoEncryption())
+    return {
+        'private_pem': pem_bytes.decode('ascii'),
+        'public': b64u(_uncompressed_point(key.public_key())),
+        'created': time.time(),
+    }
 
 
 def khoa_vapid() -> dict:
-    """Cặp khoá VAPID của máy này, sinh ở lần gọi đầu tiên rồi giữ nguyên mãi.
+    """This machine's VAPID key pair, created on first use and never replaced afterwards.
 
-    Đổi khoá = mọi đăng ký đẩy cũ thành rác (dịch vụ đẩy từ chối vì khác `k=`), nên file
-    này thuộc loại phải sống qua cập nhật - đó là lý do nó nằm ở STATE_DIR chứ không phải
-    trong cây mã nguồn.
+    A new key turns every existing subscription into junk (the push service refuses a different
+    `k=`), which is why the file lives in STATE_DIR and not in the source tree.
     """
     with _LOCK:
         try:
-            d = json.loads(VAPID_FILE.read_text(encoding="utf-8"))
-            if d.get("private_pem") and d.get("public"):
-                return d
+            stored = json.loads(VAPID_FILE.read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            pass
-        d = _sinh_vapid()
+            stored = {}
+        if stored.get('private_pem') and stored.get('public'):
+            return stored
+        fresh = _new_vapid_pair()
         try:
-            VAPID_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = VAPID_FILE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-            try:
-                os.chmod(tmp, 0o600)     # khoá riêng: đừng để cả máy đọc được
-            except OSError:
-                pass
-            tmp.replace(VAPID_FILE)
-        except OSError as e:
-            print(f"[webpush] ghi {VAPID_FILE.name} lỗi: {type(e).__name__}: {e}", file=sys.stderr)
-        return d
+            # The private key must not be readable by every account on the machine.
+            _write_json_atomic(VAPID_FILE, fresh, private=True)
+        except OSError as exc:
+            _warn_write(VAPID_FILE, exc)
+        return fresh
 
 
 def khoa_cong_khai() -> str:
-    return khoa_vapid()["public"]
+    return khoa_vapid()['public']
 
 
 def lien_he() -> str:
-    """Địa chỉ liên hệ đặt vào claim `sub` của JWT VAPID (RFC 8292).
+    """Contact address for the `sub` claim of the VAPID JWT (RFC 8292).
 
-    KHÔNG được để "localhost". RFC nói `sub` phải là mailto: hoặc https: mà nhà cung cấp
-    dịch vụ đẩy LIÊN HỆ ĐƯỢC với chủ máy chủ. Google và Mozilla dễ tính, nhận gần như mọi
-    chuỗi; **Apple thì soi thật** và trả 400 BadJwtToken cho địa chỉ không ra hồn - nghĩa là
-    máy tính (Chrome/FCM) nhận thông báo bình thường còn iPhone thì im lặng tuyệt đối. Đúng
-    lỗi đã gặp: bấm Gửi thử trên điện thoại thì máy tính hiện, điện thoại không.
-
-    Đổi được bằng biến môi trường NAOTA_PUSH_CONTACT (mailto:... hoặc https://...) cho ai
-    muốn để địa chỉ thật của mình.
+    Never "localhost": the RFC wants a mailto: or https: address the push service can actually
+    reach. Google and Mozilla accept almost anything, but Apple checks and answers 400
+    BadJwtToken, so the computer (Chrome/FCM) got notices while the iPhone stayed silent. That is
+    the bug this default fixes. Set NAOTA_PUSH_CONTACT (mailto:... or https://...) to use a real
+    address instead.
     """
-    v = str(os.getenv("NAOTA_PUSH_CONTACT") or "").strip()
-    if v.startswith("mailto:") or v.startswith("https://"):
-        return v
-    return "mailto:naota@users.noreply.github.com"
+    chosen = str(os.getenv('NAOTA_PUSH_CONTACT') or '').strip()
+    if chosen.startswith(('mailto:', 'https://')):
+        return chosen
+    return _DEFAULT_CONTACT
 
 
-def _jwt_vapid(endpoint: str, sub_lien_he: str = None) -> str:
-    """JWT ES256 tự giới thiệu với dịch vụ đẩy (RFC 8292).
+def _b64_json(data: dict) -> str:
+    return b64u(json.dumps(data, separators=_COMPACT).encode())
 
-    Chữ ký PHẢI là r||s thô 64 byte. `cryptography` ký ra DER, nên có bước đổi ở dưới -
-    quên bước này thì mọi dịch vụ đẩy trả 401 mà không nói vì sao.
+
+def _jwt_vapid(endpoint: str, contact: str = None) -> str:
+    """ES256 JWT that introduces this server to the push service (RFC 8292).
+
+    The signature must be the raw 64-byte r||s. `cryptography` produces DER, hence the
+    conversion below; skipping it makes every push service answer 401 without saying why.
     """
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
-    sub_lien_he = sub_lien_he or lien_he()
-    d = khoa_vapid()
-    pk = serialization.load_pem_private_key(d["private_pem"].encode("ascii"), password=None)
-    p = urlsplit(endpoint)
-    aud = f"{p.scheme}://{p.netloc}"
-    head = b64u(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
-    body = b64u(json.dumps({"aud": aud, "exp": int(time.time()) + _JWT_SONG_GIAY,
-                            "sub": sub_lien_he}, separators=(",", ":")).encode())
-    ky = f"{head}.{body}".encode("ascii")
-    der = pk.sign(ky, ec.ECDSA(hashes.SHA256()))
-    r, s = asym_utils.decode_dss_signature(der)
-    return f"{head}.{body}." + b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric import utils as asym_utils
+
+    contact = contact or lien_he()
+    pem = khoa_vapid()['private_pem'].encode('ascii')
+    signer = serialization.load_pem_private_key(pem, password=None)
+    target = urlsplit(endpoint)
+    claims = {
+        'aud': f'{target.scheme}://{target.netloc}',
+        'exp': int(time.time()) + _JWT_LIFETIME,
+        'sub': contact,
+    }
+    unsigned = _b64_json({'typ': 'JWT', 'alg': 'ES256'}) + '.' + _b64_json(claims)
+    der = signer.sign(unsigned.encode('ascii'), ec.ECDSA(hashes.SHA256()))
+    r_value, s_value = asym_utils.decode_dss_signature(der)
+    raw_signature = r_value.to_bytes(32, 'big') + s_value.to_bytes(32, 'big')
+    return f'{unsigned}.{b64u(raw_signature)}'
 
 
 def header_vapid(endpoint: str) -> dict:
-    return {"Authorization": f"vapid t={_jwt_vapid(endpoint)}, k={khoa_cong_khai()}"}
+    token = _jwt_vapid(endpoint)
+    return {'Authorization': f'vapid t={token}, k={khoa_cong_khai()}'}
 
 
-# ============================================================
-# Mã hoá nội dung (RFC 8291 + RFC 8188)
-# ============================================================
-def ma_hoa(plaintext: bytes, p256dh: str, auth: str, *,
-           salt: bytes = None, khoa_tam=None) -> bytes:
-    """Trả về NGUYÊN thân request đã mã hoá cho một đăng ký đẩy.
+# ---- Payload encryption (RFC 8291 on top of RFC 8188) ----
 
-    `salt` và `khoa_tam` chỉ để test bơm giá trị cố định vào - chạy thật thì luôn ngẫu nhiên,
-    và PHẢI ngẫu nhiên: dùng lại cặp (khoá tạm, salt) cho hai tin là lộ khoá dòng.
+
+def _content_keys(shared_secret, auth_secret, ua_public, as_public, salt):
+    """Derive (content encryption key, nonce) from the ECDH secret, per RFC 8291."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    def hkdf(length, key_salt, info, material):
+        return HKDF(algorithm=hashes.SHA256(), length=length, salt=key_salt, info=info).derive(
+            material
+        )
+
+    key_info = b'WebPush: info\x00' + ua_public + as_public
+    ikm = hkdf(32, auth_secret, key_info, shared_secret)
+    cek = hkdf(16, salt, b'Content-Encoding: aes128gcm\x00', ikm)
+    nonce = hkdf(12, salt, b'Content-Encoding: nonce\x00', ikm)
+    return cek, nonce
+
+
+def ma_hoa(plaintext: bytes, p256dh: str, auth: str, *, salt: bytes = None, khoa_tam=None) -> bytes:
+    """The full encrypted request body for one push subscription.
+
+    `salt` and `khoa_tam` (the ephemeral key) exist only so tests can pin values. In real use
+    they are always random, and must be: reusing an (ephemeral key, salt) pair for two messages
+    leaks the content key.
     """
-    from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    ua_pub_raw = b64u_giai(p256dh)
-    auth_raw = b64u_giai(auth)
-    if len(ua_pub_raw) != 65 or ua_pub_raw[0] != 0x04:
-        raise ValueError("p256dh không phải điểm P-256 dạng uncompressed 65 byte")
-    if len(auth_raw) != 16:
-        raise ValueError("auth secret phải đúng 16 byte")
-    if len(plaintext) > MAX_PLAINTEXT:
-        plaintext = plaintext[:MAX_PLAINTEXT]
+
+    browser_key = b64u_giai(p256dh)
+    auth_secret = b64u_giai(auth)
+    if len(browser_key) != 65 or browser_key[0] != 0x04:
+        raise ValueError('p256dh không phải điểm P-256 dạng uncompressed 65 byte')
+    if len(auth_secret) != 16:
+        raise ValueError('auth secret phải đúng 16 byte')
+    message = plaintext[:MAX_PLAINTEXT]
 
     salt = salt or os.urandom(16)
-    priv = khoa_tam or ec.generate_private_key(ec.SECP256R1())
-    as_pub = priv.public_key().public_bytes(serialization.Encoding.X962,
-                                            serialization.PublicFormat.UncompressedPoint)
-    ua_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub_raw)
-    ecdh = priv.exchange(ec.ECDH(), ua_pub)
+    ephemeral = khoa_tam or ec.generate_private_key(ec.SECP256R1())
+    server_key = _uncompressed_point(ephemeral.public_key())
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), browser_key)
+    shared = ephemeral.exchange(ec.ECDH(), peer)
+    cek, nonce = _content_keys(shared, auth_secret, browser_key, server_key, salt)
 
-    ikm = HKDF(algorithm=hashes.SHA256(), length=32, salt=auth_raw,
-               info=b"WebPush: info\x00" + ua_pub_raw + as_pub).derive(ecdh)
-    cek = HKDF(algorithm=hashes.SHA256(), length=16, salt=salt,
-               info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
-    nonce = HKDF(algorithm=hashes.SHA256(), length=12, salt=salt,
-                 info=b"Content-Encoding: nonce\x00").derive(ikm)
-
-    # 0x02 = dấu kết thúc bản ghi CUỐI (RFC 8188). Cả tin gói trong MỘT bản ghi nên luôn là 02.
-    ct = AESGCM(cek).encrypt(nonce, plaintext + b"\x02", None)
-    return salt + struct.pack("!L", 4096) + bytes([len(as_pub)]) + as_pub + ct
+    # 0x02 marks the LAST record (RFC 8188); the whole message is a single record.
+    sealed = AESGCM(cek).encrypt(nonce, message + b'\x02', None)
+    header = salt + struct.pack('!L', _RECORD_SIZE) + bytes([len(server_key)]) + server_key
+    return header + sealed
 
 
 def giai_ma(body: bytes, khoa_rieng_ua, auth: str) -> bytes:
-    """Giải mã ngược - CHỈ dùng trong test để chứng minh vòng mã hoá đúng thật.
+    """Reverse of ma_hoa, used ONLY by tests to prove the round trip really works.
 
-    Không có hàm này thì test chỉ kiểm được "có ra bytes", tức là một lỗi dẫn khoá vẫn
-    lọt qua và chỉ lộ ra khi trình duyệt thật im lặng không hiện thông báo nào.
+    Without it a test could only check that bytes came out, and a key derivation bug would
+    surface only as a real browser silently showing nothing.
     """
-    from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-    salt, ct = body[:16], body[21 + body[20]:]
-    as_pub_raw = body[21:21 + body[20]]
-    ua_pub_raw = khoa_rieng_ua.public_key().public_bytes(
-        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
-    ecdh = khoa_rieng_ua.exchange(
-        ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), as_pub_raw))
-    ikm = HKDF(algorithm=hashes.SHA256(), length=32, salt=b64u_giai(auth),
-               info=b"WebPush: info\x00" + ua_pub_raw + as_pub_raw).derive(ecdh)
-    cek = HKDF(algorithm=hashes.SHA256(), length=16, salt=salt,
-               info=b"Content-Encoding: aes128gcm\x00").derive(ikm)
-    nonce = HKDF(algorithm=hashes.SHA256(), length=12, salt=salt,
-                 info=b"Content-Encoding: nonce\x00").derive(ikm)
-    return AESGCM(cek).decrypt(nonce, ct, None).rstrip(b"\x02")
+
+    key_length = body[20]
+    salt = body[:16]
+    server_key = body[21 : 21 + key_length]
+    sealed = body[21 + key_length :]
+    browser_key = _uncompressed_point(khoa_rieng_ua.public_key())
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), server_key)
+    shared = khoa_rieng_ua.exchange(ec.ECDH(), peer)
+    cek, nonce = _content_keys(shared, b64u_giai(auth), browser_key, server_key, salt)
+    return AESGCM(cek).decrypt(nonce, sealed, None).rstrip(b'\x02')
 
 
-# ============================================================
-# Kho đăng ký của từng trình duyệt
-# ============================================================
+# ---- Subscription store, one entry per browser ----
+
+
 def _load_subs() -> dict:
     try:
-        d = json.loads(SUBS_FILE.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("subs"), list):
-            return d
+        stored = json.loads(SUBS_FILE.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        pass
-    return {"version": 1, "subs": []}
+        stored = None
+    if isinstance(stored, dict) and isinstance(stored.get('subs'), list):
+        return stored
+    return {'version': 1, 'subs': []}
 
 
 def _save_subs(d: dict) -> None:
     try:
-        SUBS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = SUBS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(SUBS_FILE)
-    except OSError as e:
-        print(f"[webpush] ghi {SUBS_FILE.name} lỗi: {type(e).__name__}: {e}", file=sys.stderr)
+        _write_json_atomic(SUBS_FILE, d)
+    except OSError as exc:
+        _warn_write(SUBS_FILE, exc)
 
 
-def dang_ky(sub: dict, nhan: str = "", phien: str = "") -> tuple:
-    """Ghi nhận MỘT trình duyệt. Trả (ok, lỗi). Trùng endpoint thì CẬP NHẬT, không đẻ thêm.
+def _without(entries: list, field: str, value) -> list:
+    return [entry for entry in entries if entry.get(field) != value]
 
-    Trùng là chuyện bình thường chứ không phải ngoại lệ: mỗi lần mở lại dashboard, trang
-    đăng ký lại và trình duyệt trả về đúng endpoint cũ. Không gộp thì mỗi lần F5 đẻ thêm
-    một bản ghi và một cái thông báo trùng.
+
+def dang_ky(sub: dict, nhan: str = '', phien: str = '') -> tuple:
+    """Record ONE browser; returns (ok, error). A known endpoint is UPDATED, not duplicated.
+
+    Repeats are normal: every time the dashboard opens it subscribes again and the browser hands
+    back the same endpoint. Without merging, each reload would add a record and a duplicate notice.
     """
-    ep = str((sub or {}).get("endpoint") or "").strip()
-    keys = (sub or {}).get("keys") or {}
-    p256dh, auth = str(keys.get("p256dh") or ""), str(keys.get("auth") or "")
-    if not ep.startswith("https://"):
-        return False, "endpoint không hợp lệ"
-    if not p256dh or not auth:
-        return False, "thiếu khoá p256dh/auth"
+    given = sub or {}
+    endpoint = str(given.get('endpoint') or '').strip()
+    keys = given.get('keys') or {}
+    p256dh = str(keys.get('p256dh') or '')
+    auth = str(keys.get('auth') or '')
+    if not endpoint.startswith('https://'):
+        return False, 'endpoint không hợp lệ'
+    if not (p256dh and auth):
+        return False, 'thiếu khoá p256dh/auth'
+    # Encrypt once right away, so broken keys are refused now instead of failing at send time.
     try:
-        ma_hoa(b"x", p256dh, auth)      # thử mã hoá NGAY để khoá rác không nằm im tới lúc gửi
-    except Exception as e:
-        return False, f"khoá không dùng được: {e}"
+        ma_hoa(b'x', p256dh, auth)
+    except Exception as exc:
+        return False, f'khoá không dùng được: {exc}'
+    entry = {
+        'endpoint': endpoint,
+        'p256dh': p256dh,
+        'auth': auth,
+        'nhan': str(nhan or '')[:120],
+        'ts': time.time(),
+    }
+    # The login this device subscribed under (a hash, never the token): logging out drops the
+    # device, and while login is required a device whose login ended gets nothing (gui_het).
+    if phien:
+        entry['phien'] = str(phien)[:32]
     with _LOCK:
-        d = _load_subs()
-        d["subs"] = [s for s in d["subs"] if s.get("endpoint") != ep]
-        moi = {"endpoint": ep, "p256dh": p256dh, "auth": auth, "nhan": str(nhan or "")[:120], "ts": time.time()}
-        # the login this device subscribed under (a hash, never the token). Logging out drops the device,
-        # and while login is required a device whose login ended gets nothing (`gui_het`).
-        if phien:
-            moi["phien"] = str(phien)[:32]
-        d["subs"].append(moi)
-        _save_subs(d)
-    return True, ""
+        store = _load_subs()
+        store['subs'] = _without(store['subs'], 'endpoint', endpoint) + [entry]
+        _save_subs(store)
+    return True, ''
+
+
+def _drop_where(field: str, value, save_always: bool = False) -> int:
+    """Remove every subscription whose field equals value; return how many went."""
+    with _LOCK:
+        store = _load_subs()
+        before = len(store['subs'])
+        store['subs'] = _without(store['subs'], field, value)
+        removed = before - len(store['subs'])
+        if removed or save_always:
+            _save_subs(store)
+        return removed
 
 
 def huy_dang_ky(endpoint: str) -> bool:
-    with _LOCK:
-        d = _load_subs()
-        truoc = len(d["subs"])
-        d["subs"] = [s for s in d["subs"] if s.get("endpoint") != str(endpoint or "")]
-        if len(d["subs"]) == truoc:
-            return False
-        _save_subs(d)
-        return True
+    return _drop_where('endpoint', str(endpoint or '')) > 0
 
 
 def danh_sach_sub() -> list:
     with _LOCK:
-        return list(_load_subs().get("subs") or [])
+        return list(_load_subs().get('subs') or [])
 
 
 def so_sub() -> int:
     return len(danh_sach_sub())
 
 
-def _ghi_ket_qua(ep: str, ok: bool, loi: str) -> None:
-    """Ghi kết quả lần gửi gần nhất lên chính đăng ký đó.
+def _record_result(endpoint: str, ok: bool, error: str) -> None:
+    """Store the outcome of the latest send on that subscription itself.
 
-    Vì sao cần: trước bản này lỗi gửi chỉ in ra stderr, mà không ai đọc log server của máy
-    mình. Người dùng bấm Gửi thử trên điện thoại, máy tính hiện thông báo còn điện thoại im -
-    và không có cách nào biết vì sao, vì API vẫn trả ok=true (máy tính gửi được là đủ tính).
-    Giữ kết quả theo TỪNG thiết bị thì màn hình nói thẳng được "iPhone: 400 BadJwtToken".
+    Before this, send errors only went to stderr, which nobody reads on their own machine. The
+    owner pressed Test on the phone, the computer showed it, the phone stayed silent, and the API
+    still said ok=true (one device was enough). Keeping the result per device lets the screen
+    say plainly "iPhone: 400 BadJwtToken".
     """
     with _LOCK:
-        d = _load_subs()
-        for s in d["subs"]:
-            if s.get("endpoint") == ep:
-                s["lan_cuoi"] = time.time()
-                s["ok_lan_cuoi"] = bool(ok)
-                s["loi_lan_cuoi"] = str(loi or "")[:200]
-                _save_subs(d)
-                return
+        store = _load_subs()
+        match = next((entry for entry in store['subs'] if entry.get('endpoint') == endpoint), None)
+        if match is None:
+            return
+        match['lan_cuoi'] = time.time()
+        match['ok_lan_cuoi'] = bool(ok)
+        match['loi_lan_cuoi'] = str(error or '')[:200]
+        _save_subs(store)
+
+
+_SERVICE_NAMES = (
+    (('apple',), 'Apple (iPhone/iPad/Mac)'),
+    (('google', 'fcm'), 'Google (Chrome/Android)'),
+    (('mozilla',), 'Mozilla (Firefox)'),
+    (('microsoft', 'windows'), 'Microsoft (Edge)'),
+)
 
 
 def ten_dich_vu(endpoint: str) -> str:
-    """Tên dễ đọc của dịch vụ đẩy, để người dùng nhận ra máy nào là máy nào."""
-    host = urlsplit(str(endpoint or "")).netloc.lower()
-    if "apple" in host:
-        return "Apple (iPhone/iPad/Mac)"
-    if "google" in host or "fcm" in host:
-        return "Google (Chrome/Android)"
-    if "mozilla" in host:
-        return "Mozilla (Firefox)"
-    if "microsoft" in host or "windows" in host:
-        return "Microsoft (Edge)"
-    return host or "?"
+    """Readable push service name, so the owner can tell which device is which."""
+    host = urlsplit(str(endpoint or '')).netloc.lower()
+    for hints, label in _SERVICE_NAMES:
+        if any(hint in host for hint in hints):
+            return label
+    return host or '?'
 
 
 def huy_theo_phien(phien: str) -> int:
     """Drop every device subscribed under this login (logout). Returns how many."""
     if not phien:
         return 0
-    with _LOCK:
-        d = _load_subs()
-        truoc = len(d["subs"])
-        d["subs"] = [s for s in d["subs"] if s.get("phien") != phien]
-        _save_subs(d)
-        return truoc - len(d["subs"])
+    return _drop_where('phien', phien, save_always=True)
 
 
-async def gui_het(tieu_de: str, than: str, url: str = "/", tag: str = "naota", phien_hop_le=None,
-                  quiet_if_visible: bool = False, session_id: str = "", nid: str = "") -> tuple:
-    """Đẩy MỘT thông báo tới MỌI trình duyệt đã đăng ký. Trả (số_gửi_được, số_bị_dọn, chi_tiết).
+def _notice_payload(title, body, url, tag, quiet_if_visible, session_id, nid) -> bytes:
+    notice = {'title': title, 'body': body, 'url': url, 'tag': tag}
+    if nid:
+        # push_policy.record_push's id: sw.js reports a tap or a swipe on it, so NAOTA learns
+        # which notices are worth a buzz.
+        notice['nid'] = str(nid)
+    if quiet_if_visible:
+        # About something the owner may already be watching (e.g. a long chat turn that just
+        # ended): the device where NAOTA is open in front of them shows nothing (dashboard/sw.js).
+        notice['quiet_if_visible'] = True
+        if session_id:
+            # Only a tab showing THIS chat counts as watching (2026-11-17).
+            notice['session_id'] = str(session_id)
+    return json.dumps(notice, ensure_ascii=False).encode('utf-8')
 
-    Gửi cho tất cả là cố ý: bật/tắt là việc của từng thiết bị, nên đã bật ở đâu thì ở đó phải
-    nhận - bấm Gửi thử trên điện thoại mà chỉ máy tính kêu là sai.
 
-    Dịch vụ đẩy trả 404/410 nghĩa là đăng ký ĐÃ CHẾT (người dùng gỡ app, xoá dữ liệu site).
-    Dọn ngay tại chỗ, không thì danh sách phình mãi và mỗi lần báo lại tốn thêm một request
-    chắc chắn hỏng. Mọi mã lỗi KHÁC đều được giữ lại trên đăng ký để màn hình nói ra được.
+async def _deliver(client, entry: dict, payload: bytes) -> dict:
+    """Send to one subscription; return its report row ({dich_vu, nhan, ok, ma, loi})."""
+    endpoint = entry['endpoint']
+    row = {'dich_vu': ten_dich_vu(endpoint), 'nhan': entry.get('nhan', '')}
+    row.update(ok=False, ma=0, loi='')
+    try:
+        encrypted = ma_hoa(payload, entry['p256dh'], entry['auth'])
+        headers = header_vapid(endpoint)
+        headers['Content-Encoding'] = 'aes128gcm'
+        headers['TTL'] = str(PUSH_TTL_SECONDS)
+        headers['Content-Type'] = 'application/octet-stream'
+        headers['Urgency'] = 'normal'
+        reply = await client.post(endpoint, content=encrypted, headers=headers)
+        status = reply.status_code
+        row['ma'] = status
+        if status in (404, 410):
+            row['loi'] = 'đăng ký đã hết hiệu lực - đã dọn'
+        elif 200 <= status < 300:
+            row['ok'] = True
+        else:
+            row['loi'] = (reply.text or '').strip()[:200] or f'HTTP {status}'
+            where = urlsplit(endpoint).netloc
+            print(f"[webpush] {status} từ {where}: {row['loi']}", file=sys.stderr)
+    except Exception as exc:
+        row['loi'] = f'{type(exc).__name__}: {exc}'[:200]
+        print(f"[webpush] gửi lỗi: {row['loi']}", file=sys.stderr)
+    return row
+
+
+async def gui_het(
+    tieu_de: str,
+    than: str,
+    url: str = '/',
+    tag: str = 'naota',
+    phien_hop_le=None,
+    quiet_if_visible: bool = False,
+    session_id: str = '',
+    nid: str = '',
+) -> tuple:
+    """Push ONE notice to EVERY registered browser; returns (delivered, removed, details).
+
+    Sending to all is deliberate: turning notices on or off is per device, so every device that
+    turned them on must ring. Pressing Test on the phone and hearing only the computer is wrong.
+
+    A 404 or 410 from the push service means the subscription is DEAD (app removed, site data
+    cleared); it is cleaned up on the spot, otherwise the list grows forever and every notice
+    wastes a request that cannot succeed. Every OTHER error is kept on the subscription so the
+    screen can show it.
     """
     if quiet_if_visible and session_id:
-        # The owner is reading this chat right now on some device (read on the computer, the phone
-        # still buzzed). The service worker only sees its own device's tabs, so this check is the server's.
+        # The owner is reading this chat right now on some device. A service worker only sees
+        # the tabs of its own device, so this cross-device check has to happen on the server.
         import push_presence
+
         if push_presence.watching(session_id):
             return 0, 0, []
-    subs = danh_sach_sub()
-    # `phien_hop_le`: the set of logins still valid, or None when login is not required. A device bound to
-    # a login that ended (logout elsewhere, expiry) is skipped: it may now be someone else's browser.
+    targets = danh_sach_sub()
+    # phien_hop_le is the set of logins still valid, or None when login is not required. A
+    # device bound to an ended login (logout elsewhere, expiry) is skipped: it may now be
+    # someone else's browser.
     if phien_hop_le is not None:
-        subs = [x for x in subs if not x.get("phien") or x.get("phien") in phien_hop_le]
-    if not subs:
+        targets = [
+            entry
+            for entry in targets
+            if not entry.get('phien') or entry.get('phien') in phien_hop_le
+        ]
+    if not targets:
         return 0, 0, []
-    msg = {"title": tieu_de, "body": than, "url": url, "tag": tag}
-    if nid:
-        # push_policy.record_push's id: sw.js reports a tap or a swipe on it, so Naota learns what is worth a buzz.
-        msg["nid"] = str(nid)
-    if quiet_if_visible:
-        # A notice about something the owner may be watching already (a long chat turn that just ended): the device
-        # where Naota is open and in front of them shows no notification (dashboard/sw.js).
-        msg["quiet_if_visible"] = True
-        if session_id:
-            # Only a tab showing THIS chat counts as watching (2026-11-17): another chat on screen still gets the notice.
-            msg["session_id"] = str(session_id)
-    payload = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+    payload = _notice_payload(tieu_de, than, url, tag, quiet_if_visible, session_id, nid)
     import httpx
-    ok, don, chi_tiet = 0, [], []
-    async with httpx.AsyncClient(timeout=15) as c:
-        for s in subs:
-            ep = s["endpoint"]
-            muc = {"dich_vu": ten_dich_vu(ep), "nhan": s.get("nhan", ""), "ok": False,
-                   "ma": 0, "loi": ""}
-            try:
-                body = ma_hoa(payload, s["p256dh"], s["auth"])
-                h = header_vapid(ep)
-                h.update({"Content-Encoding": "aes128gcm", "TTL": str(TTL_GIAY),
-                          "Content-Type": "application/octet-stream", "Urgency": "normal"})
-                r = await c.post(ep, content=body, headers=h)
-                muc["ma"] = r.status_code
-                if r.status_code in (404, 410):
-                    don.append(ep)
-                    muc["loi"] = "đăng ký đã hết hiệu lực - đã dọn"
-                elif 200 <= r.status_code < 300:
-                    ok += 1
-                    muc["ok"] = True
-                else:
-                    muc["loi"] = (r.text or "").strip()[:200] or f"HTTP {r.status_code}"
-                    print(f"[webpush] {r.status_code} từ {urlsplit(ep).netloc}: "
-                          f"{muc['loi']}", file=sys.stderr)
-            except Exception as e:
-                muc["loi"] = f"{type(e).__name__}: {e}"[:200]
-                print(f"[webpush] gửi lỗi: {muc['loi']}", file=sys.stderr)
-            chi_tiet.append(muc)
-            if ep not in don:
-                _ghi_ket_qua(ep, muc["ok"], muc["loi"])
-    for ep in don:
-        huy_dang_ky(ep)
-    return ok, len(don), chi_tiet
+
+    delivered = 0
+    dead = []
+    details = []
+    async with httpx.AsyncClient(timeout=15) as client:
+        for entry in targets:
+            row = await _deliver(client, entry, payload)
+            details.append(row)
+            endpoint = entry['endpoint']
+            if row['ok']:
+                delivered += 1
+            if row['ma'] in (404, 410):
+                dead.append(endpoint)
+            if endpoint not in dead:
+                _record_result(endpoint, row['ok'], row['loi'])
+    for endpoint in dead:
+        huy_dang_ky(endpoint)
+    return delivered, len(dead), details

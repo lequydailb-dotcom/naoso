@@ -1,164 +1,231 @@
-"""Measure how well Naota finds the right skill for a request: the old router against skill_finder.
+"""Benchmark how well NAOTA finds the right skill for a request: the old router vs skill_finder.
 
-    python tools/skill_routing_bench.py                       # the synthetic 44-skill brain of the tests
-    python tools/skill_routing_bench.py --brain <brain dir> --cases <cases.json>
-    python tools/skill_routing_bench.py -v                    # one line per request
+    python tools/skill_routing_bench.py                       # the tests' synthetic 44-skill brain
+    python tools/skill_routing_bench.py --cases <cases.json> --brain <brain dir>
+    python tools/skill_routing_bench.py -v           # also print one line per request
 
-cases.json: {"cases": [{"q": "request", "expect": "slug" or null, "recent": ["previous message", ...]}]}. With no
---brain, the skills come from the same file ({"skills": {slug: {"name", "group", "description", "body"}}}).
+cases.json holds {"cases": [{"q": request, "expect": slug or list of slugs or null, "recent": [...]}]}.
+Without --brain the skills are taken from the same file: {"skills": {slug: {"name", "group",
+"description", "body"}}}.
 
-What is measured, per request that has a right skill:
-  old list    the right skill was in the old router list at all (40 entries, 4,000 characters, descriptions cut at
-              150, in alphabetical order as on a brain where nothing has been used yet)
-  old pick    the old Phase 8 selector (word overlap over descriptions cut at 150) loaded the right skill
-  new top     skill_finder ranks the right skill first among its suggestions
-  new shown   the right skill is among the suggestions of the turn
-and, per request no skill fits, how often something was suggested anyway (false).
-"""
+For requests that have a right skill it counts:
+  old list    the skill was in the old router list at all (40 entries, 4,000 characters,
+              descriptions cut at 150, alphabetical as on a brain where nothing was used yet)
+  old pick    the old Phase 8 selector (word overlap over 150-char descriptions) loaded it
+  new top     skill_finder ranks it first
+  new shown   it is among the turn's suggestions
+For requests no skill fits it counts how often something was suggested anyway (false)."""
+
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "server"))
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-skillbench-"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'server'))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-skillbench-'))
 
-FIXTURE = ROOT / "tests" / "fixtures" / "skill_routing_cases.json"
+FIXTURE = ROOT / 'tests' / 'fixtures' / 'skill_routing_cases.json'
 
-
-def write_brain(skills: dict, root: Path) -> Path:
-    for slug, s in skills.items():
-        d = root / "skills" / slug
-        d.mkdir(parents=True, exist_ok=True)
-        front = {"name": s.get("name") or slug, "description": s.get("description") or "",
-                 "group": s.get("group") or "Chung"}
-        head = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in front.items()) + "---\n"
-        (d / "SKILL.md").write_text(head + (s.get("body") or "") + "\n", encoding="utf-8")
-    return root
+# The old router's limits and the old selector's thresholds, frozen as they were.
+_OLD_DESC_CHARS = 150
+_OLD_LIST_ENTRIES = 40
+_OLD_LIST_CHARS = 4000
+_OLD_MIN_SCORE = 0.24
+_OLD_MIN_MARGIN = 0.08
 
 
-def _old_visible(root: Path) -> set:
-    import skill_router
-    metas = sorted(skill_router.list_enabled_meta(root), key=lambda m: m["slug"])
-    cut = [dict(m, description=(m.get("description") or "")[:150]) for m in metas]
-    shown, _hidden = skill_router.cat_theo_ngan_sach(cut, 40, 4000)
-    return {m["slug"] for m in shown}
+def write_brain(skills: dict, brain: Path) -> Path:
+    """Write each fixture skill as `skills/<slug>/SKILL.md` under `brain` and return `brain`."""
+    for slug, spec in skills.items():
+        folder = brain / 'skills' / slug
+        folder.mkdir(parents=True, exist_ok=True)
+        fields = (
+            ('name', spec.get('name') or slug),
+            ('description', spec.get('description') or ''),
+            ('group', spec.get('group') or 'Chung'),
+        )
+        lines = ['---'] + [
+            f'{key}: {json.dumps(value, ensure_ascii=False)}' for key, value in fields
+        ]
+        text = '\n'.join(lines) + '\n---\n' + (spec.get('body') or '') + '\n'
+        (folder / 'SKILL.md').write_text(text, encoding='utf-8')
+    return brain
 
 
-def _norm(value: str) -> str:
-    import re
-    import unicodedata
-    raw = unicodedata.normalize("NFKD", str(value or "").casefold())
-    return " ".join(re.findall(r"[a-z0-9]{2,}", "".join(c for c in raw if not unicodedata.combining(c))))
+def _cut(meta: dict) -> dict:
+    return {**meta, 'description': (meta.get('description') or '')[:_OLD_DESC_CHARS]}
 
 
-def _old_score(query: str, item: dict) -> float:
-    """The Phase 8 lazy skill score, frozen here: word overlap with the name and the summary."""
-    query_norm = _norm(query)
-    query_terms = set(query_norm.split())
-    name = _norm(item.get("name") or "")
-    aliases = {_norm(x) for x in item.get("aliases") or []}
-    summary = _norm(item.get("summary") or "")
-    name_terms = set((name + " " + " ".join(aliases)).split())
-    all_terms = name_terms | set(summary.split())
-    coverage = len(query_terms & all_terms) / max(1, len(query_terms))
-    discriminative = len(query_terms & name_terms) / max(1, len(name_terms))
-    phrase = bool(query_norm and (query_norm in summary or query_norm in name))
-    explicit = query_norm == name or query_norm in aliases
-    return min(1.0, coverage * 0.52 + discriminative * 0.25 + (0.13 if phrase else 0) + (0.25 if explicit else 0))
+def _old_router_slugs(brain: Path) -> set:
+    """Slugs the old router list would have shown on a fresh brain."""
+    from skill_router import cat_theo_ngan_sach, list_enabled_meta
+
+    ordered = sorted(list_enabled_meta(brain), key=lambda meta: meta['slug'])
+    shown, _ = cat_theo_ngan_sach(
+        [_cut(meta) for meta in ordered], _OLD_LIST_ENTRIES, _OLD_LIST_CHARS
+    )
+    return {meta['slug'] for meta in shown}
 
 
-def _old_pick(root: Path, state: Path):
-    """The Phase 8 selector as it was: the registry's candidates over manifests cut at 150, its own score, a
-    minimum of 0.24 and a margin of 0.08 over the runner-up."""
-    import skill_router
+def _normalise(value: str) -> str:
+    """Casefold, strip accents and keep words of two or more ASCII letters or digits."""
+    decomposed = unicodedata.normalize('NFKD', str(value or '').casefold())
+    plain = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return ' '.join(re.findall(r'[a-z0-9]{2,}', plain))
+
+
+def _phase8_score(query: str, item: dict) -> float:
+    """The Phase 8 lazy skill score, kept verbatim in effect: overlap with name and summary."""
+    wanted = _normalise(query)
+    terms = set(wanted.split())
+    name = _normalise(item.get('name') or '')
+    aliases = {_normalise(alias) for alias in item.get('aliases') or []}
+    summary = _normalise(item.get('summary') or '')
+    naming = set(' '.join([name, *aliases]).split())
+    vocabulary = naming.union(summary.split())
+    coverage = len(terms & vocabulary) / max(1, len(terms))
+    precision = len(terms & naming) / max(1, len(naming))
+    score = 0.52 * coverage + 0.25 * precision
+    if wanted and (wanted in summary or wanted in name):
+        score += 0.13
+    if wanted == name or wanted in aliases:
+        score += 0.25
+    return min(1.0, score)
+
+
+def _phase8_selector(brain: Path, state_dir: Path):
+    """The old Phase 8 selector: registry candidates over manifests cut at 150 chars, its own
+    score, a floor of 0.24 and a lead of at least 0.08 over the runner-up."""
     from capability_registry import CapabilityRegistry
-    registry = CapabilityRegistry(state)
-    manifests = [dict(m, description=(m.get("description") or "")[:150])
-                 for m in skill_router.list_skill_manifests(root)]
-    registry.refresh_skills(root, manifests)
+    from skill_router import list_skill_manifests
 
-    def pick(q):
-        cands = [x for x in registry.search(q, root, 40) if str(x.get("kind") or "") == "skill"]
-        ranked = sorted(((_old_score(q, x), x) for x in cands), key=lambda p: (-p[0], p[1]["capability_id"]))
-        if not ranked or ranked[0][0] < 0.24:
+    registry = CapabilityRegistry(state_dir)
+    registry.refresh_skills(brain, [_cut(meta) for meta in list_skill_manifests(brain)])
+
+    def select(query):
+        skills = [
+            hit
+            for hit in registry.search(query, brain, 40)
+            if str(hit.get('kind') or '') == 'skill'
+        ]
+        scored = [(_phase8_score(query, hit), hit) for hit in skills]
+        scored.sort(key=lambda pair: (-pair[0], pair[1]['capability_id']))
+        best_score, best = scored[0] if scored else (0.0, None)
+        lead = best_score - scored[1][0] if len(scored) > 1 else _OLD_MIN_MARGIN
+        if best is None or best_score < _OLD_MIN_SCORE or lead < _OLD_MIN_MARGIN:
             return None
-        if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.08:
-            return None
-        return str((ranked[0][1].get("metadata") or {}).get("slug") or ranked[0][1].get("name") or "")
-    return pick
+        return str((best.get('metadata') or {}).get('slug') or best.get('name') or '')
+
+    return select
 
 
-def evaluate(root: Path, cases: list, verbose: bool = False, old: bool = True) -> dict:
+def _right_answers(expect) -> set:
+    """`expect` is one slug, a list of equally right slugs, or empty when no skill fits."""
+    if isinstance(expect, list):
+        return set(expect)
+    return {expect} if expect else set()
+
+
+def evaluate(brain: Path, cases: list, verbose: bool = False, old: bool = True) -> dict:
+    """Run every case through skill_finder (and the old router unless `old` is False)."""
     import skill_finder
+
     skill_finder.reset_memory()
-    visible = _old_visible(root) if old else set()
-    old_pick = _old_pick(root, Path(tempfile.mkdtemp(prefix="naota-skillbench-reg-"))) if old else None
-    n_pos = n_neg = 0
-    got = {"old_list": 0, "old_pick": 0, "new_top": 0, "new_shown": 0, "new_load": 0, "false": 0,
-           "false_load": 0, "old_false_pick": 0, "wrong_load": 0}
-    rows = []
-    for c in cases:
-        q, want, recent = c["q"], c.get("expect"), c.get("recent") or []
-        # expect: one slug, or a list of slugs that are all right answers (several skills doing the same job)
-        wants = set(want) if isinstance(want, list) else ({want} if want else set())
-        sug = skill_finder.suggest(root, q, recent)
-        slugs = [m.slug for m in sug]
-        picked = old_pick(q) if old_pick else None
-        if wants:
-            n_pos += 1
-            got["old_list"] += bool(wants & visible)
-            got["old_pick"] += picked in wants
-            got["new_top"] += bool(slugs) and slugs[0] in wants
-            got["new_shown"] += bool(wants & set(slugs))
-            got["new_load"] += bool(slugs) and slugs[0] in wants and skill_finder.confident(sug)
-            got["wrong_load"] += bool(slugs) and slugs[0] not in wants and skill_finder.confident(sug)
-            ok = bool(wants & set(slugs))
+    visible, old_select = set(), None
+    if old:
+        visible = _old_router_slugs(brain)
+        old_select = _phase8_selector(brain, Path(tempfile.mkdtemp(prefix='naota-skillbench-reg-')))
+    counters = (
+        'old_list old_pick new_top new_shown new_load false false_load old_false_pick wrong_load'
+    )
+    tally = dict.fromkeys(counters.split(), 0)
+    positives = negatives = 0
+    lines = []
+    for case in cases:
+        query, expect = case['q'], case.get('expect')
+        right = _right_answers(expect)
+        suggestions = skill_finder.suggest(brain, query, case.get('recent') or [])
+        ranked = [item.slug for item in suggestions]
+        top = ranked[0] if ranked else None
+        sure = skill_finder.confident(suggestions)
+        old_choice = old_select(query) if old_select else None
+        if right:
+            positives += 1
+            hit_shown = bool(right.intersection(ranked))
+            tally['old_list'] += bool(right & visible)
+            tally['old_pick'] += old_choice in right
+            tally['new_top'] += top in right
+            tally['new_shown'] += hit_shown
+            tally['new_load'] += top in right and sure
+            tally['wrong_load'] += top is not None and top not in right and sure
+            passed = hit_shown
         else:
-            n_neg += 1
-            got["false"] += bool(slugs)
-            got["false_load"] += skill_finder.confident(sug)
-            got["old_false_pick"] += bool(picked)
-            ok = not slugs
-        rows.append((ok, q, want, [(m.slug, round(m.score, 2), round(m.coverage, 2)) for m in sug], picked))
+            negatives += 1
+            tally['false'] += bool(ranked)
+            tally['false_load'] += sure
+            tally['old_false_pick'] += bool(old_choice)
+            passed = not ranked
+        detail = [
+            (item.slug, round(item.score, 2), round(item.coverage, 2)) for item in suggestions
+        ]
+        lines.append((passed, query, expect, detail, old_choice))
     if verbose:
-        for ok, q, want, sug, picked in rows:
-            print(("ok   " if ok else "MISS ") + f"{q!r} -> want {want}: {sug} | old pick {picked}")
-    return {"positive": n_pos, "negative": n_neg, **got}
+        for passed, query, expect, detail, old_choice in lines:
+            mark = 'ok   ' if passed else 'MISS '
+            print(f'{mark}{query!r} -> want {expect}: {detail} | old pick {old_choice}')
+    return {'positive': positives, 'negative': negatives, **tally}
 
 
-def report(r: dict) -> str:
-    p, n = max(1, r["positive"]), max(1, r["negative"])
-    return "\n".join([
-        f"{r['positive']} requests with a right skill, {r['negative']} with none",
-        f"old list  : right skill visible at all     {r['old_list']}/{r['positive']} ({100 * r['old_list'] // p}%)",
-        f"old pick  : old selector loaded it         {r['old_pick']}/{r['positive']} ({100 * r['old_pick'] // p}%)",
-        f"new top   : ranked first                   {r['new_top']}/{r['positive']} ({100 * r['new_top'] // p}%)",
-        f"new shown : among the turn's suggestions   {r['new_shown']}/{r['positive']} ({100 * r['new_shown'] // p}%)",
-        f"new load  : confident enough to preload    {r['new_load']}/{r['positive']} ({100 * r['new_load'] // p}%)",
-        f"wrong load: preloaded the wrong skill      {r['wrong_load']}/{r['positive']}",
-        f"false     : suggested when none fits       {r['false']}/{r['negative']} ({100 * r['false'] // n}%)",
-        f"false load: preloaded when none fits       {r['false_load']}/{r['negative']} "
-        f"(old selector: {r['old_false_pick']}/{r['negative']})",
-    ])
+# (label, count key, base key, show percent)
+_REPORT_ROWS = (
+    ('old list  : right skill visible at all     ', 'old_list', 'positive', True),
+    ('old pick  : old selector loaded it         ', 'old_pick', 'positive', True),
+    ('new top   : ranked first                   ', 'new_top', 'positive', True),
+    ("new shown : among the turn's suggestions   ", 'new_shown', 'positive', True),
+    ('new load  : confident enough to preload    ', 'new_load', 'positive', True),
+    ('wrong load: preloaded the wrong skill      ', 'wrong_load', 'positive', False),
+    ('false     : suggested when none fits       ', 'false', 'negative', True),
+)
+
+
+def report(result: dict) -> str:
+    """The benchmark result as a short plain-text table."""
+    out = [f'{result["positive"]} requests with a right skill, {result["negative"]} with none']
+    for label, key, base, percent in _REPORT_ROWS:
+        line = f'{label}{result[key]}/{result[base]}'
+        if percent:
+            line += f' ({100 * result[key] // max(1, result[base])}%)'
+        out.append(line)
+    out.append(
+        'false load: preloaded when none fits       '
+        f'{result["false_load"]}/{result["negative"]} (old selector: {result["old_false_pick"]}/{result["negative"]})'
+    )
+    return '\n'.join(out)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--brain", help="brain folder with skills/ (default: the synthetic brain of the fixture)")
-    ap.add_argument("--cases", default=str(FIXTURE))
-    ap.add_argument("-v", "--verbose", action="store_true")
-    a = ap.parse_args()
-    data = json.loads(Path(a.cases).read_text(encoding="utf-8"))
-    root = Path(a.brain) if a.brain else write_brain(data["skills"], Path(tempfile.mkdtemp(prefix="naota-skillbench-")))
-    print(report(evaluate(root, data["cases"], a.verbose)))
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        '--brain', help='brain folder with skills/ (default: the synthetic brain of the fixture)'
+    )
+    parser.add_argument('--cases', default=str(FIXTURE))
+    parser.add_argument('-v', '--verbose', action='store_true')
+    args = parser.parse_args()
+    data = json.loads(Path(args.cases).read_text(encoding='utf-8'))
+    if args.brain:
+        root = Path(args.brain)
+    else:
+        root = write_brain(data['skills'], Path(tempfile.mkdtemp(prefix='naota-skillbench-')))
+    print(report(evaluate(root, data['cases'], args.verbose)))
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

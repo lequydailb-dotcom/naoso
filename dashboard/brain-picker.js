@@ -1,806 +1,1365 @@
-/* brain-picker.js - the brain picker, drawn by Naota instead of the browser.
+/* brain-picker.js - Naota's own brain picker, drawn over the hidden <select id="graphSource">.
 
-   Seen on a phone: the brain list "shows one way on one device and another
-   way on the next", and the order could not be changed. The list was a plain <select>, so every browser drew its own
-   menu (an iOS wheel, an Android sheet, a desktop dropdown), and the order came from folder names.
+   Why: the picker used to be a bare <select>, so each browser drew its own menu (a wheel on iOS, a sheet on Android,
+   a dropdown on a desktop), the owner saw it differently on every device and could not change the order, which simply
+   followed folder names.
 
-   The <select id="graphSource"> stays as the single source of truth: about ten modules read its value and options and
-   listen for its "change". It is hidden visually and this file draws over it:
-   - a button showing the current brain and its note count;
-   - a panel listing the brains (a dropdown on a wide screen, a sheet from the bottom on a phone), with search when the
-     list is long, and external folders in their own group;
-   - a Reorder mode: drag the handle, or use the up / down arrows, then Done saves the order to the server
-     (POST /brains/order, server/brain_order.py) so every device shows the same order.
-   Picking a brain sets the select's value and fires its "change", exactly as choosing in the old menu did.
+   The <select> remains the one source of truth. Around ten modules read its value and options and listen for its
+   "change", so it stays in the page, only hidden, and this file adds:
+   - a button with the current brain and how big it is;
+   - a panel of brains (a dropdown on a wide screen, a bottom sheet on a phone) with a search box once the list is
+     long, outside folders in a group of their own;
+   - Reorder: drag a handle or press the arrows, then Done stores the order on the server (POST /brains/order,
+     server/brain_order.py) so every device lists brains the same way.
+   Choosing a brain writes the select's value and fires "change", just as the old menu did.
 
-   The four buttons beside the picker (new, rename, delete, outside folder) move INTO the panel, "giống
-   phần tạo cộng sự": each brain's row carries Export (.zip), Rename and Delete, done right on the row (no prompt or alert),
-   and the panel ends with New brain, Upload a brain (.zip) and Open an outside folder. The work itself is in
-   brains-ui.js (window.NaotaBrains); export and upload talk to /brains/export/* and /brains/import/*
-   (server/brain_export.py): packing and unpacking run in the background, the upload goes in 32MB pieces.
+   The old buttons next to the picker (new, rename, delete, outside folder) now live inside the panel, the way the
+   partner editor works: every managed row has Export (.zip), Rename, Default and Delete, each opening a small form on
+   the row itself (no prompt, no alert), and the footer offers New brain, Upload a brain (.zip) and Open an outside
+   folder. The real work happens in brains-ui.js (window.NaotaBrains); export and upload go through /brains/export/*
+   and /brains/import/* (server/brain_export.py), which pack and unpack in the background, the upload in 32MB pieces.
 
-   Each row's counts read "1920 node · 2480 liên kết" on ONE line (it used to break in two); the same
-   counts for the open brain sit in the graph's top-left corner, no longer beside this button.
+   A row shows its counts on a single line, "1920 node · 2480 liên kết"; the open brain's counts are also shown in the
+   graph's top-left corner rather than on this button.
 
-   The pure part (moveItem, orderFromOptions) is tested in node by tests/js/test_brain_picker.js. No em dash here. */
+   moveItem and orderFromOptions are pure and tested under node (tests/js/test_brain_picker.js). No em dash here. */
 (function (root) {
-  "use strict";
+	'use strict';
 
-  // ---- pure helpers (node-testable) ----
-  function moveItem(list, from, to) {
-    var a = list.slice();
-    if (from < 0 || from >= a.length) return a;
-    to = Math.max(0, Math.min(a.length - 1, to));
-    var it = a.splice(from, 1)[0];
-    a.splice(to, 0, it);
-    return a;
-  }
-  // Folder names of the listed brains, in the order shown (what POST /brains/order takes).
-  function orderFromOptions(opts) {
-    var out = [];
-    (opts || []).forEach(function (o) {
-      var n = o && (o.brainName || (o.dataset && o.dataset.brainName));
-      if (n && out.indexOf(n) < 0) out.push(n);
-    });
-    return out;
-  }
-  var api = { moveItem: moveItem, orderFromOptions: orderFromOptions };
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
-  if (!root || typeof document === "undefined") return;
-  root.NaotaBrainPicker = api;
+	// ---- pure helpers, usable from node ----
 
-  var sel = document.getElementById("graphSource");
-  if (!sel) return;
+	// A copy of `list` with the item at `from` moved to `to` (clamped into the list); a bad `from` changes nothing.
+	function moveItem(list, from, to) {
+		const copy = list.slice();
+		if (from < 0 || from >= copy.length) return copy;
+		const target = Math.max(0, Math.min(copy.length - 1, to));
+		const [moved] = copy.splice(from, 1);
+		copy.splice(target, 0, moved);
+		return copy;
+	}
+	// The folder names of the given brains in display order, each once: the body of POST /brains/order.
+	function orderFromOptions(options) {
+		const names = [];
+		for (const option of options || []) {
+			const name = option && (option.brainName || (option.dataset && option.dataset.brainName));
+			if (name && !names.includes(name)) names.push(name);
+		}
+		return names;
+	}
+	const api = { moveItem: moveItem, orderFromOptions: orderFromOptions };
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
+	if (!root || typeof document === 'undefined') return;
+	root.NaotaBrainPicker = api;
 
-  function t(key, vars, fallback) {
-    try {
-      var s = root.t ? root.t(key, vars) : "";
-      if (s && s !== key) return s;
-    } catch (e) {}
-    return String(fallback || key).replace(/\{(\w+)\}/g, function (_, k) { return vars && vars[k] != null ? vars[k] : ""; });
-  }
-  function icon(name, opts) { try { return root.ic ? root.ic(name, opts) : ""; } catch (e) { return ""; } }
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
-  function isPhone() { return root.matchMedia ? root.matchMedia("(max-width: 860px)").matches : false; }
+	const select = document.getElementById('graphSource');
+	if (!select) return;
 
-  // One entry per <option>: what the button and the panel need.
-  function entries() {
-    var out = [];
-    Array.prototype.forEach.call(sel.options, function (o) {
-      var grp = o.parentNode && o.parentNode.tagName === "OPTGROUP" ? o.parentNode.label : "";
-      var name = o.dataset.brainLabel || o.textContent.replace(/\s+·\s+[\d.,]+\+?\s*$/, "").trim();
-      out.push({ value: o.value, label: name, notes: o.dataset.notes || "", group: grp,
-                 brainName: o.dataset.brainName || "", movable: !grp && !!o.dataset.brainName,
-                 custom: !!o.dataset.custom, pending: !!o.dataset.pending,
-                 managed: !grp && !o.dataset.pending && (o.value === "brain" || !!o.dataset.brain) });
-    });
-    return out;
-  }
-  function current() {
-    var all = entries();
-    for (var i = 0; i < all.length; i++) if (all[i].value === sel.value) return all[i];
-    return all[0] || { label: "", notes: "" };
-  }
-  function notesText(n) { return n ? t("bpick.notes", { n: n }, "{n} nodes") : ""; }
+	// ---- small helpers ----
 
-  // Node and link counts as the graph shows them ("đếm số node và số link ngay ở phần này").
-  // Asked only when the picker opens, one brain per request, never at page load; kept for COUNTS_MS on this page.
-  // Until a count arrives the row shows the file count the brain list already carries.
-  var COUNTS_MS = 60000;
-  var counts = {};          // value -> {nodes, links, capped, at}
-  var asking = {};
-  function countsUrl(value) {
-    var v = String(value || "");
-    return "/graph/counts?" + (v.indexOf("path:") === 0 ? "path=" + encodeURIComponent(v.slice(5)) : "source=" + encodeURIComponent(v));
-  }
-  function askCounts(value) {
-    var c = counts[value];
-    if (asking[value] || (c && Date.now() - c.at < COUNTS_MS) || !root.fetch) return;
-    asking[value] = true;
-    root.fetch(countsUrl(value), { credentials: "same-origin" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (d) {
-        if (d && typeof d.nodes === "number") {
-          counts[value] = { nodes: d.nodes, links: d.links || 0, capped: !!d.capped, at: Date.now() };
-          drawButton();
-          if (open && !reorder) drawList();
-        }
-      })
-      .catch(function () { /* the row keeps its file count */ })
-      .then(function () { delete asking[value]; });
-  }
-  function countText(x) {
-    var c = counts[x.value];
-    if (!c) return notesText(x.notes);
-    return t("bpick.graph", { n: c.nodes + (c.capped ? "+" : ""), l: c.links }, "{n} nodes · {l} links");
-  }
+	// Translate `key`; when no dictionary has it yet, fill the English fallback's {placeholders} by hand.
+	function t(key, vars, fallback) {
+		try {
+			const text = root.t ? root.t(key, vars) : '';
+			if (text && text !== key) return text;
+		} catch (e) {}
+		return String(fallback || key).replace(/\{(\w+)\}/g, (_, name) =>
+			vars && vars[name] != null ? vars[name] : '',
+		);
+	}
+	function icon(name, opts) {
+		try {
+			return root.ic ? root.ic(name, opts) : '';
+		} catch (e) {
+			return '';
+		}
+	}
+	const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+	const esc = (value) => String(value == null ? '' : value).replace(/[&<>"]/g, (c) => ESCAPES[c]);
+	const isPhone = () => (root.matchMedia ? root.matchMedia('(max-width: 860px)').matches : false);
+	const netError = () => t('bpick.net_err', null, 'Connection lost, try again.');
+	const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  // ---- the button over the select ----
-  sel.classList.add("bp-native");
-  sel.setAttribute("tabindex", "-1");
-  sel.setAttribute("aria-hidden", "true");
-  var btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "bp-btn";
-  btn.setAttribute("aria-haspopup", "listbox");
-  btn.setAttribute("aria-expanded", "false");
-  sel.parentNode.insertBefore(btn, sel.nextSibling);
-  function drawButton() {
-    var c = current();
-    var k = counts[c.value], n = k ? k.nodes + (k.capped ? "+" : "") : c.notes;
-    btn.innerHTML = '<span class="bp-btn-name">' + esc(c.label) + "</span>" +
-      (n ? '<span class="bp-btn-n">' + esc(n) + "</span>" : "") +
-      '<span class="bp-btn-chev">' + icon("chevron-down") + "</span>";
-    btn.title = c.label + (n ? " · " + countText(c) : "");
-    btn.setAttribute("aria-label", t("bpick.title", null, "Choose a brain") + ": " + c.label);
-  }
-  drawButton();
-  sel.addEventListener("change", drawButton);
-  // Some code sets sel.value directly without a "change" (restoring the saved brain, a session on another brain).
-  // Wrap this one element's value setter so the button follows every way the value can change.
-  try {
-    var desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
-    Object.defineProperty(sel, "value", {
-      configurable: true,
-      get: function () { return desc.get.call(this); },
-      set: function (v) { desc.set.call(this, v); drawButton(); }
-    });
-  } catch (e) {}
-  try {
-    new MutationObserver(function () { drawButton(); if (open) drawList(); })
-      .observe(sel, { childList: true, subtree: true, characterData: true, attributes: true });
-  } catch (e) {}
-  root.addEventListener("naota:i18n", drawButton);
+	// Lower-case, without Vietnamese accents, so "nao" finds "Não".
+	function fold(text) {
+		return String(text || '')
+			.normalize('NFD')
+			.replace(/[\u0300-\u036f]/g, '')
+			.replace(/[\u0110\u0111]/g, 'd')
+			.toLowerCase();
+	}
 
-  // ---- the panel ----
-  var open = false, reorder = false, query = "", work = null, saving = false;
-  var shade = null, pop = null, listEl = null, searchEl = null, headBtn = null, hintEl = null, errEl = null, footEl = null;
-  // edit: the row form open now, {kind: "new" | "rename" | "delete" | "forget", value, text, err, busy}.
-  // view "import": the panel shows the upload form instead of the list. note: one line of news (what just happened).
-  var edit = null, view = "list", note = "", imp = { file: null, name: "", busy: false, msg: "", err: false };
+	// ---- the brains, read from the <select> ----
 
-  function build() {
-    if (pop) return;
-    shade = document.createElement("div");
-    shade.className = "bp-shade";
-    shade.addEventListener("click", close);
-    pop = document.createElement("div");
-    pop.className = "bp-pop";
-    pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-modal", "true");
-    pop.innerHTML =
-      '<div class="bp-head"><span class="bp-title"></span><button type="button" class="bp-head-btn"></button></div>' +
-      '<div class="bp-search-wrap"><span class="bp-search-ic">' + icon("search") + '</span>' +
-      '<input type="search" class="bp-search" autocomplete="off" spellcheck="false"></div>' +
-      '<div class="bp-hint" hidden></div><div class="bp-err" hidden></div>' +
-      '<div class="bp-list" role="listbox"></div>' +
-      '<div class="bp-foot"></div>';
-    listEl = pop.querySelector(".bp-list");
-    footEl = pop.querySelector(".bp-foot");
-    searchEl = pop.querySelector(".bp-search");
-    headBtn = pop.querySelector(".bp-head-btn");
-    hintEl = pop.querySelector(".bp-hint");
-    errEl = pop.querySelector(".bp-err");
-    searchEl.addEventListener("input", function () { query = searchEl.value; drawList(); });
-    searchEl.addEventListener("keydown", function (e) {
-      if (e.key === "ArrowDown") { e.preventDefault(); focusRow(0); }
-      if (e.key === "Enter") { var first = listEl.querySelector(".bp-row"); if (first) { e.preventDefault(); pick(first.dataset.value); } }
-    });
-    headBtn.addEventListener("click", function () { if (reorder) finishReorder(); else startReorder(); });
-    listEl.addEventListener("click", onListClick);
-    listEl.addEventListener("keydown", onListKey);
-    listEl.addEventListener("pointerdown", onGrab);
-    listEl.addEventListener("input", onListInput);
-    listEl.addEventListener("change", onListChange);
-    listEl.addEventListener("dragover", function (e) { if (view === "import") { e.preventDefault(); var d = listEl.querySelector(".bp-drop"); if (d) d.classList.add("over"); } });
-    listEl.addEventListener("dragleave", function () { var d = listEl.querySelector(".bp-drop"); if (d) d.classList.remove("over"); });
-    listEl.addEventListener("drop", function (e) {
-      if (view !== "import") return;
-      e.preventDefault();
-      var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) { imp.file = f; imp.msg = ""; drawList(); }
-    });
-    footEl.addEventListener("click", onFootClick);
-    document.body.appendChild(shade);
-    document.body.appendChild(pop);
-  }
+	// One record per <option> with everything the button and the panel draw.
+	function listBrains() {
+		return Array.prototype.map.call(select.options, (option) => {
+			const parent = option.parentNode;
+			const group = parent && parent.tagName === 'OPTGROUP' ? parent.label : '';
+			const data = option.dataset;
+			// brains-ui.js appends " · 123" (the note count) to the text; the label is what comes before.
+			const label =
+				data.brainLabel || option.textContent.replace(/\s+·\s+[\d.,]+\+?\s*$/, '').trim();
+			return {
+				value: option.value,
+				label: label,
+				notes: data.notes || '',
+				group: group,
+				brainName: data.brainName || '',
+				movable: !group && !!data.brainName,
+				custom: !!data.custom,
+				pending: !!data.pending,
+				managed: !group && !data.pending && (option.value === 'brain' || !!data.brain),
+			};
+		});
+	}
+	const findBrain = (value) => listBrains().find((b) => b.value === value) || null;
+	const movableBrains = () => listBrains().filter((b) => b.movable);
+	function currentBrain() {
+		const all = listBrains();
+		return all.find((b) => b.value === select.value) || all[0] || { label: '', notes: '' };
+	}
+	const fileCountText = (n) => (n ? t('bpick.notes', { n: n }, '{n} nodes') : '');
 
-  function drawHead() {
-    pop.querySelector(".bp-title").textContent = reorder ? t("bpick.reorder_title", null, "Reorder brains")
-      : view === "import" ? t("bpick.import_title", null, "Upload a brain") : t("bpick.title", null, "Choose a brain");
-    headBtn.innerHTML = reorder ? esc(t("bpick.done", null, "Done")) : icon("arrow-up-down") + " " + esc(t("bpick.reorder", null, "Reorder"));
-    headBtn.classList.toggle("primary", reorder);
-    headBtn.disabled = saving;
-    headBtn.hidden = view === "import" || (!reorder && entries().filter(function (x) { return x.movable; }).length < 2);
-    var many = entries().length > 6;
-    pop.querySelector(".bp-search-wrap").hidden = reorder || view === "import" || !many;
-    searchEl.placeholder = t("bpick.search", null, "Find a brain");
-    hintEl.hidden = !reorder && !(note && view === "list");
-    hintEl.textContent = reorder ? t("bpick.hint", null, "Drag the handle or use the arrows. The order is saved for every device.") : note;
-    hintEl.classList.toggle("bp-note", !reorder);
-    footEl.hidden = reorder || view === "import";
-    if (!footEl.firstChild) {
-      footEl.innerHTML =
-        '<button type="button" class="bp-fbtn" data-foot="new">' + icon("plus") + '<span></span></button>' +
-        '<button type="button" class="bp-fbtn" data-foot="import">' + icon("upload-cloud") + '<span></span></button>' +
-        '<button type="button" class="bp-fbtn" data-foot="folder">' + icon("folder-open") + '<span></span></button>';
-    }
-    var fl = footEl.querySelectorAll(".bp-fbtn span");
-    fl[0].textContent = t("bpick.new", null, "New brain");
-    fl[1].textContent = t("bpick.import", null, "Upload a brain (.zip)");
-    fl[2].textContent = t("bpick.folder", null, "Open an outside folder");
-  }
+	// ---- node and link counts, as the graph shows them ----
+	// Fetched only when the panel opens, one brain per request, never at page load, and kept COUNTS_TTL_MS. Until a
+	// brain's answer arrives its row shows the file count the brain list already has.
+	const COUNTS_TTL_MS = 60000;
+	const counts = {}; // value -> {nodes, links, capped, at}
+	const inFlight = {};
 
-  function fold(s) {
-    return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\u0110\u0111]/g, "d").toLowerCase();
-  }
+	function countsUrl(value) {
+		const text = String(value || '');
+		const query = text.startsWith('path:')
+			? 'path=' + encodeURIComponent(text.slice(5))
+			: 'source=' + encodeURIComponent(text);
+		return '/graph/counts?' + query;
+	}
+	function requestCounts(value) {
+		const known = counts[value];
+		const fresh = known && Date.now() - known.at < COUNTS_TTL_MS;
+		if (inFlight[value] || fresh || !root.fetch) return;
+		inFlight[value] = true;
+		root
+			.fetch(countsUrl(value), { credentials: 'same-origin' })
+			.then((resp) => (resp.ok ? resp.json() : null))
+			.then((body) => {
+				if (!body || typeof body.nodes !== 'number') return;
+				counts[value] = {
+					nodes: body.nodes,
+					links: body.links || 0,
+					capped: !!body.capped,
+					at: Date.now(),
+				};
+				drawButton();
+				if (panel.open && !panel.reorder) drawList();
+			})
+			.catch(() => {}) // the row simply keeps its file count
+			.then(() => {
+				delete inFlight[value];
+			});
+	}
+	const nodeCount = (c) => c.nodes + (c.capped ? '+' : '');
+	function rowCountText(brain) {
+		const known = counts[brain.value];
+		if (!known) return fileCountText(brain.notes);
+		return t('bpick.graph', { n: nodeCount(known), l: known.links }, '{n} nodes · {l} links');
+	}
 
-  function rowHtml(x, i, n) {
-    var on = x.value === sel.value;
-    var sub = countText(x);
-    if (reorder) {
-      return '<div class="bp-row bp-move" data-i="' + i + '" data-value="' + esc(x.value) + '">' +
-        '<span class="bp-grip" title="' + esc(t("bpick.drag", null, "Drag to move")) + '">' + icon("arrow-up-down") + "</span>" +
-        '<span class="bp-name"><span class="bp-label">' + esc(x.label) + "</span>" +
-        (sub ? '<span class="bp-sub">' + esc(sub) + "</span>" : "") + "</span>" +
-        '<button type="button" class="bp-arrow" data-move="-1" aria-label="' + esc(t("bpick.up", null, "Move up")) + '"' + (i === 0 ? " disabled" : "") + ">" + icon("arrow-up") + "</button>" +
-        '<button type="button" class="bp-arrow" data-move="1" aria-label="' + esc(t("bpick.down", null, "Move down")) + '"' + (i === n - 1 ? " disabled" : "") + ">" + icon("arrow-down") + "</button>" +
-        "</div>";
-    }
-    return '<div class="bp-row' + (on ? " on" : "") + '" role="option" tabindex="0" aria-selected="' + on + '" data-value="' + esc(x.value) + '">' +
-      '<span class="bp-dot">' + esc((x.label || "?").trim().charAt(0).toUpperCase()) + "</span>" +
-      '<span class="bp-name"><span class="bp-label">' + esc(x.label) + "</span>" +
-      (sub ? '<span class="bp-sub">' + esc(sub) + "</span>" : "") + "</span>" +
-      '<span class="bp-acts">' + actsHtml(x) + "</span></div>" + formHtml(x);
-  }
+	// ---- panel state ----
+	const panel = {
+		open: false,
+		reorder: false,
+		query: '',
+		draftOrder: null, // the brains being reordered, in their new order
+		saving: false,
+		// The row form open right now: {kind: "new" | "rename" | "default" | "delete" | "forget", value, text, err, busy}.
+		edit: null,
+		view: 'list', // "import" swaps the list for the upload form
+		note: '', // one line of news about what just happened
+	};
+	const blankUpload = () => ({ file: null, name: '', busy: false, msg: '', err: false });
+	let upload = blankUpload();
+	const dom = {}; // elements of the panel, made on first open
 
-  function actBtn(act, ic, label, disabled) {
-    return '<button type="button" class="bp-act' + (act === "delete" || act === "forget" ? " bp-act-del" : "") + '" data-act="' + act +
-      '" title="' + esc(label) + '" aria-label="' + esc(label) + '"' + (disabled ? " disabled" : "") + ">" + icon(ic) + "</button>";
-  }
-  // Export, Rename, Default, Delete on a brain Naota manages; only "remove from the list" on an outside folder.
-  // The star: filled on the default brain, a button on every other one that makes it the default. That is
-  // the way to delete the old default: it becomes an ordinary brain once another one is the default.
-  function actsHtml(x) {
-    if (x.custom) return actBtn("forget", "x", t("bpick.forget", null, "Remove from the list"));
-    if (!x.managed) return "";
-    var isDefault = x.value === "brain";
-    var star = isDefault
-      ? '<span class="bp-act bp-act-star on" role="img" title="' + esc(t("bpick.is_default", null, "Default brain")) + '" aria-label="' +
-        esc(t("bpick.is_default", null, "Default brain")) + '">' + icon("star", { cls: "ic-fill" }) + "</span>"
-      : actBtn("default", "star", t("bpick.make_default", null, "Make this the default brain"));
-    return actBtn("export", "download", t("bpick.export", null, "Export as a .zip file")) +
-      actBtn("rename", "pencil", t("bpick.rename", null, "Rename")) + star +
-      actBtn("delete", "trash-2", isDefault ? t("bpick.no_delete_default", null, "The default brain cannot be deleted. Star another brain first.")
-        : t("bpick.delete", null, "Delete"), isDefault);
-  }
-  // What a delete stops (GET /brains/ties), drawn in the delete form once the server answers.
-  function tiesHtml(d) {
-    if (!d) return "";
-    var parts = [], out = "";
-    if (d.loops) parts.push(t("bpick.off_loops", { n: d.loops }, "{n} loops"));
-    if (d.reminders) parts.push(t("bpick.off_reminders", { n: d.reminders }, "{n} reminders"));
-    if (parts.length) out += '<div class="bp-form-msg">' + esc(t("bpick.ties_work", { what: parts.join(", ") }, "Stops with it: {what}.")) + "</div>";
-    var bots = (d.bots || []).map(function (b) { return b && b.name; }).filter(Boolean);
-    if (bots.length) {
-      out += '<div class="bp-form-msg bp-warn">' + esc(t("bpick.ties_bots", { names: bots.join(", ") },
-        "Bots using this brain: {names}. Move them to another brain first.")) + "</div>";
-    }
-    return out;
-  }
-  function btnPair(cancelAct, goAct, goLabel, goClass, goDisabled) {
-    return '<div class="bp-form-btns"><button type="button" class="bp-ibtn" data-act="' + cancelAct + '">' + esc(t("bpick.cancel", null, "Cancel")) +
-      '</button><button type="button" class="bp-ibtn ' + goClass + '" data-act="' + goAct + '"' + (goDisabled ? " disabled" : "") + ">" + esc(goLabel) + "</button></div>";
-  }
-  // The form under a row (rename, delete, forget), drawn from `edit` so a redraw (a count arriving) keeps what was typed.
-  function formHtml(x) {
-    if (!edit || edit.value !== x.value) return "";
-    var err = edit.err ? '<div class="bp-form-err">' + esc(edit.err) + "</div>" : "";
-    var busy = !!edit.busy;
-    if (edit.kind === "rename") {
-      return '<div class="bp-form">' +
-        '<input class="bp-in" data-in="rename" maxlength="60" value="' + esc(edit.text) + '" aria-label="' + esc(t("bpick.rename", null, "Rename")) + '">' +
-        '<div class="bp-form-msg">' + esc(t("bpick.rename_hint", null, "The folder and links stay the same; only the shown name changes.")) + "</div>" + err +
-        btnPair("cancel", "save", t("bpick.save", null, "Save"), "primary", busy) + "</div>";
-    }
-    if (edit.kind === "default") {
-      var cur = entryOf("brain");
-      return '<div class="bp-form">' +
-        '<div class="bp-form-msg">' + esc(t("bpick.default_msg", { name: x.label, old: cur ? cur.label : "" },
-          "{name} becomes the default brain: work that names no brain runs there. {old} becomes an ordinary brain you can delete.")) + "</div>" + err +
-        btnPair("cancel", "make-default", t("bpick.default_go", null, "Make default"), "primary", busy) + "</div>";
-    }
-    if (edit.kind === "delete") {
-      var ok = edit.text.trim() === x.brainName;
-      return '<div class="bp-form danger">' +
-        '<div class="bp-form-msg">' + esc(t("bpick.delete_msg", { name: x.label }, "{name} goes to the trash for 30 days, then it is gone; other synced machines delete it too. Export it first if in doubt.")) + "</div>" +
-        tiesHtml(edit.ties) +
-        '<div class="bp-form-msg">' + esc(t("bpick.delete_type", null, "Type the folder name to confirm:")) + " <b>" + esc(x.brainName) + "</b></div>" +
-        '<input class="bp-in" data-in="confirm" autocomplete="off" spellcheck="false" placeholder="' + esc(x.brainName) + '" value="' + esc(edit.text) + '">' + err +
-        btnPair("cancel", "really", t("bpick.delete_go", null, "Delete brain"), "red", busy || !ok) + "</div>";
-    }
-    if (edit.kind === "forget") {
-      return '<div class="bp-form danger">' +
-        '<div class="bp-form-msg">' + esc(t("bpick.forget_msg", { name: x.label }, "Remove {name} from the list? The files in the folder stay where they are.")) + "</div>" + err +
-        btnPair("cancel", "really", t("bpick.forget", null, "Remove from the list"), "red", busy) + "</div>";
-    }
-    return "";
-  }
-  function newFormHtml() {
-    if (!edit || edit.kind !== "new") return "";
-    var err = edit.err ? '<div class="bp-form-err">' + esc(edit.err) + "</div>" : "";
-    return '<div class="bp-form bp-form-new">' +
-      '<input class="bp-in" data-in="new" maxlength="60" placeholder="' + esc(t("bpick.new_ph", null, "New brain name")) + '" value="' + esc(edit.text) + '">' + err +
-      btnPair("cancel", "create", t("bpick.create", null, "Create"), "primary", !!edit.busy || !edit.text.trim()) + "</div>";
-  }
-  function importHtml() {
-    var f = imp.file;
-    return '<div class="bp-import">' +
-      '<p class="bp-form-msg">' + esc(t("bpick.import_lead", null, "Choose a .zip exported by Naota, on this machine or another. Naota makes a NEW brain from it and never touches the brains you have.")) + "</p>" +
-      '<label class="bp-drop">' + icon("upload-cloud") +
-      '<span>' + esc(t("bpick.import_drop", null, "Drop the file here or tap to choose")) + "</span>" +
-      (f ? '<span class="bp-file">' + esc(f.name) + " · " + esc(sizeText(f.size)) + "</span>" : "") +
-      '<input type="file" class="bp-file-in" accept=".zip,application/zip"' + (imp.busy ? " disabled" : "") + "></label>" +
-      '<label class="bp-field"><span>' + esc(t("bpick.import_name", null, "New brain name")) + "</span>" +
-      '<input class="bp-in" data-in="import-name" maxlength="60" placeholder="' + esc(t("bpick.import_name_ph", null, "Leave empty to keep the name in the file")) + '" value="' + esc(imp.name) + '"></label>' +
-      (imp.msg ? '<div class="' + (imp.err ? "bp-form-err" : "bp-form-msg bp-progress") + '">' + esc(imp.msg) + "</div>" : "") +
-      btnPair("import-cancel", "import-go", t("bpick.import_go", null, "Upload"), "primary", imp.busy || !f) + "</div>";
-  }
-  function sizeText(b) {
-    b = Number(b) || 0;
-    if (b >= 1024 * 1024 * 1024) return (b / 1024 / 1024 / 1024).toFixed(1) + " GB";
-    if (b >= 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + " MB";
-    return Math.max(1, Math.round(b / 1024)) + " KB";
-  }
+	// ---- the button that replaces the select ----
+	select.classList.add('bp-native');
+	select.setAttribute('tabindex', '-1');
+	select.setAttribute('aria-hidden', 'true');
+	const button = document.createElement('button');
+	button.type = 'button';
+	button.className = 'bp-btn';
+	button.setAttribute('aria-haspopup', 'listbox');
+	button.setAttribute('aria-expanded', 'false');
+	select.parentNode.insertBefore(button, select.nextSibling);
 
-  function drawList() {
-    if (!pop) return;
-    drawHead();
-    if (reorder) {
-      listEl.innerHTML = work.map(function (x, i) { return rowHtml(x, i, work.length); }).join("");
-      return;
-    }
-    // A redraw (a count arriving, the list reloading) must not steal the box someone is typing in.
-    var fa = document.activeElement, key = fa && fa.getAttribute && listEl.contains(fa) ? fa.getAttribute("data-in") : null;
-    var ss = key ? fa.selectionStart : 0, se = key ? fa.selectionEnd : 0;
-    if (view === "import") {
-      listEl.innerHTML = importHtml();
-    } else {
-      drawRows();
-    }
-    if (key) {
-      var again = listEl.querySelector('[data-in="' + key + '"]');
-      if (again) { again.focus(); try { again.setSelectionRange(ss, se); } catch (e) {} }
-    }
-  }
-  function drawRows() {
-    var q = fold(query.trim());
-    var all = entries().filter(function (x) { return !q || fold(x.label).indexOf(q) >= 0; });
-    var html = "", lastGroup = "";
-    all.forEach(function (x) {
-      if (x.group && x.group !== lastGroup) { html += '<div class="bp-group">' + esc(x.group) + "</div>"; lastGroup = x.group; }
-      html += rowHtml(x);
-    });
-    listEl.innerHTML = newFormHtml() + (html || '<div class="bp-empty">' + esc(t("bpick.empty", null, "No brain matches.")) + "</div>");
-  }
+	function drawButton() {
+		const brain = currentBrain();
+		const known = counts[brain.value];
+		const size = known ? nodeCount(known) : brain.notes;
+		const sizeHtml = size ? `<span class="bp-btn-n">${esc(size)}</span>` : '';
+		button.innerHTML =
+			`<span class="bp-btn-name">${esc(brain.label)}</span>` +
+			sizeHtml +
+			`<span class="bp-btn-chev">${icon('chevron-down')}</span>`;
+		button.title = size ? brain.label + ' · ' + rowCountText(brain) : brain.label;
+		button.setAttribute(
+			'aria-label',
+			t('bpick.title', null, 'Choose a brain') + ': ' + brain.label,
+		);
+	}
+	drawButton();
+	select.addEventListener('change', drawButton);
+	// Some code assigns select.value without firing "change" (restoring the saved brain, opening a chat on another
+	// brain). Wrapping this element's own value setter makes the button follow every change.
+	try {
+		const native = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+		Object.defineProperty(select, 'value', {
+			configurable: true,
+			get: function () {
+				return native.get.call(this);
+			},
+			set: function (next) {
+				native.set.call(this, next);
+				drawButton();
+			},
+		});
+	} catch (e) {}
+	try {
+		const optionsWatcher = new MutationObserver(() => {
+			drawButton();
+			if (panel.open) drawList();
+		});
+		optionsWatcher.observe(select, {
+			childList: true,
+			subtree: true,
+			characterData: true,
+			attributes: true,
+		});
+	} catch (e) {}
+	root.addEventListener('naota:i18n', drawButton);
 
-  function place() {
-    if (isPhone()) { pop.classList.add("sheet"); pop.style.left = pop.style.top = pop.style.width = ""; return; }
-    pop.classList.remove("sheet");
-    var r = btn.getBoundingClientRect();
-    var w = Math.max(360, Math.min(420, r.width + 170));
-    var left = Math.min(Math.max(8, r.left), root.innerWidth - w - 8);
-    pop.style.width = w + "px";
-    pop.style.left = left + "px";
-    pop.style.top = Math.min(r.bottom + 6, root.innerHeight - 200) + "px";
-  }
+	// ---- building the panel ----
 
-  function show() {
-    build();
-    open = true; reorder = false; query = ""; searchEl.value = ""; errEl.hidden = true;
-    edit = null; view = "list"; note = ""; if (!imp.busy) imp = { file: null, name: "", busy: false, msg: "", err: false };
-    drawList();
-    place();
-    shade.classList.add("open"); pop.classList.add("open");
-    btn.setAttribute("aria-expanded", "true");
-    document.addEventListener("keydown", onKey, true);
-    root.addEventListener("resize", place);
-    // Focus the current brain (or the search box on a long list), never on a phone: it would raise the keyboard.
-    if (!isPhone()) {
-      if (!pop.querySelector(".bp-search-wrap").hidden) searchEl.focus();
-      else { var on = listEl.querySelector(".bp-row.on") || listEl.querySelector(".bp-row"); if (on) on.focus(); }
-    }
-    var cur = listEl.querySelector(".bp-row.on");
-    if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
-    // The counts: the current brain first, then the others (each answer redraws the list).
-    var all = entries();
-    askCounts(sel.value);
-    all.forEach(function (x) { if (x.value !== sel.value) askCounts(x.value); });
-  }
-  function close() {
-    if (!open) return;
-    open = false; reorder = false; work = null; edit = null;
-    shade.classList.remove("open"); pop.classList.remove("open");
-    btn.setAttribute("aria-expanded", "false");
-    document.removeEventListener("keydown", onKey, true);
-    root.removeEventListener("resize", place);
-    if (!isPhone()) btn.focus();
-  }
-  btn.addEventListener("click", function () { if (open) close(); else show(); });
+	function onDragOver(e) {
+		if (panel.view !== 'import') return;
+		e.preventDefault();
+		const zone = dom.list.querySelector('.bp-drop');
+		if (zone) zone.classList.add('over');
+	}
+	function onDragLeave() {
+		const zone = dom.list.querySelector('.bp-drop');
+		if (zone) zone.classList.remove('over');
+	}
+	function onDrop(e) {
+		if (panel.view !== 'import') return;
+		e.preventDefault();
+		const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+		if (!file) return;
+		upload.file = file;
+		upload.msg = '';
+		drawList();
+	}
+	function onSearchKey(e) {
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			focusRow(0);
+		}
+		if (e.key === 'Enter') {
+			const firstRow = dom.list.querySelector('.bp-row');
+			if (firstRow) {
+				e.preventDefault();
+				pick(firstRow.dataset.value);
+			}
+		}
+	}
 
-  function pick(value) {
-    close();
-    if (value == null || value === sel.value) return;
-    sel.value = value;
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-  }
+	function build() {
+		if (dom.pop) return;
+		const shade = document.createElement('div');
+		shade.className = 'bp-shade';
+		shade.addEventListener('click', closePanel);
+		const pop = document.createElement('div');
+		pop.className = 'bp-pop';
+		pop.setAttribute('role', 'dialog');
+		pop.setAttribute('aria-modal', 'true');
+		pop.innerHTML = [
+			'<div class="bp-head"><span class="bp-title"></span><button type="button" class="bp-head-btn"></button></div>',
+			`<div class="bp-search-wrap"><span class="bp-search-ic">${icon('search')}</span>`,
+			'<input type="search" class="bp-search" autocomplete="off" spellcheck="false"></div>',
+			'<div class="bp-hint" hidden></div><div class="bp-err" hidden></div>',
+			'<div class="bp-list" role="listbox"></div>',
+			'<div class="bp-foot"></div>',
+		].join('');
+		Object.assign(dom, {
+			shade: shade,
+			pop: pop,
+			list: pop.querySelector('.bp-list'),
+			foot: pop.querySelector('.bp-foot'),
+			search: pop.querySelector('.bp-search'),
+			headBtn: pop.querySelector('.bp-head-btn'),
+			hint: pop.querySelector('.bp-hint'),
+			err: pop.querySelector('.bp-err'),
+		});
+		dom.search.addEventListener('input', () => {
+			panel.query = dom.search.value;
+			drawList();
+		});
+		dom.search.addEventListener('keydown', onSearchKey);
+		dom.headBtn.addEventListener('click', () => {
+			if (panel.reorder) finishReorder();
+			else startReorder();
+		});
+		const listHandlers = {
+			click: onListClick,
+			keydown: onListKey,
+			pointerdown: onGrab,
+			input: onListInput,
+			change: onListChange,
+			dragover: onDragOver,
+			dragleave: onDragLeave,
+			drop: onDrop,
+		};
+		Object.keys(listHandlers).forEach((type) =>
+			dom.list.addEventListener(type, listHandlers[type]),
+		);
+		dom.foot.addEventListener('click', onFootClick);
+		document.body.appendChild(shade);
+		document.body.appendChild(pop);
+	}
 
-  function onKey(e) {
-    if (e.key === "Escape") {
-      e.preventDefault(); e.stopPropagation();
-      if (reorder) { reorder = false; work = null; drawList(); }
-      else if (edit) { edit = null; drawList(); }
-      else if (view === "import" && !imp.busy) { view = "list"; drawList(); }
-      else close();
-    }
-  }
-  function focusRow(i) {
-    var rows = listEl.querySelectorAll(".bp-row[tabindex]");
-    if (rows[i]) rows[i].focus();
-  }
-  function onListKey(e) {
-    var inp = e.target.getAttribute && e.target.getAttribute("data-in");
-    if (inp) {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        var go = { rename: "save", confirm: "really", "new": "create", "import-name": "import-go" }[inp];
-        var b = go && listEl.querySelector('[data-act="' + go + '"]');
-        if (b && !b.disabled) b.click();
-      }
-      return;
-    }
-    var row = e.target.closest && e.target.closest(".bp-row[tabindex]");
-    if (!row || e.target !== row) return;
-    var rows = Array.prototype.slice.call(listEl.querySelectorAll(".bp-row[tabindex]"));
-    var i = rows.indexOf(row);
-    if (e.key === "ArrowDown") { e.preventDefault(); focusRow(Math.min(rows.length - 1, i + 1)); }
-    else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (i === 0 && !pop.querySelector(".bp-search-wrap").hidden) searchEl.focus(); else focusRow(Math.max(0, i - 1));
-    }
-    else if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(row.dataset.value); }
-  }
-  function onListClick(e) {
-    var arrow = e.target.closest && e.target.closest(".bp-arrow");
-    if (arrow && reorder) {
-      var i = +arrow.closest(".bp-row").dataset.i;
-      work = moveItem(work, i, i + (+arrow.dataset.move));
-      drawList();
-      var again = listEl.querySelector('.bp-row[data-i="' + (i + (+arrow.dataset.move)) + '"] .bp-arrow[data-move="' + arrow.dataset.move + '"]');
-      if (again && !again.disabled) again.focus();
-      return;
-    }
-    if (reorder) return;
-    var a = e.target.closest && e.target.closest("[data-act]");
-    if (a) { e.stopPropagation(); if (!a.disabled) onAct(a.getAttribute("data-act"), a.closest(".bp-row")); return; }
-    if (e.target.closest && e.target.closest(".bp-form, .bp-import")) return;
-    var row = e.target.closest && e.target.closest(".bp-row");
-    if (row) pick(row.dataset.value);
-  }
+	function headTitle() {
+		if (panel.reorder) return t('bpick.reorder_title', null, 'Reorder brains');
+		if (panel.view === 'import') return t('bpick.import_title', null, 'Upload a brain');
+		return t('bpick.title', null, 'Choose a brain');
+	}
+	const FOOT_BUTTONS = [
+		['new', 'plus', 'bpick.new', 'New brain'],
+		['import', 'upload-cloud', 'bpick.import', 'Upload a brain (.zip)'],
+		['folder', 'folder-open', 'bpick.folder', 'Open an outside folder'],
+	];
+	function drawHead() {
+		const { reorder, view, note } = panel;
+		const importing = view === 'import';
+		dom.pop.querySelector('.bp-title').textContent = headTitle();
+		dom.headBtn.innerHTML = reorder
+			? esc(t('bpick.done', null, 'Done'))
+			: icon('arrow-up-down') + ' ' + esc(t('bpick.reorder', null, 'Reorder'));
+		dom.headBtn.classList.toggle('primary', reorder);
+		dom.headBtn.disabled = panel.saving;
+		dom.headBtn.hidden = importing || (!reorder && movableBrains().length < 2);
+		const longList = listBrains().length > 6;
+		dom.pop.querySelector('.bp-search-wrap').hidden = reorder || importing || !longList;
+		dom.search.placeholder = t('bpick.search', null, 'Find a brain');
+		dom.hint.hidden = !reorder && !(note && view === 'list');
+		dom.hint.textContent = reorder
+			? t(
+					'bpick.hint',
+					null,
+					'Drag the handle or use the arrows. The order is saved for every device.',
+				)
+			: note;
+		dom.hint.classList.toggle('bp-note', !reorder);
+		dom.foot.hidden = reorder || importing;
+		if (!dom.foot.firstChild) {
+			dom.foot.innerHTML = FOOT_BUTTONS.map(
+				([kind, glyph]) =>
+					`<button type="button" class="bp-fbtn" data-foot="${kind}">${icon(glyph)}<span></span></button>`,
+			).join('');
+		}
+		const labels = dom.foot.querySelectorAll('.bp-fbtn span');
+		FOOT_BUTTONS.forEach(([, , key, english], i) => {
+			labels[i].textContent = t(key, null, english);
+		});
+	}
 
-  // ---- the row buttons, the forms, the footer ----
-  function entryOf(value) {
-    var all = entries();
-    for (var i = 0; i < all.length; i++) if (all[i].value === value) return all[i];
-    return null;
-  }
-  function say(text) { note = text || ""; errEl.hidden = true; drawList(); }
-  function fail(text) { errEl.textContent = text; errEl.hidden = false; }
-  function onAct(act, row) {
-    var value = row ? row.dataset.value : (edit && edit.value);
-    var x = value != null ? entryOf(value) : null;
-    if (act === "cancel") { edit = null; drawList(); return; }
-    if (act === "export" && x) { exportBrain(x); return; }
-    if (act === "rename" && x) { toggleEdit("rename", x.value, x.label); return; }
-    if ((act === "delete" || act === "forget" || act === "default") && x) {
-      toggleEdit(act, x.value, "");
-      if (act === "delete" && edit && edit.kind === "delete") loadTies(edit);
-      return;
-    }
-    if (act === "import-cancel") { if (!imp.busy) { view = "list"; drawList(); } return; }
-    if (act === "import-go") { uploadBrain(); return; }
-    if (!edit) return;
-    if (act === "create") run(root.NaotaBrains && root.NaotaBrains.create(edit.text), function (r) {
-      return t("bpick.created", { name: r.name || edit.text.trim() }, "Created {name}.");
-    });
-    if (act === "save") run(root.NaotaBrains && root.NaotaBrains.rename(edit.value, edit.text), function (r) {
-      return t("bpick.renamed", { name: r.label || edit.text.trim() }, "Renamed to {name}.");
-    });
-    if (act === "make-default") {
-      var e1 = entryOf(edit.value), newName = e1 ? e1.label : "";
-      run(root.NaotaBrains && root.NaotaBrains.setDefault && root.NaotaBrains.setDefault(edit.value), function (r) {
-        return t("bpick.default_done", { name: r.label || newName }, "{name} is now the default brain.");
-      });
-    }
-    if (act === "really") {
-      var e0 = entryOf(edit.value), name = e0 ? e0.label : "";
-      if (edit.kind === "forget") run(root.NaotaBrains && root.NaotaBrains.forget(edit.value), function () {
-        return t("bpick.forgot", { name: name }, "Removed {name} from the list.");
-      });
-      else run(root.NaotaBrains && root.NaotaBrains.remove(edit.value, edit.text), function () {
-        return t("bpick.deleted", { name: name }, "Deleted {name} (kept in the trash for 30 days).");
-      });
-    }
-  }
-  // Ask the server what a delete would stop; the form redraws when the answer lands (typing is kept by drawList).
-  function loadTies(mine) {
-    if (typeof fetch !== "function") return;
-    fetch("/brains/ties?brain=" + encodeURIComponent(mine.value)).then(function (r) { return r.json(); }).then(function (d) {
-      if (!d || !d.ok) return;
-      mine.ties = d;
-      if (edit === mine) drawList();
-    }).catch(function () {});
-  }
-  function toggleEdit(kind, value, text) {
-    edit = (edit && edit.kind === kind && edit.value === value) ? null : { kind: kind, value: value, text: text || "", err: "", busy: false };
-    errEl.hidden = true;
-    drawList();
-    if (edit) {
-      var box = listEl.querySelector(".bp-form");
-      if (box && box.scrollIntoView) box.scrollIntoView({ block: "nearest" });
-      var inp = box && box.querySelector("input");
-      if (inp && !isPhone()) { inp.focus(); if (kind === "rename") inp.select(); }
-    }
-  }
-  // One brains-ui.js call: the form shows "busy", then either closes with a line of news or shows the error under it.
-  function run(promise, done) {
-    if (!edit || !promise) return;
-    var mine = edit;
-    mine.busy = true; mine.err = "";
-    drawList();
-    Promise.resolve(promise).then(function (r) {
-      r = r || {};
-      if (!r.ok) { mine.busy = false; mine.err = r.error || t("bpick.net_err", null, "Connection lost, try again."); if (edit === mine) drawList(); return; }
-      if (edit === mine) edit = null;
-      if (open) say(done(r));
-    }, function () {
-      mine.busy = false; mine.err = t("bpick.net_err", null, "Connection lost, try again.");
-      if (edit === mine) drawList();
-    });
-  }
-  function onListInput(e) {
-    var k = e.target.getAttribute && e.target.getAttribute("data-in");
-    if (!k) return;
-    if (k === "import-name") { imp.name = e.target.value; return; }
-    if (!edit) return;
-    edit.text = e.target.value;
-    // Only the button that depends on the text changes; the whole list is not redrawn on each key.
-    var b = null;
-    if (k === "confirm") { b = listEl.querySelector('[data-act="really"]'); var x = entryOf(edit.value); if (b) b.disabled = !!edit.busy || !x || edit.text.trim() !== x.brainName; }
-    if (k === "new") { b = listEl.querySelector('[data-act="create"]'); if (b) b.disabled = !!edit.busy || !edit.text.trim(); }
-  }
-  function onListChange(e) {
-    if (!e.target.classList || !e.target.classList.contains("bp-file-in")) return;
-    imp.file = (e.target.files && e.target.files[0]) || null;
-    imp.msg = ""; imp.err = false;
-    drawList();
-  }
-  function onFootClick(e) {
-    var b = e.target.closest && e.target.closest("[data-foot]");
-    if (!b) return;
-    var k = b.getAttribute("data-foot");
-    errEl.hidden = true; note = "";
-    if (k === "new") { query = ""; searchEl.value = ""; toggleEdit("new", "", ""); listEl.scrollTop = 0; return; }
-    if (k === "import") { edit = null; view = "import"; drawList(); return; }
-    if (k === "folder") {
-      // The outside-folder browser lives in app.js behind its old (now hidden) button; open it the same way.
-      close();
-      var fb = document.getElementById("pickFolderBtn");
-      if (fb) fb.click();
-    }
-  }
+	// ---- rows, row buttons and row forms ----
 
-  // Export: the server packs in the background and the page polls the progress, then downloads the
-  // finished file. A big brain takes longer to pack than a proxy such as Cloudflare Tunnel waits for a reply; this way
-  // the download starts at once. Polling goes on with the panel closed, so the file still arrives.
-  function getJson(url, opts) {
-    return fetch(url, Object.assign({ credentials: "same-origin" }, opts || {}))
-      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { d = d || {}; d._status = r.status; d._ok = r.ok && !!d.ok; return d; }); });
-  }
-  function form(fields) {
-    var fd = new FormData();
-    Object.keys(fields).forEach(function (k) { fd.append(k, fields[k]); });
-    return { method: "POST", body: fd };
-  }
-  function tell(text, isErr) {
-    if (!open) return;
-    if (isErr) { note = ""; drawList(); fail(text); } else say(text);
-  }
-  function exportBrain(x) {
-    tell(t("bpick.export_wait", { name: x.label }, "Getting {name} ready..."));
-    getJson("/brains/export/start", form({ brain: x.value })).then(function (d) {
-      if (!d._ok) { tell(d.error || t("bpick.export_err", null, "Could not export."), true); return; }
-      var id = d.id, misses = 0;
-      (function poll() {
-        getJson("/brains/export/status?id=" + encodeURIComponent(id)).then(function (j) {
-          if (!j._ok) {
-            if (j._status === 404 || ++misses > 5) { tell(j.error || t("bpick.export_err", null, "Could not export."), true); return; }
-            setTimeout(poll, 1500); return;
-          }
-          misses = 0;
-          if (j.status === "error") { tell(j.error || t("bpick.export_err", null, "Could not export."), true); return; }
-          if (j.status === "done") {
-            tell(t("bpick.export_ready", { name: x.label, n: j.total }, "{name} is packed ({n} files); the download is starting."));
-            var a = document.createElement("a");
-            a.href = "/brains/export/file?id=" + encodeURIComponent(id);
-            a.download = j.name || "";
-            a.style.display = "none";
-            document.body.appendChild(a);
-            a.click();
-            setTimeout(function () { a.remove(); }, 1000);
-            return;
-          }
-          tell(j.status === "pack" && j.total
-            ? t("bpick.packing", { name: x.label, done: Number(j.done).toLocaleString(), total: Number(j.total).toLocaleString() }, "Packing {name}: {done}/{total} files...")
-            : t("bpick.export_wait", { name: x.label }, "Getting {name} ready..."));
-          setTimeout(poll, 800);
-        }, function () { if (++misses > 5) tell(t("bpick.net_err", null, "Connection lost, try again."), true); else setTimeout(poll, 1500); });
-      })();
-    }, function () { tell(t("bpick.net_err", null, "Connection lost, try again."), true); });
-  }
+	function nameHtml(brain) {
+		const sub = rowCountText(brain);
+		const subSpan = sub ? `<span class="bp-sub">${esc(sub)}</span>` : '';
+		return `<span class="bp-name"><span class="bp-label">${esc(brain.label)}</span>${subSpan}</span>`;
+	}
+	function arrowHtml(step, labelKey, english, glyph, disabled) {
+		const label = esc(t(labelKey, null, english));
+		const off = disabled ? ' disabled' : '';
+		return `<button type="button" class="bp-arrow" data-move="${step}" aria-label="${label}"${off}>${icon(glyph)}</button>`;
+	}
+	function reorderRowHtml(brain, index, total) {
+		const gripTitle = esc(t('bpick.drag', null, 'Drag to move'));
+		return (
+			`<div class="bp-row bp-move" data-i="${index}" data-value="${esc(brain.value)}">` +
+			`<span class="bp-grip" title="${gripTitle}">${icon('arrow-up-down')}</span>` +
+			nameHtml(brain) +
+			arrowHtml(-1, 'bpick.up', 'Move up', 'arrow-up', index === 0) +
+			arrowHtml(1, 'bpick.down', 'Move down', 'arrow-down', index === total - 1) +
+			'</div>'
+		);
+	}
+	function rowHtml(brain) {
+		const chosen = brain.value === select.value;
+		const initial = (brain.label || '?').trim().charAt(0).toUpperCase();
+		return (
+			`<div class="bp-row${chosen ? ' on' : ''}" role="option" tabindex="0" aria-selected="${chosen}" data-value="${esc(brain.value)}">` +
+			`<span class="bp-dot">${esc(initial)}</span>` +
+			nameHtml(brain) +
+			`<span class="bp-acts">${actionsHtml(brain)}</span></div>` +
+			rowFormHtml(brain)
+		);
+	}
 
-  // Upload: sent in pieces the server sizes (32MB), each one under the ~100MB a request may carry through
-  // Cloudflare Tunnel. A piece that fails is sent again from where the server says it stands (a 409 carries
-  // `received`), up to 5 tries in a row. Then the server unpacks in the background and the page polls.
-  function sendPiece(id, offset, blob, onProgress) {
-    return new Promise(function (resolve) {
-      var xhr = new XMLHttpRequest();
-      xhr.open("POST", "/brains/import/chunk?id=" + encodeURIComponent(id) + "&offset=" + offset);
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.upload.onprogress = function (e) { if (e.lengthComputable) onProgress(e.loaded); };
-      xhr.onload = function () {
-        var d = {};
-        try { d = JSON.parse(xhr.responseText || "{}") || {}; } catch (e) {}
-        resolve({ status: xhr.status, d: d });
-      };
-      xhr.onerror = function () { resolve({ status: 0, d: {} }); };
-      xhr.send(blob);
-    });
-  }
-  function uploadBrain() {
-    if (!imp.file || imp.busy) return;
-    var file = imp.file, size = file.size;
-    imp.busy = true; imp.err = false;
-    function show(text, isErr) {
-      imp.msg = text; imp.err = !!isErr;
-      if (open && view === "import") drawList();
-    }
-    function stop(text) { imp.busy = false; show(text || t("bpick.import_err", null, "Upload failed."), true); }
-    show(t("bpick.uploading", { p: 0 }, "Uploading... {p}%"));
-    getJson("/brains/import/start", form({ size: size, name: file.name })).then(function (d) {
-      if (!d._ok) { stop(d.error); return; }
-      var id = d.id, piece = d.chunk || 32 * 1024 * 1024, at = 0, tries = 0;
-      function next() {
-        if (at >= size) { finish(); return; }
-        var end = Math.min(size, at + piece);
-        sendPiece(id, at, file.slice(at, end), function (loaded) {
-          show(t("bpick.uploading", { p: Math.min(99, Math.floor((at + loaded) * 100 / size)) }, "Uploading... {p}%"));
-        }).then(function (r) {
-          if (r.status === 200 && r.d.ok) { at = r.d.received; tries = 0; next(); return; }
-          if (r.status === 409 && typeof r.d.received === "number") { at = r.d.received; }
-          else if (r.status && r.status !== 502 && r.status !== 503 && r.status !== 504 && r.status !== 524) { stop(r.d.error); return; }
-          if (++tries > 5) { stop(t("bpick.net_err", null, "Connection lost, try again.")); return; }
-          setTimeout(next, 1000 * tries);
-        });
-      }
-      function finish() {
-        show(t("bpick.unpacking", null, "Unpacking..."));
-        getJson("/brains/import/finish", form({ id: id, label: imp.name.trim() })).then(function (f) {
-          if (!f._ok) { stop(f.error); return; }
-          var misses = 0;
-          (function poll() {
-            getJson("/brains/import/status?id=" + encodeURIComponent(id)).then(function (j) {
-              if (!j._ok) { if (j._status === 404 || ++misses > 5) stop(j.error); else setTimeout(poll, 1500); return; }
-              if (j.status === "error") { stop(j.error); return; }
-              if (j.status !== "done") { setTimeout(poll, 1000); return; }
-              done(j.result || {});
-            }, function () { if (++misses > 5) stop(t("bpick.net_err", null, "Connection lost, try again.")); else setTimeout(poll, 1500); });
-          })();
-        }, function () { stop(t("bpick.net_err", null, "Connection lost, try again.")); });
-      }
-      next();
-    }, function () { stop(t("bpick.net_err", null, "Connection lost, try again.")); });
+	function actBtn(act, glyph, label, disabled) {
+		const danger = act === 'delete' || act === 'forget' ? ' bp-act-del' : '';
+		const text = esc(label);
+		const off = disabled ? ' disabled' : '';
+		return `<button type="button" class="bp-act${danger}" data-act="${act}" title="${text}" aria-label="${text}"${off}>${icon(glyph)}</button>`;
+	}
+	// A managed brain gets Export, Rename, Default and Delete; an outside folder only "remove from the list".
+	// The default brain wears a filled star; every other brain has a star button that makes it the default. That is
+	// how the old default can be deleted: once another brain is the default it is an ordinary one.
+	function actionsHtml(brain) {
+		if (brain.custom) return actBtn('forget', 'x', t('bpick.forget', null, 'Remove from the list'));
+		if (!brain.managed) return '';
+		const isDefault = brain.value === 'brain';
+		let star;
+		if (isDefault) {
+			const label = esc(t('bpick.is_default', null, 'Default brain'));
+			star = `<span class="bp-act bp-act-star on" role="img" title="${label}" aria-label="${label}">${icon('star', { cls: 'ic-fill' })}</span>`;
+		} else {
+			star = actBtn(
+				'default',
+				'star',
+				t('bpick.make_default', null, 'Make this the default brain'),
+			);
+		}
+		const deleteLabel = isDefault
+			? t(
+					'bpick.no_delete_default',
+					null,
+					'The default brain cannot be deleted. Star another brain first.',
+				)
+			: t('bpick.delete', null, 'Delete');
+		return (
+			actBtn('export', 'download', t('bpick.export', null, 'Export as a .zip file')) +
+			actBtn('rename', 'pencil', t('bpick.rename', null, 'Rename')) +
+			star +
+			actBtn('delete', 'trash-2', deleteLabel, isDefault)
+		);
+	}
+	const messageHtml = (text, extraClass) =>
+		`<div class="bp-form-msg${extraClass ? ' ' + extraClass : ''}">${esc(text)}</div>`;
+	// What deleting this brain would also stop (GET /brains/ties); appears in the delete form once the server answers.
+	function tiesHtml(ties) {
+		if (!ties) return '';
+		const stopped = [];
+		if (ties.loops) stopped.push(t('bpick.off_loops', { n: ties.loops }, '{n} loops'));
+		if (ties.reminders) {
+			stopped.push(t('bpick.off_reminders', { n: ties.reminders }, '{n} reminders'));
+		}
+		let html = '';
+		if (stopped.length) {
+			html += messageHtml(
+				t('bpick.ties_work', { what: stopped.join(', ') }, 'Stops with it: {what}.'),
+			);
+		}
+		const botNames = (ties.bots || []).map((bot) => bot && bot.name).filter(Boolean);
+		if (botNames.length) {
+			const text = t(
+				'bpick.ties_bots',
+				{ names: botNames.join(', ') },
+				'Bots using this brain: {names}. Move them to another brain first.',
+			);
+			html += messageHtml(text, 'bp-warn');
+		}
+		return html;
+	}
+	function btnPair(cancelAct, goAct, goLabel, goClass, goDisabled) {
+		const cancel = esc(t('bpick.cancel', null, 'Cancel'));
+		const off = goDisabled ? ' disabled' : '';
+		return (
+			'<div class="bp-form-btns">' +
+			`<button type="button" class="bp-ibtn" data-act="${cancelAct}">${cancel}</button>` +
+			`<button type="button" class="bp-ibtn ${goClass}" data-act="${goAct}"${off}>${esc(goLabel)}</button>` +
+			'</div>'
+		);
+	}
+	const errorHtml = (form) => (form.err ? `<div class="bp-form-err">${esc(form.err)}</div>` : '');
 
-    function done(d) {
-      var off = [], pz = d.paused || {};
-      if (pz.plugins) off.push(t("bpick.off_plugins", { n: pz.plugins }, "{n} plugin(s)"));
-      if (pz.loops) off.push(t("bpick.off_loops", { n: pz.loops }, "{n} loop(s)"));
-      if (pz.reminders) off.push(t("bpick.off_reminders", { n: pz.reminders }, "{n} reminder(s)"));
-      var text = t("bpick.imported", { name: d.label || d.name, n: d.files }, "Uploaded {name} ({n} files).");
-      if (off.length) text += " " + t("bpick.imported_off", { what: off.join(", ") }, "{what} arrived switched off; turn them on where they live if you want them.");
-      imp = { file: null, name: "", busy: false, msg: "", err: false };
-      view = "list";
-      Promise.resolve(root.NaotaBrains && root.NaotaBrains.adopt ? root.NaotaBrains.adopt(d.path) : null)
-        .then(function () { if (open) say(text); });
-    }
-  }
+	// The form under a row (rename, default, delete, forget). It is drawn from `panel.edit`, so a redraw (say, a count
+	// arriving) keeps whatever was typed.
+	function rowFormHtml(brain) {
+		const form = panel.edit;
+		if (!form || form.value !== brain.value) return '';
+		const err = errorHtml(form);
+		const busy = !!form.busy;
+		switch (form.kind) {
+			case 'rename':
+				return (
+					'<div class="bp-form">' +
+					`<input class="bp-in" data-in="rename" maxlength="60" value="${esc(form.text)}" aria-label="${esc(t('bpick.rename', null, 'Rename'))}">` +
+					messageHtml(
+						t(
+							'bpick.rename_hint',
+							null,
+							'The folder and links stay the same; only the shown name changes.',
+						),
+					) +
+					err +
+					btnPair('cancel', 'save', t('bpick.save', null, 'Save'), 'primary', busy) +
+					'</div>'
+				);
+			case 'default': {
+				const previous = findBrain('brain');
+				const text = t(
+					'bpick.default_msg',
+					{ name: brain.label, old: previous ? previous.label : '' },
+					'{name} becomes the default brain: work that names no brain runs there. {old} becomes an ordinary brain you can delete.',
+				);
+				return (
+					'<div class="bp-form">' +
+					messageHtml(text) +
+					err +
+					btnPair(
+						'cancel',
+						'make-default',
+						t('bpick.default_go', null, 'Make default'),
+						'primary',
+						busy,
+					) +
+					'</div>'
+				);
+			}
+			case 'delete': {
+				const confirmed = form.text.trim() === brain.brainName;
+				const folder = esc(brain.brainName);
+				const warning = t(
+					'bpick.delete_msg',
+					{ name: brain.label },
+					'{name} goes to the trash for 30 days, then it is gone; other synced machines delete it too. Export it first if in doubt.',
+				);
+				const ask = esc(t('bpick.delete_type', null, 'Type the folder name to confirm:'));
+				return (
+					'<div class="bp-form danger">' +
+					messageHtml(warning) +
+					tiesHtml(form.ties) +
+					`<div class="bp-form-msg">${ask} <b>${folder}</b></div>` +
+					`<input class="bp-in" data-in="confirm" autocomplete="off" spellcheck="false" placeholder="${folder}" value="${esc(form.text)}">` +
+					err +
+					btnPair(
+						'cancel',
+						'really',
+						t('bpick.delete_go', null, 'Delete brain'),
+						'red',
+						busy || !confirmed,
+					) +
+					'</div>'
+				);
+			}
+			case 'forget': {
+				const text = t(
+					'bpick.forget_msg',
+					{ name: brain.label },
+					'Remove {name} from the list? The files in the folder stay where they are.',
+				);
+				return (
+					'<div class="bp-form danger">' +
+					messageHtml(text) +
+					err +
+					btnPair(
+						'cancel',
+						'really',
+						t('bpick.forget', null, 'Remove from the list'),
+						'red',
+						busy,
+					) +
+					'</div>'
+				);
+			}
+			default:
+				return '';
+		}
+	}
+	function newFormHtml() {
+		const form = panel.edit;
+		if (!form || form.kind !== 'new') return '';
+		const placeholder = esc(t('bpick.new_ph', null, 'New brain name'));
+		const blocked = !!form.busy || !form.text.trim();
+		return (
+			'<div class="bp-form bp-form-new">' +
+			`<input class="bp-in" data-in="new" maxlength="60" placeholder="${placeholder}" value="${esc(form.text)}">` +
+			errorHtml(form) +
+			btnPair('cancel', 'create', t('bpick.create', null, 'Create'), 'primary', blocked) +
+			'</div>'
+		);
+	}
+	function importHtml() {
+		const file = upload.file;
+		const lead = t(
+			'bpick.import_lead',
+			null,
+			'Choose a .zip exported by Naota, on this machine or another. Naota makes a NEW brain from it and never touches the brains you have.',
+		);
+		const chosen = file
+			? `<span class="bp-file">${esc(file.name)} · ${esc(sizeText(file.size))}</span>`
+			: '';
+		const status = upload.msg
+			? `<div class="${upload.err ? 'bp-form-err' : 'bp-form-msg bp-progress'}">${esc(upload.msg)}</div>`
+			: '';
+		const namePlaceholder = esc(
+			t('bpick.import_name_ph', null, 'Leave empty to keep the name in the file'),
+		);
+		return (
+			'<div class="bp-import">' +
+			`<p class="bp-form-msg">${esc(lead)}</p>` +
+			`<label class="bp-drop">${icon('upload-cloud')}` +
+			`<span>${esc(t('bpick.import_drop', null, 'Drop the file here or tap to choose'))}</span>` +
+			chosen +
+			`<input type="file" class="bp-file-in" accept=".zip,application/zip"${upload.busy ? ' disabled' : ''}></label>` +
+			`<label class="bp-field"><span>${esc(t('bpick.import_name', null, 'New brain name'))}</span>` +
+			`<input class="bp-in" data-in="import-name" maxlength="60" placeholder="${namePlaceholder}" value="${esc(upload.name)}"></label>` +
+			status +
+			btnPair(
+				'import-cancel',
+				'import-go',
+				t('bpick.import_go', null, 'Upload'),
+				'primary',
+				upload.busy || !file,
+			) +
+			'</div>'
+		);
+	}
+	function sizeText(bytes) {
+		const n = Number(bytes) || 0;
+		const MB = 1024 * 1024;
+		if (n >= 1024 * MB) return (n / 1024 / MB).toFixed(1) + ' GB';
+		if (n >= MB) return (n / MB).toFixed(1) + ' MB';
+		return Math.max(1, Math.round(n / 1024)) + ' KB';
+	}
 
-  // ---- reorder ----
-  function startReorder() {
-    work = entries().filter(function (x) { return x.movable; });
-    reorder = true; errEl.hidden = true;
-    drawList();
-  }
-  function finishReorder() {
-    var order = orderFromOptions(work);
-    var before = orderFromOptions(entries().filter(function (x) { return x.movable; }));
-    if (order.join("\n") === before.join("\n")) { reorder = false; work = null; drawList(); return; }
-    saving = true; drawHead();
-    var fd = new FormData();
-    fd.append("order", JSON.stringify(order));
-    fetch("/brains/order", { method: "POST", body: fd })
-      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok && d && d.ok, d: d }; }); })
-      .then(function (res) {
-        saving = false;
-        if (!res.ok) throw new Error((res.d && res.d.error) || "");
-        reorder = false; work = null;
-        var reload = root.NaotaBrains && root.NaotaBrains.reload;
-        return Promise.resolve(reload ? reload() : null).then(function () { if (open) drawList(); });
-      })
-      .catch(function (e) {
-        saving = false;
-        errEl.textContent = (e && e.message) || t("bpick.save_err", null, "Could not save the order.");
-        errEl.hidden = false;
-        if (open) drawHead();
-      });
-  }
+	// ---- drawing the panel ----
 
-  // Drag by the handle (mouse, pen or finger). The row follows the pointer; others make room by midpoint.
-  function onGrab(e) {
-    if (!reorder) return;
-    var grip = e.target.closest && e.target.closest(".bp-grip");
-    if (!grip) return;
-    var row = grip.closest(".bp-row");
-    e.preventDefault();
-    var rows = Array.prototype.slice.call(listEl.querySelectorAll(".bp-row"));
-    var from = rows.indexOf(row), to = from;
-    var startY = e.clientY;
-    var mids = rows.map(function (r) { var b = r.getBoundingClientRect(); return b.top + b.height / 2; });
-    var h = row.getBoundingClientRect().height;
-    row.classList.add("dragging");
-    try { grip.setPointerCapture(e.pointerId); } catch (err) {}
-    function move(ev) {
-      var dy = ev.clientY - startY;
-      row.style.transform = "translateY(" + dy + "px)";
-      var y = mids[from] + dy;
-      to = from;
-      for (var k = 0; k < mids.length; k++) {
-        if (k < from && y < mids[k]) { to = k; break; }
-      }
-      for (var j = mids.length - 1; j > from; j--) {
-        if (y > mids[j]) { to = j; break; }
-      }
-      rows.forEach(function (r, k) {
-        if (r === row) return;
-        var shift = 0;
-        if (from < to && k > from && k <= to) shift = -h;
-        if (from > to && k < from && k >= to) shift = h;
-        r.style.transform = shift ? "translateY(" + shift + "px)" : "";
-      });
-    }
-    function up() {
-      grip.removeEventListener("pointermove", move);
-      grip.removeEventListener("pointerup", up);
-      grip.removeEventListener("pointercancel", up);
-      rows.forEach(function (r) { r.style.transform = ""; });
-      row.classList.remove("dragging");
-      if (to !== from) work = moveItem(work, from, to);
-      drawList();
-    }
-    grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", up);
-    grip.addEventListener("pointercancel", up);
-  }
-})(typeof window !== "undefined" ? window : null);
+	function drawList() {
+		if (!dom.pop) return;
+		drawHead();
+		const list = dom.list;
+		if (panel.reorder) {
+			const rows = panel.draftOrder;
+			list.innerHTML = rows.map((brain, i) => reorderRowHtml(brain, i, rows.length)).join('');
+			return;
+		}
+		// A redraw (a count arriving, the list reloading) must leave the caret in the box being typed in.
+		const focused = document.activeElement;
+		const typingIn =
+			focused && focused.getAttribute && list.contains(focused)
+				? focused.getAttribute('data-in')
+				: null;
+		const caretStart = typingIn ? focused.selectionStart : 0;
+		const caretEnd = typingIn ? focused.selectionEnd : 0;
+		if (panel.view === 'import') list.innerHTML = importHtml();
+		else drawRows();
+		if (!typingIn) return;
+		const box = list.querySelector(`[data-in="${typingIn}"]`);
+		if (!box) return;
+		box.focus();
+		try {
+			box.setSelectionRange(caretStart, caretEnd);
+		} catch (e) {}
+	}
+	function drawRows() {
+		const wanted = fold(panel.query.trim());
+		const shown = listBrains().filter((b) => !wanted || fold(b.label).includes(wanted));
+		let html = '';
+		let lastGroup = '';
+		for (const brain of shown) {
+			if (brain.group && brain.group !== lastGroup) {
+				html += `<div class="bp-group">${esc(brain.group)}</div>`;
+				lastGroup = brain.group;
+			}
+			html += rowHtml(brain);
+		}
+		const empty = `<div class="bp-empty">${esc(t('bpick.empty', null, 'No brain matches.'))}</div>`;
+		dom.list.innerHTML = newFormHtml() + (html || empty);
+	}
+
+	// A sheet on a phone; on a wide screen a dropdown under the button, kept inside the window.
+	function place() {
+		const pop = dom.pop;
+		if (isPhone()) {
+			pop.classList.add('sheet');
+			pop.style.left = pop.style.top = pop.style.width = '';
+			return;
+		}
+		pop.classList.remove('sheet');
+		const anchor = button.getBoundingClientRect();
+		const width = Math.max(360, Math.min(420, anchor.width + 170));
+		pop.style.width = width + 'px';
+		pop.style.left = Math.min(Math.max(8, anchor.left), root.innerWidth - width - 8) + 'px';
+		pop.style.top = Math.min(anchor.bottom + 6, root.innerHeight - 200) + 'px';
+	}
+
+	function openPanel() {
+		build();
+		Object.assign(panel, {
+			open: true,
+			reorder: false,
+			query: '',
+			edit: null,
+			view: 'list',
+			note: '',
+		});
+		dom.search.value = '';
+		dom.err.hidden = true;
+		if (!upload.busy) upload = blankUpload();
+		drawList();
+		place();
+		dom.shade.classList.add('open');
+		dom.pop.classList.add('open');
+		button.setAttribute('aria-expanded', 'true');
+		document.addEventListener('keydown', onKey, true);
+		root.addEventListener('resize', place);
+		// Focus the search box on a long list, else the current brain; never on a phone, where focus raises the keyboard.
+		if (!isPhone()) {
+			if (!dom.pop.querySelector('.bp-search-wrap').hidden) {
+				dom.search.focus();
+			} else {
+				const row = dom.list.querySelector('.bp-row.on') || dom.list.querySelector('.bp-row');
+				if (row) row.focus();
+			}
+		}
+		const currentRow = dom.list.querySelector('.bp-row.on');
+		if (currentRow && currentRow.scrollIntoView) currentRow.scrollIntoView({ block: 'nearest' });
+		// Counts: the current brain first, then the rest; each answer redraws the list.
+		const others = listBrains().filter((b) => b.value !== select.value);
+		requestCounts(select.value);
+		others.forEach((b) => requestCounts(b.value));
+	}
+	function closePanel() {
+		if (!panel.open) return;
+		Object.assign(panel, { open: false, reorder: false, draftOrder: null, edit: null });
+		dom.shade.classList.remove('open');
+		dom.pop.classList.remove('open');
+		button.setAttribute('aria-expanded', 'false');
+		document.removeEventListener('keydown', onKey, true);
+		root.removeEventListener('resize', place);
+		if (!isPhone()) button.focus();
+	}
+	button.addEventListener('click', () => {
+		if (panel.open) closePanel();
+		else openPanel();
+	});
+
+	// Choose a brain: exactly what picking in the old <select> did.
+	function pick(value) {
+		closePanel();
+		if (value == null || value === select.value) return;
+		select.value = value;
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+	}
+
+	// Escape backs out one step at a time: reorder, then an open form, then the upload view, then the panel.
+	function onKey(e) {
+		if (e.key !== 'Escape') return;
+		e.preventDefault();
+		e.stopPropagation();
+		if (panel.reorder) {
+			panel.reorder = false;
+			panel.draftOrder = null;
+			drawList();
+		} else if (panel.edit) {
+			panel.edit = null;
+			drawList();
+		} else if (panel.view === 'import' && !upload.busy) {
+			panel.view = 'list';
+			drawList();
+		} else {
+			closePanel();
+		}
+	}
+	const focusableRows = () => dom.list.querySelectorAll('.bp-row[tabindex]');
+	function focusRow(index) {
+		const row = focusableRows()[index];
+		if (row) row.focus();
+	}
+	// Enter in a form's box presses that form's main button.
+	const ENTER_PRESSES = {
+		rename: 'save',
+		confirm: 'really',
+		new: 'create',
+		'import-name': 'import-go',
+	};
+	function onListKey(e) {
+		const box = e.target.getAttribute && e.target.getAttribute('data-in');
+		if (box) {
+			if (e.key !== 'Enter') return;
+			e.preventDefault();
+			const act = ENTER_PRESSES[box];
+			const go = act && dom.list.querySelector(`[data-act="${act}"]`);
+			if (go && !go.disabled) go.click();
+			return;
+		}
+		const row = e.target.closest && e.target.closest('.bp-row[tabindex]');
+		if (!row || e.target !== row) return;
+		const rows = Array.from(focusableRows());
+		const at = rows.indexOf(row);
+		switch (e.key) {
+			case 'ArrowDown':
+				e.preventDefault();
+				focusRow(Math.min(rows.length - 1, at + 1));
+				break;
+			case 'ArrowUp':
+				e.preventDefault();
+				if (at === 0 && !dom.pop.querySelector('.bp-search-wrap').hidden) dom.search.focus();
+				else focusRow(Math.max(0, at - 1));
+				break;
+			case 'Enter':
+			case ' ':
+				e.preventDefault();
+				pick(row.dataset.value);
+				break;
+		}
+	}
+	function onListClick(e) {
+		const closest = (selector) => e.target.closest && e.target.closest(selector);
+		const arrow = closest('.bp-arrow');
+		if (arrow && panel.reorder) {
+			const from = +arrow.closest('.bp-row').dataset.i;
+			const to = from + +arrow.dataset.move;
+			panel.draftOrder = moveItem(panel.draftOrder, from, to);
+			drawList();
+			// Keep focus on the same arrow of the moved row, so it can be pressed again.
+			const same = dom.list.querySelector(
+				`.bp-row[data-i="${to}"] .bp-arrow[data-move="${arrow.dataset.move}"]`,
+			);
+			if (same && !same.disabled) same.focus();
+			return;
+		}
+		if (panel.reorder) return;
+		const action = closest('[data-act]');
+		if (action) {
+			e.stopPropagation();
+			if (!action.disabled) onAct(action.getAttribute('data-act'), action.closest('.bp-row'));
+			return;
+		}
+		if (closest('.bp-form, .bp-import')) return;
+		const row = closest('.bp-row');
+		if (row) pick(row.dataset.value);
+	}
+
+	// ---- row actions and forms ----
+
+	function showNote(text) {
+		panel.note = text || '';
+		dom.err.hidden = true;
+		drawList();
+	}
+	function showError(text) {
+		dom.err.textContent = text;
+		dom.err.hidden = false;
+	}
+	const brains = () => root.NaotaBrains;
+
+	function onAct(act, row) {
+		const form = panel.edit;
+		const value = row ? row.dataset.value : form && form.value;
+		const brain = value != null ? findBrain(value) : null;
+		if (act === 'cancel') {
+			panel.edit = null;
+			drawList();
+			return;
+		}
+		if (brain) {
+			if (act === 'export') return exportBrain(brain);
+			if (act === 'rename') return toggleEdit('rename', brain.value, brain.label);
+			if (act === 'delete' || act === 'forget' || act === 'default') {
+				toggleEdit(act, brain.value, '');
+				if (act === 'delete' && panel.edit && panel.edit.kind === 'delete') loadTies(panel.edit);
+				return;
+			}
+		}
+		if (act === 'import-cancel') {
+			if (!upload.busy) {
+				panel.view = 'list';
+				drawList();
+			}
+			return;
+		}
+		if (act === 'import-go') return uploadBrain();
+		if (!form) return;
+		const typed = form.text.trim();
+		const api = brains();
+		if (act === 'create') {
+			run(api && api.create(form.text), (r) =>
+				t('bpick.created', { name: r.name || typed }, 'Created {name}.'),
+			);
+		}
+		if (act === 'save') {
+			run(api && api.rename(form.value, form.text), (r) =>
+				t('bpick.renamed', { name: r.label || typed }, 'Renamed to {name}.'),
+			);
+		}
+		if (act === 'make-default') {
+			const target = findBrain(form.value);
+			const newName = target ? target.label : '';
+			run(api && api.setDefault && api.setDefault(form.value), (r) =>
+				t('bpick.default_done', { name: r.label || newName }, '{name} is now the default brain.'),
+			);
+		}
+		if (act === 'really') {
+			const target = findBrain(form.value);
+			const name = target ? target.label : '';
+			if (form.kind === 'forget') {
+				run(api && api.forget(form.value), () =>
+					t('bpick.forgot', { name: name }, 'Removed {name} from the list.'),
+				);
+			} else {
+				run(api && api.remove(form.value, form.text), () =>
+					t('bpick.deleted', { name: name }, 'Deleted {name} (kept in the trash for 30 days).'),
+				);
+			}
+		}
+	}
+	// Ask the server what a delete would stop; the form redraws once it answers (drawList keeps the typing).
+	function loadTies(form) {
+		if (typeof fetch !== 'function') return;
+		fetch('/brains/ties?brain=' + encodeURIComponent(form.value))
+			.then((resp) => resp.json())
+			.then((body) => {
+				if (!body || !body.ok) return;
+				form.ties = body;
+				if (panel.edit === form) drawList();
+			})
+			.catch(() => {});
+	}
+	// Open the form of this kind on this row, or close it when it is already the open one.
+	function toggleEdit(kind, value, text) {
+		const same = panel.edit && panel.edit.kind === kind && panel.edit.value === value;
+		panel.edit = same ? null : { kind: kind, value: value, text: text || '', err: '', busy: false };
+		dom.err.hidden = true;
+		drawList();
+		if (!panel.edit) return;
+		const formEl = dom.list.querySelector('.bp-form');
+		if (formEl && formEl.scrollIntoView) formEl.scrollIntoView({ block: 'nearest' });
+		const box = formEl && formEl.querySelector('input');
+		if (!box || isPhone()) return;
+		box.focus();
+		if (kind === 'rename') box.select();
+	}
+	// One brains-ui.js call. The form shows busy, then either closes with a line of news or shows the error under it.
+	function run(promise, describe) {
+		const form = panel.edit;
+		if (!form || !promise) return;
+		form.busy = true;
+		form.err = '';
+		drawList();
+		const failed = (message) => {
+			form.busy = false;
+			form.err = message;
+			if (panel.edit === form) drawList();
+		};
+		Promise.resolve(promise).then(
+			(result) => {
+				const outcome = result || {};
+				if (!outcome.ok) return failed(outcome.error || netError());
+				if (panel.edit === form) panel.edit = null;
+				if (panel.open) showNote(describe(outcome));
+			},
+			() => failed(netError()),
+		);
+	}
+	function onListInput(e) {
+		const box = e.target.getAttribute && e.target.getAttribute('data-in');
+		if (!box) return;
+		if (box === 'import-name') {
+			upload.name = e.target.value;
+			return;
+		}
+		const form = panel.edit;
+		if (!form) return;
+		form.text = e.target.value;
+		// Only the button whose state depends on the text is touched; the list is not redrawn on every key.
+		if (box === 'confirm') {
+			const go = dom.list.querySelector('[data-act="really"]');
+			const brain = findBrain(form.value);
+			if (go) go.disabled = !!form.busy || !brain || form.text.trim() !== brain.brainName;
+		}
+		if (box === 'new') {
+			const go = dom.list.querySelector('[data-act="create"]');
+			if (go) go.disabled = !!form.busy || !form.text.trim();
+		}
+	}
+	function onListChange(e) {
+		const input = e.target;
+		if (!input.classList || !input.classList.contains('bp-file-in')) return;
+		upload.file = (input.files && input.files[0]) || null;
+		upload.msg = '';
+		upload.err = false;
+		drawList();
+	}
+	function onFootClick(e) {
+		const footBtn = e.target.closest && e.target.closest('[data-foot]');
+		if (!footBtn) return;
+		const kind = footBtn.getAttribute('data-foot');
+		dom.err.hidden = true;
+		panel.note = '';
+		if (kind === 'new') {
+			panel.query = '';
+			dom.search.value = '';
+			toggleEdit('new', '', '');
+			dom.list.scrollTop = 0;
+		} else if (kind === 'import') {
+			panel.edit = null;
+			panel.view = 'import';
+			drawList();
+		} else if (kind === 'folder') {
+			// The outside-folder browser is in app.js behind its old, now hidden, button: open it the same way.
+			closePanel();
+			const legacy = document.getElementById('pickFolderBtn');
+			if (legacy) legacy.click();
+		}
+	}
+
+	// ---- export and upload ----
+
+	// GET or POST, always resolving to the JSON body (or {}) plus `_status` and `_ok` (HTTP ok and body.ok).
+	function getJson(url, opts) {
+		return fetch(url, Object.assign({ credentials: 'same-origin' }, opts || {})).then((resp) =>
+			resp
+				.json()
+				.catch(() => ({}))
+				.then((body) => {
+					const out = body || {};
+					out._status = resp.status;
+					out._ok = resp.ok && !!out.ok;
+					return out;
+				}),
+		);
+	}
+	function postBody(fields) {
+		const form = new FormData();
+		Object.keys(fields).forEach((name) => form.append(name, fields[name]));
+		return { method: 'POST', body: form };
+	}
+	// A line of news (or an error) in the panel, only while it is open.
+	function notify(text, isError) {
+		if (!panel.open) return;
+		if (!isError) return showNote(text);
+		panel.note = '';
+		drawList();
+		showError(text);
+	}
+	function startDownload(url, filename) {
+		const link = document.createElement('a');
+		link.href = url;
+		link.download = filename || '';
+		link.style.display = 'none';
+		document.body.appendChild(link);
+		link.click();
+		setTimeout(() => link.remove(), 1000);
+	}
+
+	// Export: the server packs in the background while the page polls, then the finished file downloads. Packing a big
+	// brain takes longer than a proxy such as Cloudflare Tunnel waits for one reply, so a single request would fail.
+	// Polling carries on with the panel closed, and the file still arrives.
+	async function exportBrain(brain) {
+		const waitingText = () =>
+			t('bpick.export_wait', { name: brain.label }, 'Getting {name} ready...');
+		const exportFailed = (body) =>
+			notify(body.error || t('bpick.export_err', null, 'Could not export.'), true);
+		notify(waitingText());
+		let started;
+		try {
+			started = await getJson('/brains/export/start', postBody({ brain: brain.value }));
+		} catch (e) {
+			notify(netError(), true);
+			return;
+		}
+		if (!started._ok) return exportFailed(started);
+		const jobId = started.id;
+		const statusUrl = '/brains/export/status?id=' + encodeURIComponent(jobId);
+		let misses = 0;
+		for (;;) {
+			let job;
+			try {
+				job = await getJson(statusUrl);
+			} catch (e) {
+				if (++misses > 5) return notify(netError(), true);
+				await wait(1500);
+				continue;
+			}
+			if (!job._ok) {
+				if (job._status === 404 || ++misses > 5) return exportFailed(job);
+				await wait(1500);
+				continue;
+			}
+			misses = 0;
+			if (job.status === 'error') return exportFailed(job);
+			if (job.status === 'done') {
+				notify(
+					t(
+						'bpick.export_ready',
+						{ name: brain.label, n: job.total },
+						'{name} is packed ({n} files); the download is starting.',
+					),
+				);
+				startDownload('/brains/export/file?id=' + encodeURIComponent(jobId), job.name);
+				return;
+			}
+			if (job.status === 'pack' && job.total) {
+				const progress = {
+					name: brain.label,
+					done: Number(job.done).toLocaleString(),
+					total: Number(job.total).toLocaleString(),
+				};
+				notify(t('bpick.packing', progress, 'Packing {name}: {done}/{total} files...'));
+			} else {
+				notify(waitingText());
+			}
+			await wait(800);
+		}
+	}
+
+	// Send one piece of the upload; resolves (never rejects) to {status, d}, status 0 when the network failed.
+	function sendPiece(id, offset, blob, onProgress) {
+		return new Promise((resolve) => {
+			const xhr = new XMLHttpRequest();
+			xhr.open('POST', '/brains/import/chunk?id=' + encodeURIComponent(id) + '&offset=' + offset);
+			xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+			xhr.upload.onprogress = (e) => {
+				if (e.lengthComputable) onProgress(e.loaded);
+			};
+			xhr.onload = () => {
+				let body = {};
+				try {
+					body = JSON.parse(xhr.responseText || '{}') || {};
+				} catch (e) {}
+				resolve({ status: xhr.status, d: body });
+			};
+			xhr.onerror = () => resolve({ status: 0, d: {} });
+			xhr.send(blob);
+		});
+	}
+	// Gateway answers that only mean "try again" (a proxy timing out), as opposed to a real refusal.
+	const RETRY_STATUSES = [502, 503, 504, 524];
+
+	// Upload: in pieces of the size the server asks for (32MB), each well under the ~100MB one request may carry
+	// through Cloudflare Tunnel. A failed piece is resent from wherever the server says it got to (a 409 carries
+	// `received`), at most 5 times in a row. The server then unpacks in the background while the page polls.
+	async function uploadBrain() {
+		if (!upload.file || upload.busy) return;
+		const file = upload.file;
+		const total = file.size;
+		upload.busy = true;
+		upload.err = false;
+		const report = (text, isError) => {
+			upload.msg = text;
+			upload.err = !!isError;
+			if (panel.open && panel.view === 'import') drawList();
+		};
+		const giveUp = (text) => {
+			upload.busy = false;
+			report(text || t('bpick.import_err', null, 'Upload failed.'), true);
+		};
+		const percentText = (p) => t('bpick.uploading', { p: p }, 'Uploading... {p}%');
+		report(percentText(0));
+		let session;
+		try {
+			session = await getJson('/brains/import/start', postBody({ size: total, name: file.name }));
+		} catch (e) {
+			return giveUp(netError());
+		}
+		if (!session._ok) return giveUp(session.error);
+		const id = session.id;
+		const pieceSize = session.chunk || 32 * 1024 * 1024;
+		let sent = 0;
+		let tries = 0;
+		for (;;) {
+			if (sent >= total) break;
+			const offset = sent;
+			const piece = file.slice(offset, Math.min(total, offset + pieceSize));
+			const reply = await sendPiece(id, offset, piece, (loaded) => {
+				report(percentText(Math.min(99, Math.floor(((offset + loaded) * 100) / total))));
+			});
+			if (reply.status === 200 && reply.d.ok) {
+				sent = reply.d.received;
+				tries = 0;
+				continue;
+			}
+			if (reply.status === 409 && typeof reply.d.received === 'number') {
+				sent = reply.d.received;
+			} else if (reply.status && !RETRY_STATUSES.includes(reply.status)) {
+				return giveUp(reply.d.error);
+			}
+			if (++tries > 5) return giveUp(netError());
+			await wait(1000 * tries);
+		}
+		report(t('bpick.unpacking', null, 'Unpacking...'));
+		let finishing;
+		try {
+			finishing = await getJson(
+				'/brains/import/finish',
+				postBody({ id: id, label: upload.name.trim() }),
+			);
+		} catch (e) {
+			return giveUp(netError());
+		}
+		if (!finishing._ok) return giveUp(finishing.error);
+		const statusUrl = '/brains/import/status?id=' + encodeURIComponent(id);
+		let misses = 0;
+		for (;;) {
+			let job;
+			try {
+				job = await getJson(statusUrl);
+			} catch (e) {
+				if (++misses > 5) return giveUp(netError());
+				await wait(1500);
+				continue;
+			}
+			if (!job._ok) {
+				if (job._status === 404 || ++misses > 5) return giveUp(job.error);
+				await wait(1500);
+				continue;
+			}
+			if (job.status === 'error') return giveUp(job.error);
+			if (job.status === 'done') return importArrived(job.result || {});
+			await wait(1000);
+		}
+	}
+	// The new brain is in: say so (and what came in switched off), then let brains-ui.js add it to the list.
+	function importArrived(result) {
+		const paused = result.paused || {};
+		const off = [];
+		if (paused.plugins) off.push(t('bpick.off_plugins', { n: paused.plugins }, '{n} plugin(s)'));
+		if (paused.loops) off.push(t('bpick.off_loops', { n: paused.loops }, '{n} loop(s)'));
+		if (paused.reminders) {
+			off.push(t('bpick.off_reminders', { n: paused.reminders }, '{n} reminder(s)'));
+		}
+		let text = t(
+			'bpick.imported',
+			{ name: result.label || result.name, n: result.files },
+			'Uploaded {name} ({n} files).',
+		);
+		if (off.length) {
+			text +=
+				' ' +
+				t(
+					'bpick.imported_off',
+					{ what: off.join(', ') },
+					'{what} arrived switched off; turn them on where they live if you want them.',
+				);
+		}
+		upload = blankUpload();
+		panel.view = 'list';
+		const api = brains();
+		const adopted = api && api.adopt ? api.adopt(result.path) : null;
+		Promise.resolve(adopted).then(() => {
+			if (panel.open) showNote(text);
+		});
+	}
+
+	// ---- reorder ----
+
+	function startReorder() {
+		panel.draftOrder = movableBrains();
+		panel.reorder = true;
+		dom.err.hidden = true;
+		drawList();
+	}
+	function leaveReorder() {
+		panel.reorder = false;
+		panel.draftOrder = null;
+	}
+	function finishReorder() {
+		const order = orderFromOptions(panel.draftOrder);
+		const before = orderFromOptions(movableBrains());
+		if (order.join('\n') === before.join('\n')) {
+			leaveReorder();
+			drawList();
+			return;
+		}
+		panel.saving = true;
+		drawHead();
+		const form = new FormData();
+		form.append('order', JSON.stringify(order));
+		fetch('/brains/order', { method: 'POST', body: form })
+			.then((resp) =>
+				resp
+					.json()
+					.catch(() => ({}))
+					.then((body) => ({ ok: resp.ok && body && body.ok, d: body })),
+			)
+			.then((res) => {
+				panel.saving = false;
+				if (!res.ok) throw new Error((res.d && res.d.error) || '');
+				leaveReorder();
+				const api = brains();
+				const reload = api && api.reload;
+				return Promise.resolve(reload ? reload() : null).then(() => {
+					if (panel.open) drawList();
+				});
+			})
+			.catch((err) => {
+				panel.saving = false;
+				dom.err.textContent =
+					(err && err.message) || t('bpick.save_err', null, 'Could not save the order.');
+				dom.err.hidden = false;
+				if (panel.open) drawHead();
+			});
+	}
+
+	// Drag a row by its handle (mouse, pen or finger). The row follows the pointer and the rows it passes slide aside,
+	// using each row's midpoint as the switch line.
+	function onGrab(e) {
+		if (!panel.reorder) return;
+		const grip = e.target.closest && e.target.closest('.bp-grip');
+		if (!grip) return;
+		const dragged = grip.closest('.bp-row');
+		e.preventDefault();
+		const rows = Array.from(dom.list.querySelectorAll('.bp-row'));
+		const from = rows.indexOf(dragged);
+		let to = from;
+		const startY = e.clientY;
+		const midpoints = rows.map((row) => {
+			const box = row.getBoundingClientRect();
+			return box.top + box.height / 2;
+		});
+		const rowHeight = dragged.getBoundingClientRect().height;
+		dragged.classList.add('dragging');
+		try {
+			grip.setPointerCapture(e.pointerId);
+		} catch (err) {}
+		function onMove(ev) {
+			const dy = ev.clientY - startY;
+			dragged.style.transform = 'translateY(' + dy + 'px)';
+			const y = midpoints[from] + dy;
+			// Above: the first earlier row whose middle the pointer passed. Below: the last later row it passed.
+			const above = midpoints.findIndex((mid, k) => k < from && y < mid);
+			to = above >= 0 ? above : from;
+			for (let k = midpoints.length - 1; k > from; k--) {
+				if (y > midpoints[k]) {
+					to = k;
+					break;
+				}
+			}
+			rows.forEach((row, k) => {
+				if (row === dragged) return;
+				let shift = 0;
+				if (from < to && k > from && k <= to) shift = -rowHeight;
+				if (from > to && k < from && k >= to) shift = rowHeight;
+				row.style.transform = shift ? 'translateY(' + shift + 'px)' : '';
+			});
+		}
+		function onRelease() {
+			grip.removeEventListener('pointermove', onMove);
+			grip.removeEventListener('pointerup', onRelease);
+			grip.removeEventListener('pointercancel', onRelease);
+			rows.forEach((row) => {
+				row.style.transform = '';
+			});
+			dragged.classList.remove('dragging');
+			if (to !== from) panel.draftOrder = moveItem(panel.draftOrder, from, to);
+			drawList();
+		}
+		grip.addEventListener('pointermove', onMove);
+		grip.addEventListener('pointerup', onRelease);
+		grip.addEventListener('pointercancel', onRelease);
+	}
+})(typeof window !== 'undefined' ? window : null);

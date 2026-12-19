@@ -88,7 +88,7 @@ check(
 src = (SERVER / 'mcp_store.py').read_text(encoding='utf-8')
 than_delete = src.split('def delete_connection')[1].split('\ndef ')[0]
 check('delete_connection có dọn kho token riêng', 'forget_cred_dir' in than_delete)
-check('resolved() có bơm env kho token xuống tiến trình con', '_cred_dir(c, con)' in src)
+check('resolved() có bơm env kho token xuống tiến trình con', '_cred_dir(conn, template)' in src)
 
 # ---- 4b. Đổi ô đăng nhập (email/Client ID) cũng phải vứt token của tài khoản cũ ----
 # Vụ thật: user xoá đi đăng nhập lại bằng hi@vuong.ai mà mọi tool vẫn trả về
@@ -96,14 +96,17 @@ check('resolved() có bơm env kho token xuống tiến trình con', '_cred_dir(
 # credential nào để DÙNG chứ không ép đăng nhập lại. Đổi ô đăng nhập mà giữ token cũ là
 # bảo đảm chạy nhầm tài khoản.
 than_update = src.split('def update_connection')[1].split('\ndef ')[0]
+than_merge = src.split('def _merge_secret_maps')[1].split('\ndef ')[0]
 check('update_connection có dọn token khi ô đăng nhập đổi', 'forget_cred_dir' in than_update)
 check(
     'chỉ dọn khi giá trị THẬT SỰ khác (nhập lại y hệt thì không bắt đăng nhập lại)',
-    'doi_dang_nhap' in than_update and '!=' in than_update,
+    'if _merge_secret_maps(conn, patch):' in than_update
+    and 'sign_in_changed = True' in than_merge
+    and '!=' in than_merge,
 )
 check(
     'giá trị để trống vẫn giữ key cũ như trước, không kích hoạt dọn nhầm',
-    'giá trị rỗng = giữ cũ' in than_update,
+    'An empty value keeps the old one' in than_merge,
 )
 
 # Chạy THẬT update_connection trên một store giả, không chỉ soi chuỗi trong mã nguồn.

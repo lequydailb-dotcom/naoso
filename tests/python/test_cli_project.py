@@ -364,11 +364,12 @@ check(
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: the dashboard API Phase 8 base carries the project instructions',
-    '_project_block(_row0.get("project_id") or "", chi_huong_dan=True)' in main_src,
+    '(_project_block(project, chi_huong_dan=True) if project else "")' in main_src
+    and 'project = t.row.get("project_id") or ""' in main_src,
 )
 check(
     'CANARY: both dashboard fast-path offers check the project',
-    main_src.count('not _project_has_rules(_row0.get("project_id") or "")') == 2,
+    main_src.count('_project_has_rules(t.row.get("project_id") or "")') == 2,
 )
 
 # 7. The CLI client: --project sends the field.

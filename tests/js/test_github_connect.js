@@ -86,7 +86,7 @@ check(
 );
 check(
   'the + menu gets a GitHub repo item right after the pinned folder (order 25)',
-  /register\(\{ id: "github", order: 25/.test(js),
+  /register\(\{\s*id: 'github',\s*order: 25,/.test(js),
 );
 check(
   'app.js attaches held repos after the pin, before the first turn',
@@ -94,26 +94,32 @@ check(
     app,
   ),
 );
-check('the token field is cleared after a submit', /data-f="token"\]'\)\.value = ""/.test(js));
-check('the card never asks the server for the token back', !/token\s*:\s*st\./.test(js));
+check('the token field is cleared after a submit', /data-f="token"\]'\)\.value = ''/.test(js));
+check(
+  'the card never asks the server for the token back',
+  !/token\s*:\s*(st|status)\./.test(js),
+);
 check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2013') === -1);
 
 //: the repo list opens in a popup like the bot cards on the Chatbot page, not inline.
 {
-  const card = js.slice(js.indexOf('function cardHtml'), js.indexOf('async function loadCard'));
+  const card = js.slice(js.indexOf('function cardHeadMarkup'), js.indexOf('async function refreshCard'));
   check(
     'the card shows a compact repo row, not the repo rows themselves',
     card.includes('data-gh-repos') &&
       card.includes('gh.repos_n') &&
       !card.includes('data-gh-remove'),
   );
-  const pop = js.slice(js.indexOf('function openRepos'), js.indexOf('// Local check commands'));
+  const pop = js.slice(
+    js.indexOf('function showClonedRepos'),
+    js.indexOf('function reviewerOptionsMarkup'),
+  );
   check(
     'the popup carries every repo action and comes back from Checks and Numbers',
     /NaotaConnModal/.test(pop) &&
-      pop.includes('reposHtml(local)') &&
-      pop.includes('openChecks(b.getAttribute("data-gh-checks"), back)') &&
-      pop.includes('openMetrics(b.getAttribute("data-gh-metrics"), back)'),
+      pop.includes('cloneRowMarkup(repo)') &&
+      pop.includes('showCheckCommands(name, reopen)') &&
+      pop.includes('showRepoNumbers(name, reopen)'),
   );
 }
 
@@ -121,8 +127,8 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 // sheet holding Checks, Numbers and Remove instead of a row of buttons.
 {
   const row = js.slice(
-    js.indexOf('function localRow(r)'),
-    js.indexOf('// The repos of this brain'),
+    js.indexOf('function autoMergeLabel(on)'),
+    js.indexOf('// The popup with this brain'),
   );
   check(
     'each repo is a card row with a meta line',
@@ -137,17 +143,17 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
   check(
     'Checks, Numbers and Remove sit in the ... sheet, Remove in red',
     row.includes('data-gh-menu') &&
-      /function repoSheet[\s\S]*data-gh-checks[\s\S]*data-gh-metrics[\s\S]*gh-mi danger" data-gh-remove/.test(
+      /function openRepoActions[\s\S]*data-gh-checks[\s\S]*data-gh-metrics[\s\S]*gh-mi danger" data-gh-remove/.test(
         row,
       ),
   );
   check(
     'the sheet closes with Escape and on the scrim',
-    row.includes('e.key === "Escape"') && row.includes('gh-sheet-scrim" data-gh-close'),
+    row.includes("event.key !== 'Escape'") && row.includes('gh-sheet-scrim" data-gh-close'),
   );
   check(
     "the row helper does not clash with the picker's repoRow",
-    (js.match(/function localRow\(/g) || []).length === 1,
+    (js.match(/function cloneRowMarkup\(/g) || []).length === 1,
   );
   const css = read('dashboard/style.css');
   check(
@@ -169,12 +175,12 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 // the repo list has "Selected" and "Repos" sections; a branch list per repo.
 {
   const pan = js.slice(
-    js.indexOf('function panel(box, menuApi)'),
-    js.indexOf('// 4. Status icons'),
+    js.indexOf('function drawGithubPanel(box, menuApi)'),
+    js.indexOf('// ================= 4.'),
   );
   check(
     'the GitHub panel opens on the short menu once repos are attached, else on the repo list',
-    /if \(!\(held \|\| names\(\)\.length\)\) reposView\(box, menuApi, false\);\s*else if \(askOnOpen\) reposView\(box, menuApi, true\);\s*else homeView\(box, menuApi\);/.test(
+    /const hasRepos = Boolean\(pendingNames \|\| attachedNames\(\)\.length\);\s*if \(!hasRepos\) showChatRepoList\(box, menuApi, false\);\s*else if \(questionOnOpen\) showChatRepoList\(box, menuApi, true\);\s*else showGithubMenu\(box, menuApi\);/.test(
       pan,
     ),
   );
@@ -188,21 +194,21 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
   );
   check(
     'several repos: pick the repo, then its branch',
-    pan.includes('branchReposView') && pan.includes('branchView(box, menuApi, repos['),
+    pan.includes('showBranchRepoChoice') && pan.includes('showBranchList(box, menuApi, repos['),
   );
   check(
     'the branch pick goes to the server for a live chat, and waits with the held repos on an empty one',
-    pan.includes('"/base"') && /heldBase\[fullName\] = heldValue/.test(pan),
+    pan.includes("'/base'") && /pendingBases\[fullName\] = keptValue/.test(pan),
   );
   check(
     'the held branch is applied right after the held repos, before the first turn',
-    /claimPending[\s\S]*"\/base"/.test(
-      js.slice(js.indexOf('function claimPending'), js.indexOf('function panel(')),
+    /attachPendingRepos[\s\S]*'\/base'/.test(
+      js.slice(js.indexOf('function attachPendingRepos'), js.indexOf('function drawGithubPanel(')),
     ),
   );
   check(
     'a non-default base rides on the chip',
-    js.includes('gh-chip-br') && js.includes('function chipBase()'),
+    js.includes('gh-chip-br') && js.includes('function chipBaseBranch()'),
   );
 }
 
@@ -210,8 +216,8 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 // the footer stays pinned while the list scrolls.
 {
   const rv = js.slice(
-    js.indexOf('function repoList(box, o)'),
-    js.indexOf('// Several repos: pick the repo first'),
+    js.indexOf('function mountRepoList(box, options)'),
+    js.indexOf('// With more than one repo the branch'),
   );
   check(
     'the repo list has no Attach button any more',
@@ -220,15 +226,17 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
   // A tap adds ONE repo and an X removes ONE, each its own request (test_github_repo_picker.js runs them).
   check(
     'a tap on a repo adds it to the chat right away',
-    /run\(shown\[\+b\.getAttribute\("data-gh-i"\)\], "add", false\)/.test(rv),
+    js.includes("['data-gh-i', 'add', false]") &&
+      /const repo = shown\[\+hit\.getAttribute\(attr\)\];\s*if \(repo\) change\(repo, kind, force\);/.test(rv),
   );
   check(
     'only one change is in flight; later ones wait their turn',
-    /chain = chain\.then\(function \(\) \{/.test(rv),
+    /queue = queue\s*\.then\(/.test(rv),
   );
   check(
     'a refused change says why',
-    /err\.textContent = \(d && d\.error\) \|\| tw\("gh\.err_net"\)/.test(rv),
+    rv.includes('errorLine.textContent = errorText(answer)') &&
+      /return \(answer && answer\.error\) \|\| tw\('gh\.err_net'\);/.test(js),
   );
   const css = fs.readFileSync(path.join(ROOT, 'dashboard/style.css'), 'utf8');
   check(
@@ -239,14 +247,14 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 
 // the card looks like the other connection cards and no longer asks to pick repos.
 {
-  const card = js.slice(js.indexOf('function cardHtml'), js.indexOf('async function loadCard'));
+  const card = js.slice(js.indexOf('function cardHeadMarkup'), js.indexOf('async function refreshCard'));
   check(
     'a connected card shows the account as a chip with a green dot',
     /conn-chip gh-acc"><span class="cdot hok">●<\/span>/.test(card),
   );
   check(
     'Pick repos shows only while the app is on no account',
-    /st\.installs === 0 \? '<a class="conn-chip add"[^]*gh\.pick_repos/.test(card),
+    /status\.installs === 0\) \{\s*chips\.push\([^]*?<a class="conn-chip add"[^]*?gh\.pick_repos/.test(card),
   );
   check("no 'no repo downloaded yet' line on the card", !card.includes('gh.local_none'));
   check(
@@ -263,31 +271,31 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 // a shortcut to add repos on GitHub from the chat picker, for an app sign-in.
 {
   const rv = js.slice(
-    js.indexOf('// The "+" row at the foot of the list'),
-    js.indexOf('// Several repos: pick the repo first'),
+    js.indexOf('// The row at the foot of the list'),
+    js.indexOf('// With more than one repo the branch'),
   );
   check(
     'the picker footer offers Add repos on GitHub for an app sign-in, Connect more otherwise',
-    /addUrl\s*\? '<a class="cp-mi gh-more-conn" data-gh-add="1" target="_blank"[^]*gh\.add_on_github[^]*: '<button[^]*gh\.connect_more/.test(
+    /if \(addUrl\) \{\s*return `<a class="cp-mi gh-more-conn" data-gh-add="1" target="_blank"[^]*gh\.add_on_github[^]*return `<button[^]*gh\.connect_more/.test(
       rv,
     ),
   );
   check(
     'only an app sign-in gets the shortcut',
-    /ghStatus\.source === "app" && ghStatus\.install_url/.test(js),
+    /panelStatus\.source === 'app' && panelStatus\.install_url/.test(js),
   );
   check(
     'an empty list points to the same shortcut',
-    /gh\.none_found"\)\) \+\s*\(addUrl \? ' <a data-gh-add="1"/.test(rv),
+    /const link = addUrl\s*\? ` <a data-gh-add="1"[^]*gh\.none_found'\)\)\}\$\{link\}/.test(rv),
   );
   check(
     'coming back to the tab after GitHub reloads the list',
-    /if \(away\) \{ away = false; load\(\); \}/.test(rv) &&
-      rv.includes('addEventListener("visibilitychange", onBack)'),
+    /if \(!leftForGithub\) return;\s*leftForGithub = false;\s*fetchRepos\(\);/.test(rv) &&
+      rv.includes("addEventListener('visibilitychange', onReturn)"),
   );
   check(
     'the listeners go away with the panel',
-    rv.includes('removeEventListener("visibilitychange", onBack)'),
+    rv.includes("removeEventListener('visibilitychange', onReturn)"),
   );
 }
 
@@ -331,28 +339,31 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 // the PR panel Review now, then Fix them / Skip and merge on the findings.
 {
   const sheet = js.slice(
-    js.indexOf('function repoSheet(name)'),
-    js.indexOf('// The repos of this brain'),
+    js.indexOf('function openRepoActions(name)'),
+    js.indexOf('// The popup with this brain'),
   );
   check(
     'the ... sheet has a Cross review item',
     sheet.includes('data-gh-review') && sheet.includes('gh.review'),
   );
   const dlg = js.slice(
-    js.indexOf('async function openReview('),
-    js.indexOf('// Local check commands'),
+    js.indexOf('async function showReviewSettings('),
+    js.indexOf('// The local check commands'),
   );
   check(
     "the review dialog has a switch and a reviewer picker, the chat's model first",
     dlg.includes('role="switch"') &&
       dlg.includes('data-f="prov"') &&
       js.includes('gh.review_default') &&
-      dlg.includes('"/github/local/review"'),
+      dlg.includes("'/github/local/review'"),
   );
-  const det = js.slice(js.indexOf('function detailHtml(d)'), js.indexOf('function openDetail(id)'));
+  const det = js.slice(
+    js.indexOf('function workPanelMarkup(view)'),
+    js.indexOf('function openWorkPanel(sid)'),
+  );
   check(
     'Review now only on an open, unmerged PR that is not already being reviewed',
-    /canReview = !!r\.pr_number && r\.integ !== "merged" && !r\.reviewing && !r\.merging/.test(
+    /canReview = !!row\.pr_number && row\.integ !== 'merged' && !row\.reviewing && !row\.merging/.test(
       det,
     ) && det.includes('data-rv-now'),
   );
@@ -360,10 +371,16 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
     'findings come with Fix them and Skip and merge, and hide the plain Merge button',
     det.includes('data-rv-fix') &&
       det.includes('data-rv-skip') &&
-      det.includes('canMerge && !found.length'),
+      det.includes('canMerge && !findings.length'),
   );
   // a merge GitHub refused (a draft PR on a repo with no CI) keeps its Merge button, so a person can try again.
-  const render = new Function('esc', 'tw', 'CI_KEY', 'INTEG_KEY', det + '; return detailHtml;')(
+  const render = new Function(
+    'esc',
+    'tw',
+    'CI_LABELS',
+    'PR_LABELS',
+    det + '; return workPanelMarkup;',
+  )(
     function (s) {
       return String(s);
     },
@@ -387,11 +404,11 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
       !row('pr_open', 'no_ci').includes('data-merge=') &&
       !row('merged', 'green').includes('data-merge='),
   );
-  const od = js.slice(js.indexOf('function openDetail(id)'), js.indexOf('function init()'));
-  check('the panel follows a running review', /r\.merging \|\| r\.reviewing/.test(od));
+  const od = js.slice(js.indexOf('function openWorkPanel(sid)'), js.indexOf('function start()'));
+  check('the panel follows a running review', /row\.merging \|\| row\.reviewing/.test(od));
   check(
     'the buttons call the review routes',
-    od.includes('"/review"') && od.includes('"/review/fix"') && od.includes('"/review/skip"'),
+    od.includes("'/review'") && od.includes("'/review/fix'") && od.includes("'/review/skip'"),
   );
   check(
     'review texts exist in both languages',
@@ -435,37 +452,40 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
     'git step: a network error is its own phase',
     gh.gitPhase(null) === 'error' && gh.gitPhase({ ok: false }) === 'error',
   );
-  const of = js.slice(js.indexOf('function openForm(st)'), js.indexOf('async function setupGit'));
+  const of = js.slice(js.indexOf('function beginConnect(status)'), js.indexOf('async function ensureGit'));
   check(
     'Connect goes through the git step when the machine has no git, then opens the sign-in form',
-    /st\.has_git === false\) \{ setupGit\(function \(g\) \{ connectForm\(st, g\); \}\)/.test(of) &&
-      of.includes('connectForm(st);'),
+    /status\.has_git === false\) \{\s*ensureGit\(\(gitAnswer\) => showConnectDialog\(status, gitAnswer\)\);/.test(
+      of,
+    ) && of.includes('showConnectDialog(status);'),
   );
-  const sg = js.slice(js.indexOf('async function setupGit'), js.indexOf('function connectForm'));
+  const sg = js.slice(js.indexOf('async function ensureGit'), js.indexOf('function showConnectDialog'));
   check(
     'the git step asks the server to install, then polls GET /github/git',
-    sg.includes('api("/github/git/install", {})') &&
-      sg.includes('api("/github/git")') &&
-      /setTimeout\(res, 2500\)/.test(sg),
+    sg.includes("api('/github/git/install', {})") &&
+      sg.includes("api('/github/git')") &&
+      sg.includes('await pause(2500)') &&
+      /const pause = \(ms\) => new Promise\(\(resolve\) => setTimeout\(resolve, ms\)\)/.test(js),
   );
   check(
     'the git step stops polling once the dialog is closed or replaced',
-    (sg.match(/if \(!open\(\)\) return;/g) || []).length >= 3,
+    (sg.match(/if \(!stillOpen\(\)\) return;/g) || []).length >= 3,
   );
   check(
     'a failure offers Try again, the manual command and a way on',
     sg.includes('data-f="retry"') &&
-      sg.includes('g.manual') &&
+      sg.includes('answer.manual') &&
       sg.includes('data-f="skip"') &&
-      sg.includes('then(null)'),
+      sg.includes('next(null)'),
   );
   check('the installing line uses the shared loading look', sg.includes('class="pg-loading"'));
-  const card = js.slice(js.indexOf('function cardHtml'), js.indexOf('async function loadCard'));
+  const card = js.slice(js.indexOf('function cardHeadMarkup'), js.indexOf('async function refreshCard'));
   check(
     'the card says Connect installs git first; a connected card gets an Install git button',
-    card.includes('"gh.no_git_auto"') &&
+    card.includes("'gh.no_git_auto'") &&
       card.includes('data-gh-git') &&
-      js.includes('cardHost.querySelector("[data-gh-git]")'),
+      js.includes("hook('[data-gh-git]'") &&
+      js.includes('const button = cardMount.querySelector(selector);'),
   );
   const gitKeys = [
     'gh.no_git',
@@ -497,8 +517,8 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
     'the manual-install line names the button actually shown',
     vi['gh.git_cmd'].includes('{btn}') &&
       en['gh.git_cmd'].includes('{btn}') &&
-      sg.includes('tw("gh.git_cmd", { btn: again })') &&
-      sg.includes('esc(again)'),
+      sg.includes("tw('gh.git_cmd', { btn: retryLabel })") &&
+      sg.includes("fieldButton('s-btn', 'retry', retryLabel)"),
   );
   check(
     'git step texts have no em or en dash',
@@ -508,19 +528,19 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
 
 // The repo chip sits in #cpCtx, after a pinned folder; that is a tray on top of the composer card ("đưa folder và repo github lên khung trên").
 {
-  const rc = js.slice(js.indexOf('function renderChip()'), js.indexOf('var chipIcon = null;'));
+  const rc = js.slice(js.indexOf('function drawChip()'), js.indexOf('function createChip()'));
   check(
     "the repo chip lives in #cpCtx, not in the card's button row",
-    rc.includes('getElementById("cpCtx")') &&
+    rc.includes("getElementById('cpCtx')") &&
       !rc.includes('cpChips') &&
       !rc.includes('ctxStrip') &&
       !rc.includes('limitBtn'),
   );
-  check('it goes last in that row, after a pinned folder', rc.includes('host.appendChild(chip)'));
+  check('it goes last in that row, after a pinned folder', rc.includes('tray.appendChild(chip)'));
   check(
     'the row hides while empty and marks folder plus repos as .is-two',
-    rc.includes('syncCtx(host)') &&
-      /function syncCtx\(host\) \{\s*host\.hidden = !host\.children\.length;\s*host\.classList\.toggle\("is-two", host\.children\.length > 1\);/.test(
+    rc.includes('syncTray(tray)') &&
+      /function syncTray\(tray\) \{\s*const count = tray\.children\.length;\s*tray\.hidden = count === 0;\s*tray\.classList\.toggle\('is-two', count > 1\);/.test(
         js,
       ),
   );
@@ -534,11 +554,11 @@ check('no em dash in the module', js.indexOf('\u2014') === -1 && js.indexOf('\u2
     'no strip above the card any more',
     !html.includes('id="ctxStrip"') && !consoleJs.includes('"ctxStrip"'),
   );
-  check('room for the full repo name', js.includes('chipText(list, narrow() ? 28 : 44)'));
+  check('room for the full repo name', js.includes('chipText(shown, isNarrow() ? 28 : 44)'));
 }
 
 const keys = Array.from(
-  new Set((js.match(/tw\("(gh\.[a-z_]+)"/g) || []).map((m) => m.slice(4, -1))),
+  new Set((js.match(/tw\(["'](gh\.[a-z_]+)["']/g) || []).map((m) => m.slice(4, -1))),
 );
 check(
   'every gh.* key used exists in vi.json and en.json',

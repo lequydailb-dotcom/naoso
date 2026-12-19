@@ -120,7 +120,8 @@ check(
 );
 check(
   'Thu hồi quyền hỏi xác nhận một lần trước khi gửi',
-  /revoke_grant" && !window\.confirm/.test(SRC),
+  /revoke_grant: 'resonance\.revoke_confirm'/.test(SRC) &&
+    /own\.call\(CONFIRM_KEYS, act\) && !window\.confirm\(tw\(CONFIRM_KEYS\[act\]\)\)/.test(SRC),
 );
 check(
   'trang Cộng sự: engine nộp qua công cụ có dòng giải thích',

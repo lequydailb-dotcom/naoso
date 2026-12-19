@@ -57,7 +57,7 @@ MAIN = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 # việc cả bốn engine đều đi qua nó - chứ không đổi thành một phép so chuỗi lỏng hơn.
 check(
     'dashboard: engine Claude dựng cwd qua _cwd_luot_chat',
-    'claude_engine(system_prompt=SYSTEM_PROMPT, cwd=_cwd_luot_chat(_row0, brain), tag=turn_tag)'
+    'claude_engine(system_prompt=SYSTEM_PROMPT, cwd=_cwd_luot_chat(t.row, t.brain), tag=t.tag)'
     in MAIN,
 )
 check(
@@ -75,29 +75,29 @@ check(
 )
 check(
     'telegram: engine Claude chạy trong brain, và dựng lại khi /brain đổi sang brain khác',
-    'getattr(sess["cli"], "cwd", None) != _goc' in MAIN
-    and 'cwd=_goc, tag=f"telegram:{chat_id}"' in MAIN,
+    'getattr(current_engine, "cwd", None) != root' in MAIN
+    and 'cwd=root, tag=f"telegram:{turn.chat_id}"' in MAIN,
 )
 check(
     'telegram: file vừa ghi được thu theo thư mục brain, không theo gốc project',
-    'cwd=_brain_root(brain), exclude=sess["sent"]' in MAIN,
+    'cwd=root, exclude=turn.sess["sent"], vault_root=root)' in MAIN and 'return _brain_root(self.brain)' in MAIN,
 )
 # Bốn engine chat phải đi CÙNG một đường tính cwd. Bản đầu của trang Coding chỉ đổi Claude và
 # Codex, bỏ quên Grok với Antigravity: chip trên màn hình nói đang làm ở repo mà engine vẫn
 # ngồi trong brain - đúng loại lệch mà chính canary này sinh ra để chặn.
 check(
     'bốn engine chat cùng tính cwd qua _cwd_luot_chat',
-    'CodexCLI(cwd=_cwd_luot_chat(_row0, brain)' in MAIN
-    and 'AntigravityCLI(cwd=_cwd_luot_chat(_row0, brain)' in MAIN
-    and 'GrokCLI(cwd=_cwd_luot_chat(_row0, brain)' in MAIN,
+    'CodexCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN
+    and 'AntigravityCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN
+    and 'GrokCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN,
 )
 # Hub (MCP, cron, nhắc hẹn) thuộc BỘ NÃO, không thuộc cây mã nguồn đang mở: kể cả khi cwd là
 # repo thì ba hàm gắn hub vẫn phải nhận gốc brain.
 check(
     'hub của ba engine CLI vẫn trỏ gốc brain kể cả khi cwd là repo',
-    '_apply_codex_hub(ccli, _brain_root(brain))' in MAIN
-    and '_apply_grok_hub(kcli, _brain_root(brain))' in MAIN
-    and '_apply_antigravity_hub(acli, _brain_root(brain))' in MAIN,
+    '_apply_codex_hub(codex, _brain_root(t.brain))' in MAIN
+    and '_apply_grok_hub(grok, _brain_root(t.brain))' in MAIN
+    and '_apply_antigravity_hub(agy, _brain_root(t.brain))' in MAIN,
 )
 
 # ============================================================
@@ -310,14 +310,17 @@ check(
 )
 check(
     'engine: id chết bị bỏ ngay trong vòng đọc sự kiện',
-    'elif ev.get("resume_failed"):\n                        self.session_id = None'
+    "elif event.get('resume_failed'):\n                        self.session_id = None"
     in (ROOT / 'server' / 'claude_sdk_engine.py').read_text(encoding='utf-8'),
 )
 check(
     'dashboard: mất mạch thì mồi lại từ kho phiên (cùng cách Codex)',
-    '_resume_failed = await _consume_claude(' in MAIN and 'Naota đang khôi phục ngữ cảnh' in MAIN,
+    'lost = await _consume_claude(t, run, prompt' in MAIN and 'Naota đang khôi phục ngữ cảnh' in MAIN,
 )
-check('telegram: mất mạch thì mồi lại', '_rf = await _chay_claude(_cli_prompt)' in MAIN)
+check(
+    'telegram: mất mạch thì mồi lại',
+    'thread_lost = await _run(prompt)' in MAIN and 'await _run(_engine_seed_prompt(turn, prompt))' in MAIN,
+)
 
 # ============================================================
 # 6. Prompt: dặn ghi file vào TRONG vault, link tương đối, đếm file bằng tool
@@ -345,13 +348,15 @@ check(
 )
 check(
     'dashboard: link trỏ vào hư không → đẩy một dòng riêng (cùng cách lời hứa suông)',
-    'await push_to_chat(conv_sid, _missing_file_links_note(_missing))' in MAIN,
+    'await push_to_chat(t.sid, _missing_file_links_note(missing))' in MAIN,
 )
 check(
-    'telegram: nối dòng đó vào cuối tin', '+ "\\n\\n" + _missing_file_links_note(_missing)' in MAIN
+    'telegram: nối dòng đó vào cuối tin',
+    '_append_note(out, _missing_file_links_note(dangling))' in MAIN
+    and 'out["text"] = (out.get("text") or "") + "\\n\\n" + note' in MAIN,
 )
 # Mọi khung `response` của engine chat đều đi qua bước chuẩn hoá link.
-_so_cho = len(re.findall(r'_chuan_hoa_link_file\(\s*_brain_root\(brain\),\s*final_text', MAIN))
+_so_cho = len(re.findall(r't\.answer = t\.link_files\(t\.answer', MAIN))
 check('bốn engine CLI + engine API đều chuẩn hoá link trước khung response', _so_cho >= 5, _so_cho)
 
 print('')

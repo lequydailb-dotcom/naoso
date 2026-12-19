@@ -1,16 +1,20 @@
-"""M3 canary: partial allocation, owner verdicts, monitoring, promotion and auto-scoped grants.
+"""Canary rollout of an improved skill (M3): partial share, owner verdicts,
+monitoring, promotion and grants that open canaries automatically.
 
-A canary is an M2E activation with a partial allocation. Each assistant chat session is hashed
-with the canary salt into a bucket 0..99: below the allocation it sees the candidate, otherwise
-the canonical skill. A conversation therefore stays in one arm for its whole life.
+A canary is an M2E activation that only reaches part of the traffic. Every
+assistant chat session is hashed with the canary salt into a bucket from 0 to
+99; buckets under the allocation get the candidate, the rest keep the
+canonical skill, so one conversation never switches arms.
 
-Observation counts only explicit owner verdicts ("Đạt" / "Chưa đạt") on recorded exposures of
-both arms. Emoji reactions are feelings, not acceptance, and never count. The window is
-sufficient at 7 days AND 10 canary verdicts; until then the canary is insufficient_observation and
-it never becomes active just because time passed. Two failing canary sessions suspend the
-activation at once (the prior compatible version is the canonical skill).
+Only explicit owner verdicts ("Đạt" / "Chưa đạt") on recorded exposures of
+either arm are counted. Emoji reactions express a mood, not acceptance, and are
+ignored. Observation is enough after 7 days AND 10 canary verdicts; before that
+the canary reports insufficient_observation and time alone never promotes it.
+Failing verdicts in two separate canary sessions suspend the activation at once
+(the canonical skill is the earlier compatible version).
 
-A fake clock can drive these rules in tests; that is a technical check, never a live window.
+Tests may drive these rules with a fake clock; that checks the logic only and
+never stands in for a real observation window.
 """
 
 from __future__ import annotations
@@ -25,186 +29,257 @@ from contextlib import closing
 from typing import Callable
 
 import improvement_store as IM
-from improvement_activation import Activations, apply_evidence, selector, scope_hash
+from improvement_activation import Activations, apply_evidence, scope_hash, selector
 
 MIN_DAYS = 7
 MIN_CANARY_VERDICTS = 10
 FAIL_SESSIONS_TO_SUSPEND = 2
 DEFAULT_ALLOCATION = 10
-_IDENTIFIER = re.compile(r'iac_[0-9a-f]{32}')
-_GRANT = re.compile(r'ias_[0-9a-f]{32}')
+
+_ACTIVATION_ID = re.compile(r'iac_[0-9a-f]{32}')
+_GRANT_ID = re.compile(r'ias_[0-9a-f]{32}')
+_REPORT_ID = re.compile(r'icr_[0-9a-f]{32}')
+_DAY_SECONDS = 86400
+# Auto-scope grants arrived with schema version 12.
+_GRANTS_SCHEMA = 12
+
+_CANARY_FIELDS = ('activation_id', 'allocation_pct', 'started_at', 'state', 'reason', 'generation')
+_GRANT_FIELDS = (
+    'target_id',
+    'scope_hash',
+    'surface',
+    'allocation_pct',
+    'status',
+    'generation',
+    'granted_at',
+    'revoked_at',
+)
+
+_CANARY_WITH_ACTIVATION = (
+    'SELECT c.*, a.state AS activation_state, a.generation AS activation_generation'
+    ' FROM improvement_canaries AS c'
+    ' JOIN improvement_activations AS a'
+    ' ON a.id = c.activation_id AND a.brain_id = c.brain_id'
+    ' WHERE c.activation_id = ? AND c.brain_id = ?'
+)
+_ARMS_SEEN = 'SELECT arm FROM improvement_canary_exposures WHERE activation_id = ? AND brain_id = ?'
+_VERDICTS_WITH_ARM = (
+    'SELECT v.session_id, v.message_id, v.verdict, e.arm'
+    ' FROM improvement_canary_verdicts AS v'
+    ' JOIN improvement_canary_exposures AS e'
+    ' ON e.activation_id = v.activation_id AND e.session_id = v.session_id'
+    ' AND e.message_id = v.message_id'
+    ' WHERE v.activation_id = ? AND v.brain_id = ?'
+)
+_RECENT_EXPOSURES = (
+    'SELECT e.session_id, e.message_id, e.arm, e.at, v.verdict'
+    ' FROM improvement_canary_exposures AS e'
+    ' LEFT JOIN improvement_canary_verdicts AS v'
+    ' ON v.activation_id = e.activation_id AND v.session_id = e.session_id'
+    ' AND v.message_id = e.message_id'
+    ' WHERE e.activation_id = ? AND e.brain_id = ?'
+    ' ORDER BY (v.verdict IS NULL) DESC, e.at DESC LIMIT 100'
+)
+_REPORT_WITH_COMPARISON = (
+    'SELECT r.report_hash, r.blob_hash, c.kind, c.ordinal, c.experiment_id'
+    ' FROM improvement_comparison_reports AS r'
+    ' JOIN improvement_comparisons AS c ON c.id = r.comparison_id AND c.brain_id = r.brain_id'
+    ' WHERE r.id = ? AND r.brain_id = ?'
+)
+_FINAL_REPORT_ARM = (
+    'SELECT r.id, c.experiment_id, c.ordinal, c.kind'
+    ' FROM improvement_comparison_reports AS r'
+    ' JOIN improvement_comparisons AS c ON c.id = r.comparison_id AND c.brain_id = r.brain_id'
+    ' WHERE r.id = ? AND r.brain_id = ?'
+)
+_ACTIVE_GRANTS = (
+    'SELECT * FROM improvement_auto_scopes'
+    " WHERE brain_id = ? AND target_id = ? AND status = 'active'"
+)
 
 
 def bucket(salt: str, session_id: str) -> int:
-    return int(hashlib.sha256(f'{salt}:{session_id}'.encode('utf-8')).hexdigest()[:8], 16) % 100
+    digest = hashlib.sha256((salt + ':' + session_id).encode('utf-8')).digest()
+    return int.from_bytes(digest[:4], 'big') % 100
 
 
 def arm(allocation_pct: int, salt: str, session_id: str) -> str:
-    return 'canary' if session_id and bucket(salt, session_id) < allocation_pct else 'control'
+    if not session_id:
+        return 'control'
+    return 'canary' if bucket(salt, session_id) < allocation_pct else 'control'
 
 
 def allocation(value) -> int:
-    if type(value) is not int or not 1 <= value <= 99:
+    valid = type(value) is int and 1 <= value <= 99
+    if not valid:
         raise ValueError('invalid_canary_allocation')
     return value
 
 
 def observation(exposures: list, verdicts: list, *, started_at: float, now: float) -> dict:
-    """Pure counts per arm; verdicts are (session_id, message_id, arm, verdict) rows."""
-    arms = {name: {'exposures': 0, 'pass': 0, 'fail': 0} for name in ('canary', 'control')}
-    for row in exposures:
-        arms[row['arm']]['exposures'] += 1
-    fail_sessions = set()
-    for row in verdicts:
-        arms[row['arm']][row['verdict']] += 1
-        if row['arm'] == 'canary' and row['verdict'] == 'fail':
-            fail_sessions.add(row['session_id'])
-    days = max(0.0, (now - started_at) / 86400)
-    canary_verdicts = arms['canary']['pass'] + arms['canary']['fail']
+    """Count exposures and verdicts per arm; a verdict row carries session_id,
+    message_id, arm and verdict. Pure function."""
+    tally = {'canary': {'exposures': 0, 'pass': 0, 'fail': 0}}
+    tally['control'] = {'exposures': 0, 'pass': 0, 'fail': 0}
+    for seen in exposures:
+        tally[seen['arm']]['exposures'] += 1
+    failing = set()
+    for vote in verdicts:
+        side, outcome = vote['arm'], vote['verdict']
+        tally[side][outcome] += 1
+        if side == 'canary' and outcome == 'fail':
+            failing.add(vote['session_id'])
+    elapsed = max(0.0, (now - started_at) / _DAY_SECONDS)
+    canary_votes = tally['canary']['pass'] + tally['canary']['fail']
+    enough = elapsed >= MIN_DAYS and canary_votes >= MIN_CANARY_VERDICTS
     return {
-        'days': round(days, 3),
-        'arms': arms,
-        'canary_fail_sessions': len(fail_sessions),
-        'sufficient': days >= MIN_DAYS and canary_verdicts >= MIN_CANARY_VERDICTS,
+        'days': round(elapsed, 3),
+        'arms': tally,
+        'canary_fail_sessions': len(failing),
+        'sufficient': enough,
         'required': {'days': MIN_DAYS, 'canary_verdicts': MIN_CANARY_VERDICTS},
     }
 
 
 def wilson(successes: int, trials: int, z: float = 1.96):
+    """Wilson score interval for a success share, rounded to 4 places."""
     if trials <= 0:
         return None
-    phat = successes / trials
-    denominator = 1 + z * z / trials
-    centre = (phat + z * z / (2 * trials)) / denominator
-    half = z * math.sqrt(phat * (1 - phat) / trials + z * z / (4 * trials * trials)) / denominator
-    return [round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)]
+    share = successes / trials
+    z2 = z * z
+    scale = 1 + z2 / trials
+    middle = (share + z2 / (2 * trials)) / scale
+    spread = z * math.sqrt(share * (1 - share) / trials + z2 / (4 * trials * trials)) / scale
+    low = max(0.0, middle - spread)
+    high = min(1.0, middle + spread)
+    return [round(low, 4), round(high, 4)]
+
+
+def _conclusion_label(summary: dict, kind: str, decisive: int) -> str:
+    if summary.get('mechanical_verdict') == 'rejected':
+        return 'worse'
+    if kind == 'final' and (summary.get('pilot') or {}).get('numeric_gate') is True:
+        return 'improved_in_scope'
+    if summary.get('complete') and decisive == 0:
+        return 'equivalent'
+    return 'insufficient_evidence'
 
 
 def pilot_conclusion(summary: dict, kind: str) -> dict:
-    """Honest per-business conclusion from one comparison summary (spec 24.3)."""
-    outcomes = summary.get('outcomes', {}).get('qualification' if kind == 'final' else 'tuning', {})
-    wins, losses = outcomes.get('win', 0), outcomes.get('loss', 0)
-    if summary.get('mechanical_verdict') == 'rejected':
-        conclusion = 'worse'
-    elif kind == 'final' and (summary.get('pilot') or {}).get('numeric_gate') is True:
-        conclusion = 'improved_in_scope'
-    elif summary.get('complete') and wins + losses == 0:
-        conclusion = 'equivalent'
-    else:
-        conclusion = 'insufficient_evidence'
+    """What one comparison summary honestly says for this business (spec 24.3)."""
+    section = 'qualification' if kind == 'final' else 'tuning'
+    counts = summary.get('outcomes', {}).get(section, {})
+    won = counts.get('win', 0)
+    lost = counts.get('loss', 0)
+    decisive = won + lost
     return {
-        'conclusion': conclusion,
+        'conclusion': _conclusion_label(summary, kind, decisive),
         'kind': kind,
-        'discordant': wins + losses,
-        'wins': wins,
-        'losses': losses,
-        'ties': outcomes.get('tie', 0),
-        'unknown': outcomes.get('unknown', 0),
-        'win_rate_interval': wilson(wins, wins + losses),
+        'discordant': decisive,
+        'wins': won,
+        'losses': lost,
+        'ties': counts.get('tie', 0),
+        'unknown': counts.get('unknown', 0),
+        'win_rate_interval': wilson(won, decisive),
         'p_value': (summary.get('statistics') or {}).get('p_value'),
         'business_eligibility': 'unverified',
     }
+
+
+def _read_report(assets, brain, blob_hash) -> dict:
+    return json.loads(assets.blobs.read(brain, blob_hash).decode('utf-8'))
 
 
 class Canaries:
     def __init__(self, activations: Activations, *, clock: Callable[[], float] = time.time):
         if type(activations) is not Activations:
             raise TypeError('concrete_activations_required')
-        self.activations, self.assets, self.store = (
-            activations,
-            activations.assets,
-            activations.store,
-        )
+        self.activations = activations
+        self.assets = activations.assets
+        self.store = activations.store
         self.clock = clock
 
-    # -- reads -----------------------------------------------------------------------------------
+    # Reading ----------------------------------------------------------------
 
     def _row(self, connection, brain, activation_id):
-        if type(activation_id) is not str or not _IDENTIFIER.fullmatch(activation_id):
+        well_formed = type(activation_id) is str and _ACTIVATION_ID.fullmatch(activation_id)
+        if not well_formed:
             raise ValueError('invalid_activation')
-        row = connection.execute(
-            'SELECT c.*,a.state AS activation_state,a.generation AS activation_generation '
-            'FROM improvement_canaries c JOIN improvement_activations a ON a.id=c.activation_id AND a.brain_id=c.brain_id '
-            'WHERE c.activation_id=? AND c.brain_id=?',
-            (activation_id, brain),
-        ).fetchone()
-        if row is None:
+        found = connection.execute(_CANARY_WITH_ACTIVATION, (activation_id, brain)).fetchone()
+        if found is None:
             raise PermissionError('canary_unavailable')
-        return row
+        return found
 
     def _observe(self, connection, brain, row) -> dict:
-        exposures = connection.execute(
-            'SELECT arm FROM improvement_canary_exposures WHERE activation_id=? AND brain_id=?',
-            (row['activation_id'], brain),
-        ).fetchall()
-        verdicts = connection.execute(
-            'SELECT v.session_id,v.message_id,v.verdict,e.arm FROM improvement_canary_verdicts v '
-            'JOIN improvement_canary_exposures e ON e.activation_id=v.activation_id AND e.session_id=v.session_id '
-            'AND e.message_id=v.message_id WHERE v.activation_id=? AND v.brain_id=?',
-            (row['activation_id'], brain),
-        ).fetchall()
-        return observation(
-            [dict(x) for x in exposures],
-            [dict(x) for x in verdicts],
-            started_at=row['started_at'],
-            now=self.clock(),
-        )
+        key = (row['activation_id'], brain)
+        seen = [dict(r) for r in connection.execute(_ARMS_SEEN, key).fetchall()]
+        votes = [dict(r) for r in connection.execute(_VERDICTS_WITH_ARM, key).fetchall()]
+        return observation(seen, votes, started_at=row['started_at'], now=self.clock())
+
+    def _replayed(self, connection, brain, event_key, kind, payload):
+        return self.assets._replay(connection, brain, event_key, kind, payload)
 
     def summary(self, principal, activation_id: str) -> dict:
         brain = IM._brain(principal)
         with closing(self.store._conn()) as connection:
-            row = self._row(connection, brain, activation_id)
-            result = {
-                key: row[key]
-                for key in (
-                    'activation_id',
-                    'allocation_pct',
-                    'started_at',
-                    'state',
-                    'reason',
-                    'generation',
-                )
-            }
-            result['activation_state'] = row['activation_state']
-            result['observation'] = self._observe(connection, brain, row)
-            result['exposures'] = [
-                dict(x)
-                for x in connection.execute(
-                    'SELECT e.session_id,e.message_id,e.arm,e.at,v.verdict FROM improvement_canary_exposures e '
-                    'LEFT JOIN improvement_canary_verdicts v ON v.activation_id=e.activation_id AND v.session_id=e.session_id '
-                    'AND v.message_id=e.message_id WHERE e.activation_id=? AND e.brain_id=? '
-                    'ORDER BY (v.verdict IS NULL) DESC,e.at DESC LIMIT 100',
-                    (activation_id, brain),
-                )
-            ]
-        return result
+            current = self._row(connection, brain, activation_id)
+            out = {name: current[name] for name in _CANARY_FIELDS}
+            out['activation_state'] = current['activation_state']
+            out['observation'] = self._observe(connection, brain, current)
+            recent = connection.execute(_RECENT_EXPOSURES, (activation_id, brain))
+            out['exposures'] = [dict(r) for r in recent]
+        return out
 
     def pilot_report(self, principal, report_id: str) -> dict:
         """The honest per-business conclusion of one published comparison report (spec 24.3)."""
         brain = IM._brain(principal)
-        if type(report_id) is not str or not re.fullmatch(r'icr_[0-9a-f]{32}', report_id):
+        if type(report_id) is not str or _REPORT_ID.fullmatch(report_id) is None:
             raise ValueError('invalid_report')
         with closing(self.store._conn()) as connection:
-            row = connection.execute(
-                'SELECT r.report_hash,r.blob_hash,c.kind,c.ordinal,c.experiment_id '
-                'FROM improvement_comparison_reports r JOIN improvement_comparisons c ON c.id=r.comparison_id '
-                'AND c.brain_id=r.brain_id WHERE r.id=? AND r.brain_id=?',
-                (report_id, brain),
-            ).fetchone()
-        if row is None:
+            meta = connection.execute(_REPORT_WITH_COMPARISON, (report_id, brain)).fetchone()
+        if meta is None:
             raise PermissionError('report_unavailable')
-        report = json.loads(self.assets.blobs.read(brain, row['blob_hash']).decode('utf-8'))
-        if IM._hash(report) != row['report_hash']:
+        document = _read_report(self.assets, brain, meta['blob_hash'])
+        if IM._hash(document) != meta['report_hash']:
             raise IM.ConflictError('report_changed')
-        return {
+        verdict_part = pilot_conclusion(document['summary'], meta['kind'])
+        out = {
             'report_id': report_id,
-            'experiment_id': row['experiment_id'],
-            'ordinal': row['ordinal'],
-            **pilot_conclusion(report['summary'], row['kind']),
-            'evidence_class': report['summary'].get('evidence_class'),
+            'experiment_id': meta['experiment_id'],
+            'ordinal': meta['ordinal'],
         }
+        out.update(verdict_part)
+        out['evidence_class'] = document['summary'].get('evidence_class')
+        return out
 
-    # -- owner verdicts and monitoring -------------------------------------------------------------
+    # Owner verdicts and monitoring -------------------------------------------
+
+    @staticmethod
+    def _check_verdict_input(session_id, message_id, verdict, reason) -> None:
+        good_verdict = verdict in ('pass', 'fail')
+        good_message = type(message_id) is int and message_id > 0
+        good_session = type(session_id) is str and 0 < len(session_id) <= 200
+        good_reason = type(reason) is str and len(reason) <= 500
+        if not (good_verdict and good_message and good_session and good_reason):
+            raise ValueError('invalid_canary_verdict')
+
+    def _suspend(self, connection, brain, activation_id) -> None:
+        """Pull the candidate immediately after a regression."""
+        stamp = self.clock()
+        connection.execute(
+            'UPDATE improvement_activations'
+            " SET state = 'suspended', reason = 'canary_regression',"
+            ' generation = generation + 1, updated_at = ?'
+            " WHERE id = ? AND brain_id = ? AND state = 'active'",
+            (stamp, activation_id, brain),
+        )
+        connection.execute(
+            'UPDATE improvement_canaries'
+            " SET state = 'ended', reason = 'canary_regression',"
+            ' generation = generation + 1, updated_at = ?'
+            ' WHERE activation_id = ? AND brain_id = ?',
+            (stamp, activation_id, brain),
+        )
 
     def verdict(
         self,
@@ -218,16 +293,8 @@ class Canaries:
         event_key: str,
     ) -> dict:
         brain = IM._brain(principal)
-        if verdict not in ('pass', 'fail') or type(message_id) is not int or message_id <= 0:
-            raise ValueError('invalid_canary_verdict')
-        if (
-            type(session_id) is not str
-            or not 0 < len(session_id) <= 200
-            or type(reason) is not str
-            or len(reason) > 500
-        ):
-            raise ValueError('invalid_canary_verdict')
-        payload = {
+        self._check_verdict_input(session_id, message_id, verdict, reason)
+        request = {
             'activation_id': activation_id,
             'session_id': session_id,
             'message_id': message_id,
@@ -235,27 +302,30 @@ class Canaries:
             'reason': reason,
         }
         with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'canary_verdict', payload)
-            if replay is not None:
-                return replay
-            row = self._row(connection, brain, activation_id)
-            if row['state'] != 'canary' or row['activation_state'] != 'active':
+            earlier = self._replayed(connection, brain, event_key, 'canary_verdict', request)
+            if earlier is not None:
+                return earlier
+            current = self._row(connection, brain, activation_id)
+            running = current['state'] == 'canary' and current['activation_state'] == 'active'
+            if not running:
                 raise IM.ConflictError('canary_not_running')
-            exposure = connection.execute(
-                'SELECT arm FROM improvement_canary_exposures WHERE activation_id=? AND brain_id=? '
-                'AND session_id=? AND message_id=?',
+            message_key = (activation_id, session_id, message_id)
+            shown = connection.execute(
+                'SELECT arm FROM improvement_canary_exposures'
+                ' WHERE activation_id = ? AND brain_id = ? AND session_id = ? AND message_id = ?',
                 (activation_id, brain, session_id, message_id),
             ).fetchone()
-            if exposure is None:
+            if shown is None:
                 raise PermissionError('canary_exposure_unavailable')
-            if connection.execute(
-                'SELECT 1 FROM improvement_canary_verdicts WHERE activation_id=? AND session_id=? '
-                'AND message_id=?',
-                (activation_id, session_id, message_id),
-            ).fetchone():
+            already = connection.execute(
+                'SELECT 1 FROM improvement_canary_verdicts'
+                ' WHERE activation_id = ? AND session_id = ? AND message_id = ?',
+                message_key,
+            ).fetchone()
+            if already:
                 raise IM.ConflictError('canary_verdict_recorded')
             connection.execute(
-                'INSERT INTO improvement_canary_verdicts VALUES(?,?,?,?,?,?,?,?)',
+                'INSERT INTO improvement_canary_verdicts VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     activation_id,
                     brain,
@@ -267,139 +337,122 @@ class Canaries:
                     self.clock(),
                 ),
             )
-            observed = self._observe(connection, brain, row)
-            suspended = False
-            if (
-                row['state'] == 'canary'
-                and row['activation_state'] == 'active'
-                and observed['canary_fail_sessions'] >= FAIL_SESSIONS_TO_SUSPEND
-            ):
-                # Two independent failing canary sessions: stop serving the candidate right now.
-                now = self.clock()
-                connection.execute(
-                    "UPDATE improvement_activations SET state='suspended',reason='canary_regression',"
-                    "generation=generation+1,updated_at=? WHERE id=? AND brain_id=? AND state='active'",
-                    (now, activation_id, brain),
-                )
-                connection.execute(
-                    "UPDATE improvement_canaries SET state='ended',reason='canary_regression',"
-                    'generation=generation+1,updated_at=? WHERE activation_id=? AND brain_id=?',
-                    (now, activation_id, brain),
-                )
-                suspended = True
-            result = {
+            counted = self._observe(connection, brain, current)
+            # The row was checked as running above, so only the failing
+            # session count decides: two separate sessions stop the candidate.
+            stop_now = counted['canary_fail_sessions'] >= FAIL_SESSIONS_TO_SUSPEND
+            if stop_now:
+                self._suspend(connection, brain, activation_id)
+            outcome = {
                 'activation_id': activation_id,
-                'arm': exposure['arm'],
+                'arm': shown['arm'],
                 'verdict': verdict,
-                'suspended': suspended,
-                'observation': observed,
+                'suspended': stop_now,
+                'observation': counted,
             }
-            self.assets._event(connection, principal, event_key, 'canary_verdict', payload, result)
-            return result
+            self.assets._event(connection, principal, event_key, 'canary_verdict', request, outcome)
+            return outcome
 
-    # -- promotion -----------------------------------------------------------------------------------
+    # Promotion ----------------------------------------------------------------
 
     def promote(
         self, principal, activation_id: str, *, expected_generation: int, event_key: str
     ) -> dict:
-        import skill_router as SR
         from pathlib import Path
+
+        import skill_router as SR
         from improvement_activation import _file_identity, _slug
 
         brain = IM._brain(principal)
         if type(expected_generation) is not int or expected_generation < 1:
             raise ValueError('invalid_canary_generation')
-        payload = {'activation_id': activation_id, 'expected_generation': expected_generation}
+        request = {'activation_id': activation_id, 'expected_generation': expected_generation}
+        acts = self.activations
+
+        # First pass, read only: collect the evidence the promotion rests on.
         with closing(self.store._conn()) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'canary_promote', payload)
-            if replay is not None:
-                return replay
-            row = self._row(connection, brain, activation_id)
-            activation = connection.execute(
-                'SELECT * FROM improvement_activations WHERE id=?', (activation_id,)
+            earlier = self._replayed(connection, brain, event_key, 'canary_promote', request)
+            if earlier is not None:
+                return earlier
+            self._row(connection, brain, activation_id)
+            record = connection.execute(
+                'SELECT * FROM improvement_activations WHERE id = ?', (activation_id,)
             ).fetchone()
-            candidate = {
-                'id': activation['candidate_id'],
-                'experiment_id': activation['experiment_id'],
-            }
-            refs = self.activations._report_refs(connection, brain, candidate)
-            apply_evidence(self.activations._reports(connection, brain, candidate))
-        canonical = SR.read_skill_asset(Path(brain), _slug(activation['canonical_ref']))
+            candidate = {'id': record['candidate_id'], 'experiment_id': record['experiment_id']}
+            evidence_refs = acts._report_refs(connection, brain, candidate)
+            apply_evidence(acts._reports(connection, brain, candidate))
+        skill_slug = _slug(record['canonical_ref'])
+        before = SR.read_skill_asset(Path(brain), skill_slug)
+
+        # Second pass, in a transaction: confirm nothing moved, then promote.
         with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'canary_promote', payload)
-            if replay is not None:
-                return replay
-            row = self._row(connection, brain, activation_id)
-            if row['generation'] != expected_generation:
+            earlier = self._replayed(connection, brain, event_key, 'canary_promote', request)
+            if earlier is not None:
+                return earlier
+            current = self._row(connection, brain, activation_id)
+            if current['generation'] != expected_generation:
                 raise IM.ConflictError('stale_canary')
-            if row['state'] != 'canary' or row['activation_state'] != 'active':
+            if current['state'] != 'canary' or current['activation_state'] != 'active':
                 raise IM.ConflictError('canary_not_running')
-            observed = self._observe(connection, brain, row)
-            if not observed['sufficient']:
+            counted = self._observe(connection, brain, current)
+            if not counted['sufficient']:
                 raise PermissionError('canary_insufficient_observation')
-            target = self.assets._target(connection, brain, activation['target_id'])
-            final = SR.read_skill_asset(Path(brain), _slug(activation['canonical_ref']))
-            if (
-                not self.activations._authority_active(
-                    connection, brain, activation['candidate_id']
-                )
-                or self.activations._report_refs(connection, brain, candidate) != refs
-                or self.activations._selection_refuses(connection, brain, candidate)
-                or target['status'] != 'live'
-                or canonical is None
-                or final is None
-                or canonical.content_hash != activation['base_hash']
-                or final.content_hash != activation['base_hash']
-                or _file_identity(brain, activation['canonical_ref']) != target['identity']
-            ):
+            target = self.assets._target(connection, brain, record['target_id'])
+            after = SR.read_skill_asset(Path(brain), skill_slug)
+            base_hash = record['base_hash']
+            still_valid = (
+                acts._authority_active(connection, brain, record['candidate_id'])
+                and acts._report_refs(connection, brain, candidate) == evidence_refs
+                and not acts._selection_refuses(connection, brain, candidate)
+                and target['status'] == 'live'
+                and before is not None
+                and after is not None
+                and before.content_hash == base_hash
+                and after.content_hash == base_hash
+                and _file_identity(brain, record['canonical_ref']) == target['identity']
+            )
+            if not still_valid:
                 raise IM.ConflictError('activation_basis_changed')
             connection.execute(
-                "UPDATE improvement_canaries SET state='promoted',reason='owner_promote',"
-                'generation=generation+1,updated_at=? WHERE activation_id=? AND brain_id=?',
+                'UPDATE improvement_canaries'
+                " SET state = 'promoted', reason = 'owner_promote',"
+                ' generation = generation + 1, updated_at = ?'
+                ' WHERE activation_id = ? AND brain_id = ?',
                 (self.clock(), activation_id, brain),
             )
-            result = {
+            outcome = {
                 'activation_id': activation_id,
                 'state': 'promoted',
                 'generation': expected_generation + 1,
-                'observation': observed,
+                'observation': counted,
             }
-            self.assets._event(connection, principal, event_key, 'canary_promote', payload, result)
-            return result
+            self.assets._event(connection, principal, event_key, 'canary_promote', request, outcome)
+            return outcome
 
-    # -- conditional activation grants -----------------------------------------------------------------
+    # Grants that open canaries automatically -----------------------------------
+
+    def _grants_supported(self) -> bool:
+        return IM._schema_version(self.store) >= _GRANTS_SCHEMA
 
     def grants(self, principal, *, target_id: str | None = None) -> list:
         brain = IM._brain(principal)
-        if IM._schema_version(self.store) < 12:
+        if not self._grants_supported():
             return []
-        query, args = 'SELECT * FROM improvement_auto_scopes WHERE brain_id=?', [brain]
+        sql = 'SELECT * FROM improvement_auto_scopes WHERE brain_id = ?'
+        params = [brain]
         if target_id is not None:
-            query, args = query + ' AND target_id=?', args + [target_id]
+            sql += ' AND target_id = ?'
+            params.append(target_id)
+        sql += ' ORDER BY granted_at DESC LIMIT 100'
         with closing(self.store._conn()) as connection:
-            rows = connection.execute(
-                query + ' ORDER BY granted_at DESC LIMIT 100', args
-            ).fetchall()
-        return [
-            {
-                **{
-                    k: row[k]
-                    for k in (
-                        'target_id',
-                        'scope_hash',
-                        'surface',
-                        'allocation_pct',
-                        'status',
-                        'generation',
-                        'granted_at',
-                        'revoked_at',
-                    )
-                },
-                'grant_id': row['id'],
-                'selector': json.loads(row['selector_json']),
-            }
-            for row in rows
-        ]
+            found = connection.execute(sql, params).fetchall()
+        listing = []
+        for entry in found:
+            item = {name: entry[name] for name in _GRANT_FIELDS}
+            item['grant_id'] = entry['id']
+            item['selector'] = json.loads(entry['selector_json'])
+            listing.append(item)
+        return listing
 
     def grant(
         self, principal, target_id: str, agent_slug: str, allocation_pct: int, *, event_key: str
@@ -410,118 +463,121 @@ class Canaries:
         allocation(allocation_pct)
         if type(agent_slug) is not str or not SR.valid_file_slug(agent_slug):
             raise ValueError('invalid_activation_agent')
-        payload = {
+        request = {
             'target_id': target_id,
             'agent_slug': agent_slug,
             'allocation_pct': allocation_pct,
         }
         IM.ensure(self.store)
         with closing(self.store._conn()) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'auto_scope_grant', payload)
-            if replay is not None:
-                return replay
+            earlier = self._replayed(connection, brain, event_key, 'auto_scope_grant', request)
+            if earlier is not None:
+                return earlier
             target = self.assets._target(connection, brain, target_id)
             if target['kind'] != 'skill' or target['status'] != 'live':
                 raise PermissionError('target_unavailable')
-        agent_key = str(self.activations.agent_key(brain, agent_slug) or '')
-        chosen, scope = selector(agent_key, agent_slug), scope_hash(agent_key)
+        identity = str(self.activations.agent_key(brain, agent_slug) or '')
+        picked = selector(identity, agent_slug)
+        scope = scope_hash(identity)
         with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'auto_scope_grant', payload)
-            if replay is not None:
-                return replay
-            if connection.execute(
-                'SELECT 1 FROM improvement_auto_scopes WHERE brain_id=? AND target_id=? AND scope_hash=? '
-                "AND status='active'",
+            earlier = self._replayed(connection, brain, event_key, 'auto_scope_grant', request)
+            if earlier is not None:
+                return earlier
+            duplicate = connection.execute(
+                'SELECT 1 FROM improvement_auto_scopes'
+                " WHERE brain_id = ? AND target_id = ? AND scope_hash = ? AND status = 'active'",
                 (brain, target_id, scope),
-            ).fetchone():
+            ).fetchone()
+            if duplicate:
                 raise IM.ConflictError('auto_scope_exists')
-            identifier = 'ias_' + secrets.token_hex(16)
-            connection.execute(
-                'INSERT INTO improvement_auto_scopes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    identifier,
-                    brain,
-                    target_id,
-                    scope,
-                    IM._json(chosen),
-                    'skill_body',
-                    allocation_pct,
-                    'active',
-                    1,
-                    principal.by,
-                    self.clock(),
-                    None,
-                ),
+            new_id = 'ias_' + secrets.token_hex(16)
+            stored = (
+                new_id,
+                brain,
+                target_id,
+                scope,
+                IM._json(picked),
+                'skill_body',
+                allocation_pct,
+                'active',
+                1,
+                principal.by,
+                self.clock(),
+                None,
             )
-            result = {
-                'grant_id': identifier,
+            connection.execute(
+                'INSERT INTO improvement_auto_scopes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                stored,
+            )
+            outcome = {
+                'grant_id': new_id,
                 'target_id': target_id,
                 'scope_hash': scope,
-                'selector': chosen,
+                'selector': picked,
                 'allocation_pct': allocation_pct,
                 'status': 'active',
                 'generation': 1,
             }
             self.assets._event(
-                connection, principal, event_key, 'auto_scope_grant', payload, result
+                connection, principal, event_key, 'auto_scope_grant', request, outcome
             )
-            return result
+            return outcome
 
     def revoke_grant(
         self, principal, grant_id: str, *, expected_generation: int, event_key: str
     ) -> dict:
         brain = IM._brain(principal)
-        if type(grant_id) is not str or not _GRANT.fullmatch(grant_id) or expected_generation != 1:
+        well_formed = type(grant_id) is str and _GRANT_ID.fullmatch(grant_id) is not None
+        if not well_formed or expected_generation != 1:
             raise ValueError('invalid_auto_scope')
-        payload = {'grant_id': grant_id, 'expected_generation': expected_generation}
+        request = {'grant_id': grant_id, 'expected_generation': expected_generation}
         with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'auto_scope_revoke', payload)
-            if replay is not None:
-                return replay
-            changed = connection.execute(
-                "UPDATE improvement_auto_scopes SET status='revoked',generation=2,revoked_at=? "
-                "WHERE id=? AND brain_id=? AND status='active'",
+            earlier = self._replayed(connection, brain, event_key, 'auto_scope_revoke', request)
+            if earlier is not None:
+                return earlier
+            touched = connection.execute(
+                'UPDATE improvement_auto_scopes'
+                " SET status = 'revoked', generation = 2, revoked_at = ?"
+                " WHERE id = ? AND brain_id = ? AND status = 'active'",
                 (self.clock(), grant_id, brain),
             ).rowcount
-            if not changed:
+            if not touched:
                 raise IM.ConflictError('auto_scope_not_active')
-            # Canaries the grant already opened stay: revocation stops new automatic ones (spec 18.2).
-            result = {'grant_id': grant_id, 'status': 'revoked', 'generation': 2}
+            # Revoking stops future automatic canaries; ones already opened by
+            # this grant keep running (spec 18.2).
+            outcome = {'grant_id': grant_id, 'status': 'revoked', 'generation': 2}
             self.assets._event(
-                connection, principal, event_key, 'auto_scope_revoke', payload, result
+                connection, principal, event_key, 'auto_scope_revoke', request, outcome
             )
-            return result
+            return outcome
 
     def auto_apply_for_report(self, principal, report_id: str) -> list:
-        """After a final report: open a canary in every granted scope, only for a qualified candidate."""
+        """Once a final report is out, open a canary in every granted scope, but
+        only when the candidate qualified."""
         brain = IM._brain(principal)
-        if IM._schema_version(self.store) < 12:
+        if not self._grants_supported():
             return []
         with closing(self.store._conn()) as connection:
-            report = connection.execute(
-                'SELECT r.id,c.experiment_id,c.ordinal,c.kind FROM improvement_comparison_reports r '
-                'JOIN improvement_comparisons c ON c.id=r.comparison_id AND c.brain_id=r.brain_id WHERE r.id=? AND r.brain_id=?',
-                (report_id, brain),
-            ).fetchone()
-            if (
-                report is None
-                or report['kind'] != 'final'
-                or not self._report_qualifies(brain, report_id)
-            ):
+            meta = connection.execute(_FINAL_REPORT_ARM, (report_id, brain)).fetchone()
+            if meta is None or meta['kind'] != 'final':
                 return []
-            arm = connection.execute(
-                'SELECT candidate_id FROM improvement_experiment_arms WHERE experiment_id=? AND brain_id=? '
-                'AND ordinal=?',
-                (report['experiment_id'], brain, report['ordinal']),
+            if not self._report_qualifies(brain, report_id):
+                return []
+            winner = connection.execute(
+                'SELECT candidate_id FROM improvement_experiment_arms'
+                ' WHERE experiment_id = ? AND brain_id = ? AND ordinal = ?',
+                (meta['experiment_id'], brain, meta['ordinal']),
             ).fetchone()
-            if arm is None:
+            if winner is None:
                 return []
             candidate = connection.execute(
-                'SELECT * FROM improvement_skill_candidates WHERE id=? AND brain_id=?',
-                (arm['candidate_id'], brain),
+                'SELECT * FROM improvement_skill_candidates WHERE id = ? AND brain_id = ?',
+                (winner['candidate_id'], brain),
             ).fetchone()
             try:
-                level, _ = apply_evidence(self.activations._reports(connection, brain, candidate))
+                level, _detail = apply_evidence(
+                    self.activations._reports(connection, brain, candidate)
+                )
             except PermissionError:
                 return []
             if level != 'qualified':
@@ -529,49 +585,46 @@ class Canaries:
         return self.open_granted(principal, candidate)
 
     def _report_qualifies(self, brain, report_id) -> bool:
-        """The report just published must itself be an eligible final that passed the numeric gate."""
+        """The report just published must itself be an eligible final that
+        passed the numeric gate."""
         with closing(self.store._conn()) as connection:
-            row = connection.execute(
-                'SELECT report_hash,blob_hash FROM improvement_comparison_reports WHERE id=? AND brain_id=?',
+            meta = connection.execute(
+                'SELECT report_hash, blob_hash FROM improvement_comparison_reports'
+                ' WHERE id = ? AND brain_id = ?',
                 (report_id, brain),
             ).fetchone()
-        if row is None:
+        if meta is None:
             return False
-        report = json.loads(self.assets.blobs.read(brain, row['blob_hash']).decode('utf-8'))
-        summary = report.get('summary') or {}
-        return (
-            IM._hash(report) == row['report_hash']
-            and summary.get('mechanical_verdict') == 'eligible'
-            and (summary.get('pilot') or {}).get('numeric_gate') is True
-        )
+        document = _read_report(self.assets, brain, meta['blob_hash'])
+        if IM._hash(document) != meta['report_hash']:
+            return False
+        summary = document.get('summary') or {}
+        if summary.get('mechanical_verdict') != 'eligible':
+            return False
+        return (summary.get('pilot') or {}).get('numeric_gate') is True
 
     def open_granted(self, principal, candidate) -> list:
-        """Open the granted canaries for one qualified candidate (caller established the evidence)."""
+        """Open the granted canaries of one qualified candidate (the caller has
+        already checked its evidence)."""
         brain = IM._brain(principal)
         with closing(self.store._conn()) as connection:
-            grants = connection.execute(
-                'SELECT * FROM improvement_auto_scopes WHERE brain_id=? AND target_id=? '
-                "AND status='active'",
-                (brain, candidate['target_id']),
-            ).fetchall()
-        opened = []
-        for grant in grants:
-            slug = json.loads(grant['selector_json']).get('agent_slug') or ''
+            scopes = connection.execute(_ACTIVE_GRANTS, (brain, candidate['target_id'])).fetchall()
+        results = []
+        for scope in scopes:
+            agent = json.loads(scope['selector_json']).get('agent_slug') or ''
             try:
-                if (
-                    scope_hash(str(self.activations.agent_key(brain, slug) or ''))
-                    != grant['scope_hash']
-                ):
+                identity = str(self.activations.agent_key(brain, agent) or '')
+                if scope_hash(identity) != scope['scope_hash']:
                     raise IM.ConflictError('auto_scope_identity_changed')
-                opened.append(
-                    self.activations.apply(
-                        principal,
-                        candidate['id'],
-                        slug,
-                        event_key=f"auto-canary:{grant['id']}:{candidate['id']}",
-                        allocation_pct=grant['allocation_pct'],
-                    )
+                applied = self.activations.apply(
+                    principal,
+                    candidate['id'],
+                    agent,
+                    event_key='auto-canary:%s:%s' % (scope['id'], candidate['id']),
+                    allocation_pct=scope['allocation_pct'],
                 )
-            except (PermissionError, ValueError, IM.ConflictError) as error:
-                opened.append({'grant_id': grant['id'], 'skipped': str(error)})
-        return opened
+            except (PermissionError, ValueError, IM.ConflictError) as problem:
+                results.append({'grant_id': scope['id'], 'skipped': str(problem)})
+            else:
+                results.append(applied)
+        return results

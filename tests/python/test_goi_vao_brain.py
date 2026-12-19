@@ -307,22 +307,22 @@ check(
 )
 # Gửi tiếp token của host cũ sang host mới là cách rò token kinh điển: chỉ cần một chuyển
 # hướng do bên kia điều khiển là token đi theo.
-i = src_f.index('if httpx.URL(hien).host != truoc:')
+i = src_f.index('if httpx.URL(target).host != previous_host:')
 check(
     'chuyển hướng sang tên máy KHÁC thì bỏ header xác thực',
     'Authorization' in src_f[i : i + 500] and 'PRIVATE-TOKEN' in src_f[i : i + 500],
 )
 
 src_r = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
-check('có endpoint quản lý token', '@router.post("/packs/token")' in src_r)
+check('có endpoint quản lý token', "@router.post('/packs/token')" in src_r)
 i2 = src_r.index('packs_token_list')
 # Chỉ trả TÊN MÁY, không bao giờ trả giá trị token. Soi đúng câu return chứ không quét cả thân
 # hàm: chữ "token" còn nằm trong tên khoá `tokens` của dòng đọc cấu hình.
 _ret = [L.strip() for L in src_r[i2 : i2 + 500].splitlines() if L.strip().startswith('return ')]
 check(
     'liệt kê token KHÔNG bao giờ trả giá trị',
-    'return {"hosts": sorted(kho)}' in _ret
-    and not [L for L in _ret if 'kho[' in L or '.values()' in L or 'kho}' in L],
+    "return {'hosts': sorted(tokens)}" in _ret
+    and not [L for L in _ret if 'tokens[' in L or '.values()' in L or 'tokens}' in L],
 )
 
 # ─────────────── 7. Nhãn nguồn và cảnh báo gói cộng đồng ───────────────
@@ -336,35 +336,38 @@ _VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 # filter (below) and their own warning on the confirm screen.
 check(
     'thẻ kho không còn nhãn chính chủ / cộng đồng',
-    'tw("store.verified")' not in src_js
-    and 'tw("store.community")' in src_js
+    "tw('store.verified')" not in src_js
+    and "tw('store.community')" in src_js
     and 'cộng đồng' in _VI.get('store.community', ''),
 )
 # Bộ lọc nguồn dọn từ hàng tab riêng xuống cột nhóm bên trái (bố cục mới), nhưng
 # KHÔNG được mất: kho lớn dần thì "xem riêng hàng cộng đồng" là bộ lọc người ta tìm đầu tiên.
 # ("Cộng đồng" ở đây là GIÁ TRỊ lọc, vừa là vế so sánh vừa là payload data-kho-nhom, nên cố ý
 # không dịch và vẫn nằm nguyên trong .js.)
-check('lọc riêng được hàng cộng đồng', 'laCongDong' in src_js and '"Cộng đồng"' in src_js)
+check(
+    'lọc riêng được hàng cộng đồng',
+    'case GROUP_COMMUNITY:' in src_js and "const GROUP_COMMUNITY = 'Cộng đồng';" in src_js,
+)
 # the group list feeds both the right-hand column and the phone <select>.
 check(
     'và chỉ hiện lối lọc đó khi kho thật sự có hàng cộng đồng',
-    re.search(r'congDong\.length\s*\?\s*\[\["Cộng đồng"', src_js) is not None,
+    re.search(r'if \(community\) rows\.push\(\[GROUP_COMMUNITY', src_js) is not None,
 )
 check(
     'gói cộng đồng có cảnh báo riêng trên màn hình xác nhận',
-    'tw("store.inspect.community.body")' in src_js
+    "tw('store.inspect.community.body')" in src_js
     and 'chưa qua ' in _VI.get('store.inspect.community.body', '')
     and 'kiểm duyệt' in _VI.get('store.inspect.community.body', ''),
 )
-check('màn hình xác nhận nói rõ gói ghi gì vào bộ não', 'vaultTom' in src_js)
+check('màn hình xác nhận nói rõ gói ghi gì vào bộ não', 'vaultSummary' in src_js)
 check(
     'và nói rõ Naota giữ bản của bạn khi trùng tên',
-    'tw("store.inspect.vault_note")' in src_js
+    "tw('store.inspect.vault_note')" in src_js
     and 'giữ bản của bạn' in _VI.get('store.inspect.vault_note', ''),
 )
 check(
     'hộp gỡ nói rõ thứ giữ lại vì đã sửa',
-    'tw("store.rm.kept")' in src_js and 'Giữ lại vì bạn đã sửa' in _VI.get('store.rm.kept', ''),
+    "tw('store.rm.kept')" in src_js and 'Giữ lại vì bạn đã sửa' in _VI.get('store.rm.kept', ''),
 )
 check('cài thì gửi kèm brain đang mở', 'currentBrainPath' in src_js)
 

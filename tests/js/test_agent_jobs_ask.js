@@ -446,7 +446,7 @@ check(
 );
 const src = fs.readFileSync(path.join(ROOT, 'dashboard', 'agent-jobs.js'), 'utf8');
 const used = Array.from(
-  new Set((src.match(/"ajobs\.(?:ask|dur)\.[a-z_.]+"/g) || []).map((x) => x.slice(1, -1))),
+  new Set((src.match(/['"]ajobs\.(?:ask|dur)\.[a-z_.]+['"]/g) || []).map((x) => x.slice(1, -1))),
 );
 check(
   'mọi khoá ajobs.ask.* dùng trong mã đều có trong vi.json',

@@ -90,12 +90,12 @@ check(
 # ---------------- 16. WhatsApp file names ----------------
 save_block = (
     server_source('whatsapp_bot.py')
-    .split("2026-11-05 audit: the customer's file name", 1)[-1]
-    .split('dest.write_bytes(data)', 1)[0]
+    .split('def _store_download(', 1)[-1]
+    .split('target.write_bytes(data)', 1)[0]
 )
 check(
     '16. WhatsApp picks a free name before writing (no overwrite)',
-    'while dest.exists():' in save_block and 'lstrip(".")' in save_block,
+    'while target.exists():' in save_block and ".lstrip('.')" in save_block,
 )
 
 # ---------------- 17. Fetches are pinned to the vetted address ----------------

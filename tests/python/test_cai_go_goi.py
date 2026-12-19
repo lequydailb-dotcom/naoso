@@ -401,7 +401,7 @@ check(
 check('extraction is done by hand, never extractall', '.extractall(' not in installer_src)
 check(
     'file modes are set by Naota, not taken from the archive',
-    'os.chmod(ra, 0o644)' in installer_src,
+    'os.chmod(out_path, 0o644)' in installer_src,
 )
 check('a fingerprint lock sits between viewing and installing', 'consent_sha256' in installer_src)
 
@@ -414,7 +414,8 @@ check(
 )
 check(
     'every pack management endpoint requires a real sign-in',
-    routes_src.count('_DEPS.co_phien(request)') >= 6,
+    routes_src.count('if denied := _session_refusal(request):') >= 6
+    and 'return None if _DEPS.co_phien(request) else _tu_choi()' in routes_src,
 )
 check(
     'uploads are read in chunks, not loaded whole into RAM before checking',
@@ -437,7 +438,7 @@ check(
     'a pack with code no longer has a retype-the-id box',
     'id="pkGo"' not in packs_js and 'store.inspect.type_wrong' not in packs_js,
 )
-install_click_at = packs_js.index('getElementById("pkCai").onclick')
+install_click_at = packs_js.index("getElementById('pkCai').onclick")
 check(
     'the Install button is no longer blocked by the retype box',
     'pkGo' not in packs_js[install_click_at : install_click_at + 400],
@@ -450,16 +451,15 @@ check(
 # "checked" near `id="pkBat"`. It stayed GREEN after the checkbox became an
 # `aria-pressed` toggle, but only because there was nothing left to find: a dead
 # canary nobody noticed. So pin the expression that actually decides it.
-toggle_at = packs_js.index('id="pkBat"')
-toggle_area = packs_js[toggle_at - 40 : toggle_at + 200]
 # The "you just scanned the Zalo QR, install the companion pack" entry has the
 # switch on already (`tuy.batSan`), since the user has just connected that very
 # service. Every other entry follows the tier. The runtime behaviour is in
 # tests/js/test_cai_goi_di_kem.js.
 check(
     'CANARY: a pack WITH CODE defaults to off (unless the entry point asks for on)',
-    'const batSan = !coMa || !!tuy.batSan;' in packs_js
-    and '(batSan ? "true" : "false")' in toggle_area,
+    'const startOn = !runsCode || !!opts.batSan;' in packs_js
+    and "switchButton('pkBat', startOn," in packs_js
+    and "aria-pressed=\"${on ? 'true' : 'false'}\"" in packs_js,
 )
 code_title = vi_strings.get('store.inspect.code.title', '')
 check(

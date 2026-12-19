@@ -190,7 +190,7 @@ check('the contract is far shorter than CLAUDE.md', len(C) < 0.35 * len(HEAD), (
 _aux = (SERVER / 'aux_engine.py').read_text(encoding='utf-8')
 check(
     'the API background engine sends the result of for_api',
-    'sysprompt = background_prompt.for_api(self.system_prompt or "", self.tag, prompt)' in _aux,
+    "system_text = background_prompt.for_api(self.system_prompt or '', self.tag, prompt)" in _aux,
 )
 check(
     'and nothing else in aux_engine calls it (subscription engines keep CLAUDE.md)',

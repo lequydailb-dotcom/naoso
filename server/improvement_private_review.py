@@ -1,18 +1,19 @@
-"""Exact owner-private review with current source authority, separate from status.
+"""Owner-only exact review of a candidate or a trial artifact, checked against current source
+authority and kept apart from status.
 
-No model, native authentication, ambient prompt builder or source-capture Host is
-constructed. Stored artifacts are data; reading never accepts a product or grant.
+Nothing here builds a model, native authentication, an ambient prompt builder or a source
+capture Host. Stored artifacts are treated as data: a read never accepts a product or a grant.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import improvement_cases as IC
 import improvement_store as IM
-from improvement_blobs import AssetUnavailable, MAX_ASSET_BYTES
+from improvement_blobs import MAX_ASSET_BYTES, AssetUnavailable
 from improvement_candidate_records import CandidateRecords, identifier
 from improvement_skill_candidates import SkillCandidates
 from improvement_skill_patch import body_layout
@@ -21,323 +22,367 @@ from improvement_trial_file_sources import BrainFileFixtures
 from improvement_trial_host import TARGET_FIELDS
 from improvement_trial_products import TrialProducts
 from improvement_trial_records import HostContextRecords, _brain
-from improvement_trial_sources import authorize_case, _manifest, validate_inventory
+from improvement_trial_sources import _manifest, authorize_case, validate_inventory
 from improvement_trials import TrialStore, _request
 
-MAX_PRIVATE_REVIEW_BYTES = 8 * MAX_ASSET_BYTES
+MAX_PRIVATE_REVIEW_BYTES = MAX_ASSET_BYTES * 8
+
+_AUTHORITY_CHANGED = 'private_review_authority_changed'
+_BLOB_UNAVAILABLE = 'private_review_blob_unavailable'
+_ARTIFACT_CHANGED = 'private_review_artifact_changed'
+_TARGET_CHANGED = 'private_review_target_changed'
+# Context pins a trial request must still share with its experiment context.
+_CONTEXT_PINS = ('scope_hash', 'grant_hash', 'engine_config_hash', 'policy_version')
+# Snapshot manifest fields shown next to each fixture.
+_FIXTURE_FACTS = ('source_ref', 'source_version', 'timezone', 'data_period', 'cutoff', 'schema')
+# Patch fields shown as written by the proposer.
+_PATCH_NOTES = ('hypothesis', 'failure_signature', 'expected_behavior', 'possible_regressions')
+_ARTIFACT_SQL = (
+    'SELECT * FROM improvement_trial_artifacts WHERE trial_id=? AND brain_id=? AND attempt=?'
+)
 
 
-def _text(raw):
+def _text(raw: bytes) -> str:
+    """`raw` as UTF-8 text; anything else is refused rather than shown garbled."""
     try:
-        return raw.decode('utf-8', errors='strict')
-    except UnicodeError as error:
-        raise AssetUnavailable('private_review_utf8_required') from error
+        return raw.decode('utf-8')
+    except UnicodeDecodeError as failure:
+        raise AssetUnavailable('private_review_utf8_required') from failure
 
 
-def _exact(raw):
-    return {'text': _text(raw), 'hash': hashlib.sha256(raw).hexdigest(), 'byte_size': len(raw)}
+def _exact(raw: bytes) -> dict:
+    """The bytes as text, with their SHA-256 and size, so the reader sees exactly what is stored."""
+    shown = _text(raw)
+    return {'text': shown, 'hash': hashlib.sha256(raw).hexdigest(), 'byte_size': len(raw)}
+
+
+def _ensure(ok, error):
+    """Raise `error` unless `ok`."""
+    if not ok:
+        raise error
+
+
+def _changed():
+    return IM.ConflictError(_AUTHORITY_CHANGED)
 
 
 class PrivateReview:
     def __init__(self, assets, *, pack_state_dir, fixture_observer=None):
         self.records = CandidateRecords(assets)
-        self.assets, self.store, self.blobs = assets, assets.store, assets.blobs
+        self.assets = assets
+        self.store = assets.store
+        self.blobs = assets.blobs
         self.skills = SkillCandidates(assets, pack_state_dir=pack_state_dir)
-        self.fixtures = BrainFileFixtures() if fixture_observer is None else fixture_observer
-        if type(self.fixtures) is not BrainFileFixtures:
-            raise TypeError('concrete_private_review_fixtures_required')
+        observer = fixture_observer
+        self.fixtures = BrainFileFixtures() if observer is None else observer
+        _ensure(
+            type(self.fixtures) is BrainFileFixtures,
+            TypeError('concrete_private_review_fixtures_required'),
+        )
 
-    def baseline(self, principal, experiment_id, target_id):
-        brain = _brain(principal)
-        identifier(experiment_id)
-        identifier(target_id)
+    @contextmanager
+    def _reading(self):
+        """A store connection inside one read transaction, closed afterwards."""
+        with closing(self.store._conn()) as db:
+            db.execute('BEGIN')
+            yield db
 
-        def state(connection):
-            target = self.assets._target(connection, brain, target_id)
+    # ----- skill baseline -----
+
+    def baseline(self, owner, experiment_id, target_id):
+        brain = _brain(owner)
+        for name in (experiment_id, target_id):
+            identifier(name)
+
+        def authority(db):
+            current = self.assets._target(db, brain, target_id)
             return self.skills._state(
-                connection,
-                principal,
+                db,
+                owner,
                 experiment_id,
                 target_id,
-                target['current_revision_id'],
+                current['current_revision_id'],
                 _private_read=True,
             )
 
-        with closing(self.store._conn()) as connection:
-            connection.execute('BEGIN')
-            before = state(connection)
-        observed, raw = self.skills.observe(principal, before['target'])
-        layout = body_layout(raw)
-        if self.skills.observe(principal, before['target'])[0] != observed:
-            raise IM.ConflictError('private_review_authority_changed')
-        with closing(self.store._conn()) as connection:
-            connection.execute('BEGIN')
-            if state(connection) != before:
-                raise IM.ConflictError('private_review_authority_changed')
-        target = before['target']
+        with self._reading() as db:
+            first = authority(db)
+        seen, raw = self.skills.observe(owner, first['target'])
+        editable_start = body_layout(raw)['editable_start']
+        _ensure(self.skills.observe(owner, first['target'])[0] == seen, _changed())
+        with self._reading() as db:
+            _ensure(authority(db) == first, _changed())
+        skill = first['target']
         return {
             'target_id': target_id,
-            'base_revision_id': target['current_revision_id'],
-            'base_generation': target['generation'],
+            'base_revision_id': skill['current_revision_id'],
+            'base_generation': skill['generation'],
             'baseline': _exact(raw),
-            'editable_start': layout['editable_start'],
+            'editable_start': editable_start,
         }
 
-    def _candidate_state(self, connection, principal, candidate_id):
-        row = self.records._row(connection, _brain(principal), candidate_id)
-        # Policy controls new improvement work. It does not erase an existing
-        # read grant, and never creates one: active context, exact source and
-        # original native permission pins are still mandatory here.
-        state = self.skills._state(
-            connection,
-            principal,
-            row['experiment_id'],
-            row['target_id'],
-            row['base_revision_id'],
-            row['base_hash'],
+    # ----- candidate -----
+
+    def _candidate_state(self, db, owner, candidate_id):
+        record = self.records._row(db, _brain(owner), candidate_id)
+        # Policy governs new improvement work. It neither erases an existing read grant nor
+        # creates one: the active context, the exact source and the original native permission
+        # pins are all still required here.
+        authority = self.skills._state(
+            db,
+            owner,
+            record['experiment_id'],
+            record['target_id'],
+            record['base_revision_id'],
+            record['base_hash'],
             _private_read=True,
         )
-        return row, state
+        return record, authority
 
-    def candidate(self, principal, candidate_id):
-        _brain(principal)
+    def _same_candidate(self, db, owner, candidate_id, record, authority):
+        """Re-read the candidate; its row and authority must equal the first read."""
+        again, again_authority = self._candidate_state(db, owner, candidate_id)
+        _ensure(dict(again) == dict(record) and again_authority == authority, _changed())
+        return again
+
+    def candidate(self, owner, candidate_id):
+        _brain(owner)
         identifier(candidate_id)
-        if IM._schema_version(self.store) < 4:
-            raise PermissionError('candidate_unavailable')
-        from cryptography.fernet import InvalidToken
+        _ensure(IM._schema_version(self.store) >= 4, PermissionError('candidate_unavailable'))
+        from cryptography import fernet
 
         try:
-            with closing(self.store._conn()) as connection:
-                connection.execute('BEGIN')
-                row, state = self._candidate_state(connection, principal, candidate_id)
-            observed, before = self.skills.observe(principal, state['target'])
-            with closing(self.store._conn()) as connection:
-                connection.execute('BEGIN')
-                current, current_state = self._candidate_state(connection, principal, candidate_id)
-                if dict(current) != dict(row) or current_state != state:
-                    raise IM.ConflictError('private_review_authority_changed')
-                proposal = self.skills.read_proposal(
-                    connection, principal, row, state, observed, before
-                )
-            if self.skills.observe(principal, state['target'])[0] != observed:
-                raise IM.ConflictError('private_review_authority_changed')
-            with closing(self.store._conn()) as connection:
-                connection.execute('BEGIN')
-                current, current_state = self._candidate_state(connection, principal, candidate_id)
-                if dict(current) != dict(row) or current_state != state:
-                    raise IM.ConflictError('private_review_authority_changed')
-                metadata = self.records._public(connection, current)
-            patch = proposal['patch']
-            return {
+            with self._reading() as db:
+                record, authority = self._candidate_state(db, owner, candidate_id)
+            seen, before = self.skills.observe(owner, authority['target'])
+            with self._reading() as db:
+                self._same_candidate(db, owner, candidate_id, record, authority)
+                proposal = self.skills.read_proposal(db, owner, record, authority, seen, before)
+            _ensure(self.skills.observe(owner, authority['target'])[0] == seen, _changed())
+            with self._reading() as db:
+                latest = self._same_candidate(db, owner, candidate_id, record, authority)
+                metadata = self.records._public(db, latest)
+            change = proposal['patch']
+            review = {
                 'candidate_id': candidate_id,
                 'before': _exact(proposal['before']),
                 'after': _exact(proposal['after']),
-                'region': {'start': patch['start'], 'end': patch['end']},
+                'region': {'start': change['start'], 'end': change['end']},
                 'semantic_status': 'unreviewed',
-                'hypothesis': patch['hypothesis'],
-                'failure_signature': patch['failure_signature'],
-                'expected_behavior': patch['expected_behavior'],
-                'possible_regressions': patch['possible_regressions'],
-                'evidence_refs': proposal['provenance']['evidence_refs'],
-                'metadata': metadata,
             }
-        except InvalidToken as error:
-            raise AssetUnavailable('private_review_blob_unavailable') from error
+            review.update((note, change[note]) for note in _PATCH_NOTES)
+            review['evidence_refs'] = proposal['provenance']['evidence_refs']
+            review['metadata'] = metadata
+            return review
+        except fernet.InvalidToken as error:
+            raise AssetUnavailable(_BLOB_UNAVAILABLE) from error
 
-    def _artifact_state(self, connection, principal, trial_id, attempt):
-        brain = _brain(principal)
-        trial = TrialStore._row(connection, brain, trial_id)
-        request = _request(json.loads(trial['request_json']))
-        if IM._hash(request) != trial['request_hash']:
-            raise AssetUnavailable('private_review_trial_changed')
-        if request.get('version') == 3:
-            from improvement_preparation_lineage import load_preparation_lineage
+    # ----- trial artifact -----
 
-            load_preparation_lineage(
-                connection,
-                brain,
-                request,
-                blobs=self.blobs,
-                current=False,
-                require_link=True,
-                trial_id=trial_id,
-            )
-        if request.get('version') == 2:
-            from improvement_experiment_lineage import load_lineage
-
-            load_lineage(
-                connection,
-                brain,
-                request,
-                blobs=self.blobs,
-                current=False,
-                require_link=True,
-                trial_id=trial_id,
-            )
-        context = HostContextRecords._row(connection, brain, request['pins']['experiment_id'])
-        grant = HostContextRecords._grant(connection, context)
-        if grant['status'] != 'active':
-            raise PermissionError('trial_source_grant_revoked')
-        if (
-            any(
-                request['pins'][key] != context[key]
-                for key in ('scope_hash', 'grant_hash', 'engine_config_hash', 'policy_version')
-            )
-            or request['baseline_context_hash'] != context['context_hash']
-            or request['target_generations'] != json.loads(context['target_generations_json'])
-        ):
-            raise IM.ConflictError('private_review_context_changed')
-        association = _association(connection, brain, request['case_set_id'])
-        if (
-            association is None
-            or association['context_id'] != context['id']
-            or association['experiment_id'] != context['experiment_id']
-            or association['grant_hash'] != context['grant_hash']
-            or association['contract_hash'] != request['pins']['contract_hash']
-            or association['manifest_hash'] != request['pins']['case_set_hash']
-        ):
-            raise PermissionError('private_review_case_unassociated')
-        contract = IC.CaseStore._row(
-            connection, 'improvement_contracts', brain, association['contract_id']
+    def _check_lineage(self, db, brain, request, trial_id):
+        """Version 2 and 3 requests carry a stored lineage that must still load and link."""
+        version = request.get('version')
+        if version == 3:
+            from improvement_preparation_lineage import load_preparation_lineage as load
+        elif version == 2:
+            from improvement_experiment_lineage import load_lineage as load
+        else:
+            return
+        load(
+            db,
+            brain,
+            request,
+            blobs=self.blobs,
+            current=False,
+            require_link=True,
+            trial_id=trial_id,
         )
-        contract_value = json.loads(contract['contract_json'])
-        if (
-            contract['manifest_hash'] != association['contract_hash']
-            or IM._hash(contract_value) != contract['manifest_hash']
-        ):
-            raise AssetUnavailable('private_review_contract_changed')
-        case = IC.CaseStore._case(
-            None, connection, brain, request['case_set_id'], request['case_id']
+
+    @staticmethod
+    def _context_and_grant(db, brain, request):
+        context = HostContextRecords._row(db, brain, request['pins']['experiment_id'])
+        grant = HostContextRecords._grant(db, context)
+        _ensure(grant['status'] == 'active', PermissionError('trial_source_grant_revoked'))
+        pins = request['pins']
+        matches = (
+            all(pins[key] == context[key] for key in _CONTEXT_PINS)
+            and request['baseline_context_hash'] == context['context_hash']
+            and request['target_generations'] == json.loads(context['target_generations_json'])
         )
-        if case['split'] == 'qualification':
-            qualification = IC.CaseStore._row(
-                connection, 'improvement_qualification', brain, request.get('qualification_id')
+        _ensure(matches, IM.ConflictError('private_review_context_changed'))
+        return context, grant
+
+    @staticmethod
+    def _linked_association(db, brain, request, context):
+        link = _association(db, brain, request['case_set_id'])
+        unlinked = link is None or any(
+            link[field] != wanted
+            for field, wanted in (
+                ('context_id', context['id']),
+                ('experiment_id', context['experiment_id']),
+                ('grant_hash', context['grant_hash']),
+                ('contract_hash', request['pins']['contract_hash']),
+                ('manifest_hash', request['pins']['case_set_hash']),
             )
-            if (
-                qualification['status'] != 'consumed'
-                or qualification['pins_hash'] != IM._hash(request['pins'])
-                or qualification['case_set_id'] != request['case_set_id']
-            ):
-                raise PermissionError('private_review_qualification_unavailable')
-        artifact = connection.execute(
-            'SELECT * FROM improvement_trial_artifacts WHERE trial_id=? AND brain_id=? AND attempt=?',
-            (trial_id, brain, attempt),
-        ).fetchone()
-        if artifact is None:
-            raise PermissionError('trial_product_unavailable')
-        if artifact['path'] != contract_value['output']['path']:
-            raise AssetUnavailable('private_review_artifact_changed')
-        snapshots = []
-        for snapshot_id in case['snapshot_ids']:
-            snapshot = IC.CaseStore._row(connection, 'improvement_snapshots', brain, snapshot_id)
-            _manifest(snapshot)
-            snapshots.append(dict(snapshot))
-        targets = []
-        for target_id, generation in sorted(request['target_generations'].items()):
-            target = self.assets._target(connection, brain, target_id)
-            if (
-                target['kind'] != 'skill'
-                or target['status'] != 'live'
-                or target['generation'] != generation
-            ):
-                raise IM.ConflictError('private_review_target_changed')
-            targets.append(dict(target))
+        )
+        _ensure(not unlinked, PermissionError('private_review_case_unassociated'))
+        return link
+
+    @staticmethod
+    def _contract(db, brain, link):
+        stored = IC.CaseStore._row(db, 'improvement_contracts', brain, link['contract_id'])
+        value = json.loads(stored['contract_json'])
+        intact = (
+            stored['manifest_hash'] == link['contract_hash']
+            and IM._hash(value) == stored['manifest_hash']
+        )
+        _ensure(intact, AssetUnavailable('private_review_contract_changed'))
+        return value
+
+    @staticmethod
+    def _check_qualification(db, brain, request, case):
+        """A qualification case is readable only after its qualification claim was consumed."""
+        if case['split'] != 'qualification':
+            return
+        claim = IC.CaseStore._row(
+            db, 'improvement_qualification', brain, request.get('qualification_id')
+        )
+        usable = (
+            claim['status'] == 'consumed'
+            and claim['pins_hash'] == IM._hash(request['pins'])
+            and claim['case_set_id'] == request['case_set_id']
+        )
+        _ensure(usable, PermissionError('private_review_qualification_unavailable'))
+
+    def _live_targets(self, db, brain, request):
+        found = []
+        for wanted_id, wanted_generation in sorted(request['target_generations'].items()):
+            skill = self.assets._target(db, brain, wanted_id)
+            live = (
+                skill['kind'] == 'skill'
+                and skill['status'] == 'live'
+                and skill['generation'] == wanted_generation
+            )
+            _ensure(live, IM.ConflictError(_TARGET_CHANGED))
+            found.append(dict(skill))
+        return found
+
+    @staticmethod
+    def _snapshot(db, brain, snapshot_id):
+        """One case snapshot row, after checking its manifest still parses."""
+        stored = IC.CaseStore._row(db, 'improvement_snapshots', brain, snapshot_id)
+        _manifest(stored)
+        return dict(stored)
+
+    def _artifact_state(self, db, owner, trial_id, attempt):
+        brain = _brain(owner)
+        trial_row = TrialStore._row(db, brain, trial_id)
+        request = _request(json.loads(trial_row['request_json']))
+        _ensure(
+            IM._hash(request) == trial_row['request_hash'],
+            AssetUnavailable('private_review_trial_changed'),
+        )
+        self._check_lineage(db, brain, request, trial_id)
+        context, grant = self._context_and_grant(db, brain, request)
+        link = self._linked_association(db, brain, request, context)
+        contract = self._contract(db, brain, link)
+        case = IC.CaseStore._case(None, db, brain, request['case_set_id'], request['case_id'])
+        self._check_qualification(db, brain, request, case)
+        product = db.execute(_ARTIFACT_SQL, (trial_id, brain, attempt)).fetchone()
+        _ensure(product is not None, PermissionError('trial_product_unavailable'))
+        _ensure(product['path'] == contract['output']['path'], AssetUnavailable(_ARTIFACT_CHANGED))
+        snapshots = [self._snapshot(db, brain, ident) for ident in case['snapshot_ids']]
+        targets = self._live_targets(db, brain, request)
         return {
             'trial_id': trial_id,
-            'request_hash': trial['request_hash'],
+            'request_hash': trial_row['request_hash'],
             'request': request,
             'context': dict(context),
             'grant': dict(grant),
-            'association': association,
-            'contract': contract_value,
+            'association': link,
+            'contract': contract,
             'case': case,
-            'artifact': dict(artifact),
+            'artifact': dict(product),
             'snapshots': snapshots,
             'targets': targets,
         }
 
-    def _source_observation(self, principal, state, binding):
-        refs = {json.loads(row['manifest_json'])['source_ref'] for row in state['snapshots']}
-        inventory = validate_inventory(
-            [entry for entry in binding['fixture_inventory'] if entry['source_ref'] in refs]
+    def _source_observation(self, owner, state, decoded):
+        """Observe the case fixtures and target skills now; the answer must not drift."""
+        source_refs = {json.loads(row['manifest_json'])['source_ref'] for row in state['snapshots']}
+        wanted = [
+            entry for entry in decoded['fixture_inventory'] if entry['source_ref'] in source_refs
+        ]
+        frozen = validate_inventory(wanted)
+        _ensure(
+            {entry['source_ref'] for entry in frozen} == source_refs,
+            PermissionError('private_review_fixture_unavailable'),
         )
-        if {entry['source_ref'] for entry in inventory} != refs:
-            raise PermissionError('private_review_fixture_unavailable')
-        self.fixtures(principal, sorted(refs), frozen_inventory=inventory)
-        targets = [{key: row[key] for key in TARGET_FIELDS} for row in state['targets']]
-        if targets != sorted(binding['targets'], key=lambda row: row['id']):
-            raise IM.ConflictError('private_review_target_changed')
-        observed = {row['id']: self.skills.observe(principal, row)[0] for row in state['targets']}
-        return observed
+        self.fixtures(owner, sorted(source_refs), frozen_inventory=frozen)
+        current = [{field: row[field] for field in TARGET_FIELDS} for row in state['targets']]
+        bound = sorted(decoded['targets'], key=lambda row: row['id'])
+        _ensure(current == bound, IM.ConflictError(_TARGET_CHANGED))
+        return {row['id']: self.skills.observe(owner, row)[0] for row in state['targets']}
 
-    def artifact(self, principal, trial_id, attempt):
-        brain = _brain(principal)
+    def _fixture_facts(self, brain, state, artifact_bytes):
+        """Every fixture of the case as exact text, within the private review byte budget."""
+        facts = []
+        total = artifact_bytes
+        for row in state['snapshots']:
+            described = json.loads(row['manifest_json'])
+            body = self.blobs.read(brain, row['fixture_hash'])
+            total += len(body)
+            _ensure(total <= MAX_PRIVATE_REVIEW_BYTES, AssetUnavailable('private_review_too_large'))
+            fact = {field: described[field] for field in _FIXTURE_FACTS}
+            fact['fixture_hash'] = row['fixture_hash']
+            fact['byte_size'] = len(body)
+            fact['text'] = _text(body)
+            facts.append(fact)
+        return facts
+
+    def artifact(self, owner, trial_id, attempt):
+        brain = _brain(owner)
         identifier(trial_id)
-        if type(attempt) is not int or not 1 <= attempt < 2**63:
-            raise ValueError('invalid_trial_attempt')
-        if IM._schema_version(self.store) < 3:
-            raise PermissionError('trial_product_unavailable')
-        from cryptography.fernet import InvalidToken
+        valid_attempt = type(attempt) is int and 1 <= attempt < 2**63
+        _ensure(valid_attempt, ValueError('invalid_trial_attempt'))
+        _ensure(IM._schema_version(self.store) >= 3, PermissionError('trial_product_unavailable'))
+        from cryptography import fernet
 
         try:
-            with closing(self.store._conn()) as connection:
-                connection.execute('BEGIN')
-                state = self._artifact_state(connection, principal, trial_id, attempt)
-                binding = HostContextRecords(self.assets)._decode(state['context'])
+            with self._reading() as db:
+                state = self._artifact_state(db, owner, trial_id, attempt)
+                decoded = HostContextRecords(self.assets)._decode(state['context'])
                 authorize_case(
-                    connection,
+                    db,
                     brain,
                     state['request'],
-                    binding['fixture_inventory'],
+                    decoded['fixture_inventory'],
                     blobs=self.blobs,
-                    baseline_content=binding['capture']['baseline_context']['content'],
+                    baseline_content=decoded['capture']['baseline_context']['content'],
                 )
-            observed = self._source_observation(principal, state, binding)
-            # Reuse the existing exact encrypted-product reader, with its hash/size checks.
-            raw = TrialProducts(TrialStore(self.assets)).artifact(principal, trial_id, attempt)
-            if (
-                hashlib.sha256(raw).hexdigest() != state['artifact']['content_hash']
-                or len(raw) != state['artifact']['byte_size']
-            ):
-                raise AssetUnavailable('private_review_artifact_changed')
-            facts, total = [], len(raw)
-            for snapshot in state['snapshots']:
-                manifest = json.loads(snapshot['manifest_json'])
-                content = self.blobs.read(brain, snapshot['fixture_hash'])
-                total += len(content)
-                if total > MAX_PRIVATE_REVIEW_BYTES:
-                    raise AssetUnavailable('private_review_too_large')
-                facts.append(
-                    {
-                        key: manifest[key]
-                        for key in (
-                            'source_ref',
-                            'source_version',
-                            'timezone',
-                            'data_period',
-                            'cutoff',
-                            'schema',
-                        )
-                    }
-                    | {
-                        'fixture_hash': snapshot['fixture_hash'],
-                        'byte_size': len(content),
-                        'text': _text(content),
-                    }
-                )
-            if self._source_observation(principal, state, binding) != observed:
-                raise IM.ConflictError('private_review_authority_changed')
-            with closing(self.store._conn()) as connection:
-                connection.execute('BEGIN')
-                if self._artifact_state(connection, principal, trial_id, attempt) != state:
-                    raise IM.ConflictError('private_review_authority_changed')
+            seen = self._source_observation(owner, state, decoded)
+            # The existing exact reader of encrypted products, with its own hash and size checks.
+            product_bytes = TrialProducts(TrialStore(self.assets)).artifact(
+                owner, trial_id, attempt
+            )
+            stored = state['artifact']
+            same_bytes = (
+                hashlib.sha256(product_bytes).hexdigest() == stored['content_hash']
+                and len(product_bytes) == stored['byte_size']
+            )
+            _ensure(same_bytes, AssetUnavailable(_ARTIFACT_CHANGED))
+            facts = self._fixture_facts(brain, state, len(product_bytes))
+            _ensure(self._source_observation(owner, state, decoded) == seen, _changed())
+            with self._reading() as db:
+                again = self._artifact_state(db, owner, trial_id, attempt)
+                _ensure(again == state, _changed())
             return {
                 'trial_id': trial_id,
                 'attempt': attempt,
-                'artifact': _exact(raw),
+                'artifact': _exact(product_bytes),
                 'task': state['case']['task'],
                 'contract': IC.public_contract(state['contract']),
                 'fixtures': facts,
             }
-        except InvalidToken as error:
-            raise AssetUnavailable('private_review_blob_unavailable') from error
+        except fernet.InvalidToken as error:
+            raise AssetUnavailable(_BLOB_UNAVAILABLE) from error

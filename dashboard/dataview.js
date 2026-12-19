@@ -1,683 +1,1084 @@
-/* dataview.js - Dataview LITE cho NAOTA (cam hung obsidian-dataview + obsidian-tasks).
-   Khoi ```dataview trong note/chat duoc chat-render.js do thanh <div class="nt-dataview"
-   data-dv-q="...">; file nay tu phat hien (MutationObserver), tai chi muc note tu
-   /files/mdindex roi CHAY TRUY VAN NGAY TREN TRINH DUYET va ve ket qua.
-
-   Ho tro (tap con hay dung nhat cua ngon ngu dataview):
-   - TASK | LIST | TABLE [WITHOUT ID] cot1, cot2 AS "Ten"
-   - FROM "thu-muc" | #tag  (ket hop AND / OR, phu dinh - hoac !)
-   - WHERE <bieu thuc>: !completed, due <= date(today), status = "doing",
-     contains(text, "goi"), contains(tags, "#ban-hang"), ket hop AND/OR/(..)
-   - SORT <truong> [ASC|DESC], LIMIT n. GROUP BY file.link (TASK von nhom theo file).
-   Chua ho tro: dataviewjs, FLATTEN, dur(...), lien ket [[..]] trong FROM.
-
-   Task trong ket qua TICK DUOC: goi POST /files/taskcheck ghi thang vao file goc
-   (kem expect de chong ghi de khi file da doi). Cac dau Obsidian Tasks (ngay han,
-   ngay du kien, ngay bat dau, ngay hoan thanh, do uu tien) da duoc server boc san
-   trong chi muc, file nay chi HIEN THI - khong tu doc dau tu markdown tho.
-
-   Ghi chu: KHONG dung ky tu em dash o bat ky dau. */
+/*
+ * dataview.js: a small query engine for ```dataview and ```tasks blocks in notes and chat.
+ *
+ * chat-render.js turns such a fence into <div class="nt-dataview" data-dv-q="...">. This file notices
+ * those blocks (MutationObserver), fetches the note index from /files/mdindex, runs the query in the
+ * browser and draws the result.
+ *
+ * What the query language covers (the commonly used part of Dataview):
+ *   TASK | LIST | TABLE [WITHOUT ID] expr1, expr2 AS "Name"
+ *   FROM "folder" | #tag, joined with AND / OR, negated with - or !
+ *   WHERE expr, for example !completed, due <= date(today), status = "doing",
+ *         contains(text, "call"), contains(tags, "#sales"), with AND / OR / ( )
+ *   SORT field [ASC|DESC], LIMIT n, GROUP BY file.link (tasks are grouped by file anyway)
+ * Not covered: dataviewjs, FLATTEN, dur(...), [[links]] in FROM.
+ *
+ * Tasks in a result can be ticked: POST /files/taskcheck writes into the source file, sending the
+ * line it expects so a file that changed meanwhile is not overwritten. The Obsidian Tasks markers
+ * (due, scheduled, start, done dates, priority) are parsed by the server into the index; this file
+ * only shows them.
+ *
+ * No em dash anywhere in this file.
+ */
 (function () {
-  "use strict";
+	'use strict';
 
-  // Chữ hiện ra lấy từ từ điển. Trong trình duyệt là window.t (i18n/index.js nạp trước mọi
-  // module này); dưới node - nơi test require() thẳng file này - `window` CHƯA KHAI BÁO nên
-  // đọc window.t là ReferenceError chứ không phải undefined, phải hỏi bằng typeof. Ở đó đọc
-  // thẳng vi.json để hàm vẫn trả về chữ thật, không phải mã khoá trần.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// Text comes from the dictionary. In the browser that is window.t (i18n/index.js loads first).
+	// Under node, where the tests require() this file, `window` is not declared at all, so reading it
+	// would throw: ask with typeof, and read vi.json directly so the result is still real text.
+	function tw(key, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		try {
+			var text = require('./i18n/vi.json')[key] || key;
+			return String(text).replace(/\{(\w+)\}/g, function (whole, name) {
+				return vars && vars[name] != null ? String(vars[name]) : whole;
+			});
+		} catch (e) {
+			return key;
+		}
+	}
 
-  // File này chạy hai chế độ: trong trình duyệt và dưới node (test require nó).
-  // Dưới node không có window nên không có ic() - trả về chuỗi rỗng để phần logic
-  // vẫn test được mà không phải kéo cả tầng icon vào. Trong trình duyệt thì
-  // icons.js đã nạp trước (index.html bảo đảm thứ tự, có test canh) nên lấy
-  // được hàm thật.
-  var ic = (typeof window !== "undefined" && window.ic) ? window.ic : function () { return ""; };
+	// icons.js is loaded before this file in the page (index.html keeps the order). Under node there
+	// is no icon layer, so icons are empty strings and the logic stays testable.
+	var hasWindow = typeof window !== 'undefined';
+	var ic =
+		hasWindow && window.ic
+			? window.ic
+			: function () {
+					return '';
+				};
 
-  function esc(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function brainPath() {
-    try { return (typeof window !== "undefined" && window.currentBrainPath) ? (window.currentBrainPath() || "brain") : "brain"; }
-    catch (e) { return "brain"; }
-  }
-  function todayIso(shift) {
-    var d = new Date();
-    if (shift) d.setDate(d.getDate() + shift);
-    var m = d.getMonth() + 1, day = d.getDate();
-    return d.getFullYear() + "-" + (m < 10 ? "0" : "") + m + "-" + (day < 10 ? "0" : "") + day;
-  }
+	var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function esc(value) {
+		var text = String(value == null ? '' : value);
+		return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
+	}
 
-  // ---------------------------------------------------------------- chi muc note
-  // 2 tang tiet kiem: (1) trong IDX_TTL dung lai ket qua khong hoi server; (2) het TTL
-  // van hoi nhung kem If-None-Match - khong note nao doi thi server tra 304 rong (khoi
-  // gui lai ca cuc JSON), minh dung lai ban da giu. Cache tach theo brain + pham vi scope.
-  var idxCache = {};   // key -> { t, p, etag, data }
-  var IDX_TTL = 15000;
-  function loadIndex(scope) {
-    var b = brainPath(), now = Date.now();
-    var key = b + "||" + (scope && scope.length ? scope.slice().sort().join("|") : "*");
-    var c = idxCache[key];
-    if (c && c.p && now - c.t < IDX_TTL) return c.p;
-    var url = "/files/mdindex?brain=" + encodeURIComponent(b) +
-      (scope || []).map(function (s) { return "&path=" + encodeURIComponent(s); }).join("");
-    var headers = {};
-    if (c && c.etag) headers["If-None-Match"] = c.etag;
-    var entry = { t: now, p: null, etag: c && c.etag, data: c && c.data };
-    entry.p = fetch(url, { headers: headers, cache: "no-store" })
-      .then(function (r) {
-        if (r.status === 304 && entry.data) return entry.data;   // khong doi: dung ban cu
-        if (!r.ok) return entry.data || { files: [] };
-        return r.json().then(function (d) {
-          entry.etag = (d && d.etag) || r.headers.get("ETag") || "";
-          entry.data = d;
-          return d;
-        });
-      })
-      .catch(function () { return entry.data || { files: [] }; });
-    idxCache[key] = entry;
-    return entry.p;
-  }
-  // Du lieu vua doi (vd tick task): giu etag/data nhung ep lan render sau HOI LAI server
-  function dropCache() {
-    for (var k in idxCache) if (idxCache[k]) idxCache[k].t = 0;
-  }
-  // Suy pham vi quet tu FROM: moi nhanh OR deu phai co it nhat 1 thu muc DUONG thi moi
-  // khoanh vung duoc (nhanh chi co #tag phai quet ca brain). Ket qua la TAP CHA du dung:
-  // matchFrom van loc chinh xac tren client sau do.
-  function fromScope(from) {
-    if (!from || !from.or) return null;
-    var out = [], seenF = {};
-    for (var g = 0; g < from.or.length; g++) {
-      var pos = from.or[g].filter(function (a) { return a.kind === "folder" && !a.neg && a.v; });
-      if (!pos.length) return null;
-      pos.forEach(function (a) { if (!seenF[a.v]) { seenF[a.v] = 1; out.push(a.v); } });
-    }
-    return out.length ? out : null;
-  }
+	function brainPath() {
+		try {
+			if (typeof window === 'undefined' || !window.currentBrainPath) return 'brain';
+			return window.currentBrainPath() || 'brain';
+		} catch (e) {
+			return 'brain';
+		}
+	}
 
-  // ---------------------------------------------------------------- parse truy van
-  function splitTop(s, sep) {
-    // tach theo sep (1 ky tu) o TANG NGOAI CUNG (khong tach trong "..", '..', (..))
-    var out = [], cur = "", depth = 0, quote = null;
-    for (var i = 0; i < s.length; i++) {
-      var ch = s[i];
-      if (quote) { cur += ch; if (ch === quote && s[i - 1] !== "\\") quote = null; continue; }
-      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
-      if (ch === "(") depth++;
-      if (ch === ")") depth--;
-      if (ch === sep && depth === 0) { out.push(cur); cur = ""; continue; }
-      cur += ch;
-    }
-    if (cur.trim()) out.push(cur);
-    return out.map(function (x) { return x.trim(); }).filter(Boolean);
-  }
-  function parseQuery(src) {
-    var s = String(src == null ? "" : src).replace(/\r/g, "").trim();
-    if (!s) return { error: tw("dview.err.empty_query") };
-    var parts = s.split(/\b(FROM|WHERE|SORT|GROUP\s+BY|LIMIT|FLATTEN)\b/i);
-    var head = parts[0].trim();
-    var hm = /^(TASK|LIST|TABLE)\b([\s\S]*)$/i.exec(head);
-    if (!hm) return { error: tw("dview.err.unsupported_query") };
-    var q = { type: hm[1].toUpperCase(), columns: [], from: null, where: null,
-              sort: null, limit: 0, withoutId: false, warn: [] };
-    var rest = hm[2].replace(/\n/g, " ").trim();
-    if (/^WITHOUT\s+ID\b/i.test(rest)) { q.withoutId = true; rest = rest.replace(/^WITHOUT\s+ID\b/i, "").trim(); }
-    if (q.type === "TABLE" && rest) {
-      q.columns = splitTop(rest, ",").map(function (c) {
-        var am = /^([\s\S]+?)\s+AS\s+("(?:[^"]*)"|'(?:[^']*)'|\S+)\s*$/i.exec(c);
-        if (am) return { expr: am[1].trim(), name: am[2].replace(/^["']|["']$/g, "") };
-        return { expr: c.trim(), name: c.trim() };
-      });
-    }
-    for (var i = 1; i < parts.length; i += 2) {
-      var kw = parts[i].toUpperCase().replace(/\s+/g, " ");
-      var val = (parts[i + 1] || "").replace(/\n/g, " ").trim();
-      if (kw === "FROM") q.from = parseFrom(val);
-      else if (kw === "WHERE") q.where = val;
-      else if (kw === "SORT") q.sort = parseSort(val);
-      else if (kw === "LIMIT") q.limit = parseInt(val, 10) || 0;
-      else if (kw === "GROUP BY") q.group = val;          // TASK von da nhom theo file
-      else if (kw === "FLATTEN") q.warn.push(tw("dview.warn.flatten"));
-    }
-    if (q.from && q.from.error) return { error: q.from.error };
-    return q;
-  }
-  function parseFrom(val) {
-    if (!val) return null;
-    var orGroups = val.split(/\bOR\b/i).map(function (side) {
-      return side.split(/\bAND\b/i).map(function (atom) {
-        atom = atom.trim();
-        var neg = false;
-        while (atom[0] === "-" || atom[0] === "!") { neg = !neg; atom = atom.slice(1).trim(); }
-        var m = /^"([^"]*)"$|^'([^']*)'$/.exec(atom);
-        if (m) return { kind: "folder", v: (m[1] != null ? m[1] : m[2]).replace(/^\/+|\/+$/g, ""), neg: neg };
-        if (atom[0] === "#") return { kind: "tag", v: atom, neg: neg };
-        if (/^\[\[/.test(atom)) return { kind: "bad", v: atom };
-        return { kind: "bad", v: atom };
-      });
-    });
-    for (var g = 0; g < orGroups.length; g++)
-      for (var a = 0; a < orGroups[g].length; a++)
-        if (orGroups[g][a].kind === "bad")
-          return { error: tw("dview.err.from", { v: orGroups[g][a].v }) };
-    return { or: orGroups };
-  }
-  // ---------------------------------------------------------------- ngon ngu obsidian-tasks (khoi ```tasks)
-  // Dich TUNG DONG filter cua plugin Tasks sang bieu thuc WHERE noi bo (cac dong AND voi nhau,
-  // dung ngu nghia plugin goc) roi chay CHUNG engine voi dataview. Dong chua ho tro -> canh bao
-  // ro rang, cac dong con lai van chay. "happens" duoc xap xi bang "due".
-  var TASKS_PRIO = { highest: 0, high: 1, medium: 2, none: 3, low: 4, lowest: 5 };
-  var TASKS_FIELD = { due: "due", scheduled: "scheduled", starts: "start", start: "start",
-                      done: "done", created: "created", happens: "due" };
-  function tasksDateExpr(field, rel, when) {
-    var d = null;
-    if (/^today$/i.test(when)) d = "date(today)";
-    else if (/^tomorrow$/i.test(when)) d = "date(tomorrow)";
-    else if (/^yesterday$/i.test(when)) d = "date(yesterday)";
-    else if (/^\d{4}-\d{2}-\d{2}$/.test(when)) d = 'date("' + when + '")';
-    if (!d) return null;
-    if (rel === "before") return field + " < " + d;
-    if (rel === "after") return field + " > " + d;
-    return field + " = " + d;
-  }
-  function parseTasksQuery(src) {
-    var q = { type: "TASK", columns: [], from: null, where: null, sort: null, limit: 0,
-              withoutId: false, warn: [] };
-    var conds = [];
-    var IGNORE = /^(group by |hide |show |short mode$|full mode$|explain$|is recurring$|is not recurring$)/i;
-    String(src == null ? "" : src).replace(/\r/g, "").split("\n").forEach(function (line) {
-      line = line.trim();
-      if (!line || line[0] === "#") return;
-      var low = line.toLowerCase(), m;
-      if (low === "done") { conds.push("completed"); return; }
-      if (low === "not done") { conds.push("!completed"); return; }
-      if ((m = /^(due|scheduled|starts|start|done|created|happens)\s+(before|after|on)?\s*(.+)$/i.exec(line))) {
-        var e = tasksDateExpr(TASKS_FIELD[m[1].toLowerCase()], (m[2] || "on").toLowerCase(), m[3].trim());
-        if (e) { conds.push(e); return; }
-      }
-      if ((m = /^has\s+(due|scheduled|start|done|created)\s+date$/.exec(low))) { conds.push(TASKS_FIELD[m[1]]); return; }
-      if ((m = /^no\s+(due|scheduled|start|done|created)\s+date$/.exec(low))) { conds.push("!" + TASKS_FIELD[m[1]]); return; }
-      if ((m = /^description\s+(does not include|includes?)\s+(.+)$/i.exec(line))) {
-        var e2 = 'contains(text, "' + m[2].trim().replace(/"/g, "") + '")';
-        conds.push(/not/i.test(m[1]) ? "!" + e2 : e2); return;
-      }
-      if ((m = /^path\s+(does not include|includes?)\s+(.+)$/i.exec(line))) {
-        var e3 = 'contains(file.path, "' + m[2].trim().replace(/"/g, "") + '")';
-        conds.push(/not/i.test(m[1]) ? "!" + e3 : e3); return;
-      }
-      if ((m = /^tags?\s+(do(?:es)? not include|includes?)\s+(.+)$/i.exec(line))) {
-        var tg = m[2].trim().replace(/"/g, "");
-        if (tg[0] !== "#") tg = "#" + tg;
-        var e4 = 'contains(tags, "' + tg + '")';
-        conds.push(/not/i.test(m[1]) ? "!" + e4 : e4); return;
-      }
-      if ((m = /^priority\s+is\s+(above|below)?\s*(highest|high|medium|none|low|lowest)$/.exec(low))) {
-        var p = TASKS_PRIO[m[2]];
-        conds.push(m[1] === "above" ? "priority < " + p : m[1] === "below" ? "priority > " + p : "priority = " + p);
-        return;
-      }
-      if ((m = /^sort by\s+(\S+)(\s+reverse)?$/.exec(low))) {
-        var f = { due: "due", priority: "priority", description: "text", path: "file.path",
-                  scheduled: "scheduled", start: "start", done: "done", created: "created" }[m[1]];
-        if (f) { q.sort = { expr: f, desc: !!m[2] }; return; }
-      }
-      if ((m = /^limit(?:\s+to)?\s+(\d+)(?:\s+tasks?)?$/.exec(low))) { q.limit = parseInt(m[1], 10) || 0; return; }
-      if (IGNORE.test(low)) return;
-      q.warn.push(tw("dview.warn.skip_line") + ' "' + line + '"');
-    });
-    if (conds.length) q.where = conds.map(function (c) { return "(" + c + ")"; }).join(" AND ");
-    return q;
-  }
+	// Local date as YYYY-MM-DD, moved by `shift` days.
+	function todayIso(shift) {
+		var day = new Date();
+		if (shift) day.setDate(day.getDate() + shift);
+		var two = (n) => String(n).padStart(2, '0');
+		return day.getFullYear() + '-' + two(day.getMonth() + 1) + '-' + two(day.getDate());
+	}
 
-  function parseSort(val) {
-    var first = splitTop(val, ",")[0] || "";
-    var m = /^([\s\S]+?)(?:\s+(ASC|DESC))?$/i.exec(first.trim());
-    if (!m) return null;
-    return { expr: m[1].trim(), desc: /desc/i.test(m[2] || "") };
-  }
-  function matchFrom(from, f) {
-    if (!from) return true;
-    return from.or.some(function (group) {
-      return group.every(function (atom) {
-        var hit;
-        if (atom.kind === "folder") {
-          var p = f.path.toLowerCase(), fol = atom.v.toLowerCase();
-          hit = !fol || p === fol || p === fol + ".md" || p.indexOf(fol + "/") === 0;
-        } else {
-          var t = atom.v.toLowerCase();
-          hit = (f.tags || []).some(function (x) { return String(x).toLowerCase() === t; });
-        }
-        return atom.neg ? !hit : hit;
-      });
-    });
-  }
+	// ---------- the note index ----------
 
-  // ---------------------------------------------------------------- bieu thuc WHERE / SORT / cot TABLE
-  var TOK_RE = /"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|!=|>=|<=|=>|[()!,=<>]|-?\d+(?:\.\d+)?|#[A-Za-z0-9_\-\/\u00C0-\u1EF9]+|[A-Za-z_\u00C0-\u1EF9][\w.\-\u00C0-\u1EF9]*/g;
-  function tokenize(s) {
-    var out = [], m;
-    TOK_RE.lastIndex = 0;
-    while ((m = TOK_RE.exec(s)) !== null) out.push(m[0]);
-    return out;
-  }
-  // compile(exprText) -> ham (ctx) => gia tri. Nem Error khi cu phap sai.
-  function compile(src) {
-    var toks = tokenize(String(src || "")), pos = 0;
-    function peek() { return toks[pos]; }
-    function next() { return toks[pos++]; }
-    function expect(t) { if (next() !== t) throw new Error(tw("dview.err.missing_token", { tok: t, src: src })); }
-    function parseOr() {
-      var l = parseAnd();
-      while (peek() && /^(or)$/i.test(peek())) { next(); var r = parseAnd(); l = (function (a, b) { return function (c) { return truthy(a(c)) || truthy(b(c)); }; })(l, r); }
-      return l;
-    }
-    function parseAnd() {
-      var l = parseCmp();
-      while (peek() && /^(and)$/i.test(peek())) { next(); var r = parseCmp(); l = (function (a, b) { return function (c) { return truthy(a(c)) && truthy(b(c)); }; })(l, r); }
-      return l;
-    }
-    function parseCmp() {
-      var l = parseUnary();
-      var op = peek();
-      if (op === "=" || op === "!=" || op === ">" || op === "<" || op === ">=" || op === "<=") {
-        next();
-        var r = parseUnary();
-        return (function (a, b, o) {
-          return function (c) {
-            var x = a(c), y = b(c);
-            if (x == null || y == null) return o === "!=" ? x !== y : false;
-            if (typeof x === "number" || typeof y === "number") { x = Number(x); y = Number(y); }
-            else { x = String(x); y = String(y); }
-            if (o === "=") return x === y;
-            if (o === "!=") return x !== y;
-            if (o === ">") return x > y;
-            if (o === "<") return x < y;
-            if (o === ">=") return x >= y;
-            return x <= y;
-          };
-        })(l, r, op);
-      }
-      return l;
-    }
-    function parseUnary() {
-      if (peek() === "!") { next(); var v = parseUnary(); return function (c) { return !truthy(v(c)); }; }
-      return parseVal();
-    }
-    function parseVal() {
-      var t = next();
-      if (t == null) throw new Error(tw("dview.err.incomplete_expr", { src: src }));
-      if (t === "(") { var e = parseOr(); expect(")"); return e; }
-      if (t[0] === '"' || t[0] === "'") { var s = t.slice(1, -1); return function () { return s; }; }
-      if (/^-?\d/.test(t)) { var n = parseFloat(t); return function () { return n; }; }
-      if (t[0] === "#") { var tag = t; return function () { return tag; }; }
-      var low = t.toLowerCase();
-      if (peek() === "(") {
-        next();
-        if (low === "date") {
-          var arg = next();
-          expect(")");
-          if (/^["']/.test(arg)) { var dv = arg.slice(1, -1); return function () { return dv; }; }
-          var al = String(arg || "").toLowerCase();
-          return function () {
-            if (al === "today" || al === "now") return todayIso(0);
-            if (al === "tomorrow") return todayIso(1);
-            if (al === "yesterday") return todayIso(-1);
-            return al;
-          };
-        }
-        if (low === "contains") {
-          var a1 = parseOr(); expect(","); var a2 = parseOr(); expect(")");
-          return function (c) {
-            var hay = a1(c), needle = a2(c);
-            if (hay == null || needle == null) return false;
-            if (Array.isArray(hay)) return hay.some(function (x) { return String(x).toLowerCase() === String(needle).toLowerCase(); });
-            return String(hay).toLowerCase().indexOf(String(needle).toLowerCase()) >= 0;
-          };
-        }
-        if (low === "length") {
-          var la = parseOr(); expect(")");
-          return function (c) { var v2 = la(c); return v2 == null ? 0 : (Array.isArray(v2) ? v2.length : String(v2).length); };
-        }
-        throw new Error(tw("dview.err.unknown_func", { ten: t }));
-      }
-      // chuoi truong: a.b.c (this. tro ve chinh ctx)
-      var chain = t.split(".").filter(function (x) { return x && x.toLowerCase() !== "this"; });
-      return function (c) {
-        var cur = c;
-        for (var i = 0; i < chain.length; i++) {
-          if (cur == null || typeof cur !== "object") return undefined;
-          var k = chain[i];
-          cur = (k in cur) ? cur[k] : cur[k.toLowerCase()];
-        }
-        return cur;
-      };
-    }
-    var fn = parseOr();
-    if (pos < toks.length) throw new Error(tw("dview.err.extra_token", { tok: toks[pos], src: src }));
-    return fn;
-  }
-  function truthy(v) {
-    if (v == null || v === false || v === "" || v === 0) return false;
-    if (Array.isArray(v)) return v.length > 0;
-    return true;
-  }
-  function cmpVals(a, b) {
-    if (a == null && b == null) return 0;
-    if (a == null) return -1;
-    if (b == null) return 1;
-    if (typeof a === "number" && typeof b === "number") return a - b;
-    return String(a).localeCompare(String(b), "vi");
-  }
+	// Two savings. Within INDEX_FRESH_MS the last answer is reused without asking the server. After
+	// that the request carries If-None-Match, and when no note changed the server answers an empty 304
+	// and the copy we hold is used. One cache entry per brain and per folder scope.
+	var INDEX_FRESH_MS = 15000;
+	var EMPTY_INDEX = () => ({ files: [] });
+	var indexCache = {}; // key -> { t: asked at, p: promise, etag, data }
 
-  // ---------------------------------------------------------------- ngu canh danh gia
-  function fileCtx(f) {
-    return { name: f.name.replace(/\.md$/i, ""), path: f.path, folder: f.folder || "",
-             link: f.path, mtime: f.mtime || 0 };
-  }
-  function pageCtx(f) {
-    var ctx = {};
-    var fm = f.fm || {};
-    for (var k in fm) if (Object.prototype.hasOwnProperty.call(fm, k)) ctx[k] = fm[k];
-    ctx.file = fileCtx(f);
-    ctx.tags = f.tags || [];
-    return ctx;
-  }
-  function taskCtx(t, f) {
-    return { text: t.text, raw: t.raw, line: t.line, checked: !!t.checked,
-             completed: !!t.checked, fullyCompleted: !!t.checked, status: t.checked ? "x" : " ",
-             due: t.due || null, done: t.done || null, scheduled: t.scheduled || null,
-             start: t.start || null, created: t.created || null,
-             priority: (t.priority == null ? 3 : t.priority), tags: t.tags || [],
-             file: fileCtx(f), page: f.fm || {} };
-  }
+	function indexUrl(brain, scope) {
+		var query = '?brain=' + encodeURIComponent(brain);
+		(scope || []).forEach((folder) => {
+			query += '&path=' + encodeURIComponent(folder);
+		});
+		return '/files/mdindex' + query;
+	}
 
-  // ---------------------------------------------------------------- chay truy van -> HTML
-  function fileLinkHtml(path, label) {
-    var name = label || String(path).split("/").pop().replace(/\.md$/i, "");
-    return '<a class="nt-floc dv-flink" href="#open=' + esc(encodeURIComponent(path)) +
-      '" data-vault-path="' + esc(path) + '" title="' + esc(path) + '">' + esc(name) + "</a>";
-  }
-  // Do uu tien -> [ten icon, lop mau]. Cung thang mau voi trang Viec (Kanban):
-  // cang gap cang do, cang thap cang mo di cho khoi tranh chu y.
-  var PRIO_ICON = {
-    0: ["chevrons-up", "ic-err"],
-    1: ["chevron-up", "ic-err"],
-    2: ["chevron-up", "ic-warn"],
-    4: ["chevron-down", "ic-dim"],
-    5: ["chevrons-down", "ic-dim"],
-  };
-  function taskItemHtml(t, f) {
-    var badges = "";
-    if (t.priority != null && t.priority !== 3 && PRIO_ICON[t.priority])
-      badges += ' <span class="dv-badge dv-prio">' + ic(PRIO_ICON[t.priority][0], { cls: PRIO_ICON[t.priority][1] }) + "</span>";
-    if (t.due) {
-      var over = !t.checked && t.due < todayIso(0);
-      badges += ' <span class="dv-badge dv-due' + (over ? " dv-over" : "") + '">' + ic("calendar") + " " + esc(t.due) + "</span>";
-    }
-    if (t.scheduled) badges += ' <span class="dv-badge">' + ic("hourglass") + " " + esc(t.scheduled) + "</span>";
-    if (t.done) badges += ' <span class="dv-badge dv-donedate">' + ic("circle-check", { cls: "ic-ok" }) + " " + esc(t.done) + "</span>";
-    return '<li class="dv-task' + (t.checked ? " task-done" : "") + '">' +
-      '<input type="checkbox" class="md-cb dv-cb" data-dv-path="' + esc(f.path) +
-      '" data-dv-line="' + (t.line || 0) + '" data-dv-raw="' + esc(encodeURIComponent(String(t.raw || "").trim())) + '"' +
-      (t.checked ? " checked" : "") + '><span class="dv-ttext">' + esc(t.text || "") + badges + "</span></li>";
-  }
-  function emptyHtml() { return '<div class="dv-empty">' + esc(tw("dview.rong_khong_khop")) + "</div>"; }
-  function execQuery(q, files) {
-    var pages = files.filter(function (f) { return matchFrom(q.from, f); });
-    var whereFn = q.where ? compile(q.where) : null;
-    var sortFn = q.sort ? compile(q.sort.expr) : null;
-    var html = "";
-    if (q.type === "TASK") {
-      var rows = [];
-      pages.forEach(function (f) {
-        (f.tasks || []).forEach(function (t) {
-          var ctx = taskCtx(t, f);
-          if (whereFn && !truthy(whereFn(ctx))) return;
-          rows.push({ t: t, f: f, ctx: ctx });
-        });
-      });
-      if (sortFn) rows.sort(function (a, b) { return (q.sort.desc ? -1 : 1) * cmpVals(sortFn(a.ctx), sortFn(b.ctx)); });
-      if (q.limit > 0) rows = rows.slice(0, q.limit);
-      if (!rows.length) return emptyHtml();
-      var groups = [], byPath = {};
-      rows.forEach(function (r) {
-        var g = byPath[r.f.path];
-        if (!g) { g = { f: r.f, rows: [] }; byPath[r.f.path] = g; groups.push(g); }
-        g.rows.push(r);
-      });
-      var done = rows.filter(function (r) { return r.t.checked; }).length;
-      html += '<div class="dv-count">' + tw("dview.count_tasks", { so: rows.length, xong: done }) + "</div>";
-      groups.forEach(function (g) {
-        html += '<div class="dv-group"><div class="dv-ghead">' + fileLinkHtml(g.f.path) + "</div><ul class=\"dv-tasks\">" +
-          g.rows.map(function (r) { return taskItemHtml(r.t, r.f); }).join("") + "</ul></div>";
-      });
-      return html;
-    }
-    // LIST / TABLE: don vi = trang (note)
-    var prows = pages.map(function (f) { return { f: f, ctx: pageCtx(f) }; });
-    if (whereFn) prows = prows.filter(function (r) { return truthy(whereFn(r.ctx)); });
-    if (sortFn) prows.sort(function (a, b) { return (q.sort.desc ? -1 : 1) * cmpVals(sortFn(a.ctx), sortFn(b.ctx)); });
-    else prows.sort(function (a, b) { return cmpVals(a.ctx.file.name.toLowerCase(), b.ctx.file.name.toLowerCase()); });
-    if (q.limit > 0) prows = prows.slice(0, q.limit);
-    if (!prows.length) return emptyHtml();
-    if (q.type === "LIST") {
-      return '<div class="dv-count">' + prows.length + ' note</div><ul class="dv-list">' +
-        prows.map(function (r) { return "<li>" + fileLinkHtml(r.f.path) + "</li>"; }).join("") + "</ul>";
-    }
-    // TABLE
-    var cols = q.columns.map(function (c) { return { name: c.name, fn: compile(c.expr) }; });
-    var th = (q.withoutId ? "" : "<th>File</th>") +
-      cols.map(function (c) { return "<th>" + esc(c.name) + "</th>"; }).join("");
-    var trs = prows.map(function (r) {
-      var tds = (q.withoutId ? "" : "<td>" + fileLinkHtml(r.f.path) + "</td>") +
-        cols.map(function (c) {
-          var v = c.fn(r.ctx);
-          if (v == null || v === "") return "<td>-</td>";
-          if (Array.isArray(v)) v = v.join(", ");
-          return "<td>" + esc(v) + "</td>";
-        }).join("");
-      return "<tr>" + tds + "</tr>";
-    }).join("");
-    return '<div class="dv-count">' + prows.length + ' note</div>' +
-      '<div class="dv-tablewrap md-tablewrap"><table class="md-table dv-table"><thead><tr>' + th + "</tr></thead><tbody>" + trs + "</tbody></table></div>";
-  }
+	function loadIndex(scope) {
+		var brain = brainPath();
+		var now = Date.now();
+		var scopeKey = scope && scope.length ? scope.slice().sort().join('|') : '*';
+		var key = brain + '||' + scopeKey;
+		var held = indexCache[key];
+		if (held && held.p && now - held.t < INDEX_FRESH_MS) return held.p;
+		var headers = {};
+		if (held && held.etag) headers['If-None-Match'] = held.etag;
+		var entry = { t: now, p: null, etag: held && held.etag, data: held && held.data };
+		var fallback = () => entry.data || EMPTY_INDEX();
+		entry.p = fetch(indexUrl(brain, scope), { headers: headers, cache: 'no-store' })
+			.then((reply) => {
+				// 304: nothing changed, keep the copy.
+				if (reply.status === 304 && entry.data) return entry.data;
+				if (!reply.ok) return fallback();
+				return reply.json().then((index) => {
+					entry.etag = (index && index.etag) || reply.headers.get('ETag') || '';
+					entry.data = index;
+					return index;
+				});
+			})
+			.catch(fallback);
+		indexCache[key] = entry;
+		return entry.p;
+	}
 
-  // ---------------------------------------------------------------- ve khoi
-  function errHtml(msg, q) {
-    return '<div class="dv-err">' + ic("triangle-alert", { cls: "ic-warn" }) + " " + esc(msg) + '</div><pre class="dv-src">' + esc(q) + "</pre>";
-  }
-  function run(el) {
-    el.setAttribute("data-dv-done", "1");
-    var body = el.querySelector(".nt-dv-body") || el;
-    var lang = (el.getAttribute("data-dv-lang") || "dataview").toLowerCase();
-    var q = el.getAttribute("data-dv-q") || "";
-    try { q = decodeURIComponent(q); } catch (e) {}
-    if (lang === "dataviewjs") {
-      body.innerHTML = errHtml(tw("dview.err.dataviewjs"), q);
-      return;
-    }
-    var pq = lang === "tasks" ? parseTasksQuery(q) : parseQuery(q);
-    if (pq.error) { body.innerHTML = errHtml(pq.error, q); return; }
-    // Khoi ra danh sach viec -> gan nut "+ Việc" (them nhanh vao Task Inbox) len dau khoi
-    if (pq.type === "TASK") {
-      var head = el.querySelector(".nt-dv-head");
-      if (head && !head.querySelector(".dv-add")) {
-        var ab = document.createElement("button");
-        ab.type = "button"; ab.className = "dv-add"; ab.textContent = tw("dview.add_task_btn");
-        ab.title = tw("dview.add_task_title");
-        head.appendChild(ab);
-      }
-    }
-    loadIndex(fromScope(pq.from)).then(function (idx) {
-      if (!el.isConnected) return;
-      try {
-        var html = execQuery(pq, (idx && idx.files) || []);
-        if (pq.warn && pq.warn.length)
-          html = '<div class="dv-warn">' + esc(pq.warn.join(" · ")) + "</div>" + html;
-        body.innerHTML = html;
-      } catch (err) {
-        body.innerHTML = errHtml(tw("dview.err.run", { loi: (err && err.message || err) }), q);
-      }
-    });
-  }
-  // Nut "+ Việc": form mini (noi dung + han) ngay tren khoi, POST /files/taskadd ->
-  // viec roi vao "<thu muc Dashboard>/Task Inbox.md", xong lam moi MOI khoi tren trang.
-  function submitAdd(el) {
-    if (!el) return;
-    var form = el.querySelector(".dv-addform");
-    if (!form) return;
-    var ti = form.querySelector(".dv-add-text"), di = form.querySelector(".dv-add-date");
-    var go = form.querySelector(".dv-add-go");
-    var text = (ti.value || "").trim();
-    if (!text) { ti.focus(); return; }
-    var fd = new FormData();
-    fd.append("brain", brainPath());
-    fd.append("text", text);
-    fd.append("due", di.value || "");
-    go.disabled = true; go.textContent = "…";
-    fetch("/files/taskadd", { method: "POST", body: fd })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
-      .then(function (d) {
-        go.disabled = false; go.textContent = tw("proj.add");
-        if (d && d.ok) {
-          ti.value = ""; di.value = "";
-          form.classList.remove("open");
-          dropCache();
-          document.querySelectorAll(".nt-dataview[data-dv-done]").forEach(function (x) {
-            x.removeAttribute("data-dv-done");   // viec moi co the khop query cua khoi khac
-          });
-          scheduleScan();
-        } else {
-          go.innerHTML = ic("triangle-alert", { cls: "ic-warn" }); go.title = (d && d.error) || tw("dview.add_failed");
-          setTimeout(function () { go.textContent = tw("proj.add"); }, 1600);
-        }
-      })
-      .catch(function () {
-        go.disabled = false; go.innerHTML = ic("triangle-alert", { cls: "ic-warn" });
-        setTimeout(function () { go.textContent = tw("proj.add"); }, 1600);
-      });
-  }
+	// Data just changed (a task was ticked): keep etag and data, but make the next draw ask again.
+	function dropCache() {
+		Object.keys(indexCache).forEach((key) => {
+			if (indexCache[key]) indexCache[key].t = 0;
+		});
+	}
 
-  var scanTimer = null;
-  function scheduleScan() {
-    if (scanTimer) return;
-    scanTimer = setTimeout(function () {
-      scanTimer = null;
-      document.querySelectorAll(".nt-dataview:not([data-dv-done])").forEach(run);
-    }, 60);
-  }
+	// The folders worth asking the server for, read from FROM. Every OR branch needs at least one
+	// positive folder for that; a branch made only of tags has to scan the whole brain (null). The
+	// answer is a superset: matchFrom still filters exactly on this side.
+	function fromScope(from) {
+		if (!from || !from.or) return null;
+		var folders = [];
+		var listed = {};
+		for (var branch of from.or) {
+			var positive = branch.filter((atom) => atom.kind === 'folder' && !atom.neg && atom.v);
+			if (positive.length === 0) return null;
+			positive.forEach((atom) => {
+				if (atom.v in listed) return;
+				listed[atom.v] = 1;
+				folders.push(atom.v);
+			});
+		}
+		return folders.length ? folders : null;
+	}
 
-  // ---------------------------------------------------------------- wiring (chi khi co DOM)
-  if (typeof document !== "undefined") {
-    var mo = new MutationObserver(scheduleScan);
-    var boot = function () {
-      mo.observe(document.body, { childList: true, subtree: true });
-      scheduleScan();
-    };
-    if (document.body) boot(); else document.addEventListener("DOMContentLoaded", boot);
+	// ---------- parsing a query ----------
 
-    // Tick task trong ket qua dataview: ghi thang vao FILE GOC qua /files/taskcheck.
-    document.addEventListener("click", function (e) {
-      var cb = e.target;
-      if (!cb || cb.tagName !== "INPUT" || cb.type !== "checkbox" ||
-          !(cb.classList && cb.classList.contains("dv-cb"))) return;
-      var want = cb.checked ? 1 : 0;
-      var raw = cb.getAttribute("data-dv-raw") || "";
-      try { raw = decodeURIComponent(raw); } catch (err) {}
-      var fd = new FormData();
-      fd.append("brain", brainPath());
-      fd.append("path", cb.getAttribute("data-dv-path") || "");
-      fd.append("line", cb.getAttribute("data-dv-line") || "0");
-      fd.append("checked", String(want));
-      fd.append("expect", raw);
-      cb.disabled = true;
-      fetch("/files/taskcheck", { method: "POST", body: fd })
-        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }).catch(function () { return { ok: false, d: {} }; }); })
-        .then(function (res) {
-          cb.disabled = false;
-          var li = cb.closest("li");
-          if (res.ok && res.d && res.d.ok) {
-            cb.setAttribute("data-dv-raw", encodeURIComponent(String(res.d.raw || "").trim()));
-            if (res.d.line) cb.setAttribute("data-dv-line", String(res.d.line));
-            if (cb.checked) cb.setAttribute("checked", ""); else cb.removeAttribute("checked");
-            if (li) li.classList.toggle("task-done", cb.checked);
-            dropCache();   // so lieu da doi, lan render sau lay ban moi
-          } else {
-            cb.checked = !cb.checked;   // hoan tac
-            if (li) { li.classList.add("dv-failed"); setTimeout(function () { li.classList.remove("dv-failed"); }, 1600); }
-            cb.title = (res.d && res.d.error) || tw("dview.save_failed");
-          }
-        })
-        .catch(function () {
-          cb.disabled = false; cb.checked = !cb.checked;
-          cb.title = tw("dview.offline");
-        });
-    });
+	// Split on a one-character separator at the outer level only: never inside "..", '..' or ( ).
+	function splitTop(text, separator) {
+		var pieces = [];
+		var piece = '';
+		var depth = 0;
+		var openQuote = null;
+		for (var i = 0; i < text.length; i++) {
+			var ch = text[i];
+			if (openQuote) {
+				piece += ch;
+				if (ch === openQuote && text[i - 1] !== '\\') openQuote = null;
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				openQuote = ch;
+				piece += ch;
+				continue;
+			}
+			if (ch === '(') depth += 1;
+			else if (ch === ')') depth -= 1;
+			else if (ch === separator && depth === 0) {
+				pieces.push(piece);
+				piece = '';
+				continue;
+			}
+			piece += ch;
+		}
+		if (piece.trim()) pieces.push(piece);
+		return pieces.map((p) => p.trim()).filter(Boolean);
+	}
 
-    // Nut "+ Việc" tren dau khoi: bat/tat form mini roi gui
-    document.addEventListener("click", function (e) {
-      var add = e.target.closest ? e.target.closest(".nt-dataview .dv-add") : null;
-      if (add) {
-        var el = add.closest(".nt-dataview");
-        var form = el.querySelector(".dv-addform");
-        if (!form) {
-          form = document.createElement("div");
-          form.className = "dv-addform";
-          form.setAttribute("contenteditable", "false");
-          form.innerHTML = '<input type="text" class="dv-add-text" placeholder="' +
-            esc(tw("dview.new_task_ph")) + '">' +
-            '<input type="date" class="dv-add-date" title="' +
-            esc(tw("dview.due_title")) + '">' +
-            '<button type="button" class="dv-add-go">' + esc(tw("proj.add")) + '</button>';
-          var head = el.querySelector(".nt-dv-head");
-          head.parentNode.insertBefore(form, head.nextSibling);
-        }
-        form.classList.toggle("open");
-        if (form.classList.contains("open")) { try { form.querySelector(".dv-add-text").focus(); } catch (err) {} }
-        return;
-      }
-      var go = e.target.closest ? e.target.closest(".nt-dataview .dv-add-go") : null;
-      if (go) { submitAdd(go.closest(".nt-dataview")); return; }
-    });
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" && e.target && e.target.classList &&
-          e.target.classList.contains("dv-add-text")) {
-        e.preventDefault(); e.stopPropagation();
-        submitAdd(e.target.closest(".nt-dataview"));
-      }
-    }, true);
+	function blankQuery(type) {
+		return {
+			type: type,
+			columns: [],
+			from: null,
+			where: null,
+			sort: null,
+			limit: 0,
+			withoutId: false,
+			warn: [],
+		};
+	}
 
-    // Link file trong ket qua dataview: dieu huong duoc CA khi nam trong editor dang sua
-    // (chat-render bo qua click trong contenteditable). Capture de chay truoc handler chung.
-    document.addEventListener("click", function (e) {
-      var a = e.target.closest ? e.target.closest(".nt-dataview a.nt-floc") : null;
-      if (!a) return;
-      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button > 0) return;
-      e.preventDefault(); e.stopPropagation();
-      var p = a.getAttribute("data-vault-path") || "";
-      if (!p) return;
-      if (a.closest("#noteEditor") && typeof window.NaotaOpenNote === "function") window.NaotaOpenNote(p);
-      else if (typeof window.NaotaEditFile === "function") window.NaotaEditFile(p);
-      else if (typeof window.NaotaOpenFiles === "function") window.NaotaOpenFiles(p);
-    }, true);
-  }
+	var CLAUSE_SPLIT = /\b(FROM|WHERE|SORT|GROUP\s+BY|LIMIT|FLATTEN)\b/i;
+	var COLUMN_ALIAS = /^([\s\S]+?)\s+AS\s+("(?:[^"]*)"|'(?:[^']*)'|\S+)\s*$/i;
 
-  if (typeof window !== "undefined") {
-    window.NaotaDataview = { run: run, parseQuery: parseQuery, execQuery: execQuery, dropCache: dropCache };
-  }
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { parseQuery: parseQuery, execQuery: execQuery, compile: compile,
-                       matchFrom: matchFrom, tokenize: tokenize, fromScope: fromScope,
-                       parseTasksQuery: parseTasksQuery };
-  }
+	function parseColumn(text) {
+		var alias = COLUMN_ALIAS.exec(text);
+		if (!alias) return { expr: text.trim(), name: text.trim() };
+		return { expr: alias[1].trim(), name: alias[2].replace(/^["']|["']$/g, '') };
+	}
+
+	function parseQuery(src) {
+		var text = String(src == null ? '' : src)
+			.replace(/\r/g, '')
+			.trim();
+		if (!text) return { error: tw('dview.err.empty_query') };
+		// Splitting with a capture group leaves [head, keyword, value, keyword, value, ...].
+		var chunks = text.split(CLAUSE_SPLIT);
+		var head = /^(TASK|LIST|TABLE)\b([\s\S]*)$/i.exec(chunks[0].trim());
+		if (!head) return { error: tw('dview.err.unsupported_query') };
+		var query = blankQuery(head[1].toUpperCase());
+		var afterType = head[2].replace(/\n/g, ' ').trim();
+		var withoutId = /^WITHOUT\s+ID\b/i;
+		if (withoutId.test(afterType)) {
+			query.withoutId = true;
+			afterType = afterType.replace(withoutId, '').trim();
+		}
+		if (query.type === 'TABLE' && afterType) {
+			query.columns = splitTop(afterType, ',').map(parseColumn);
+		}
+		for (var at = 1; at < chunks.length; at += 2) {
+			var keyword = chunks[at].toUpperCase().replace(/\s+/g, ' ');
+			var value = (chunks[at + 1] || '').replace(/\n/g, ' ').trim();
+			switch (keyword) {
+				case 'FROM':
+					query.from = parseFrom(value);
+					break;
+				case 'WHERE':
+					query.where = value;
+					break;
+				case 'SORT':
+					query.sort = parseSort(value);
+					break;
+				case 'LIMIT':
+					query.limit = parseInt(value, 10) || 0;
+					break;
+				case 'GROUP BY':
+					// TASK results are grouped by file already.
+					query.group = value;
+					break;
+				case 'FLATTEN':
+					query.warn.push(tw('dview.warn.flatten'));
+					break;
+			}
+		}
+		if (query.from && query.from.error) return { error: query.from.error };
+		return query;
+	}
+
+	function parseFromAtom(text) {
+		var atom = text.trim();
+		var negated = false;
+		while (atom[0] === '-' || atom[0] === '!') {
+			negated = !negated;
+			atom = atom.slice(1).trim();
+		}
+		var quoted = /^"([^"]*)"$|^'([^']*)'$/.exec(atom);
+		if (quoted) {
+			var folder = quoted[1] != null ? quoted[1] : quoted[2];
+			return { kind: 'folder', v: folder.replace(/^\/+|\/+$/g, ''), neg: negated };
+		}
+		if (atom[0] === '#') return { kind: 'tag', v: atom, neg: negated };
+		// Anything else, [[links]] included, is not supported.
+		return { kind: 'bad', v: atom };
+	}
+
+	function parseFrom(value) {
+		if (!value) return null;
+		var branches = value.split(/\bOR\b/i).map((side) => side.split(/\bAND\b/i).map(parseFromAtom));
+		for (var branch of branches) {
+			var bad = branch.find((atom) => atom.kind === 'bad');
+			if (bad) return { error: tw('dview.err.from', { v: bad.v }) };
+		}
+		return { or: branches };
+	}
+
+	// ---------- the Obsidian Tasks language (```tasks blocks) ----------
+
+	// Each filter line becomes a WHERE condition (the lines are ANDed, as in the plugin), and the result
+	// runs on the same engine as dataview. An unknown line becomes a clear warning while the other lines
+	// still apply. "happens" is approximated by the due date.
+	var TASKS_PRIORITY = { highest: 0, high: 1, medium: 2, none: 3, low: 4, lowest: 5 };
+	var TASKS_DATE_FIELD = {
+		due: 'due',
+		scheduled: 'scheduled',
+		starts: 'start',
+		start: 'start',
+		done: 'done',
+		created: 'created',
+		happens: 'due',
+	};
+	var TASKS_SORT_FIELD = {
+		due: 'due',
+		priority: 'priority',
+		description: 'text',
+		path: 'file.path',
+		scheduled: 'scheduled',
+		start: 'start',
+		done: 'done',
+		created: 'created',
+	};
+	var TASKS_IGNORED =
+		/^(group by |hide |show |short mode$|full mode$|explain$|is recurring$|is not recurring$)/i;
+	var NAMED_DAYS = {
+		today: 'date(today)',
+		tomorrow: 'date(tomorrow)',
+		yesterday: 'date(yesterday)',
+	};
+	var COMPARE_BY_RELATION = { before: ' < ', after: ' > ' };
+
+	function tasksDateExpr(field, relation, when) {
+		var named = when.toLowerCase();
+		var day = Object.prototype.hasOwnProperty.call(NAMED_DAYS, named) ? NAMED_DAYS[named] : null;
+		if (!day && /^\d{4}-\d{2}-\d{2}$/.test(when)) day = 'date("' + when + '")';
+		if (!day) return null;
+		return field + (COMPARE_BY_RELATION[relation] || ' = ') + day;
+	}
+
+	// contains(<field>, "<needle>"), negated when the verb says "not".
+	function containsCondition(field, verb, needle) {
+		var condition = 'contains(' + field + ', "' + needle + '")';
+		return /not/i.test(verb) ? '!' + condition : condition;
+	}
+
+	// One filter line: a condition string, an object for sort/limit, '' to skip it, or null when unknown.
+	function tasksLine(line, query) {
+		var lower = line.toLowerCase();
+		var found;
+		if (lower === 'done') return 'completed';
+		if (lower === 'not done') return '!completed';
+		found = /^(due|scheduled|starts|start|done|created|happens)\s+(before|after|on)?\s*(.+)$/i.exec(
+			line,
+		);
+		if (found) {
+			var field = TASKS_DATE_FIELD[found[1].toLowerCase()];
+			var dateCondition = tasksDateExpr(field, (found[2] || 'on').toLowerCase(), found[3].trim());
+			if (dateCondition) return dateCondition;
+		}
+		found = /^(has|no)\s+(due|scheduled|start|done|created)\s+date$/.exec(lower);
+		if (found) return (found[1] === 'no' ? '!' : '') + TASKS_DATE_FIELD[found[2]];
+		found = /^description\s+(does not include|includes?)\s+(.+)$/i.exec(line);
+		if (found) return containsCondition('text', found[1], found[2].trim().replace(/"/g, ''));
+		found = /^path\s+(does not include|includes?)\s+(.+)$/i.exec(line);
+		if (found) return containsCondition('file.path', found[1], found[2].trim().replace(/"/g, ''));
+		found = /^tags?\s+(do(?:es)? not include|includes?)\s+(.+)$/i.exec(line);
+		if (found) {
+			var tag = found[2].trim().replace(/"/g, '');
+			return containsCondition('tags', found[1], tag[0] === '#' ? tag : '#' + tag);
+		}
+		found = /^priority\s+is\s+(above|below)?\s*(highest|high|medium|none|low|lowest)$/.exec(lower);
+		if (found) {
+			var rank = TASKS_PRIORITY[found[2]];
+			if (found[1] === 'above') return 'priority < ' + rank;
+			if (found[1] === 'below') return 'priority > ' + rank;
+			return 'priority = ' + rank;
+		}
+		found = /^sort by\s+(\S+)(\s+reverse)?$/.exec(lower);
+		if (found && TASKS_SORT_FIELD[found[1]]) {
+			query.sort = { expr: TASKS_SORT_FIELD[found[1]], desc: !!found[2] };
+			return '';
+		}
+		found = /^limit(?:\s+to)?\s+(\d+)(?:\s+tasks?)?$/.exec(lower);
+		if (found) {
+			query.limit = parseInt(found[1], 10) || 0;
+			return '';
+		}
+		if (TASKS_IGNORED.test(lower)) return '';
+		return null;
+	}
+
+	function parseTasksQuery(src) {
+		var query = blankQuery('TASK');
+		var conditions = [];
+		var lines = String(src == null ? '' : src)
+			.replace(/\r/g, '')
+			.split('\n');
+		lines.forEach((raw) => {
+			var line = raw.trim();
+			if (!line || line[0] === '#') return;
+			var condition = tasksLine(line, query);
+			if (condition === null) query.warn.push(tw('dview.warn.skip_line') + ' "' + line + '"');
+			else if (condition) conditions.push(condition);
+		});
+		if (conditions.length) query.where = conditions.map((c) => '(' + c + ')').join(' AND ');
+		return query;
+	}
+
+	function parseSort(value) {
+		var first = (splitTop(value, ',')[0] || '').trim();
+		var parsed = /^([\s\S]+?)(?:\s+(ASC|DESC))?$/i.exec(first);
+		if (!parsed) return null;
+		return { expr: parsed[1].trim(), desc: /desc/i.test(parsed[2] || '') };
+	}
+
+	function atomHits(atom, file) {
+		if (atom.kind === 'folder') {
+			var path = file.path.toLowerCase();
+			var folder = atom.v.toLowerCase();
+			if (!folder || path === folder || path === folder + '.md') return true;
+			return path.indexOf(folder + '/') === 0;
+		}
+		var tag = atom.v.toLowerCase();
+		return (file.tags || []).some((t) => String(t).toLowerCase() === tag);
+	}
+
+	function matchFrom(from, file) {
+		if (!from) return true;
+		return from.or.some((branch) =>
+			branch.every((atom) => (atom.neg ? !atomHits(atom, file) : atomHits(atom, file))),
+		);
+	}
+
+	// ---------- expressions (WHERE, SORT and TABLE columns) ----------
+
+	var TOKEN_PATTERN = new RegExp(
+		[
+			'"(?:\\\\.|[^"])*"', // "double quoted"
+			"'(?:\\\\.|[^'])*'", // 'single quoted'
+			'!=|>=|<=|=>', // two-character operators
+			'[()!,=<>]', // one-character operators
+			'-?\\d+(?:\\.\\d+)?', // numbers
+			'#[A-Za-z0-9_\\-\\/\\u00C0-\\u1EF9]+', // #tags
+			'[A-Za-z_\\u00C0-\\u1EF9][\\w.\\-\\u00C0-\\u1EF9]*', // names and dotted fields
+		].join('|'),
+		'g',
+	);
+
+	function tokenize(text) {
+		return String(text).match(TOKEN_PATTERN) || [];
+	}
+
+	var COMPARISONS = {
+		'=': (x, y) => x === y,
+		'!=': (x, y) => x !== y,
+		'>': (x, y) => x > y,
+		'<': (x, y) => x < y,
+		'>=': (x, y) => x >= y,
+		'<=': (x, y) => x <= y,
+	};
+
+	function comparison(left, right, op) {
+		var test = COMPARISONS[op];
+		return (ctx) => {
+			var x = left(ctx);
+			var y = right(ctx);
+			// A missing side never compares, except that it differs from a present one.
+			if (x == null || y == null) return op === '!=' ? x !== y : false;
+			if (typeof x === 'number' || typeof y === 'number') return test(Number(x), Number(y));
+			return test(String(x), String(y));
+		};
+	}
+
+	function relativeDay(word) {
+		if (word === 'today' || word === 'now') return todayIso(0);
+		if (word === 'tomorrow') return todayIso(1);
+		if (word === 'yesterday') return todayIso(-1);
+		return word;
+	}
+
+	function containsValue(hay, needle) {
+		if (hay == null || needle == null) return false;
+		var wanted = String(needle).toLowerCase();
+		if (Array.isArray(hay)) return hay.some((item) => String(item).toLowerCase() === wanted);
+		return String(hay).toLowerCase().indexOf(wanted) >= 0;
+	}
+
+	function lengthOf(value) {
+		if (value == null) return 0;
+		return Array.isArray(value) ? value.length : String(value).length;
+	}
+
+	// a.b.c walks into the context; "this" points at the context itself.
+	function fieldReader(name) {
+		var steps = name.split('.').filter((step) => step && step.toLowerCase() !== 'this');
+		return (ctx) => {
+			var value = ctx;
+			for (var step of steps) {
+				if (value == null || typeof value !== 'object') return undefined;
+				value = step in value ? value[step] : value[step.toLowerCase()];
+			}
+			return value;
+		};
+	}
+
+	// compile(text) gives a function ctx -> value. A syntax error throws.
+	function compile(src) {
+		var tokens = tokenize(String(src || ''));
+		var at = 0;
+		var peek = () => tokens[at];
+		var take = () => tokens[at++];
+		function need(token) {
+			if (take() !== token)
+				throw new Error(tw('dview.err.missing_token', { tok: token, src: src }));
+		}
+		var isWord = (word) => peek() && peek().toLowerCase() === word;
+
+		function orExpr() {
+			var left = andExpr();
+			while (isWord('or')) {
+				take();
+				left = either(left, andExpr());
+			}
+			return left;
+		}
+		function andExpr() {
+			var left = compareExpr();
+			while (isWord('and')) {
+				take();
+				left = both(left, compareExpr());
+			}
+			return left;
+		}
+		function compareExpr() {
+			var left = notExpr();
+			var op = peek();
+			if (!Object.prototype.hasOwnProperty.call(COMPARISONS, op)) return left;
+			take();
+			return comparison(left, notExpr(), op);
+		}
+		function notExpr() {
+			if (peek() !== '!') return primary();
+			take();
+			var inner = notExpr();
+			return (ctx) => !truthy(inner(ctx));
+		}
+		function call(name, shownName) {
+			if (name === 'date') {
+				var arg = take();
+				need(')');
+				if (/^["']/.test(arg)) {
+					var fixed = arg.slice(1, -1);
+					return () => fixed;
+				}
+				var word = String(arg || '').toLowerCase();
+				return () => relativeDay(word);
+			}
+			if (name === 'contains') {
+				var hay = orExpr();
+				need(',');
+				var needle = orExpr();
+				need(')');
+				return (ctx) => containsValue(hay(ctx), needle(ctx));
+			}
+			if (name === 'length') {
+				var inner = orExpr();
+				need(')');
+				return (ctx) => lengthOf(inner(ctx));
+			}
+			throw new Error(tw('dview.err.unknown_func', { ten: shownName }));
+		}
+		function primary() {
+			var token = take();
+			if (token == null) throw new Error(tw('dview.err.incomplete_expr', { src: src }));
+			if (token === '(') {
+				var grouped = orExpr();
+				need(')');
+				return grouped;
+			}
+			var constant;
+			if (token[0] === '"' || token[0] === "'") constant = token.slice(1, -1);
+			else if (/^-?\d/.test(token)) constant = parseFloat(token);
+			else if (token[0] === '#') constant = token;
+			if (constant !== undefined) return () => constant;
+			if (peek() === '(') {
+				take();
+				return call(token.toLowerCase(), token);
+			}
+			return fieldReader(token);
+		}
+
+		var program = orExpr();
+		if (at < tokens.length) {
+			throw new Error(tw('dview.err.extra_token', { tok: tokens[at], src: src }));
+		}
+		return program;
+	}
+
+	function either(a, b) {
+		return (ctx) => truthy(a(ctx)) || truthy(b(ctx));
+	}
+	function both(a, b) {
+		return (ctx) => truthy(a(ctx)) && truthy(b(ctx));
+	}
+
+	function truthy(value) {
+		if (value == null || value === false || value === '' || value === 0) return false;
+		return Array.isArray(value) ? value.length > 0 : true;
+	}
+
+	// Missing values sort first; numbers by value; everything else as Vietnamese text.
+	function cmpVals(a, b) {
+		var aMissing = a == null;
+		var bMissing = b == null;
+		if (aMissing || bMissing) return aMissing === bMissing ? 0 : aMissing ? -1 : 1;
+		if (typeof a === 'number' && typeof b === 'number') return a - b;
+		return String(a).localeCompare(String(b), 'vi');
+	}
+
+	// ---------- what an expression sees ----------
+
+	function fileCtx(file) {
+		return {
+			name: file.name.replace(/\.md$/i, ''),
+			path: file.path,
+			folder: file.folder || '',
+			link: file.path,
+			mtime: file.mtime || 0,
+		};
+	}
+
+	// A page exposes its front matter, plus file and tags (which win over same-named keys).
+	function pageCtx(file) {
+		var ctx = {};
+		var frontMatter = file.fm || {};
+		Object.keys(frontMatter).forEach((key) => {
+			ctx[key] = frontMatter[key];
+		});
+		ctx.file = fileCtx(file);
+		ctx.tags = file.tags || [];
+		return ctx;
+	}
+
+	function taskCtx(task, file) {
+		var ticked = !!task.checked;
+		return {
+			text: task.text,
+			raw: task.raw,
+			line: task.line,
+			checked: ticked,
+			completed: ticked,
+			fullyCompleted: ticked,
+			status: ticked ? 'x' : ' ',
+			due: task.due || null,
+			done: task.done || null,
+			scheduled: task.scheduled || null,
+			start: task.start || null,
+			created: task.created || null,
+			priority: task.priority == null ? 3 : task.priority,
+			tags: task.tags || [],
+			file: fileCtx(file),
+			page: file.fm || {},
+		};
+	}
+
+	// ---------- drawing a result ----------
+
+	function fileLinkHtml(path, label) {
+		var shown = label || String(path).split('/').pop().replace(/\.md$/i, '');
+		return (
+			'<a class="nt-floc dv-flink" href="#open=' +
+			esc(encodeURIComponent(path)) +
+			'" data-vault-path="' +
+			esc(path) +
+			'" title="' +
+			esc(path) +
+			'">' +
+			esc(shown) +
+			'</a>'
+		);
+	}
+
+	// Priority -> [icon, colour class], the same scale as the Tasks board: the more urgent the redder,
+	// the lower the fainter. Normal priority (3) shows nothing.
+	var PRIORITY_BADGE = {
+		0: ['chevrons-up', 'ic-err'],
+		1: ['chevron-up', 'ic-err'],
+		2: ['chevron-up', 'ic-warn'],
+		4: ['chevron-down', 'ic-dim'],
+		5: ['chevrons-down', 'ic-dim'],
+	};
+
+	function badge(cls, inner) {
+		return ' <span class="dv-badge' + cls + '">' + inner + '</span>';
+	}
+
+	function taskBadges(task) {
+		var out = '';
+		var prio = task.priority != null && task.priority !== 3 ? PRIORITY_BADGE[task.priority] : null;
+		if (prio) out += badge(' dv-prio', ic(prio[0], { cls: prio[1] }));
+		if (task.due) {
+			var late = !task.checked && task.due < todayIso(0);
+			out += badge(' dv-due' + (late ? ' dv-over' : ''), ic('calendar') + ' ' + esc(task.due));
+		}
+		if (task.scheduled) out += badge('', ic('hourglass') + ' ' + esc(task.scheduled));
+		if (task.done) {
+			out += badge(' dv-donedate', ic('circle-check', { cls: 'ic-ok' }) + ' ' + esc(task.done));
+		}
+		return out;
+	}
+
+	function taskItemHtml(task, file) {
+		var rawLine = esc(encodeURIComponent(String(task.raw || '').trim()));
+		var box =
+			'<input type="checkbox" class="md-cb dv-cb" data-dv-path="' +
+			esc(file.path) +
+			'" data-dv-line="' +
+			(task.line || 0) +
+			'" data-dv-raw="' +
+			rawLine +
+			'"' +
+			(task.checked ? ' checked' : '') +
+			'>';
+		var label = '<span class="dv-ttext">' + esc(task.text || '') + taskBadges(task) + '</span>';
+		return '<li class="dv-task' + (task.checked ? ' task-done' : '') + '">' + box + label + '</li>';
+	}
+
+	function emptyHtml() {
+		return '<div class="dv-empty">' + esc(tw('dview.rong_khong_khop')) + '</div>';
+	}
+
+	function sortRows(rows, query, sortFn) {
+		var direction = query.sort.desc ? -1 : 1;
+		rows.sort((a, b) => direction * cmpVals(sortFn(a.ctx), sortFn(b.ctx)));
+	}
+
+	function taskResultHtml(query, pages, whereFn, sortFn) {
+		var rows = [];
+		pages.forEach((file) => {
+			(file.tasks || []).forEach((task) => {
+				var ctx = taskCtx(task, file);
+				if (!whereFn || truthy(whereFn(ctx))) rows.push({ t: task, f: file, ctx: ctx });
+			});
+		});
+		if (sortFn) sortRows(rows, query, sortFn);
+		if (query.limit > 0) rows = rows.slice(0, query.limit);
+		if (rows.length === 0) return emptyHtml();
+		// One group per file, in the order the files first appear.
+		var groups = new Map();
+		rows.forEach((row) => {
+			if (!groups.has(row.f.path)) groups.set(row.f.path, { f: row.f, rows: [] });
+			groups.get(row.f.path).rows.push(row);
+		});
+		var ticked = rows.filter((row) => row.t.checked).length;
+		var html =
+			'<div class="dv-count">' +
+			tw('dview.count_tasks', { so: rows.length, xong: ticked }) +
+			'</div>';
+		groups.forEach((group) => {
+			var items = group.rows.map((row) => taskItemHtml(row.t, row.f)).join('');
+			html +=
+				'<div class="dv-group"><div class="dv-ghead">' +
+				fileLinkHtml(group.f.path) +
+				'</div><ul class="dv-tasks">' +
+				items +
+				'</ul></div>';
+		});
+		return html;
+	}
+
+	function cellHtml(value) {
+		if (value == null || value === '') return '<td>-</td>';
+		return '<td>' + esc(Array.isArray(value) ? value.join(', ') : value) + '</td>';
+	}
+
+	function tableHtml(query, rows) {
+		var columns = query.columns.map((col) => ({ name: col.name, fn: compile(col.expr) }));
+		var idHead = query.withoutId ? '' : '<th>File</th>';
+		var headCells = idHead + columns.map((col) => '<th>' + esc(col.name) + '</th>').join('');
+		var bodyRows = rows
+			.map((row) => {
+				var idCell = query.withoutId ? '' : '<td>' + fileLinkHtml(row.f.path) + '</td>';
+				return '<tr>' + idCell + columns.map((col) => cellHtml(col.fn(row.ctx))).join('') + '</tr>';
+			})
+			.join('');
+		return (
+			'<div class="dv-count">' +
+			rows.length +
+			' note</div>' +
+			'<div class="dv-tablewrap md-tablewrap"><table class="md-table dv-table"><thead><tr>' +
+			headCells +
+			'</tr></thead><tbody>' +
+			bodyRows +
+			'</tbody></table></div>'
+		);
+	}
+
+	function execQuery(query, files) {
+		var pages = files.filter((file) => matchFrom(query.from, file));
+		var whereFn = query.where ? compile(query.where) : null;
+		var sortFn = query.sort ? compile(query.sort.expr) : null;
+		if (query.type === 'TASK') return taskResultHtml(query, pages, whereFn, sortFn);
+		// LIST and TABLE work on whole notes.
+		var rows = pages.map((file) => ({ f: file, ctx: pageCtx(file) }));
+		if (whereFn) rows = rows.filter((row) => truthy(whereFn(row.ctx)));
+		if (sortFn) sortRows(rows, query, sortFn);
+		else {
+			rows.sort((a, b) => cmpVals(a.ctx.file.name.toLowerCase(), b.ctx.file.name.toLowerCase()));
+		}
+		if (query.limit > 0) rows = rows.slice(0, query.limit);
+		if (rows.length === 0) return emptyHtml();
+		if (query.type !== 'LIST') return tableHtml(query, rows);
+		var items = rows.map((row) => '<li>' + fileLinkHtml(row.f.path) + '</li>').join('');
+		return (
+			'<div class="dv-count">' + rows.length + ' note</div><ul class="dv-list">' + items + '</ul>'
+		);
+	}
+
+	// ---------- running a block ----------
+
+	function errHtml(message, source) {
+		return (
+			'<div class="dv-err">' +
+			ic('triangle-alert', { cls: 'ic-warn' }) +
+			' ' +
+			esc(message) +
+			'</div><pre class="dv-src">' +
+			esc(source) +
+			'</pre>'
+		);
+	}
+
+	// A task block gets a "+ Task" button in its head (quick add to the Task Inbox).
+	function addTaskButton(block) {
+		var head = block.querySelector('.nt-dv-head');
+		if (!head || head.querySelector('.dv-add')) return;
+		var button = document.createElement('button');
+		button.type = 'button';
+		button.className = 'dv-add';
+		button.textContent = tw('dview.add_task_btn');
+		button.title = tw('dview.add_task_title');
+		head.appendChild(button);
+	}
+
+	function run(block) {
+		block.setAttribute('data-dv-done', '1');
+		var body = block.querySelector('.nt-dv-body') || block;
+		var lang = (block.getAttribute('data-dv-lang') || 'dataview').toLowerCase();
+		var source = block.getAttribute('data-dv-q') || '';
+		try {
+			source = decodeURIComponent(source);
+		} catch (e) {}
+		if (lang === 'dataviewjs') {
+			body.innerHTML = errHtml(tw('dview.err.dataviewjs'), source);
+			return;
+		}
+		var query = lang === 'tasks' ? parseTasksQuery(source) : parseQuery(source);
+		if (query.error) {
+			body.innerHTML = errHtml(query.error, source);
+			return;
+		}
+		if (query.type === 'TASK') addTaskButton(block);
+		loadIndex(fromScope(query.from)).then((index) => {
+			if (!block.isConnected) return;
+			try {
+				var html = execQuery(query, (index && index.files) || []);
+				if (query.warn && query.warn.length) {
+					html = '<div class="dv-warn">' + esc(query.warn.join(' · ')) + '</div>' + html;
+				}
+				body.innerHTML = html;
+			} catch (err) {
+				var reason = (err && err.message) || err;
+				body.innerHTML = errHtml(tw('dview.err.run', { loi: reason }), source);
+			}
+		});
+	}
+
+	function showAddFailed(button) {
+		button.innerHTML = ic('triangle-alert', { cls: 'ic-warn' });
+		setTimeout(() => {
+			button.textContent = tw('proj.add');
+		}, 1600);
+	}
+
+	// The "+ Task" mini form (text and due date) posts to /files/taskadd. The task lands in
+	// "<Dashboard folder>/Task Inbox.md" and every block on the page is drawn again.
+	function submitAdd(block) {
+		if (!block) return;
+		var form = block.querySelector('.dv-addform');
+		if (!form) return;
+		var textInput = form.querySelector('.dv-add-text');
+		var dateInput = form.querySelector('.dv-add-date');
+		var goButton = form.querySelector('.dv-add-go');
+		var text = (textInput.value || '').trim();
+		if (!text) {
+			textInput.focus();
+			return;
+		}
+		var payload = new FormData();
+		payload.append('brain', brainPath());
+		payload.append('text', text);
+		payload.append('due', dateInput.value || '');
+		goButton.disabled = true;
+		goButton.textContent = '…';
+		fetch('/files/taskadd', { method: 'POST', body: payload })
+			.then((reply) => reply.json().catch(() => ({})))
+			.then((result) => {
+				goButton.disabled = false;
+				goButton.textContent = tw('proj.add');
+				if (!result || !result.ok) {
+					showAddFailed(goButton);
+					goButton.title = (result && result.error) || tw('dview.add_failed');
+					return;
+				}
+				textInput.value = '';
+				dateInput.value = '';
+				form.classList.remove('open');
+				dropCache();
+				// The new task may match the query of another block too.
+				document.querySelectorAll('.nt-dataview[data-dv-done]').forEach((done) => {
+					done.removeAttribute('data-dv-done');
+				});
+				scheduleScan();
+			})
+			.catch(() => {
+				goButton.disabled = false;
+				showAddFailed(goButton);
+			});
+	}
+
+	var scanTimer = null;
+	function scheduleScan() {
+		if (scanTimer) return;
+		scanTimer = setTimeout(() => {
+			scanTimer = null;
+			document.querySelectorAll('.nt-dataview:not([data-dv-done])').forEach(run);
+		}, 60);
+	}
+
+	// ---------- page wiring (only where there is a DOM) ----------
+
+	function isResultCheckbox(target) {
+		return (
+			!!target &&
+			target.tagName === 'INPUT' &&
+			target.type === 'checkbox' &&
+			!!target.classList &&
+			target.classList.contains('dv-cb')
+		);
+	}
+
+	// A tick in a result is written straight into the source file through /files/taskcheck.
+	function onTaskTick(event) {
+		var box = event.target;
+		if (!isResultCheckbox(box)) return;
+		var expected = box.getAttribute('data-dv-raw') || '';
+		try {
+			expected = decodeURIComponent(expected);
+		} catch (err) {}
+		var payload = new FormData();
+		payload.append('brain', brainPath());
+		payload.append('path', box.getAttribute('data-dv-path') || '');
+		payload.append('line', box.getAttribute('data-dv-line') || '0');
+		payload.append('checked', String(box.checked ? 1 : 0));
+		payload.append('expect', expected);
+		box.disabled = true;
+		fetch('/files/taskcheck', { method: 'POST', body: payload })
+			.then((reply) =>
+				reply
+					.json()
+					.then((d) => ({ ok: reply.ok, d: d }))
+					.catch(() => ({ ok: false, d: {} })),
+			)
+			.then((res) => {
+				box.disabled = false;
+				var item = box.closest('li');
+				var saved = res.ok && res.d && res.d.ok;
+				if (!saved) {
+					box.checked = !box.checked; // undo the tick
+					if (item) {
+						item.classList.add('dv-failed');
+						setTimeout(() => item.classList.remove('dv-failed'), 1600);
+					}
+					box.title = (res.d && res.d.error) || tw('dview.save_failed');
+					return;
+				}
+				box.setAttribute('data-dv-raw', encodeURIComponent(String(res.d.raw || '').trim()));
+				if (res.d.line) box.setAttribute('data-dv-line', String(res.d.line));
+				if (box.checked) box.setAttribute('checked', '');
+				else box.removeAttribute('checked');
+				if (item) item.classList.toggle('task-done', box.checked);
+				// The numbers changed, so the next draw fetches fresh ones.
+				dropCache();
+			})
+			.catch(() => {
+				box.disabled = false;
+				box.checked = !box.checked;
+				box.title = tw('dview.offline');
+			});
+	}
+
+	function addFormHtml() {
+		return (
+			'<input type="text" class="dv-add-text" placeholder="' +
+			esc(tw('dview.new_task_ph')) +
+			'">' +
+			'<input type="date" class="dv-add-date" title="' +
+			esc(tw('dview.due_title')) +
+			'">' +
+			'<button type="button" class="dv-add-go">' +
+			esc(tw('proj.add')) +
+			'</button>'
+		);
+	}
+
+	function closestTo(target, selector) {
+		return target.closest ? target.closest(selector) : null;
+	}
+
+	// The "+ Task" button opens or closes the mini form; its Add button sends it.
+	function onAddClick(event) {
+		var addButton = closestTo(event.target, '.nt-dataview .dv-add');
+		if (addButton) {
+			var block = addButton.closest('.nt-dataview');
+			var form = block.querySelector('.dv-addform');
+			if (!form) {
+				form = document.createElement('div');
+				form.className = 'dv-addform';
+				form.setAttribute('contenteditable', 'false');
+				form.innerHTML = addFormHtml();
+				var head = block.querySelector('.nt-dv-head');
+				head.parentNode.insertBefore(form, head.nextSibling);
+			}
+			form.classList.toggle('open');
+			if (form.classList.contains('open')) {
+				try {
+					form.querySelector('.dv-add-text').focus();
+				} catch (err) {}
+			}
+			return;
+		}
+		var goButton = closestTo(event.target, '.nt-dataview .dv-add-go');
+		if (goButton) submitAdd(goButton.closest('.nt-dataview'));
+	}
+
+	function onAddEnter(event) {
+		var input = event.target;
+		if (event.key !== 'Enter' || !input || !input.classList) return;
+		if (!input.classList.contains('dv-add-text')) return;
+		event.preventDefault();
+		event.stopPropagation();
+		submitAdd(input.closest('.nt-dataview'));
+	}
+
+	// File links in a result also work inside the note editor, where chat-render ignores clicks in
+	// contenteditable. Registered in the capture phase so it runs before the shared handler.
+	function onResultLink(event) {
+		var link = closestTo(event.target, '.nt-dataview a.nt-floc');
+		if (!link) return;
+		if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button > 0)
+			return;
+		event.preventDefault();
+		event.stopPropagation();
+		var path = link.getAttribute('data-vault-path') || '';
+		if (!path) return;
+		if (link.closest('#noteEditor') && typeof window.NaotaOpenNote === 'function') {
+			window.NaotaOpenNote(path);
+		} else if (typeof window.NaotaEditFile === 'function') {
+			window.NaotaEditFile(path);
+		} else if (typeof window.NaotaOpenFiles === 'function') {
+			window.NaotaOpenFiles(path);
+		}
+	}
+
+	if (typeof document !== 'undefined') {
+		var observer = new MutationObserver(scheduleScan);
+		var boot = () => {
+			observer.observe(document.body, { childList: true, subtree: true });
+			scheduleScan();
+		};
+		if (document.body) boot();
+		else document.addEventListener('DOMContentLoaded', boot);
+		document.addEventListener('click', onTaskTick);
+		document.addEventListener('click', onAddClick);
+		document.addEventListener('keydown', onAddEnter, true);
+		document.addEventListener('click', onResultLink, true);
+	}
+
+	if (hasWindow) {
+		window.NaotaDataview = {
+			run: run,
+			parseQuery: parseQuery,
+			execQuery: execQuery,
+			dropCache: dropCache,
+		};
+	}
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = {
+			parseQuery: parseQuery,
+			execQuery: execQuery,
+			compile: compile,
+			matchFrom: matchFrom,
+			tokenize: tokenize,
+			fromScope: fromScope,
+			parseTasksQuery: parseTasksQuery,
+		};
+	}
 })();

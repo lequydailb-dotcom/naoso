@@ -547,12 +547,14 @@ body = MAIN[
 ]
 check(
     'tool path: borrows eyes for a brain without image channel and for a refused image',
-    body.count('await _bot_anh_mat_muon(') == 2 and '_bot_bo_anh(messages, text)' not in body,
+    body.count('await _bot_prepare_photos(') == 1
+    and body.count('await _bot_describe_refused_photos(') == 1
+    and '_bot_bo_anh(messages, text)' not in body,
 )
 check(
     'full-access bot on an engine that cannot open image files gets the description too',
-    'if prov not in _MO_ANH_BANG_CONG_CU:' in MAIN
-    and 'await _bot_xem_ho(_anh, text, prov, api_model, chat_id)' in MAIN,
+    'if prov in _MO_ANH_BANG_CONG_CU:\n        return text' in MAIN
+    and 'await _bot_xem_ho(photos, text, prov, api_model, chat_id)' in MAIN,
 )
 
 

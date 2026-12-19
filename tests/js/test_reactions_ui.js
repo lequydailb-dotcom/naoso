@@ -762,9 +762,9 @@ check(
   );
   check(
     'P3 đổi ngôn ngữ vẽ lại hàng reaction',
-    chatJs.includes('window.addEventListener("naota:i18n", rerenderAll)'),
+    chatJs.includes("window.addEventListener('naota:i18n', redrawAll)"),
   );
-  check('P3 Esc trả focus về nút Thích', /setOpen\(el, false\); focusBtn\(el\);/.test(chatJs));
+  check('P3 Esc trả focus về nút Thích', /setPillOpen\(msgEl, false\);\s*focusCorner\(msgEl\);/.test(chatJs));
   check('P3 bỏ đường rbrain không ai đặt', !chatJs.includes('rbrain'));
   // Giữ tay trên câu trả lời lại là bôi chữ và nút Sao chép của điện thoại, không tắt menu của iOS nữa.
   check(
@@ -773,7 +773,7 @@ check(
   );
   check(
     'P3 nhấn giữ hạ cờ ở lần chạm sau (iOS không bắn contextmenu)',
-    /var down = function \(e\) \{[\s\S]{0,200}held = false;\s*if \(e\.pointerType === "mouse"\) return;/.test(
+    /function onDown\(e\) \{[\s\S]{0,200}opened = false;\s*if \(e\.pointerType === 'mouse'\) return;/.test(
       reactJs,
     ),
   );
@@ -843,7 +843,7 @@ check(
   );
   check(
     '0.179 chat-reactions.js: long press goes through msg-press.js (survives iOS), answers and own messages',
-    /MP\.bind\(root, \{\s*selector: "\.msg-naota, \.msg-user"/.test(chatJs) &&
+    /pressKit\.bind\(paneRoot, \{\s*selector: '\.msg-naota, \.msg-user'/.test(chatJs) &&
       !chatJs.includes('JR.bindLongPress'),
   );
   const pos = (f) => indexHtml.indexOf('/static/' + f);
@@ -886,10 +886,10 @@ check(
   );
   check(
     '0.177 corner placed right after the bubble',
-    /if \(bubble\) el\.insertBefore\(node, bubble\.nextSibling\)/.test(chatJs),
+    /if \(bubble\) msgEl\.insertBefore\(node, bubble\.nextSibling\)/.test(chatJs),
   );
   const used = Array.from(
-    new Set((reactJs + chatJs).match(/"react\.[a-z0-9_.]+"/g).map((s) => s.slice(1, -1))),
+    new Set((reactJs + chatJs).match(/["']react\.[a-z0-9_.]+["']/g).map((s) => s.slice(1, -1))),
   );
   check(
     'mọi khoá react.* dùng trong hai file có ở vi và en',

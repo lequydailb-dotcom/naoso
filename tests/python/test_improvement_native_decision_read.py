@@ -1,4 +1,7 @@
-"""Historical decision reads use actual SQLite/encrypted bytes, not live grants."""
+"""Reading an old image decision goes to the stored SQLite row and its encrypted blob.
+
+The live grant may have changed since; the read must not consult it or write anything.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -7,87 +10,117 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-import test_improvement_native_decision_store as fixture
+import test_improvement_native_decision_store as store_fixture
 import improvement_store as IM
 from improvement_blobs import AssetUnavailable
 
+FOREIGN_SCOPE = '8' * 64
+
+
+def _read_should_not_write(*_args, **_kwargs):
+    raise AssertionError('read wrote blob')
+
 
 class DecisionReadTests(unittest.TestCase):
-    setUp = fixture.DecisionStoreTests.setUp
-    current = fixture.DecisionStoreTests.current
-    persist = fixture.DecisionStoreTests.persist
-    rows = fixture.DecisionStoreTests.rows
-    record = fixture.DecisionStoreTests.record
+    # Same temporary store, owner and decision helpers as the store tests. They are
+    # borrowed one by one: subclassing would run the store tests a second time here.
+    _store_tests = store_fixture.DecisionStoreTests
+    setUp = _store_tests.setUp
+    current = _store_tests.current
+    persist = _store_tests.persist
+    rows = _store_tests.rows
+    record = _store_tests.record
+
+    def read_back(self, principal=None, observation=None, **kwargs):
+        return self.decisions.read(
+            self.owner if principal is None else principal,
+            store_fixture.joined() if observation is None else observation,
+            scope_hash=kwargs.pop('scope_hash', self.scope),
+            **kwargs,
+        )
 
     def test_actual_historical_read_is_cold_after_policy_change_and_writes_nothing(self):
         saved = self.persist()
         self.store.set_policy(self.owner, 'off', expected_version=0, event_key='policy-change-1')
-        before = self.rows()
-        with patch.object(self.blobs, 'write', side_effect=AssertionError('read wrote blob')):
+        rows_before_reads = self.rows()
+
+        with patch.object(self.blobs, 'write', side_effect=_read_should_not_write):
             with closing(self.rs._conn()) as connection:
-                result = self.decisions.read(
-                    self.owner, fixture.joined(), scope_hash=self.scope, connection=connection
-                )
-            self.assertEqual(result, saved)
-            result['decision'] = 'deny'
-            self.assertEqual(
-                self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), saved
-            )
-        self.assertEqual(self.rows(), before)
+                first_copy = self.read_back(connection=connection)
+            self.assertEqual(first_copy, saved)
+            # Mutating a returned copy must not leak into the next read.
+            first_copy['decision'] = 'deny'
+            self.assertEqual(self.read_back(), saved)
+
+        self.assertEqual(self.rows(), rows_before_reads)
         self.assertEqual(len(self.calls), 2, 'historical read must not call live authority')
 
-    def test_missing_foreign_scope_changed_join_and_deleted_ciphertext_refuse(self):
+    def test_absent_foreign_scope_modified_join_and_deleted_ciphertext_refuse(self):
+        # Nothing stored yet.
         with self.assertRaises(PermissionError):
-            self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope)
+            self.read_back()
+
         self.persist()
         with self.assertRaises(PermissionError):
-            self.decisions.read(self.owner, fixture.joined(), scope_hash='8' * 64)
-        altered = fixture.joined()
-        altered['native_pid'] = altered['image']['native_pid'] = 999
+            self.read_back(scope_hash=FOREIGN_SCOPE)
+
+        tampered = store_fixture.joined()
+        tampered['native_pid'] = tampered['image']['native_pid'] = 999
         with self.assertRaises((ValueError, IM.ConflictError, AssetUnavailable)):
-            self.decisions.read(self.owner, altered, scope_hash=self.scope)
-        self.blobs._path('brain-a', self.record()['blob_hashes'][0]).unlink()
+            self.read_back(observation=tampered)
+
+        first_blob = self.record()['blob_hashes'][0]
+        self.blobs._path('brain-a', first_blob).unlink()
         with self.assertRaises(AssetUnavailable):
-            self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope)
+            self.read_back()
 
-    def test_denied_decision_stays_denied_and_reader_requires_owner(self):
-        result = self.persist(current=lambda connection, value: 'deny')
-        self.assertEqual(
-            self.decisions.read(self.owner, fixture.joined(), scope_hash=self.scope), result
-        )
-        agent = fixture.fixture.RS.Principal('agent', 'agent', 'brain-a')
+    def test_denied_decision_stays_denied_and_reader_requires_account_owner(self):
+        denied = self.persist(current=lambda connection, value: 'deny')
+        self.assertEqual(self.read_back(), denied)
+
+        agent = store_fixture.fixture.RS.Principal('agent', 'agent', 'brain-a')
         with self.assertRaises(PermissionError):
-            self.decisions.read(agent, fixture.joined(), scope_hash=self.scope)
+            self.read_back(principal=agent)
 
-    def test_attempt_scope_binds_complete_workspace_config_identity_and_capability(self):
-        scope = fixture.decisions.attempt_scope
-        args = dict(
-            kind='trial',
-            brain_id='brain-a',
-            receipt={
-                'trial_id': 'real-trial',
-                'attempt': 1,
-                'input_hash': 'a' * 64,
-                'path': 'synthetic-path',
-            },
-            config_pin={'profile_hash': 'b' * 64},
-            capability_hash='c' * 64,
-        )
-        first = scope(**args)
-        self.assertEqual(first, scope(**copy.deepcopy(args)))
-        for key, replacement in [
-            ('brain_id', 'brain-b'),
-            ('capability_hash', 'd' * 64),
-            ('config_pin', {'profile_hash': 'e' * 64}),
-            ('receipt', {**args['receipt'], 'path': 'other-workspace'}),
-            ('receipt', {**args['receipt'], 'attempt': 2}),
-        ]:
-            self.assertNotEqual(first, scope(**{**args, key: replacement}))
-        for identity in [True, 0]:
+    def test_attempt_scope_binds_complete_work_area_config_identity_and_capability(self):
+        attempt_scope = store_fixture.decisions.attempt_scope
+        base_receipt = {
+            'trial_id': 'real-trial',
+            'attempt': 1,
+            'input_hash': 'a' * 64,
+            'path': 'synthetic-path',
+        }
+        base = {
+            'kind': 'trial',
+            'brain_id': 'brain-a',
+            'receipt': base_receipt,
+            'config_pin': {'profile_hash': 'b' * 64},
+            'capability_hash': 'c' * 64,
+        }
+
+        def scope_with(**overrides):
+            return attempt_scope(**{**base, **overrides})
+
+        reference = attempt_scope(**base)
+        self.assertEqual(reference, attempt_scope(**copy.deepcopy(base)))
+
+        # Every one of these inputs is part of the scope, so changing it moves the hash.
+        changed_inputs = [
+            {'brain_id': 'brain-b'},
+            {'capability_hash': 'd' * 64},
+            {'config_pin': {'profile_hash': 'e' * 64}},
+            {'receipt': {**base_receipt, 'path': 'other-workspace'}},
+            {'receipt': {**base_receipt, 'attempt': 2}},
+        ]
+        for override in changed_inputs:
+            self.assertNotEqual(reference, scope_with(**override))
+
+        # A bool or zero is not a real attempt number.
+        for bad_attempt in [True, 0]:
             with self.assertRaises(ValueError):
-                scope(**{**args, 'receipt': {**args['receipt'], 'attempt': identity}})
+                scope_with(receipt={**base_receipt, 'attempt': bad_attempt})
         with self.assertRaises(ValueError):
-            scope(**{**args, 'kind': 'preflight'})
+            scope_with(kind='preflight')
 
 
 if __name__ == '__main__':

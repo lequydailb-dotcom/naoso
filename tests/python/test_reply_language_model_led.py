@@ -190,10 +190,15 @@ check(
     context_compiler._cau_ngon_ngu('')
     == "Reply in the user's language, or in one they asked for earlier.",
 )
-check('fast paths pass the capsule language', SRC.count('_lang_qd.capsule_lang') == 3)
+check(
+    'fast paths pass the capsule language',
+    SRC.count('t.lang.capsule_lang') == 2 and SRC.count('lang.lang_cau_hoi, lang.capsule_lang)') == 1,
+)
 check(
     'both Phase 8 prepares carry a pin only',
-    SRC.count('lang="" if _lang_qd.theo_nguoi_dung else _lang_qd.lang') == 2,
+    SRC.count('lang="" if self.lang.theo_nguoi_dung else self.lang.lang')
+    + SRC.count('lang="" if t.lang.theo_nguoi_dung else t.lang.lang')
+    == 2,
 )
 
 # ---- 6. the first-turn usage line ----

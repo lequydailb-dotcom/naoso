@@ -192,11 +192,11 @@ check(
 RT = (SERVER / 'routes' / 'channels.py').read_text(encoding='utf-8')
 check(
     'CANARY: route /channels/accounts nhận brain và cờ tat_ca',
-    'async def channels_accounts(channel: str = "", brain: str = "", tat_ca: str = "")' in RT,
+    "async def channels_accounts(channel: str = '', brain: str = '', tat_ca: str = '')" in RT,
 )
 check(
     'CANARY: Zalo cá nhân (kind=account) KHÔNG bị lọc mất theo brain',
-    '"brain": "",   # kết nối ở trang Kết nối, không thuộc brain nào' in RT,
+    "'brain': '',  # a Connections-page sign-in belongs to no brain" in RT,
 )
 MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(

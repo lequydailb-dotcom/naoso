@@ -80,11 +80,11 @@ check(
 );
 check(
   'open_task goes to the Tasks page and waits for its data',
-  /NaotaNav\.go\("tasks"\)/.test(uia) && /nv\.ready\(\)/.test(uia),
+  /go\('tasks'\)/.test(uia) && /board\.ready\(\)/.test(uia),
 );
 check(
   'a job that is not there says so',
-  /tw\("ui\.err_task_missing"\)/.test(uia) &&
+  /tw\('ui\.err_task_missing'\)/.test(uia) &&
     vi['ui.err_task_missing'] &&
     en['ui.err_task_missing'],
 );

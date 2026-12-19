@@ -101,7 +101,7 @@ def test_offline_ear_leaves_a_core_and_runs_niced(monkeypatch):
     assert local_stt._threads() == 1
     monkeypatch.setenv('NAOTA_LOCAL_STT_THREADS', '3')
     assert local_stt._threads() == 3
-    assert '"--threads", str(_threads())' in inspect.getsource(local_stt.transcribe)
+    assert "'--threads', str(_threads())" in inspect.getsource(local_stt.transcribe)
     worker = (SERVER / 'offline_ear' / 'worker.py').read_text(encoding='utf-8')
     assert 'os.nice(10)' in worker
 

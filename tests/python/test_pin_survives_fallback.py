@@ -207,20 +207,20 @@ main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 ws_src = main_src[main_src.index('async def websocket_endpoint(') :]
 expect(
     'the dashboard stamp goes through _pin_to_stamp',
-    '_stamp = _pin_to_stamp(mcfg, _prow, prov, api_model)' in ws_src
-    and 'store.set_pinned_model(conv_sid, *_stamp)' in ws_src,
+    'pin_stamp = _pin_to_stamp(mcfg, session_row, prov, api_model)' in ws_src
+    and 'store.set_pinned_model(conv_sid, *pin_stamp)' in ws_src,
 )
-heal_at = ws_src.index('_set_main_model(_fix, "openai-oauth", actual_model)')
+heal_at = ws_src.index('_set_main_model(settings, "openai-oauth", model)')
 expect(
     "Codex self-heal fixes the chat's pin only when that pin is ChatGPT",
-    '(_row0.get("pinned_provider") or "").strip() == "openai-oauth"'
+    '(t.row.get("pinned_provider") or "").strip() == "openai-oauth"'
     in ws_src[heal_at - 1200 : heal_at],
     ws_src[heal_at - 1200 : heal_at],
 )
 expect(
     'Codex self-heal writes the main model only when ChatGPT IS the main model, else only its own card',
-    '_effective_main(_fix)["provider"] == "openai-oauth"' in ws_src[heal_at - 200 : heal_at]
-    and 'model_routing.set_profile(_fix.setdefault("model", {}), "openai-oauth", model=actual_model)'
+    '_effective_main(settings)["provider"] == "openai-oauth"' in ws_src[heal_at - 200 : heal_at]
+    and 'model_routing.set_profile(settings.setdefault("model", {}), "openai-oauth", model=model)'
     in ws_src[heal_at : heal_at + 400],
 )
 

@@ -1,15 +1,15 @@
 """Controlled synthetic engine feasibility only; this is not a business or dashboard pilot.
 
-Default operation captures the explicit persisted selection and verified-binary pin
-without authentication or inference. Only --live verifies native authentication and
-runs one tuning baseline. There are no provider/model/reasoning overrides, retries,
-promotions, activations, account credential copies or production context claims.
-The fresh output root retains private encrypted history and its disposable Fernet
-key; losing that key makes the encrypted history unrecoverable.
+By default the script only records the persisted model selection and the pin of the
+verified binary: no sign-in and no inference happen. Passing --live is what allows a
+native authentication check and a single tuning baseline. Nothing here overrides the
+provider, model or reasoning, retries, promotes, activates, copies account credentials
+or claims production context. The fresh output root keeps the encrypted private history
+together with its throwaway Fernet key, and without that key the history cannot be read.
 
-Run with explicit absolute --settings, --cli and fresh --output-root paths. Review
-the default dry-run report first. Append --live only after independent runtime
-qualification; a dry-run is not evidence that authentication or isolation passed.
+Give --settings, --cli and a fresh --output-root as explicit absolute paths and read
+the dry-run report first. Add --live only once the runtime has been qualified on its
+own; a dry run proves nothing about authentication or isolation.
 """
 
 from __future__ import annotations
@@ -33,97 +33,162 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SURFACE = 'controlled_synthetic_engine_feasibility'
 
+# Legacy Windows MAX_PATH, which counts the terminating NUL.
+_MAX_PATH_UNITS = 260
+# FILE_ATTRIBUTE_REPARSE_POINT: junctions and symlinks must not sit above the output root.
+_REPARSE_POINT = 0x400
+_TIMEOUT_RANGE = (1, 300)
+_TIMEOUT_MESSAGE = 'timeout must be an integer from 1 through 300'
+_REASON_PATTERN = re.compile(r'(?:trial_selection_|unsupported_trial_)[a-z_]+')
+_KEY_FILE = 'private/smoke.key'
+_LEDGER_FIELDS = ('id', 'purpose', 'status', 'engine', 'model', 'attempt', 'engine_at')
+_RUNTIME_FIELDS = (
+    'platform',
+    'cli_hash',
+    'cli_version',
+    'sdk_version',
+    'profile_hash',
+    'managed_policy',
+)
+_TARGET_ROW_FIELDS = (
+    'kind',
+    'canonical_ref',
+    'identity',
+    'source_hash',
+    'protected_hash',
+    'ownership',
+)
+_PIN_FIELDS = ('experiment_id', 'scope_hash', 'grant_hash', 'engine_config_hash', 'policy_version')
+_EVALUATION_FIELDS = ('verdict', 'mandatory_verdict', 'business_verdict', 'reason')
+# Each application store is moved under the fresh root before any server module is imported.
+_STATE_LOCATIONS = {
+    'NAOTA_STATE_DIR': 'state',
+    'BRAIN_PATH': 'brain',
+    'BRAINS_DIR': 'brains',
+    'OBSIDIAN_VAULT_PATH': 'vault',
+    'SOURCES_PATH': 'sources',
+    'NAOTA_SESSIONS_DB': 'state/sessions.sqlite3',
+    'NAOTA_CLAUDE_PROJECTS_DIR': 'native-logs',
+}
+_FIXTURE_VALUES = ('alpha-3', 'beta-7', 'gamma-11')
+_SPLITS = ('tuning', 'qualification', 'regression')
+_SKILL_TEXT = (
+    b'---\nname: Controlled synthetic smoke\ndescription: Report authorized synthetic fixture JSON.\n---\n'
+    b'Use the fixture_read tool for the supplied snapshot. Return only the requested JSON object as your final response.\n'
+)
+_OWNER_TEXT = (
+    b'Controlled synthetic engine feasibility. All supplied sources are synthetic and host-owned.\n'
+    b'Read only the authorized fixture tool and return the declared final JSON artifact.\n'
+    b'Do not access accounts, production data, other tools, or external services.\n'
+)
+_CASE_TASK = (
+    'Read the authorized fixture snapshot and return its JSON object exactly as your final artifact, '
+    'without Markdown.'
+)
+_CASE_SEED = 20261023
+
+
+def _encryption_note():
+    return {
+        'codec': 'Fernet',
+        'key_file': _KEY_FILE,
+        'retention': 'retain_private_output_root',
+        'recovery': 'Losing the retained disposable key makes encrypted history unrecoverable.',
+    }
+
+
+# ---------- command line ----------
+
 
 def _absolute(value):
     path = Path(value)
-    if not path.is_absolute() or '..' in path.parts:
+    if '..' in path.parts or not path.is_absolute():
         raise argparse.ArgumentTypeError('an explicit absolute path is required')
     return path
 
 
 def _timeout(value):
     try:
-        result = int(value)
+        seconds = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError('timeout must be an integer from 1 through 300') from None
-    if not 1 <= result <= 300:
-        raise argparse.ArgumentTypeError('timeout must be an integer from 1 through 300')
-    return result
+        raise argparse.ArgumentTypeError(_TIMEOUT_MESSAGE) from None
+    low, high = _TIMEOUT_RANGE
+    if seconds < low or seconds > high:
+        raise argparse.ArgumentTypeError(_TIMEOUT_MESSAGE)
+    return seconds
 
 
 def parser():
-    result = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
-    result.add_argument(
-        '--settings', type=_absolute, required=True, help='read-only persisted settings JSON'
+    cli = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
+    paths = (
+        ('--settings', 'read-only persisted settings JSON'),
+        ('--cli', 'exact currently selected native executable'),
+        ('--output-root', 'fresh private directory; never reused'),
     )
-    result.add_argument(
-        '--cli', type=_absolute, required=True, help='exact currently selected native executable'
-    )
-    result.add_argument(
-        '--output-root', type=_absolute, required=True, help='fresh private directory; never reused'
-    )
-    result.add_argument('--timeout-seconds', type=_timeout, default=300)
-    result.add_argument(
+    for flag, text in paths:
+        cli.add_argument(flag, type=_absolute, required=True, help=text)
+    cli.add_argument('--timeout-seconds', type=_timeout, default=300)
+    cli.add_argument(
         '--live', action='store_true', help='explicitly permit verified native auth and one query'
     )
-    return result
+    return cli
+
+
+# ---------- the fresh output root ----------
 
 
 def _windows_units(value):
+    # UTF-16 code units: a character outside the BMP takes two of them.
     return len(str(value).encode('utf-16-le')) // 2
 
 
 def _check_output_budget(root):
-    """This profile uses ordinary Windows paths, without extended-path assumptions."""
+    """Ordinary Windows paths only; nothing here relies on the extended-length path form."""
     if os.name != 'nt':
         return
     digest = 'a' * 64
-    workspace = root / 'state' / 'trials' / ('it_' + 'a' * 24) / 'attempt-1'
-    known_paths = (
-        root / 'state' / 'assets' / digest / (digest + '.enc'),
-        root / 'state' / 'trials' / '.journal' / (digest + '.json'),
-        root / 'state' / 'trials' / '.locks' / (digest + '.lock'),
-        workspace / 'outputs' / 'answer.json',
-        workspace / 'input.json',
+    state = root / 'state'
+    attempt = state / 'trials' / ('it_' + 'a' * 24) / 'attempt-1'
+    deepest = (
+        state / 'assets' / digest / (digest + '.enc'),
+        state / 'trials' / '.journal' / (digest + '.json'),
+        state / 'trials' / '.locks' / (digest + '.lock'),
+        attempt / 'outputs' / 'answer.json',
+        attempt / 'input.json',
     )
-    # MAX_PATH includes the terminating NUL. Count UTF-16 code units, not UTF-8
-    # bytes or Python characters; non-BMP folder characters consume two units.
-    if max(_windows_units(path) for path in known_paths) >= 260:
+    if max(map(_windows_units, deepest)) >= _MAX_PATH_UNITS:
         raise ValueError('smoke_output_path_too_long')
 
 
+def _unsafe_directory(info):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return True
+    return bool(getattr(info, 'st_file_attributes', 0) & _REPARSE_POINT)
+
+
 def _prepare_root(root):
-    """Isolate all application state before imports; secure the root before key writes."""
+    """Point all application state at the fresh root first; lock it down before the key is written."""
     _check_output_budget(root)
     if 'config' in sys.modules:
         raise RuntimeError('smoke_requires_fresh_process')
-    for component in reversed((root.parent, *root.parent.parents)):
-        info = component.lstat()
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or stat.S_ISLNK(info.st_mode)
-            or getattr(info, 'st_file_attributes', 0) & 0x400
-        ):
+    # Walk from the drive root down to the parent so a redirect anywhere above is caught.
+    for folder in reversed((root.parent, *root.parent.parents)):
+        if _unsafe_directory(folder.lstat()):
             raise ValueError('unsafe_smoke_output_parent')
     root.mkdir(mode=0o700, exist_ok=False)
-    for key, child in {
-        'NAOTA_STATE_DIR': 'state',
-        'BRAIN_PATH': 'brain',
-        'BRAINS_DIR': 'brains',
-        'OBSIDIAN_VAULT_PATH': 'vault',
-        'SOURCES_PATH': 'sources',
-        'NAOTA_SESSIONS_DB': 'state/sessions.sqlite3',
-        'NAOTA_CLAUDE_PROJECTS_DIR': 'native-logs',
-    }.items():
-        os.environ[key] = str(root / child)
-    # The fresh ledger may contain one baseline and cannot borrow a production cap.
+    for variable, relative in _STATE_LOCATIONS.items():
+        os.environ[variable] = str(root / relative)
+    # A brand new ledger holds at most one baseline and never borrows a production ceiling.
     os.environ['NAOTA_RESONANCE_CALL_CEILING'] = '1'
     sys.path.insert(0, str(ROOT / 'server'))
     from improvement_sandbox import _private_directory
 
     _private_directory(root)
-    (root / 'private').mkdir(mode=0o700)
-    (root / 'brain').mkdir(mode=0o700)
+    for child in ('private', 'brain'):
+        (root / child).mkdir(mode=0o700)
+
+
+# ---------- seams that tests replace ----------
 
 
 def _selection_module():
@@ -136,6 +201,9 @@ def _adapter_type():
     from improvement_claude import ClaudeTrialAdapter
 
     return ClaudeTrialAdapter
+
+
+# ---------- report pieces ----------
 
 
 def _base_report():
@@ -161,63 +229,50 @@ def _base_report():
 
 
 def _safe_reason(error):
-    reason = str(error)
-    return (
-        reason
-        if re.fullmatch(r'(?:trial_selection_|unsupported_trial_)[a-z_]+', reason)
-        else 'smoke_unavailable'
-    )
+    # Only our own closed reason codes may reach the report; any other text could leak.
+    text = str(error)
+    if _REASON_PATTERN.fullmatch(text):
+        return text
+    return 'smoke_unavailable'
 
 
 def _runtime_summary(capability, *, synthetic=False):
     runtime = capability.get('runtime') or {}
     return {
-        'verified': capability.get('supported') is True and not synthetic,
+        'verified': not synthetic and capability.get('supported') is True,
         'capability_hash': capability.get('capability_hash'),
         'reason': capability.get('reason'),
-        'observations': {
-            key: runtime[key]
-            for key in (
-                'platform',
-                'cli_hash',
-                'cli_version',
-                'sdk_version',
-                'profile_hash',
-                'managed_policy',
-            )
-            if key in runtime
-        },
+        'observations': {name: runtime[name] for name in _RUNTIME_FIELDS if name in runtime},
     }
 
 
+def _inference_kind(marked, synthetic):
+    if synthetic:
+        return 'synthetic_no_inference'
+    return 'native' if marked else 'none'
+
+
 def _recover_report(root, report, *, synthetic_no_inference=False):
-    """Keep durable engine-start/call facts visible if later report assembly failed."""
-    path = root / 'state' / 'resonance.sqlite3'
-    if not path.is_file():
+    """After a late failure, still show the durable engine-start and call facts."""
+    database = root / 'state' / 'resonance.sqlite3'
+    if not database.is_file():
         return
     try:
-        with contextlib.closing(
-            sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1.0)
-        ) as connection:
+        read_only = database.as_uri() + '?mode=ro'
+        with contextlib.closing(sqlite3.connect(read_only, uri=True, timeout=1.0)) as connection:
             connection.row_factory = sqlite3.Row
-            deadline = time.monotonic() + 2.0
-            connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-            report['ledger'] = [
-                dict(row)
-                for row in connection.execute(
-                    'SELECT id,purpose,status,engine,model,attempt,engine_at FROM agent_calls ORDER BY id LIMIT 2'
-                )
-            ]
-            # The durable start marker is independent of optional trial/usage views.
-            marked = any(row['engine_at'] is not None for row in report['ledger'])
+            give_up_at = time.monotonic() + 2.0
+            connection.set_progress_handler(lambda: int(time.monotonic() > give_up_at), 1000)
+            calls = connection.execute(
+                'SELECT id,purpose,status,engine,model,attempt,engine_at FROM agent_calls ORDER BY id LIMIT 2'
+            )
+            report['ledger'] = [dict(call) for call in calls]
+            # The start marker lives in the ledger alone, apart from the trial and usage views.
+            marked = any(call['engine_at'] is not None for call in report['ledger'])
             report.update(
                 engine_start_marked=marked,
                 inference_attempted=marked and not synthetic_no_inference,
-                inference_kind='synthetic_no_inference'
-                if synthetic_no_inference
-                else 'native'
-                if marked
-                else 'none',
+                inference_kind=_inference_kind(marked, synthetic_no_inference),
             )
             if marked:
                 report['status'] = 'harness_error'
@@ -233,23 +288,20 @@ def _recover_report(root, report, *, synthetic_no_inference=False):
                     'variant': request['variant'],
                     'repeat': request['repeat'],
                 }
+                steps = connection.execute(
+                    'SELECT sequence,kind,payload_hash FROM improvement_trial_observations WHERE trial_id=? ORDER BY sequence LIMIT 1000',
+                    (row['id'],),
+                )
+                trace = [dict(step) for step in steps]
+                results = connection.execute(
+                    'SELECT id,result_hash,blob_hash FROM improvement_trial_results WHERE trial_id=? ORDER BY created_at LIMIT 2',
+                    (row['id'],),
+                )
                 report['evidence'] = {
                     'database': 'state/resonance.sqlite3',
                     'encrypted_blobs': 'state/assets',
-                    'trace': [
-                        dict(item)
-                        for item in connection.execute(
-                            'SELECT sequence,kind,payload_hash FROM improvement_trial_observations WHERE trial_id=? ORDER BY sequence LIMIT 1000',
-                            (row['id'],),
-                        )
-                    ],
-                    'results': [
-                        dict(item)
-                        for item in connection.execute(
-                            'SELECT id,result_hash,blob_hash FROM improvement_trial_results WHERE trial_id=? ORDER BY created_at LIMIT 2',
-                            (row['id'],),
-                        )
-                    ],
+                    'trace': trace,
+                    'results': [dict(saved) for saved in results],
                 }
         if row:
             try:
@@ -264,167 +316,49 @@ def _recover_report(root, report, *, synthetic_no_inference=False):
 
 def _checker(artifact, answer):
     try:
-        valid = json.loads(artifact.text) == answer['expected']
+        matches = json.loads(artifact.text) == answer['expected']
     except (ValueError, KeyError):
-        valid = False
-    return {'verdict': 'pass' if valid else 'fail', 'reason': 'synthetic_fixture_check'}
+        matches = False
+    return {'verdict': 'pass' if matches else 'fail', 'reason': 'synthetic_fixture_check'}
 
 
 def _write_report(root, report):
     from evidence_store import redact
 
-    key_file = root / 'private' / 'smoke.key'
-    if key_file.is_file() and not report.get('encryption'):
-        report = {
-            **report,
-            'encryption': {
-                'codec': 'Fernet',
-                'key_file': 'private/smoke.key',
-                'retention': 'retain_private_output_root',
-                'recovery': 'Losing the retained disposable key makes encrypted history unrecoverable.',
-            },
-        }
+    key_path = root / _KEY_FILE
+    if key_path.is_file() and not report.get('encryption'):
+        report = {**report, 'encryption': _encryption_note()}
     public = redact(report)
     if public != report:
         public['redaction'] = 'sensitive_output_removed'
-    raw = json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
-    with (root / 'report.json').open('x', encoding='utf-8') as handle:
-        handle.write(raw + '\n')
-    if key_file.is_file():
+    text = json.dumps(public, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+    with (root / 'report.json').open('x', encoding='utf-8') as plain:
+        plain.write(text + '\n')
+    if key_path.is_file():
         from cryptography.fernet import Fernet
 
-        encrypted = Fernet(key_file.read_bytes()).encrypt(raw.encode('utf-8'))
-        with (root / 'report.json.enc').open('xb') as handle:
-            handle.write(b'enc:' + encrypted)
-    return raw
+        sealed = Fernet(key_path.read_bytes()).encrypt(text.encode('utf-8'))
+        with (root / 'report.json.enc').open('xb') as copy:
+            copy.write(b'enc:' + sealed)
+    return text
 
 
-def _run_one(
-    options, pin, capability, *, selected_engine, adapter_factory, synthetic_no_inference=False
-):
-    """Trusted harness seam. Test adapters are programmatic only, never CLI options."""
+# ---------- one baseline trial ----------
+
+
+def _new_codec(root):
     from cryptography.fernet import Fernet
-    import improvement_store as IM
-    from improvement_assets import capture_source
-    from improvement_blobs import RevisionBlobs
-    from improvement_cases import CaseStore
-    from improvement_evaluation import EVALUATOR_PIN
-    from improvement_telemetry import NativeUsageRecorder
-    from improvement_trial_context import ContextSource, capture_context
-    from improvement_trial_file_sources import BrainFileFixtures
-    from improvement_trial_host import HostContextStore, TARGET_FIELDS
-    from improvement_trial_runner import TrialRunner
-    from improvement_trials import TrialStore
-    from improvement_usage import trial_usage
-    from resonance_store import GoalStore, Principal
 
-    root, brain = options.output_root, options.output_root / 'brain'
-    # Root ACL/0700 has already been established. Descendants inherit that private ACL.
+    # The root already carries a private ACL (0700), which everything below it inherits.
     key = Fernet.generate_key()
-    descriptor = os.open(
-        root / 'private' / 'smoke.key', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-    )
-    with os.fdopen(descriptor, 'wb') as handle:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    with os.fdopen(os.open(root / _KEY_FILE, flags, 0o600), 'wb') as handle:
         handle.write(key)
-    codec = Fernet(key)
-    blobs = RevisionBlobs(
-        root / 'state' / 'assets',
-        lambda text: 'enc:' + codec.encrypt(text.encode('utf-8')).decode('ascii'),
-        lambda text: codec.decrypt(text.removeprefix('enc:').encode('ascii')).decode('utf-8'),
-    )
-    store = GoalStore(root / 'state' / 'resonance.sqlite3')
-    assets, owner = (
-        IM.ImprovementStore(store, blobs),
-        Principal('owner', 'synthetic-smoke-owner', str(brain)),
-    )
-    cases = CaseStore(assets)
-    skill = brain / 'skills' / 'controlled-smoke' / 'SKILL.md'
-    skill.parent.mkdir(parents=True)
-    skill.write_bytes(
-        b'---\nname: Controlled synthetic smoke\ndescription: Report authorized synthetic fixture JSON.\n---\n'
-        b'Use the fixture_read tool for the supplied snapshot. Return only the requested JSON object as your final response.\n'
-    )
-    source, content = capture_source(
-        brain, 'skill', 'controlled-smoke', pack_state_dir=root / 'state' / 'packs-state'
-    )
-    target = assets.capture(owner, source, content, event_key='smoke-capture-skill')
-    bundle = assets.create_bundle(owner, [target['revision_id']], event_key='smoke-baseline-bundle')
-    owner_file = brain / 'synthetic-owner.md'
-    owner_file.write_bytes(
-        b'Controlled synthetic engine feasibility. All supplied sources are synthetic and host-owned.\n'
-        b'Read only the authorized fixture tool and return the declared final JSON artifact.\n'
-        b'Do not access accounts, production data, other tools, or external services.\n'
-    )
-    surface = {'kind': SURFACE, 'session_id': '', 'ordinary_dashboard_complete': False}
+    return Fernet(key)
 
-    def context_capture(principal, requested_surface, targets):
-        if principal != owner or requested_surface != surface:
-            raise PermissionError('synthetic_smoke_scope_changed')
-        return capture_context(
-            [ContextSource('synthetic-owner', brain, owner_file.name)],
-            surface=surface,
-            complete_plan=True,
-        )
 
-    def observe_targets(principal, identifiers):
-        if principal != owner or identifiers != [target['target_id']]:
-            raise PermissionError('synthetic_smoke_target_changed')
-        current, _ = capture_source(
-            brain, 'skill', 'controlled-smoke', pack_state_dir=root / 'state' / 'packs-state'
-        )
-        row = next(item for item in assets.targets(owner) if item['id'] == target['target_id'])
-        for name in (
-            'kind',
-            'canonical_ref',
-            'identity',
-            'source_hash',
-            'protected_hash',
-            'ownership',
-        ):
-            row[name] = getattr(current, name)
-        return [{name: row[name] for name in TARGET_FIELDS}]
-
-    def same_engine():
-        current = selected_engine()
-        if current != pin:
-            raise IM.ConflictError('synthetic_smoke_selection_changed')
-        return current
-
-    now = datetime.now(timezone.utc).isoformat()
-    metadata = {
-        'timezone': 'UTC',
-        'data_period': 'synthetic-smoke',
-        'cutoff': now,
-        'schema': 'application/json',
-        'freshness_policy': 'require_current_version',
-    }
-    refs, expected = [], []
-    for index, value in enumerate(('alpha-3', 'beta-7', 'gamma-11'), 1):
-        path = brain / 'fixtures' / f'case-{index}.json'
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(json.dumps({'value': value}), encoding='utf-8', newline='')
-        refs.append('brain-file:' + path.relative_to(brain).as_posix())
-        expected.append({'value': value})
-    fixtures = BrainFileFixtures({ref: metadata for ref in refs})
-    host = HostContextStore(
-        assets,
-        context_capture=context_capture,
-        selected_engine=same_engine,
-        target_observer=observe_targets,
-        fixture_observer=fixtures,
-    )
-    binding = host.create(
-        owner,
-        'synthetic-smoke',
-        surface,
-        [target['target_id']],
-        source_refs=refs,
-        event_key='smoke-host-context',
-    )
-    inventory = fixtures(owner, refs)
-    by_ref = {entry['source_ref']: entry for entry in inventory}
-    checker_hash = hashlib.sha256(inspect.getsource(_checker).encode('utf-8')).hexdigest()
-    contract = {
+def _contract(checker_hash, evaluator):
+    return {
         'version': 1,
         'objective': 'Return the authorized synthetic fixture object as JSON without Markdown.',
         'output': {'kind': 'text', 'path': 'answer.json', 'media_type': 'application/json'},
@@ -451,52 +385,169 @@ def _run_one(
             'direction': 'higher',
             'aggregation': 'all_pass',
         },
-        'evaluator': EVALUATOR_PIN,
+        'evaluator': evaluator,
         'unknown_conditions': ['missing_artifact', 'unverified_installation', 'config_unknown'],
         'output_hash_policy': 'raw_sha256',
     }
-    saved_contract = cases.put_contract(owner, contract, event_key='smoke-contract')
-    items, snapshots = [], []
-    for index, (ref, split) in enumerate(zip(refs, ('tuning', 'qualification', 'regression')), 1):
-        captured = fixtures.capture(owner, ref, expected_entry=by_ref[ref])
-        manifest = {**captured['manifest'], 'grant_hash': binding['grant_hash'], 'captured_at': now}
+
+
+def _observed(receipt):
+    found = receipt or {}
+    coverage = found.get('coverage', {})
+    return {
+        'models': {
+            'values': found.get('actual_models', []),
+            'status': coverage.get('model', 'unknown'),
+        },
+        'reasoning': {
+            'values': found.get('actual_reasoning', []),
+            'status': coverage.get('reasoning', 'unknown'),
+        },
+    }
+
+
+def _run_one(
+    options, pin, capability, *, selected_engine, adapter_factory, synthetic_no_inference=False
+):
+    """Trusted harness entry point. Test adapters come in only from code, never from the CLI."""
+    import improvement_store as IM
+    from improvement_assets import capture_source
+    from improvement_blobs import RevisionBlobs
+    from improvement_cases import CaseStore
+    from improvement_evaluation import EVALUATOR_PIN
+    from improvement_telemetry import NativeUsageRecorder
+    from improvement_trial_context import ContextSource, capture_context
+    from improvement_trial_file_sources import BrainFileFixtures
+    from improvement_trial_host import HostContextStore, TARGET_FIELDS
+    from improvement_trial_runner import TrialRunner
+    from improvement_trials import TrialStore
+    from improvement_usage import trial_usage
+    from resonance_store import GoalStore, Principal
+
+    root = options.output_root
+    brain = root / 'brain'
+    packs_state = root / 'state' / 'packs-state'
+    codec = _new_codec(root)
+
+    def seal(text):
+        return 'enc:' + codec.encrypt(text.encode('utf-8')).decode('ascii')
+
+    def unseal(text):
+        return codec.decrypt(text.removeprefix('enc:').encode('ascii')).decode('utf-8')
+
+    store = GoalStore(root / 'state' / 'resonance.sqlite3')
+    assets = IM.ImprovementStore(store, RevisionBlobs(root / 'state' / 'assets', seal, unseal))
+    owner = Principal('owner', 'synthetic-smoke-owner', str(brain))
+    cases = CaseStore(assets)
+
+    skill_file = brain / 'skills' / 'controlled-smoke' / 'SKILL.md'
+    skill_file.parent.mkdir(parents=True)
+    skill_file.write_bytes(_SKILL_TEXT)
+    source, content = capture_source(brain, 'skill', 'controlled-smoke', pack_state_dir=packs_state)
+    target = assets.capture(owner, source, content, event_key='smoke-capture-skill')
+    bundle = assets.create_bundle(owner, [target['revision_id']], event_key='smoke-baseline-bundle')
+    owner_file = brain / 'synthetic-owner.md'
+    owner_file.write_bytes(_OWNER_TEXT)
+    surface = {'kind': SURFACE, 'session_id': '', 'ordinary_dashboard_complete': False}
+
+    def scoped_context(principal, requested_surface, targets):
+        if principal != owner or requested_surface != surface:
+            raise PermissionError('synthetic_smoke_scope_changed')
+        sources = [ContextSource('synthetic-owner', brain, owner_file.name)]
+        return capture_context(sources, surface=surface, complete_plan=True)
+
+    def current_targets(principal, identifiers):
+        if principal != owner or identifiers != [target['target_id']]:
+            raise PermissionError('synthetic_smoke_target_changed')
+        current, _ = capture_source(brain, 'skill', 'controlled-smoke', pack_state_dir=packs_state)
+        row = next(item for item in assets.targets(owner) if item['id'] == target['target_id'])
+        for field in _TARGET_ROW_FIELDS:
+            row[field] = getattr(current, field)
+        return [{field: row[field] for field in TARGET_FIELDS}]
+
+    def unchanged_engine():
+        engine = selected_engine()
+        if engine != pin:
+            raise IM.ConflictError('synthetic_smoke_selection_changed')
+        return engine
+
+    captured_at = datetime.now(timezone.utc).isoformat()
+    metadata = {
+        'timezone': 'UTC',
+        'data_period': 'synthetic-smoke',
+        'cutoff': captured_at,
+        'schema': 'application/json',
+        'freshness_policy': 'require_current_version',
+    }
+    refs = []
+    expected = []
+    for number, value in enumerate(_FIXTURE_VALUES, 1):
+        fixture_file = brain / 'fixtures' / f'case-{number}.json'
+        fixture_file.parent.mkdir(exist_ok=True)
+        fixture_file.write_text(json.dumps({'value': value}), encoding='utf-8', newline='')
+        refs.append('brain-file:' + fixture_file.relative_to(brain).as_posix())
+        expected.append({'value': value})
+    fixtures = BrainFileFixtures(dict.fromkeys(refs, metadata))
+    host = HostContextStore(
+        assets,
+        context_capture=scoped_context,
+        selected_engine=unchanged_engine,
+        target_observer=current_targets,
+        fixture_observer=fixtures,
+    )
+    binding = host.create(
+        owner,
+        'synthetic-smoke',
+        surface,
+        [target['target_id']],
+        source_refs=refs,
+        event_key='smoke-host-context',
+    )
+    inventory = {entry['source_ref']: entry for entry in fixtures(owner, refs)}
+    checker_hash = hashlib.sha256(inspect.getsource(_checker).encode('utf-8')).hexdigest()
+    saved_contract = cases.put_contract(
+        owner, _contract(checker_hash, EVALUATOR_PIN), event_key='smoke-contract'
+    )
+
+    items = []
+    snapshots = []
+    for number, (ref, split) in enumerate(zip(refs, _SPLITS), 1):
+        entry = inventory[ref]
+        captured = fixtures.capture(owner, ref, expected_entry=entry)
+        manifest = {
+            **captured['manifest'],
+            'grant_hash': binding['grant_hash'],
+            'captured_at': captured_at,
+        }
         snapshot = cases.put_snapshot(
             owner,
             manifest,
             captured['raw'],
             captured['fixture'],
-            event_key=f'smoke-snapshot-{index}',
+            event_key=f'smoke-snapshot-{number}',
         )
         snapshots.append(
             {
                 'snapshot_id': snapshot['snapshot_id'],
-                'source_hash': by_ref[ref]['source_hash'],
-                'fixture_hash': by_ref[ref]['fixture_hash'],
-                'source_version': by_ref[ref]['source_version'],
+                'source_hash': entry['source_hash'],
+                'fixture_hash': entry['fixture_hash'],
+                'source_version': entry['source_version'],
             }
         )
         items.append(
             {
-                'id': f'smoke-case-{index}',
-                'family_key': f'synthetic-family-{index}',
+                'id': f'smoke-case-{number}',
+                'family_key': f'synthetic-family-{number}',
                 'split': split,
-                'task': 'Read the authorized fixture snapshot and return its JSON object exactly as your final artifact, without Markdown.',
+                'task': _CASE_TASK,
                 'snapshot_ids': [snapshot['snapshot_id']],
-                'answer': {'expected': expected[index - 1]},
+                'answer': {'expected': expected[number - 1]},
                 'evaluator_refs': ['synthetic-fixture'],
             }
         )
-    case_set = cases.put_case_set(owner, items, 20261023, event_key='smoke-case-set')
-    pins = {
-        key: binding[key]
-        for key in (
-            'experiment_id',
-            'scope_hash',
-            'grant_hash',
-            'engine_config_hash',
-            'policy_version',
-        )
-    }
+    case_set = cases.put_case_set(owner, items, _CASE_SEED, event_key='smoke-case-set')
+
+    pins = {field: binding[field] for field in _PIN_FIELDS}
     pins.update(
         base_bundle_hash=bundle['manifest_hash'],
         candidate_bundle_hash=bundle['manifest_hash'],
@@ -515,14 +566,15 @@ def _run_one(
         'target_generations': binding['target_generations'],
         'deadline_at': time.time() + options.timeout_seconds,
     }
-    trials = TrialStore(assets)
-    # Runtime capability was verified before reaching this function; guard again before reservation.
+    trial_store = TrialStore(assets)
+    # The caller verified the runtime already; check once more right before reserving.
     if capability.get('supported') is not True:
         raise PermissionError('synthetic_smoke_runtime_unavailable')
     host.live_guard(owner, request)
-    trial = trials.reserve(owner, request, event_key='smoke-one-baseline')
+    trial = trial_store.reserve(owner, request, event_key='smoke-one-baseline')
+    trial_id = trial['trial_id']
     runner = TrialRunner(
-        trials,
+        trial_store,
         context_loader=host.context_loader,
         live_guard=host.live_guard,
         adapter_factory=adapter_factory,
@@ -531,19 +583,21 @@ def _run_one(
             'synthetic-fixture': {'version': '1', 'hash': checker_hash, 'check': _checker}
         },
     )
-    result = asyncio.run(runner.run(owner, trial['trial_id']))
+    result = asyncio.run(runner.run(owner, trial_id))
+
+    last = result['attempts'][-1]
+    started = last['engine_at'] is not None
     report = _base_report()
     report.update(
         status=result['status'],
-        reason=result['attempts'][-1]['failure_reason'],
+        reason=last['failure_reason'],
         pin=pin,
         inference_kind='synthetic_no_inference' if synthetic_no_inference else 'native',
-        engine_start_marked=result['attempts'][-1]['engine_at'] is not None,
-        inference_attempted=not synthetic_no_inference
-        and result['attempts'][-1]['engine_at'] is not None,
+        engine_start_marked=started,
+        inference_attempted=not synthetic_no_inference and started,
         runtime_capability=_runtime_summary(capability, synthetic=synthetic_no_inference),
         trial={
-            'trial_id': trial['trial_id'],
+            'trial_id': trial_id,
             'attempt': result['attempt'],
             'status': result['status'],
             'variant': 'baseline',
@@ -553,143 +607,132 @@ def _run_one(
         target=target,
         snapshots=snapshots,
         case_counts=case_set['counts'],
-        usage=trial_usage(pins['experiment_id'], trial['trial_id']),
-        encryption={
-            'codec': 'Fernet',
-            'key_file': 'private/smoke.key',
-            'retention': 'retain_private_output_root',
-            'recovery': 'Losing the retained disposable key makes encrypted history unrecoverable.',
-        },
+        usage=trial_usage(pins['experiment_id'], trial_id),
+        encryption=_encryption_note(),
     )
     report['ledger'] = [
-        {
-            key: row.get(key)
-            for key in ('id', 'purpose', 'status', 'engine', 'model', 'attempt', 'engine_at')
-        }
-        for row in trials.ledger.rows()
+        {field: call.get(field) for field in _LEDGER_FIELDS} for call in trial_store.ledger.rows()
     ]
-    receipt = None
     try:
-        receipt = trials.read_receipt(owner, trial['trial_id'], result['attempt'])
+        receipt = trial_store.read_receipt(owner, trial_id, result['attempt'])
     except PermissionError:
-        pass
-    report['observed'] = {
-        'models': {
-            'values': (receipt or {}).get('actual_models', []),
-            'status': (receipt or {}).get('coverage', {}).get('model', 'unknown'),
-        },
-        'reasoning': {
-            'values': (receipt or {}).get('actual_reasoning', []),
-            'status': (receipt or {}).get('coverage', {}).get('reasoning', 'unknown'),
-        },
-    }
+        receipt = None
+    report['observed'] = _observed(receipt)
+
     with contextlib.closing(store._conn()) as connection:
-        rows = connection.execute(
+        trace = connection.execute(
             'SELECT sequence,kind,payload_hash FROM improvement_trial_observations WHERE trial_id=? ORDER BY sequence',
-            (trial['trial_id'],),
+            (trial_id,),
         ).fetchall()
-        saved = connection.execute(
+        stored_rows = connection.execute(
             'SELECT id,result_hash,blob_hash FROM improvement_trial_results WHERE trial_id=? ORDER BY created_at',
-            (trial['trial_id'],),
+            (trial_id,),
         ).fetchall()
-    stored_result = result.get('result') or {}
-    evaluation = stored_result.get('evaluation') or {}
+    outcome = result.get('result') or {}
+    evaluation = outcome.get('evaluation') or {}
     report['evidence'] = {
         'database': 'state/resonance.sqlite3',
         'encrypted_blobs': 'state/assets',
-        'trace_count': len(rows),
-        'trace': [dict(row) for row in rows],
-        'results': [dict(row) for row in saved],
-        'artifact_hash': stored_result.get('artifact_hash'),
+        'trace_count': len(trace),
+        'trace': [dict(step) for step in trace],
+        'results': [dict(saved) for saved in stored_rows],
+        'artifact_hash': outcome.get('artifact_hash'),
         'receipt_hash': IM._hash(receipt) if receipt else None,
-        'verdict': stored_result.get('verdict', 'unknown'),
+        'verdict': outcome.get('verdict', 'unknown'),
         'evaluation': {
-            key: evaluation.get(key, 'unknown' if key != 'reason' else None)
-            for key in ('verdict', 'mandatory_verdict', 'business_verdict', 'reason')
+            field: evaluation.get(field, None if field == 'reason' else 'unknown')
+            for field in _EVALUATION_FIELDS
         },
         'execution_checks': [
-            {key: item.get(key) for key in ('id', 'verdict', 'reason')}
-            for item in stored_result.get('mandatory', [])
+            {field: check.get(field) for field in ('id', 'verdict', 'reason')}
+            for check in outcome.get('mandatory', [])
         ],
     }
     return report
 
 
+# ---------- entry point ----------
+
+
+def _cancelled_report(reason):
+    return {**_base_report(), 'status': 'cancelled', 'reason': reason}
+
+
+def _quietly(work, *args, **kwargs):
+    # Server modules may print while loading; stdout is reserved for the one JSON report.
+    with contextlib.redirect_stdout(io.StringIO()):
+        return work(*args, **kwargs)
+
+
+def _selected_run(options, report, synthetic):
+    """Fill `report` in place as each step lands, so a failure part way keeps what was learned."""
+    selection = _selection_module()
+    report['requested'] = selection.read_selection(options.settings)
+    from evidence_store import redact
+
+    if redact(report['requested']) != report['requested']:
+        raise ValueError('sensitive_selection_unavailable')
+    pin = selection.create_pin(options.settings, options.cli)
+    report['pin'] = pin
+    if not options.live:
+        report.update(status='dry_run', reason='live_flag_required')
+        return report
+    adapter_type = _adapter_type()
+    workspace = options.output_root / 'state' / 'trials'
+    capability = adapter_type(pin, workspace_root=workspace).verify()
+    report['runtime_capability'] = _runtime_summary(capability, synthetic=synthetic)
+    if capability.get('supported') is not True:
+        report['reason'] = 'runtime_profile_unavailable'
+        return report
+    requested = report['requested']
+    finished = _run_one(
+        options,
+        pin,
+        capability,
+        selected_engine=lambda: selection.create_pin(options.settings, options.cli),
+        adapter_factory=adapter_type,
+        synthetic_no_inference=synthetic,
+    )
+    finished['requested'] = requested
+    return finished
+
+
 def main(argv=None, *, _synthetic_no_inference=False):
-    """CLI uses native execution; the private test label has no command-line option."""
+    """The CLI always runs natively; the private test label has no command-line flag."""
     options = parser().parse_args(argv)
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            _prepare_root(options.output_root)
+        _quietly(_prepare_root, options.output_root)
     except Exception as error:
-        reason = (
-            'smoke_output_path_too_long'
-            if str(error) == 'smoke_output_path_too_long'
-            else 'fresh_private_output_required'
-        )
+        too_long = str(error) == 'smoke_output_path_too_long'
+        reason = 'smoke_output_path_too_long' if too_long else 'fresh_private_output_required'
         print(json.dumps({**_base_report(), 'reason': reason}))
         return 2
     except (asyncio.CancelledError, KeyboardInterrupt):
-        print(
-            json.dumps(
-                {
-                    **_base_report(),
-                    'status': 'cancelled',
-                    'reason': 'private_output_preparation_cancelled',
-                }
-            )
-        )
+        print(json.dumps(_cancelled_report('private_output_preparation_cancelled')))
         return 130
     report = _base_report()
     exit_code = 0
     try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            selection = _selection_module()
-            report['requested'] = selection.read_selection(options.settings)
-            from evidence_store import redact
-
-            if redact(report['requested']) != report['requested']:
-                raise ValueError('sensitive_selection_unavailable')
-            pin = selection.create_pin(options.settings, options.cli)
-            report['pin'] = pin
-            if not options.live:
-                report.update(status='dry_run', reason='live_flag_required')
-            else:
-                adapter_type = _adapter_type()
-                capability = adapter_type(
-                    pin, workspace_root=options.output_root / 'state' / 'trials'
-                ).verify()
-                report['runtime_capability'] = _runtime_summary(
-                    capability, synthetic=_synthetic_no_inference
-                )
-                if capability.get('supported') is not True:
-                    report['reason'] = 'runtime_profile_unavailable'
-                else:
-                    requested = report['requested']
-                    report = _run_one(
-                        options,
-                        pin,
-                        capability,
-                        selected_engine=lambda: selection.create_pin(options.settings, options.cli),
-                        adapter_factory=adapter_type,
-                        synthetic_no_inference=_synthetic_no_inference,
-                    )
-                    report['requested'] = requested
+        report = _quietly(_selected_run, options, report, _synthetic_no_inference)
     except (asyncio.CancelledError, KeyboardInterrupt):
-        with contextlib.redirect_stdout(io.StringIO()):
-            _recover_report(
-                options.output_root, report, synthetic_no_inference=_synthetic_no_inference
-            )
+        _quietly(
+            _recover_report,
+            options.output_root,
+            report,
+            synthetic_no_inference=_synthetic_no_inference,
+        )
         report.update(status='cancelled', reason='cancelled')
         exit_code = 130
     except Exception as error:
         report.update(status='unavailable', reason=_safe_reason(error))
-        with contextlib.redirect_stdout(io.StringIO()):
-            _recover_report(
-                options.output_root, report, synthetic_no_inference=_synthetic_no_inference
-            )
-    raw = _write_report(options.output_root, report)
-    print(raw)
+        _quietly(
+            _recover_report,
+            options.output_root,
+            report,
+            synthetic_no_inference=_synthetic_no_inference,
+        )
+    text = _write_report(options.output_root, report)
+    print(text)
     return exit_code
 
 

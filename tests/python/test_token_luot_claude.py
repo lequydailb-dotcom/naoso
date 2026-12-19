@@ -140,7 +140,8 @@ check(
 SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'lượt dashboard và lượt Telegram trên Claude Code đều gắn giờ',
-    SRC.count('_gio_luot_noi_mach(cli, _cli_do_sau(cli, reasoning,') == 2,
+    SRC.count('_gio_luot_noi_mach(cli, _cli_do_sau(cli, turn.reasoning,') == 1
+    and SRC.count('_gio_luot_noi_mach(cli, _cli_do_sau(cli, t.reasoning,') == 1,
 )
 
 # ---- 3. Token đọc từ cache tách riêng ----
@@ -154,7 +155,8 @@ check(
 check('cache không bao giờ vượt tổng', main._ctx_frame(None, 100, 999).get('ctx_cache') == 100)
 check(
     'mọi khung kết thúc lượt chat mang theo cache',
-    SRC.count('_ctx_frame(runtime_trace, _ctx_in, _ctx_cache)') >= 10
+    '_ctx_frame(self.trace, self.tokens_in, self.tokens_cached)' in SRC
+    and SRC.count('t.respond(') + SRC.count('**t.usage_fields()') >= 10
     and '_ctx_frame(runtime_trace, _ctx_in)' not in SRC,
 )
 # Engine Claude Code: bọc map_message từ ngoài (như plan_limits), chạy trên ResultMessage THẬT của SDK.
@@ -200,9 +202,9 @@ check(
 STEER = (SERVER / 'codex_steer.py').read_text(encoding='utf-8')
 check(
     'Codex exposes cache through the deduplicated usage accumulator',
-    'usage.observe(p.get("tokenUsage") or {})' in STEER
-    and 'usage.input, usage.cache, usage.output' in STEER
-    and '"tokens_cache_read": tok_cache' in STEER,
+    "self.usage.observe(params.get('tokenUsage') or {})" in STEER
+    and 'self.usage.input, self.usage.cache, self.usage.output' in STEER
+    and "'tokens_cache_read': tokens_cache" in STEER,
 )
 APP = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 # Dòng dưới câu trả lời KHÔNG hiện số token nữa (trước đây nó hiện token mới

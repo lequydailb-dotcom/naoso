@@ -120,7 +120,7 @@ const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'),
   // Khoá của menu nằm ở bảng dữ liệu trong chat-slash.js (không ghép chuỗi lúc chạy), nên
   // test_i18n không thấy chúng: canh ở đây.
   const nguon = fs.readFileSync(path.join(ROOT, 'dashboard/chat-slash.js'), 'utf8');
-  const khoaMenu = [...nguon.matchAll(/(?:nhan|mota): "(lenh\.[a-z0-9_]+)"/g)].map((m) => m[1]);
+  const khoaMenu = [...nguon.matchAll(/(?:label|hint): '(lenh\.[a-z0-9_]+)'/g)].map((m) => m[1]);
   check('menu: 24 khoá tên/mô tả', khoaMenu.length === 24);
   check(
     'menu: khoá nào cũng có trong vi.json',
@@ -131,7 +131,7 @@ const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'),
     khoaMenu.every((k) => k in en),
   );
   const lenhJs = fs.readFileSync(path.join(ROOT, 'dashboard/chat-lenh.js'), 'utf8');
-  const khoaDung = [...lenhJs.matchAll(/tw\("(lenh\.[a-z0-9_]+)"/g)].map((m) => m[1]);
+  const khoaDung = [...lenhJs.matchAll(/tw\(['"](lenh\.[a-z0-9_]+)['"]/g)].map((m) => m[1]);
   const thieu = [...new Set(khoaDung)].filter((k) => !(k in vi) || !(k in en));
   check(
     'chat-lenh.js: khoá nào dùng cũng có ở cả vi lẫn en (' + new Set(khoaDung).size + ' khoá)',
@@ -149,8 +149,8 @@ const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'),
   const py = fs.readFileSync(path.join(ROOT, 'server/lenh_he_thong.py'), 'utf8');
   const app = fs.readFileSync(path.join(ROOT, 'dashboard/app.js'), 'utf8');
   const ses = fs.readFileSync(path.join(ROOT, 'server/sessions.py'), 'utf8');
-  check('Python: PLAN_MARK = [CHẾ ĐỘ KẾ HOẠCH:', py.includes('PLAN_MARK = "[CHẾ ĐỘ KẾ HOẠCH:"'));
-  check('Python: GOAL_MARK = [MỤC TIÊU:', py.includes('GOAL_MARK = "[MỤC TIÊU:"'));
+  check('Python: PLAN_MARK = [CHẾ ĐỘ KẾ HOẠCH:', /PLAN_MARK = ['"]\[CHẾ ĐỘ KẾ HOẠCH:['"]/.test(py));
+  check('Python: GOAL_MARK = [MỤC TIÊU:', /GOAL_MARK = ['"]\[MỤC TIÊU:['"]/.test(py));
   check(
     'app.js: bong bóng gỡ được khối /plan và /goal',
     app.includes("'[CHẾ ĐỘ KẾ HOẠCH:'") && app.includes("'[MỤC TIÊU:'"),

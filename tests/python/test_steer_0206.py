@@ -207,9 +207,9 @@ src_sdk = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 # moved the tag test into _steer_on (chat turns, plus channel turns whose gateway opened an inbox).
 check(
     'the hook is attached for chat turns only',
-    'if tag.startswith("chat:"):' in src_sdk
-    and 'if "hooks" in fields and self._steer_on():' in src_sdk
-    and '"PostToolUse": [HookMatcher(matcher=None, hooks=[self._steer_hook])]' in src_sdk,
+    "if tag.startswith('chat:'):" in src_sdk
+    and "if 'hooks' in fields and self._steer_on():" in src_sdk
+    and "'PostToolUse': [HookMatcher(matcher=None, hooks=[self._steer_hook])]" in src_sdk,
 )
 
 # ---- main.py wiring ----
@@ -220,16 +220,16 @@ check(
 )
 check(
     'every chat turn opens and closes the inbox',
-    '_steer_tok = steer_inbox.INBOX.open(conv_sid, turn_tag)' in src
-    and '_steer_left = steer_inbox.INBOX.close(conv_sid, turn_tag, _steer_tok)' in src,
+    'inbox_ticket = steer_inbox.INBOX.open(conv_sid, turn_tag)' in src
+    and 'unread = steer_inbox.INBOX.close(conv_sid, turn_tag, inbox_ticket)' in src,
 )
 check(
     'leftovers run as the next turn',
-    'asyncio.create_task(_start_steer_turn(conv_sid, [i["text"] for i in _steer_left]' in src,
+    'asyncio.create_task(_start_steer_turn(conv_sid, [m["text"] for m in unread]' in src,
 )
 check(
     'one-shot engines (Grok, Antigravity, Codex, the one-call path) say after',
-    src.count('steer_inbox.INBOX.set_live(conv_sid, False)') == 4,
+    src.count('steer_inbox.INBOX.set_live(t.sid, False)') == 4,
 )
 check(
     'three API loops read pending messages',
@@ -258,9 +258,9 @@ check(
 check('a plain note has no goal line', 'mục tiêu đang theo đuổi' not in si.note_for(['x']))
 check(
     'main.py: goal steer is acked as goal mode and never starts a turn',
-    '_goal = bool(payload.get("goal"))' in src
-    and 'steer_inbox.INBOX.put(_sid, _txt, goal=_goal)' in src
-    and 'elif _goal:\n                        _mode, _id = "goal", 0' in src,
+    'wants_goal = bool(payload.get("goal"))' in src
+    and 'steer_inbox.INBOX.put(chat_sid, steer_text, goal=wants_goal)' in src
+    and 'elif wants_goal:\n                        mode = "goal"' in src,
 )
 
 for f in ('steer_inbox.py',):

@@ -1,24 +1,27 @@
 """
-MCP client của Naota - để MỌI bộ não (API/OAuth lẫn hub) dùng được MCP.
-v2: SESSION POOL sống lâu giữa các tin nhắn (hết cảnh mỗi tool call mở session mới),
-thêm transport stdio (MCP local như naota-zalo, webcake-landing-mcp) và
-"internal" (cầu nối Python nội bộ như botcake_mcp).
+How every Naota brain talks to MCP servers, whichever engine it runs on.
 
-3 transport:
-- http/sse : Streamable HTTP JSON-RPC 2.0, giữ Mcp-Session-Id, httpx client sống lâu.
-- stdio    : spawn subprocess, NDJSON JSON-RPC qua stdin/stdout (Windows: .cmd chạy qua cmd.exe /c).
-- internal : gọi thẳng module Python trong repo (registry _INTERNAL).
+Sessions live in one pool and survive from one chat message to the next, so a tool call reuses
+an open connection instead of paying for a new handshake each time. Three kinds of server:
 
-Lỗi 1 lần → đóng session, dựng lại, retry ĐÚNG 1 lần rồi mới trả "ERROR: ...".
+- http / sse : Streamable HTTP, JSON-RPC 2.0 over a long-lived httpx client that keeps the
+  Mcp-Session-Id the server handed out.
+- stdio      : a child process speaking newline-delimited JSON-RPC on stdin/stdout (on Windows a
+  .cmd launcher is resolved to node directly, or run through cmd.exe /c as a last resort).
+- internal   : a Python module shipped in this repo (see `_INTERNAL`).
+
+When a call fails, the session is thrown away and rebuilt, and the call is tried exactly once
+more before the caller gets an "ERROR: ..." string back.
 """
+
 import asyncio
-import itertools
+import contextlib
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import re
-import signal
 import shutil
 import subprocess
 import sys
@@ -33,1373 +36,1672 @@ import mcp_orphans
 import tool_images
 import winproc
 
+PROTOCOL = '2025-06-18'
+
+# Seconds an unused session stays open. This MUST stay above connect_health.HEALTH_INTERVAL
+# (600): with equal values the idle sweep closed each session just before the next health round,
+# so every round spawned a brand new stdio server (and uvx asked PyPI again each time). One VPS
+# piled up 100 mcp-google-sheets processes and 6.9 GB of RAM that way. With a longer TTL the
+# health round itself keeps the session warm.
+_IDLE_TTL = 900
+
+# Seconds a tools/list answer is reused on the same live session. Each tool list the hub keeps
+# (per mode, plugin set, bot or coding session) was rebuilt every minute by asking every server
+# for all its tools and parsing the answer on the event loop, which showed up on /health/loop
+# several times an hour at over a second each. A server's tools only change with a new process or
+# config (both mean a new session) or when it sends `notifications/tools/list_changed`. Health
+# checks and the Test button bypass this and ask for real.
+_TOOLS_TTL = 600
+
+# Seconds during which a source whose start just failed is answered with an error at once,
+# without spawning it again (see SessionPool.call_tool).
+_DOWN_TTL = 60
+
+# Transport "internal": connection name -> module imported by McpInternalSession. Doubles as the
+# allowlist in front of importlib.import_module.
+_INTERNAL = {'botcake': 'botcake_mcp', 'substack': 'substack_mcp', 'http_api': 'http_api_mcp'}
+
+# How many connections a chat turn's discovery opens at the same time, so that thirty `npx`
+# processes do not all start together.
+_DIAL_SONG_SONG = 8
+
+# The start-up warm pass opens even fewer at once. Nobody waits for it, and it runs while the
+# server is still answering its first requests: eight Node or Python runtimes starting together,
+# some installing packages into a cold cache, used up a small VPS's disk and memory right after
+# an update and the server dropped requests. NAOTA_MCP_WARM_PARALLEL overrides it.
+_WARM_DEFAULT = '3'
+
+# Per-connection caps in seconds, for discovery (NAOTA_MCP_DISCOVER_TIMEOUT) and for the warm pass
+# (NAOTA_MCP_WARM_TIMEOUT). Zero or less means no cap.
+_DISCOVER_CAP_DEFAULT = '20'
+_WARM_CAP_DEFAULT = '180'
+
+# Budget for the stdio handshake, measured by the session itself rather than by whoever waits on
+# it. A cold start, when npx has never installed the package, includes the download and gets the
+# longer one. See McpStdioSession.ensure_init.
+_HANDSHAKE_TIMEOUT = '90'
+_INSTALL_TIMEOUT = '300'
+
+# Room for this many stderr lines per stdio session: a nested Python traceback (uvx failing at
+# import) easily runs past 20 lines, and the line naming the cause comes last.
+_STDERR_KEPT = 50
+
+# Functions called with the session key (the connection id) when a stdio MCP process ends. They
+# run on the event loop, so they must be quick and must not raise.
+STDIO_EXIT_LISTENERS: list = []
+
+# Ever increasing session numbers. Unlike id(obj) they are never handed out twice.
+_SESSION_NUMBERS = itertools.count(1)
+
+# Characters a model accepts in a function name: ^[a-zA-Z0-9_-]{1,64}$.
+_UNSAFE_FN_CHARS = re.compile(r'[^a-zA-Z0-9_-]')
+
+# Phrases a server uses to say our session is gone. The spec answers 404 for a deleted session,
+# but the TypeScript SDK most servers are built on answers 400 with one of these in the body.
+_DEAD_SESSION_HINTS = (
+    'session not found',
+    'no valid session',
+    'session expired',
+    'invalid session',
+    'session id',
+    'mcp-session-id',
+    'session has expired',
+)
+
+# Failures that certainly happened before the request reached the server.
+_UNSENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError)
+
+_TIMEOUT_ERRORS = (asyncio.TimeoutError, TimeoutError)
+
+# A stdio line that is not a JSON-RPC message (npx progress, log noise).
+_NOISE = object()
+
+# Returned by one connection's discovery when it produced nothing usable this round.
+_MISSED = object()
+
 
 def _owner_tz_env(own_env) -> dict:
-    """`TZ` for a local MCP server: the timezone the owner picked in Settings.
+    """The `TZ` a local MCP server should run with: the timezone chosen in Settings.
 
-    A POS or chat MCP that works out "today" by itself reads the process clock, and on a VPS that is UTC, so "orders
-    today" asked at 6am in Vietnam returned yesterday's. Handing it the owner's timezone makes the server's own idea
-    of a day match Naota's. A connector that sets its own `TZ` keeps it. Not on Windows: its C runtime reads `TZ` in
-    the POSIX "EST5EDT" form and would misread an IANA name, which is worse than the machine's local time.
+    A POS or chat server that decides what "today" is reads its own process clock, and on a VPS
+    that clock is UTC: "orders today" asked at 6am in Vietnam returned yesterday's orders. Giving it
+    the owner's zone lines its days up with Naota's. A connector with its own `TZ` keeps it.
+    Skipped on Windows, whose C runtime expects the POSIX "EST5EDT" form and would misread an IANA
+    name, which is worse than leaving the machine's local time alone.
     """
-    if os.name == "nt" or "TZ" in (own_env or {}):
+    if os.name == 'nt' or 'TZ' in (own_env or {}):
         return {}
-    try:
+    zone = ''
+    # A missing or broken setting must never keep an MCP server from starting.
+    with contextlib.suppress(Exception):
         import localefmt
-        name = localefmt.valid_tz(localefmt.ten_tz())
-    except Exception:       # noqa: BLE001 - a missing setting must never stop an MCP from starting
-        return {}
-    return {"TZ": name} if name else {}
 
-PROTOCOL = "2025-06-18"
-# _IDLE_TTL PHẢI LỚN HƠN connect_health.HEALTH_INTERVAL (600). Khi hai số bằng nhau,
-# session vừa bị dọn xong ngay trước mỗi vòng quét sức khoẻ → vòng nào cũng spawn server
-# stdio mới (uvx còn đi hỏi PyPI mỗi lần). Đặt TTL > interval thì chính vòng quét giữ
-# session ấm: một tiến trình sống lâu thay vì đẻ mới mỗi 10 phút. Vụ VPS Hostinger
-# Từng có 100 tiến trình mcp-google-sheets, ăn 6,9 GB RAM.
-_IDLE_TTL = 900          # đóng session không dùng > 15 phút
-# A tools/list answer is reused this long on the same live session. The hub keeps one tool list per mode,
-# plugin set, bot or coding session, and each of those refreshed every 60 s by asking EVERY server for its whole tool
-# list again and parsing it on the event loop: /health/loop showed `mcp_client _rpc < list_tools` 6 times in half an
-# hour, up to 1.37 s. A server's tools change when its process or config changes, both of which give a new session,
-# or when it says so (`notifications/tools/list_changed`). The health check and the Test button still ask for real.
-_TOOLS_TTL = 600
-_DOWN_TTL = 60           # nguồn vừa khởi động hỏng: trả lỗi ngay trong chừng này giây (SessionPool.call_tool)
-_INTERNAL = {"botcake": "botcake_mcp", "substack": "substack_mcp",   # transport internal → tên module
-             "http_api": "http_api_mcp"}
-
-_DIAL_SONG_SONG = 8      # số connection dò tool CÙNG LÚC (đừng để npx nổ ra 30 tiến trình)
-# The start-up warm pass opens fewer sessions at once than a chat turn's dial (2026-11-13). Nobody waits for that
-# pass, and it runs while the server is still starting: eight `npx` / `uvx` processes starting together, each a Node
-# or Python runtime plus a package install when its cache is cold, took a small VPS's disk and memory exactly when
-# the server had its first requests to answer (owner: "right after an update the hub is flooded and the server
-# drops"). NAOTA_MCP_WARM_PARALLEL overrides it.
-_WARM_SONG_SONG = "3"
-_DIAL_TRAN = "20"        # giây - trần dò tool CHO MỖI connection (0 = không giới hạn)
-_WARM_TRAN = "180"       # giây - trần cho vòng LÀM NÓNG lúc khởi động (xem tran_warm)
-# Seconds the MCP handshake of a stdio server may take, measured by the session itself (not by
-# whoever is waiting for it). A cold start, when npx has no installed copy of the package yet,
-# includes the whole download, so it gets the longer budget. See McpStdioSession.ensure_init.
-_INIT_TIMEOUT = "90"
-_INSTALL_TIMEOUT = "300"
+        zone = localefmt.valid_tz(localefmt.ten_tz())
+    return {'TZ': zone} if zone else {}
 
 
-def _env_seconds(name, default):
+def _env_number(variable, fallback, cast=float):
+    """`cast` of an environment variable (or of `fallback` when unset); None when unreadable."""
     try:
-        v = float(os.getenv(name, default))
+        return cast(os.getenv(variable, fallback))
     except (TypeError, ValueError):
-        v = float(default)
-    return v if v > 0 else float(default)
+        return None
 
 
-def _consume_task_error(task):
-    """Done-callback: mark a background task's exception as retrieved (no asyncio warning)."""
-    if not task.cancelled():
-        task.exception()
+def _env_seconds(variable, fallback):
+    """A positive number of seconds from the environment, else `fallback`."""
+    seconds = _env_number(variable, fallback)
+    return seconds if seconds is not None and seconds > 0 else float(fallback)
+
+
+def _optional_cap(variable, fallback):
+    """Seconds from the environment, or None (no cap) when the value is zero or less."""
+    seconds = _env_number(variable, fallback)
+    if seconds is None:
+        seconds = float(fallback)
+    return seconds if seconds > 0 else None
+
+
+def _mark_exception_seen(future):
+    """Done callback: fetch a background task's exception so asyncio does not warn about it."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _running_loop_or_none():
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _json_or(text, fallback):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return fallback
+
+
+def _initialize_params():
+    return {
+        'protocolVersion': PROTOCOL,
+        'capabilities': {},
+        'clientInfo': {'name': 'naota', 'version': '1.0'},
+    }
+
+
+def _build_message(method, params, request_id):
+    """A JSON-RPC message; `request_id` None makes it a notification."""
+    message = {'jsonrpc': '2.0', 'method': method}
+    if request_id is not None:
+        message['id'] = request_id
+    if params is not None:
+        message['params'] = params
+    return message
+
+
+def _call_params(name, arguments):
+    return {'name': name, 'arguments': arguments or {}}
+
+
+def _tools_of(reply):
+    """The tool list inside a tools/list answer ([] when there is none)."""
+    result = (reply or {}).get('result') or {}
+    return result.get('tools', []) or []
+
+
+async def _ask_tools(session):
+    return await session.list_tools()
 
 
 def sanitize_fn(name):
-    """Tên function gửi cho model phải khớp ^[a-zA-Z0-9_-]{1,64}$."""
-    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:64]
+    """A function name a model accepts (see `_UNSAFE_FN_CHARS`)."""
+    return _UNSAFE_FN_CHARS.sub('_', name)[:64]
 
 
-def _mk_fn(ns, tool, route):
-    """fn <=64 ký tự nhưng KHÔNG để namespace dài nuốt mất tên tool (cắt thô 64 làm mọi tool
-    của 1 connection trùng nhau): giữ nguyên tên tool, cắt namespace + hash 4 ký tự; vẫn trùng
-    (đã có trong route) thì thêm hậu tố số."""
-    t = re.sub(r"[^a-zA-Z0-9_-]", "_", str(tool))
-    n = re.sub(r"[^a-zA-Z0-9_-]", "_", str(ns))
-    fn = f"{n}__{t}"
-    if len(fn) > 64:
-        h = hashlib.md5(n.encode("utf-8")).hexdigest()[:4]
-        keep = max(4, 64 - len(t) - 2 - 4)
-        fn = f"{n[:keep]}{h}__{t}"[:64]
-    base, i = fn, 2
-    while fn in route:
-        suf = f"_{i}"
-        fn = base[:64 - len(suf)] + suf
-        i += 1
-    return fn
+def _mk_fn(namespace, tool_name, taken):
+    """The model-facing function name for `tool_name` of connection `namespace`, not yet in
+    `taken`.
+
+    The limit is 64 characters, and simply cutting `ns__tool` at 64 let a long namespace swallow
+    the tool part, so every tool of that connection ended up with the same name. The tool part is
+    kept whole instead; the namespace is shortened and tagged with 4 hex characters of its hash.
+    A name already taken gets a numeric suffix.
+    """
+    tool_part = _UNSAFE_FN_CHARS.sub('_', str(tool_name))
+    ns_part = _UNSAFE_FN_CHARS.sub('_', str(namespace))
+    name = f'{ns_part}__{tool_part}'
+    if len(name) > 64:
+        tag = hashlib.md5(ns_part.encode('utf-8')).hexdigest()[:4]
+        room = max(4, 58 - len(tool_part))
+        name = f'{ns_part[:room]}{tag}__{tool_part}'[:64]
+    candidate, number = name, 2
+    while candidate in taken:
+        suffix = f'_{number}'
+        candidate = name[: 64 - len(suffix)] + suffix
+        number += 1
+    return candidate
 
 
-def _format_result(res):
-    """Bóc JSON-RPC response thành text kết quả (giữ đúng hành vi bản cũ)."""
-    if "error" in (res or {}):
-        return "ERROR: " + json.dumps(res["error"], ensure_ascii=False)[:500]
-    result = (res or {}).get("result") or {}
-    texts = []
-    for c in (result.get("content") or []):
-        if isinstance(c, dict):
-            if c.get("type") == "text":
-                texts.append(c.get("text", ""))
-            else:
-                # An image during a model's call goes into the brain and shows in the chat (tool_images.py).
-                note = tool_images.note_for(c)
-                texts.append(note if note is not None else json.dumps(c, ensure_ascii=False))
-    out = "\n".join(t for t in texts if t)
-    if result.get("isError"):
-        return "ERROR: " + (out or "tool error")
-    return out or json.dumps(result, ensure_ascii=False)[:2000]
+def _content_text(item):
+    """Text of one content block of a tool result."""
+    if item.get('type') == 'text':
+        return item.get('text', '')
+    # Images land in the brain and show up in the chat (tool_images.py); anything else is
+    # passed on as JSON.
+    note = tool_images.note_for(item)
+    return note if note is not None else json.dumps(item, ensure_ascii=False)
+
+
+def _format_result(reply):
+    """A JSON-RPC tools/call answer as the text a model reads."""
+    reply = reply or {}
+    if 'error' in reply:
+        return 'ERROR: ' + json.dumps(reply['error'], ensure_ascii=False)[:500]
+    outcome = reply.get('result') or {}
+    blocks = outcome.get('content') or []
+    pieces = [_content_text(block) for block in blocks if isinstance(block, dict)]
+    text = '\n'.join(piece for piece in pieces if piece)
+    if outcome.get('isError'):
+        return 'ERROR: ' + (text or 'tool error')
+    return text or json.dumps(outcome, ensure_ascii=False)[:2000]
 
 
 class McpHttpError(Exception):
-    """Máy chủ MCP trả mã HTTP lỗi (401, 5xx...). Là LỖI THẬT, không phải kết quả rỗng.
+    """The MCP server answered with an HTTP error status (401, 5xx...).
 
-    Vì sao phải là ngoại lệ chứ không phải một dict lặng lẽ: cả hệ thống phía trên đọc
-    "có ném lỗi không" để quyết định dựng lại phiên, đánh dấu nguồn thiếu, và tô đỏ đèn
-    sức khoẻ. Nuốt mã lỗi HTTP rồi trả danh sách tool rỗng là biến một sự cố ồn ào thành
-    một sự cố CÂM - xem `_la_phien_chet` để biết cái giá đã trả.
+    This has to be an exception and not a quiet empty answer: everything above decides from
+    "did it raise" whether to rebuild the session, report the source as missing and paint the
+    health light red. Turning an HTTP error into an empty tool list hides a loud failure behind a
+    green light; `_la_phien_chet` tells what that cost once.
     """
 
 
-# Máy chủ nói "phiên của anh không còn": chuẩn Streamable HTTP quy định 404 cho phiên đã bị
-# xoá, nhưng SDK TypeScript (thứ phần lớn máy chủ MCP dùng) lại trả 400 kèm câu có chữ session.
-_PHIEN_CHET_HINTS = ("session not found", "no valid session", "session expired",
-                     "invalid session", "session id", "mcp-session-id", "session has expired")
+def _error_sentence(body):
+    """The reason a refused request gives in its JSON body ('' when it gives none)."""
+    body = body or {}
+    message = (body.get('error') or {}).get('message')
+    if message:
+        return str(message)
+    # Some servers send an error status together with a tool result that holds the reason
+    # (Google Maps: 400 with an isError result saying the API key is not valid).
+    outcome = body.get('result')
+    if isinstance(outcome, dict) and outcome.get('isError'):
+        blocks = [block for block in outcome.get('content') or [] if isinstance(block, dict)]
+        return ' '.join(str(block.get('text') or '') for block in blocks).strip()
+    return ''
 
 
-# ============================================================
-# HTTP (Streamable HTTP) - client sống lâu, giữ Mcp-Session-Id
-# ============================================================
+def _match_sse(text, wanted_id):
+    """The event-stream message answering request `wanted_id` ({} when none does)."""
+    for row in (text or '').splitlines():
+        row = row.strip()
+        if not row.startswith('data:'):
+            continue
+        event = _json_or(row[5:].strip(), _NOISE)
+        if event is not _NOISE and event.get('id') == wanted_id:
+            return event
+    return {}
+
+
+def _read_http_reply(response, wanted_id):
+    kind = (response.headers.get('content-type') or '').lower()
+    if 'text/event-stream' in kind:
+        return _match_sse(response.text, wanted_id)
+    try:
+        return response.json()
+    except Exception:
+        return {'error': {'code': response.status_code, 'message': (response.text or '')[:300]}}
+
+
 class McpHttpSession:
-    def __init__(self, url, headers=None):
-        self.url = url
+    """One HTTP MCP server: a long-lived httpx client plus the session id the server gave us."""
+
+    def __init__(self, endpoint, headers=None):
+        self.url = endpoint
         self.base_headers = dict(headers or {})
         self.session_id = None
-        self._id = 0
+        self._seq = 0
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10))
         self._init_done = False
         self._lock = asyncio.Lock()
 
-    def _hdr(self):
-        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-        h.update(self.base_headers)
+    def _request_headers(self):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/event-stream',
+            **self.base_headers,
+        }
         if self.session_id:
-            h["Mcp-Session-Id"] = self.session_id
-            h["MCP-Protocol-Version"] = PROTOCOL
-        return h
+            headers['Mcp-Session-Id'] = self.session_id
+            headers['MCP-Protocol-Version'] = PROTOCOL
+        return headers
 
-    def _la_phien_chet(self, r) -> bool:
-        """Mã lỗi này có nghĩa "bắt tay lại đi" chứ không phải "hỏng thật" không?
+    def _la_phien_chet(self, response) -> bool:
+        """Does this error status mean "shake hands again" rather than a real failure?
 
-        Đây là chỗ đã gây ra vụ từng gặp (Pancake POS "Quán Cơm Mẫu"): máy chủ MCP có
-        quyền XOÁ PHIÊN bất cứ lúc nào - hết hạn, họ deploy lại, hoặc bộ cân tải đưa ta
-        sang máy khác - và chuẩn quy định lúc đó máy chủ trả 404 còn CLIENT PHẢI TỰ BẮT TAY
-        LẠI. Naota trước đây không hề đọc mã HTTP, nên 404 kèm thân JSON-RPC được `r.json()`
-        nuốt gọn thành một phản hồi bình thường, `tools/list` trả `[]` mà KHÔNG ném lỗi.
-
-        Hậu quả dây chuyền, không có lấy một dòng lỗi ở đâu:
-          - `SessionPool._retry` chỉ dựng lại phiên khi có NGOẠI LỆ → phiên chết nằm lại
-            trong pool, và mỗi lần dùng lại được gia hạn `last` nên vòng quét phiên rảnh
-            (15 phút) không bao giờ dọn tới, chừng nào người dùng còn thử lại.
-          - `discover_resolved` thấy 0 tool thì `continue`, KHÔNG ghi vào `bo_qua` → hub
-            tưởng vòng dò đủ, đóng băng danh sách thiếu nguồn suốt 60 giây.
-          - `connect_health` thấy không có ngoại lệ → `ok=True, tools=0` → trang Kết nối
-            chấm XANH ghi "Hoạt động bình thường (0 công cụ)", `naota_connections` báo "ổn".
-        Đúng cảnh hay gặp: kết nối xanh, quyền đủ, mà không bộ não nào tìm ra
-        một tool POS nào, rồi "để 15-20 phút tự hết" - chính là lúc phiên chết bị dọn.
+        A server may drop our session whenever it likes: it expired, they redeployed, or a load
+        balancer moved us to another machine. The spec then answers 404 and expects the client to
+        start a new session. Naota used to ignore the status code, so a 404 with a JSON-RPC body
+        was read as a normal answer and tools/list came back empty without any error. That case
+        hit a real shop's POS connection, and nothing anywhere said so:
+          - `SessionPool._retry` only rebuilds on an exception, so the dead session stayed in the
+            pool, and each use refreshed its idle clock, so the 15 minute sweep never reached it
+            while the user kept trying.
+          - discovery skipped a source with zero tools without reporting it missing, so the hub
+            froze an incomplete tool list for a minute at a time.
+          - the health check saw no exception and showed the connection green with 0 tools.
+        The user saw a green connection, full permissions, no POS tools in any brain, and the
+        problem "fixing itself" after 15 to 20 minutes, when the idle sweep finally closed it.
         """
-        if not self.session_id:
-            return False          # chưa cầm phiên nào thì 404 là URL sai, không phải phiên chết
-        if r.status_code == 404:
-            return True
-        if r.status_code != 400:
+        # Without a session a 404 means a wrong URL, not a dropped session.
+        held = bool(self.session_id)
+        status = response.status_code
+        if not held or status not in (400, 404):
             return False
-        return any(h in (r.text or "").lower() for h in _PHIEN_CHET_HINTS)
+        if status == 404:
+            return True
+        body = (response.text or '').lower()
+        return any(hint in body for hint in _DEAD_SESSION_HINTS)
 
     @staticmethod
-    def _tom_tat_loi(r) -> str:
-        """Câu lỗi ngắn cho người đọc: ưu tiên message trong thân JSON-RPC, không thì thân thô."""
+    def _tom_tat_loi(response) -> str:
+        """A short reason for a person: the JSON-RPC message if there is one, else the raw body."""
         try:
-            obj = r.json()
-            msg = ((obj or {}).get("error") or {}).get("message")
-            if msg:
-                return str(msg)[:300]
-            # Some servers answer a refused call with an HTTP error code AND a tool result (Google Maps: 400 with
-            # {"result": {"isError": true, "content": [{"text": "API key not valid..."}]}}): the sentence is in there.
-            res = (obj or {}).get("result")
-            if isinstance(res, dict) and res.get("isError"):
-                msg = " ".join(str(c.get("text") or "") for c in res.get("content") or []
-                               if isinstance(c, dict)).strip()
-                if msg:
-                    return msg[:300]
+            reason = _error_sentence(response.json())
         except Exception:
-            pass
-        return (r.text or "").strip()[:300]
+            reason = ''
+        return reason[:300] if reason else (response.text or '').strip()[:300]
 
-    async def _bat_tay(self):
-        """initialize + notifications/initialized. KHÔNG tự giữ khoá, KHÔNG tự làm mới phiên.
+    async def _handshake(self):
+        """`initialize` then `notifications/initialized`. Takes no lock and never reopens.
 
-        Chỉ đánh dấu `_init_done` khi initialize THẬT SỰ thành công. Bản cũ đánh dấu vô điều
-        kiện, nên một lần initialize trả lỗi (key sai, máy chủ 5xx lúc khởi động) là phiên đó
-        mang cờ "đã bắt tay" suốt đời và mọi lượt sau đều gửi đi trong vô vọng.
+        `_init_done` is set only once initialize really succeeded. Setting it regardless meant one
+        failed initialize (a wrong key, a 5xx while the server was booting) marked the session as
+        ready for good, and every later request was sent into a session that never existed.
         """
-        res = await self._rpc("initialize", {
-            "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo": {"name": "naota", "version": "1.0"},
-        }, cho_lam_moi=False)
-        if isinstance(res, dict) and res.get("error"):
-            raise McpHttpError("initialize lỗi: "
-                               + json.dumps(res["error"], ensure_ascii=False)[:300])
-        await self._rpc("notifications/initialized", notify=True, cho_lam_moi=False)
+        reply = await self._rpc('initialize', _initialize_params(), allow_reopen=False)
+        if isinstance(reply, dict) and reply.get('error'):
+            detail = json.dumps(reply['error'], ensure_ascii=False)[:300]
+            raise McpHttpError('initialize lỗi: ' + detail)
+        await self._rpc('notifications/initialized', notify=True, allow_reopen=False)
         self._init_done = True
 
-    async def _lam_moi_phien(self, sid_cu):
-        """Bắt tay lại sau khi máy chủ báo phiên chết.
-        `sid_cu` là phiên lúc gặp lỗi: người khác đã làm mới trước thì thôi, khỏi bắt tay hai lần."""
+    async def _reopen(self, seen_session):
+        """Start a new session after the server said ours is gone. `seen_session` is the one we
+        held when the error came back; if another caller already replaced it, there is nothing
+        left to do."""
         async with self._lock:
-            if self._init_done and self.session_id != sid_cu:
+            if self._init_done and self.session_id != seen_session:
                 return
             self.session_id = None
             self._init_done = False
-            await self._bat_tay()
+            await self._handshake()
 
-    async def _rpc(self, method, params=None, notify=False, cho_lam_moi=True):
-        self._id += 1
-        msg = {"jsonrpc": "2.0", "method": method}
-        if not notify:
-            msg["id"] = self._id
-        if params is not None:
-            msg["params"] = params
-        r = await self._client.post(self.url, headers=self._hdr(), json=msg)
-        sid = r.headers.get("mcp-session-id")
-        if sid:
-            self.session_id = sid
-        if r.status_code >= 400:
-            # `cho_lam_moi` tắt trong lúc đang bắt tay - nếu không thì initialize gặp 404 sẽ
-            # gọi lại chính mình, và `_lam_moi_phien` đợi cái khoá mà `ensure_init` đang giữ.
-            if cho_lam_moi and self._la_phien_chet(r):
-                await self._lam_moi_phien(self.session_id)
-                return await self._rpc(method, params, notify=notify, cho_lam_moi=False)
-            raise McpHttpError(f"HTTP {r.status_code}: {self._tom_tat_loi(r)}")
-        if notify:
-            return None
-        ct = (r.headers.get("content-type") or "").lower()
-        if "text/event-stream" in ct:
-            for line in (r.text or "").splitlines():
-                line = line.strip()
-                if line.startswith("data:"):
-                    try:
-                        obj = json.loads(line[5:].strip())
-                    except json.JSONDecodeError:
-                        continue
-                    if obj.get("id") == msg.get("id"):
-                        return obj
-            return {}
-        try:
-            return r.json()
-        except Exception:
-            return {"error": {"code": r.status_code, "message": (r.text or "")[:300]}}
+    async def _rpc(self, method, params=None, notify=False, allow_reopen=True):
+        self._seq += 1
+        message = _build_message(method, params, None if notify else self._seq)
+        reply = await self._client.post(self.url, headers=self._request_headers(), json=message)
+        new_session = reply.headers.get('mcp-session-id')
+        if new_session:
+            self.session_id = new_session
+        if reply.status_code >= 400:
+            # No reopening during the handshake: an initialize answered 404 would call itself
+            # again, and `_reopen` would wait for the lock `ensure_init` is holding.
+            if allow_reopen and self._la_phien_chet(reply):
+                await self._reopen(self.session_id)
+                return await self._rpc(method, params, notify=notify, allow_reopen=False)
+            raise McpHttpError(f'HTTP {reply.status_code}: {self._tom_tat_loi(reply)}')
+        return None if notify else _read_http_reply(reply, message.get('id'))
 
     async def ensure_init(self):
         async with self._lock:
-            if self._init_done:
-                return
-            await self._bat_tay()
+            if not self._init_done:
+                await self._handshake()
+
+    async def _request(self, method, params=None):
+        await self.ensure_init()
+        return await self._rpc(method, params)
 
     async def list_tools(self):
-        await self.ensure_init()
-        res = await self._rpc("tools/list")
-        return ((res or {}).get("result") or {}).get("tools", []) or []
+        return _tools_of(await self._request('tools/list'))
 
     async def call_tool(self, name, arguments):
-        await self.ensure_init()
-        res = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
-        return _format_result(res)
+        return _format_result(await self._request('tools/call', _call_params(name, arguments)))
 
     async def close(self):
-        try:
+        with contextlib.suppress(Exception):
             await self._client.aclose()
-        except Exception:
-            pass
 
 
-# ============================================================
-# stdio - subprocess NDJSON (Windows-first)
-# ============================================================
-def npx_node_argv(resolved) -> list | None:
-    """`npx.cmd` -> `[node.exe, npx-cli.js]` of the same Node install, so Windows never routes npx through cmd.exe.
+def npx_node_argv(launcher_path) -> list | None:
+    """`npx.cmd` turned into `[node.exe, npx-cli.js]` of the same Node install, so Windows never
+    has to start npx through cmd.exe.
 
-    Why: `cmd.exe /c "C:\\Program Files\\nodejs\\npx.cmd" --user-data-dir "C:\\My Naota\\x"` loses its
-    quotes: when the command line after /c starts with a quote, cmd strips the first and the last one, and the
-    connector died with "'C:\\Program' is not recognized". The default Node install lives in "Program Files", so
-    any argument with a space broke. cmd also expands `% ^ & |` in arguments. zalo_cli.npx_command does the same.
-    None when `resolved` is not npx.cmd or the npm CLI is not where Node ships it: the caller keeps cmd.exe.
+    cmd.exe mangles quotes: when the text after /c begins with a quote it removes the first and
+    the last one, so `"C:\\Program Files\\nodejs\\npx.cmd" --user-data-dir "C:\\My Naota\\x"`
+    died with "'C:\\Program' is not recognized". Node installs into Program Files by default, so
+    any argument with a space broke, and cmd also expands `% ^ & |`. zalo_cli.npx_command does
+    the same thing. None when the path is not npx.cmd or npm is not where Node puts it; the
+    caller then keeps the cmd.exe route.
     """
-    p = Path(str(resolved))
-    if p.name.lower() not in ("npx.cmd", "npx.bat"):
+    launcher = Path(str(launcher_path))
+    if launcher.name.lower() not in ('npx.cmd', 'npx.bat'):
         return None
-    candidates = [p.parent / "node.exe"]
-    found = shutil.which("node")
-    if found:
-        candidates.append(Path(found))
-    for node in candidates:
-        cli = node.parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
-        if node.is_file() and cli.is_file():
-            return [str(node), str(cli)]
+
+    def node_candidates():
+        yield launcher.parent / 'node.exe'
+        on_path = shutil.which('node')
+        if on_path:
+            yield Path(on_path)
+
+    for node in node_candidates():
+        npx_cli = node.parent / 'node_modules' / 'npm' / 'bin' / 'npx-cli.js'
+        if node.is_file() and npx_cli.is_file():
+            return [str(node), str(npx_cli)]
     return None
 
 
+async def _run_cleanup(fn, *args):
+    """Run an orphan cleanup in a thread. A failing cleanup must never block a session."""
+    try:
+        await asyncio.to_thread(fn, *args)
+    except Exception as err:  # noqa: BLE001
+        print(f'[mcp orphans] {type(err).__name__}: {err}', file=sys.stderr)
+
+
+def _parse_frame(raw):
+    """One stdout line as a JSON-RPC message, or `_NOISE` for blank lines and non-JSON output."""
+    text = raw.decode('utf-8', 'replace').strip()
+    return _json_or(text, _NOISE) if text else _NOISE
+
+
 class McpStdioSession:
-    def __init__(self, command, args=None, env=None, label="", key=""):
+    def __init__(self, command, args=None, env=None, label='', key=''):
         self.command = command
-        # Pool key (connection id): the process is written down under it (mcp_orphans), so the
-        # next server lifetime can reap it if this one dies without closing it.
-        self.key = str(key or "")
-        self._closed = False
-        self.args = list(args or [])
-        self.env = {k: str(v) for k, v in (env or {}).items() if v is not None}
-        self.label = label or command
+        self.args = [*(args or [])]
+        self.env = {name: str(value) for name, value in (env or {}).items() if value is not None}
+        self.label = label if label else command
+        # The pool key (connection id). The process is recorded under it (mcp_orphans) so a later
+        # server lifetime can kill it if this one dies without closing it.
+        self.key = str(key or '')
         self.proc = None
-        self._id = 0
-        self.tools_changed = False    # the server sent notifications/tools/list_changed since the last tools/list
-        self._lock = asyncio.Lock()   # NDJSON tuần tự - serialize request/response
-        # 50 dòng: traceback Python lồng nhau (uvx crash lúc import) dễ vượt 20 dòng,
-        # mà dòng NGUYÊN NHÂN nằm cuối cùng - thiếu chỗ chứa là mất đúng dòng đó.
-        self._stderr = deque(maxlen=50)
+        self._closed = False
+        self._seq = 0
+        # Requests and answers share one pipe, one at a time.
+        self._lock = asyncio.Lock()
+        # Set when the server sends notifications/tools/list_changed after our last tools/list.
+        self.tools_changed = False
+        self._stderr = deque(maxlen=_STDERR_KEPT)
         self._stderr_task = None
         self._init_done = False
         self._init_task = None
         self._cold_start = False
-        # Result of the npx cache check before the last spawn (npx_cache.prepare): decides the
-        # handshake budget and which npx folder this session claims while it starts.
+        # What npx_cache.prepare found before the last spawn. It picks the handshake budget and
+        # which npx folder this session claims while it starts.
         self.npx_check = {}
-        # Why the last handshake of this session failed ("" = none failed). A later attempt that
-        # is still starting is then not a first download, and health reports this error instead.
-        self.last_init_error = ""
+        # Why the last handshake failed ('' when none did). A later attempt still starting is
+        # then not a first download, and the health check reports this instead.
+        self.last_init_error = ''
 
     def is_starting(self):
-        """The handshake is still running: process spawned, `initialize` not answered yet."""
-        return self._init_task is not None and not self._init_task.done()
+        """The process runs but has not answered `initialize` yet."""
+        job = self._init_task
+        return job is not None and not job.done()
 
     def _argv(self):
-        # Tìm cả trong Scripts/bin của venv Naota: uvx/uv cài theo requirements nằm ở đó
-        # (PATH hệ thống thường không có) → connector PyPI (uvx ...) chạy được out-of-the-box.
-        venv_bin = str(Path(sys.executable).parent)
-        search = venv_bin + os.pathsep + os.environ.get("PATH", "")
-        resolved = shutil.which(self.command, path=search) or self.command
-        args = self.args
+        # Search the venv's own bin folder as well: uv/uvx installed from requirements live there
+        # and are usually missing from the system PATH, and PyPI connectors (uvx ...) need them.
+        search_path = os.pathsep.join(
+            (str(Path(sys.executable).parent), os.environ.get('PATH', ''))
+        )
+        program = shutil.which(self.command, path=search_path) or self.command
         import npx_cache
-        if npx_cache.online_pending(self._online_key()):
-            # The last start failed on npm's stale cached package list: this one asks the registry again.
-            args = npx_cache.online_args(args)
-        # CreateProcess không chạy .cmd/.bat trực tiếp (npx trên Windows là npx.cmd)
-        if str(resolved).lower().endswith((".cmd", ".bat")):
-            direct = npx_node_argv(resolved)
-            if direct:
-                return direct + args
-            return ["cmd.exe", "/c", resolved] + args
-        return [resolved] + args
 
-    def _online_key(self) -> str:
-        """Who `npx_cache.want_online` remembers: the connection, or the command line when there is none. Kept on the
-        module, not on this object: the pool replaces a session whose handshake failed."""
-        return getattr(self, "key", "") or (str(self.command) + " " + " ".join(str(a) for a in self.args))
+        extra = self.args
+        if npx_cache.online_pending(self._npx_memory_key()):
+            # The previous start tripped over npm's stale cached package list: ask the registry.
+            extra = npx_cache.online_args(extra)
+        if not str(program).lower().endswith(('.cmd', '.bat')):
+            return [program, *extra]
+        # CreateProcess cannot run a .cmd or .bat file itself (npx is npx.cmd on Windows).
+        direct = npx_node_argv(program)
+        return [*(direct or ['cmd.exe', '/c', program]), *extra]
 
-    async def _drain_stderr(self):
+    def _npx_memory_key(self) -> str:
+        """Under which name `npx_cache.want_online` remembers this server: the connection id, or
+        the command line when there is none. It lives in that module rather than on this object
+        because the pool replaces a session whose handshake failed."""
+        own = getattr(self, 'key', '')
+        return own or f'{self.command} ' + ' '.join(str(part) for part in self.args)
+
+    async def _copy_stderr_lines(self):
+        while self.proc and self.proc.stderr:
+            chunk = await self.proc.stderr.readline()
+            if not chunk:
+                return
+            self._stderr.append(chunk.decode('utf-8', 'replace').rstrip())
+
+    def _tell_exit_listeners(self):
+        for listener in list(STDIO_EXIT_LISTENERS):
+            try:
+                listener(self.key)
+            except Exception as err:  # noqa: BLE001 - a listener must never break the session
+                print(f'[mcp stdio exit] listener: {type(err).__name__}: {err}', file=sys.stderr)
+
+    async def _pump_stderr(self):
         try:
-            while self.proc and self.proc.stderr:
-                line = await self.proc.stderr.readline()
-                if not line:
-                    return
-                self._stderr.append(line.decode("utf-8", "replace").rstrip())
-        except Exception:
-            pass
+            with contextlib.suppress(Exception):
+                await self._copy_stderr_lines()
         finally:
-            # The pipe closed: the process ended (or was closed by us). Whoever keeps state per process is told now
-            # instead of finding out at its next call (2026-11-10: the Zalo read loop restarts naota-zalo at once).
-            for fn in list(STDIO_EXIT_LISTENERS):
-                try:
-                    fn(self.key)
-                except Exception as e:      # noqa: BLE001 - a listener must never break the session
-                    print(f"[mcp stdio exit] listener: {type(e).__name__}: {e}", file=sys.stderr)
+            # The pipe closed, so the process is gone (or we closed it). Whoever keeps state per
+            # process hears it now rather than at its next call; the Zalo read loop restarts
+            # naota-zalo right away.
+            self._tell_exit_listeners()
 
     def alive(self):
-        return self.proc is not None and self.proc.returncode is None
+        process = self.proc
+        return process is not None and process.returncode is None
 
     def single_socket_home(self) -> str:
-        """The isolated HOME of a Zalo `mcp start` session ("" for every other server): one account, one socket."""
-        home = str(self.env.get("HOME") or "")
-        words = [str(a) for a in self.args]
-        if not home or "zalo" not in " ".join(words).lower():
-            return ""
-        return home if any(words[i] == "mcp" and words[i + 1] == "start" for i in range(len(words) - 1)) else ""
+        """The private HOME of a Zalo `mcp start` session, '' for any other server. A Zalo
+        account keeps one live socket per HOME."""
+        home = str(self.env.get('HOME') or '')
+        tokens = [str(part) for part in self.args]
+        if not home or 'zalo' not in ' '.join(tokens).lower():
+            return ''
+        starts_mcp = any(pair == ('mcp', 'start') for pair in zip(tokens, tokens[1:]))
+        return home if starts_mcp else ''
 
     def stderr_lines(self) -> list:
-        return list(self._stderr)
+        return [*self._stderr]
 
-    # asyncio mặc định trần StreamReader 64KB MỖI DÒNG - tools/list của workspace-mcp là MỘT
-    # dòng NDJSON vài trăm KB nên readline() nổ LimitOverrun (đội lốt ValueError). Nới hẳn 16MB.
+    # asyncio caps a StreamReader line at 64 KB by default, and the tools/list answer of
+    # workspace-mcp is a single NDJSON line of several hundred KB: readline() failed with
+    # LimitOverrun (a ValueError in disguise). 16 MB leaves plenty of room.
     _STREAM_LIMIT = 16 * 1024 * 1024
 
-    async def start(self):
-        if self._closed:
-            raise ConnectionError("phiên đã đóng")
-        # First stdio start of this server lifetime: kill what an earlier lifetime left running
-        # (crash, kill -9, updater). Two live `mcp start` for one Zalo account and Zalo feeds only
-        # one of them - the bot reads the other and goes silent. See mcp_orphans.
-        try:
-            await asyncio.to_thread(mcp_orphans.reap_all)
-        except Exception as e:      # noqa: BLE001 - cleanup must never block a session
-            print(f"[mcp orphans] {type(e).__name__}: {e}", file=sys.stderr)
-        # A Zalo account allows ONE live socket: any other `mcp start` on this connection's own HOME, from whatever
-        # lifetime, would evict the one we are about to start (see mcp_orphans.reap_same_home).
-        if self.single_socket_home():
-            try:
-                await asyncio.to_thread(mcp_orphans.reap_same_home, self.single_socket_home())
-            except Exception as e:      # noqa: BLE001
-                print(f"[mcp orphans] {type(e).__name__}: {e}", file=sys.stderr)
-        # No credential from the server's environment reaches a third-party server (child_env, after Harness2#37);
-        # a key this connection needs is in its own env, added back here.
-        env = child_env.for_mcp()
-        env.update(_owner_tz_env(self.env))
-        env.update(self.env)
-        _withheld = child_env.withheld_from_mcp(given=self.env)
-        if _withheld:
-            print(f"[mcp] {self.label}: not passing {', '.join(_withheld[:8])} from the server's environment; set it "
-                  "in this connection's env if the server needs it", file=sys.stderr)
-        kwargs = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            # Nhóm tiến trình RIÊNG cho cả cây con - xem docstring _kill_tree (vụ từng gặp:
-            # uvx bị kill nhưng server thật thành mồ côi, 96 tiến trình ăn hết RAM VPS).
-            kwargs["start_new_session"] = True
-        self.proc = await asyncio.create_subprocess_exec(
-            *self._argv(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, env=env, limit=self._STREAM_LIMIT, **kwargs)
-        self._stderr_task = asyncio.ensure_future(self._drain_stderr())
-        if self._closed:
-            # Closed WHILE the process was being created: `close()` saw no process to kill, and
-            # the pool has already dropped this object, so nobody would ever close it again.
+    async def _reap_leftovers(self):
+        # The first stdio start of this server lifetime kills whatever an earlier lifetime left
+        # behind (crash, kill -9, updater). Two live `mcp start` for one Zalo account means Zalo
+        # feeds only one of them, and the bot reads the other one and goes quiet.
+        await _run_cleanup(mcp_orphans.reap_all)
+        # A Zalo account allows one live socket, so any other `mcp start` on this connection's
+        # HOME, from any lifetime, would push out the one about to start.
+        home = self.single_socket_home()
+        if home:
+            await _run_cleanup(mcp_orphans.reap_same_home, home)
+
+    def _child_environment(self):
+        # Third-party servers get none of the server's own credentials (child_env, after
+        # Harness2#37); a key this connection needs sits in its own env and goes back in here.
+        env = {**child_env.for_mcp(), **_owner_tz_env(self.env), **self.env}
+        held_back = child_env.withheld_from_mcp(given=self.env)
+        if held_back:
+            print(
+                f'[mcp] {self.label}: not passing {", ".join(held_back[:8])} from the server\'s '
+                "environment; set it in this connection's env if the server needs it",
+                file=sys.stderr,
+            )
+        return env
+
+    def _refuse_if_closed(self, kill_first=False):
+        if not self._closed:
+            return
+        if kill_first:
             self._kill_tree()
-            raise ConnectionError("phiên đã đóng")
+        raise ConnectionError('phiên đã đóng')
+
+    async def start(self):
+        self._refuse_if_closed()
+        await self._reap_leftovers()
+        env = self._child_environment()
+        pipe = asyncio.subprocess.PIPE
+        argv = self._argv()
+        kwargs = {}
+        if os.name == 'nt':
+            kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        else:
+            # A process group of its own for the whole child tree, so `_kill_tree` can reach the
+            # grandchildren too: killing only uvx once left the real server orphaned, and 96 of them ate
+            # a VPS's memory.
+            kwargs['start_new_session'] = True
+        self.proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=pipe,
+            stdout=pipe,
+            stderr=pipe,
+            env=env,
+            limit=self._STREAM_LIMIT,
+            **kwargs,
+        )
+        self._stderr_task = asyncio.ensure_future(self._pump_stderr())
+        # close() may have run while the process was being created: it found nothing to kill,
+        # and the pool has already let go of this object, so nobody else would ever close it.
+        self._refuse_if_closed(kill_first=True)
         mcp_orphans.record(self.key, self.proc.pid, self.args)
 
-    def _err_tail(self, n=8, cap=900):
-        lines = [l for l in self._stderr if l.strip()]
-        if not lines:
-            return ""
-        tail = " | ".join(lines[-n:])
-        # Traceback Python để NGUYÊN NHÂN ở dòng CUỐI (vd "ModuleNotFoundError: ...").
-        # Cắt từ đầu như trước là giữ đúng phần vô dụng (đường dẫn cache dài của uv)
-        # và vứt đúng dòng người ta cần → phải giữ ĐUÔI.
-        return tail if len(tail) <= cap else "..." + tail[-cap:]
+    def _err_tail(self, lines=8, limit=900):
+        useful = [line for line in self._stderr if line.strip()]
+        if not useful:
+            return ''
+        joined = ' | '.join(useful[-lines:])
+        # A Python traceback names the cause on its LAST line ("ModuleNotFoundError: ..."), so
+        # the end is what must survive the cut; the start is mostly long uv cache paths.
+        return joined if len(joined) <= limit else '...' + joined[-limit:]
 
-    async def _doi_stderr_xong(self):
-        # Process vừa chết: _drain_stderr chạy bất đồng bộ nên tại thời điểm này có thể
-        # CHƯA đọc hết traceback. Đợi nó tới EOF (process chết thì EOF tới ngay) rồi hãy
-        # dựng thông báo lỗi, không thì chụp được log dở dang.
-        try:
+    async def _await_stderr_drain(self):
+        # The process just died, but `_pump_stderr` runs on its own and may not have read the
+        # whole traceback yet. Give it until EOF (which comes at once for a dead process) before
+        # building the error, or the message quotes half a log.
+        with contextlib.suppress(Exception):
             await asyncio.wait_for(self.proc.wait(), timeout=1.0)
-        except Exception:
-            pass
-        if self._stderr_task:
-            try:
-                await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=0.5)
-            except Exception:
-                pass
+        reader = self._stderr_task
+        if reader:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(reader), timeout=0.5)
 
     async def _rpc(self, method, params=None, notify=False, timeout=120):
         if not self.alive():
-            # ConnectionError = lỗi TRƯỚC khi gửi request → pool được phép retry cả tool ghi
-            raise ConnectionError(f"process chết ({self._err_tail() or 'không rõ lý do'})")
-        self._id += 1
-        msg = {"jsonrpc": "2.0", "method": method}
-        if not notify:
-            msg["id"] = self._id
-        if params is not None:
-            msg["params"] = params
-        line = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
-        self.proc.stdin.write(line)
-        await self.proc.stdin.drain()
+            # A ConnectionError says nothing was sent yet, so the pool may retry even a tool
+            # that writes.
+            reason = self._err_tail() or 'không rõ lý do'
+            raise ConnectionError(f'process chết ({reason})')
+        self._seq += 1
+        message = _build_message(method, params, None if notify else self._seq)
+        writer = self.proc.stdin
+        writer.write((json.dumps(message, ensure_ascii=False) + '\n').encode('utf-8'))
+        await writer.drain()
         if notify:
             return None
-        deadline = time.time() + timeout
+        return await self._await_reply(message['id'], timeout)
+
+    async def _await_reply(self, wanted, timeout):
+        give_up_at = time.time() + timeout
         while True:
-            remain = deadline - time.time()
-            if remain <= 0:
-                raise TimeoutError(f"tool không phản hồi sau {timeout}s")
-            raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=remain)
+            left = give_up_at - time.time()
+            if left <= 0:
+                raise TimeoutError(f'tool không phản hồi sau {timeout}s')
+            raw = await asyncio.wait_for(self.proc.stdout.readline(), timeout=left)
             if not raw:
-                await self._doi_stderr_xong()
-                raise RuntimeError(f"process đóng stdout ({self._err_tail() or 'exit?'})")
-            raw = raw.decode("utf-8", "replace").strip()
-            if not raw:
+                await self._await_stderr_drain()
+                reason = self._err_tail() or 'exit?'
+                raise RuntimeError(f'process đóng stdout ({reason})')
+            frame = _parse_frame(raw)
+            if frame is _NOISE:
                 continue
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                continue   # noise (log npx...) → bỏ qua
-            if obj.get("id") == msg["id"]:
-                return obj
-            if obj.get("method") == "notifications/tools/list_changed":
-                self.tools_changed = True   # the pool's cached tool list is stale (SessionPool.cached_tools)
-            # notification/request từ server → bỏ qua (Naota không hỗ trợ sampling)
+            if frame.get('id') == wanted:
+                return frame
+            if frame.get('method') == 'notifications/tools/list_changed':
+                # The pool's copy of the tool list is out of date (SessionPool.cached_tools).
+                self.tools_changed = True
+            # Other notifications and server requests are ignored: Naota does no sampling.
 
     async def ensure_init(self):
-        """Run the MCP handshake once per process, in a task of its own.
+        """Do the MCP handshake once per process, in a task of its own.
 
-        The first start of an `npx -y` / `uvx` server includes the package download, which can
-        take longer than the 20 s a chat turn waits for one source (`tran_dial`). The handshake
-        used to run inside the caller's coroutine: a caller that gave up cancelled it, and the
-        discovery timeout then closed the session, which is a SIGKILL on the whole process tree
-        in the middle of `npm install`. That left a half-extracted npx folder that npx later
-        treats as installed (mcp-server-gsc: MODULE_NOT_FOUND on every start).
-        In its own task the handshake survives a caller that stops waiting, the next caller
-        waits on the same task, and the session's own timeout still bounds a server that
-        never answers.
+        The first start of an `npx -y` / `uvx` server includes downloading the package, which can
+        outlast the 20 seconds a chat turn gives one source (`tran_dial`). When the handshake ran
+        in the caller's coroutine, a caller that gave up cancelled it, and discovery then closed
+        the session: a SIGKILL on the whole process tree in the middle of `npm install`. The
+        half-unpacked npx folder left behind looked installed to npx afterwards
+        (mcp-server-gsc failed with MODULE_NOT_FOUND on every start).
+        As a separate task the handshake outlives a caller that stops waiting, the next caller
+        waits on the same task, and the session's own budget still stops a server that never
+        answers.
         """
-        if self._init_done:
-            return
-        task = self._init_task
-        if task is None or task.done():
-            task = self._init_task = asyncio.ensure_future(self._initialize())
-            task.add_done_callback(_consume_task_error)
-        await asyncio.shield(task)
+        if not self._init_done:
+            job = self._init_task
+            if job is None or job.done():
+                job = self._init_task = asyncio.ensure_future(self._handshake_once())
+                job.add_done_callback(_mark_exception_seen)
+            await asyncio.shield(job)
 
-    async def _initialize(self):
+    def _handshake_budget(self):
+        if self._cold_start:
+            return _env_seconds('NAOTA_MCP_INSTALL_TIMEOUT', _INSTALL_TIMEOUT)
+        return _env_seconds('NAOTA_MCP_INIT_TIMEOUT', _HANDSHAKE_TIMEOUT)
+
+    async def _handshake_once(self):
         async with self._lock:
-            if self._init_done:
-                return
-            if not self.alive():
-                await self._check_npx_folder()
-                await self.start()
-            import npx_cache
-            folder = self.npx_check.get("dir") if self._cold_start else None
-            npx_cache.claim(folder)
-            try:
-                timeout = (_env_seconds("NAOTA_MCP_INSTALL_TIMEOUT", _INSTALL_TIMEOUT) if self._cold_start
-                           else _env_seconds("NAOTA_MCP_INIT_TIMEOUT", _INIT_TIMEOUT))
-                await self._rpc("initialize", {
-                    "protocolVersion": PROTOCOL, "capabilities": {},
-                    "clientInfo": {"name": "naota", "version": "1.0"},
-                }, timeout=timeout)
-                await self._rpc("notifications/initialized", notify=True)
-                self._init_done = True
-                self.last_init_error = ""
-                npx_cache.online_done(self._online_key())
-            except Exception as e:
-                # Never reuse a process whose handshake failed. A second `initialize` sent to the
-                # same pid would keep a server that hangs at startup alive for good, reading as
-                # "starting" on every discovery round. Kill it now; the next ensure_init spawns a
-                # fresh process through start(), which also checks the npx folder again.
-                self.last_init_error = f"{type(e).__name__}: {e}"[:300]
-                await self._discard_process()
-                if npx_cache.stale_metadata(" ".join(self._stderr) + " " + str(e)):
-                    npx_cache.want_online(self._online_key())
-                raise
-            finally:
-                npx_cache.release(folder)
+            if not self._init_done:
+                await self._spawn_and_greet()
 
-    async def _check_npx_folder(self):
-        """Before a (re)start: an `npx -y` package whose first install was cut short leaves a
-        folder npx reuses forever (MODULE_NOT_FOUND on every start); move it aside so npx
-        installs again. Also clears the stderr tail of an earlier failed run of this session."""
+    async def _spawn_and_greet(self):
+        if not self.alive():
+            await self._repair_npx_folder()
+            await self.start()
         import npx_cache
-        self._stderr.clear()
-        env = child_env.for_mcp()
-        env.update(self.env)
+
+        claimed = self.npx_check.get('dir') if self._cold_start else None
+        npx_cache.claim(claimed)
         try:
-            self.npx_check = await asyncio.to_thread(npx_cache.prepare, self.command, self.args, env)
-        except Exception as e:      # noqa: BLE001 - the check must never block a session
-            self.npx_check = {"state": "error", "error": f"{type(e).__name__}: {e}"}
-        self._cold_start = self.npx_check.get("state") in ("absent", "repaired")
+            await self._rpc('initialize', _initialize_params(), timeout=self._handshake_budget())
+            await self._rpc('notifications/initialized', notify=True)
+            self._init_done = True
+            self.last_init_error = ''
+            npx_cache.online_done(self._npx_memory_key())
+        except Exception as err:
+            # A process whose handshake failed is never reused: a second initialize sent to the
+            # same pid kept a server that hangs at start-up alive forever, showing as "starting"
+            # in every discovery round. It is killed now, and the next ensure_init spawns a fresh
+            # one through start(), checking the npx folder again.
+            self.last_init_error = f'{type(err).__name__}: {err}'[:300]
+            await self._discard_process()
+            if npx_cache.stale_metadata(' '.join(self._stderr) + ' ' + str(err)):
+                npx_cache.want_online(self._npx_memory_key())
+            raise
+        finally:
+            npx_cache.release(claimed)
+
+    async def _repair_npx_folder(self):
+        """Before a (re)start: an `npx -y` package whose first install was interrupted leaves a
+        folder npx keeps reusing (MODULE_NOT_FOUND on every start), so it is moved aside and npx
+        installs again. Also forgets the stderr of an earlier failed run."""
+        import npx_cache
+
+        self._stderr.clear()
+        env = {**child_env.for_mcp(), **self.env}
+        try:
+            self.npx_check = await asyncio.to_thread(
+                npx_cache.prepare, self.command, self.args, env
+            )
+        except Exception as err:  # noqa: BLE001 - the check must never block a session
+            self.npx_check = {'state': 'error', 'error': f'{type(err).__name__}: {err}'}
+        self._cold_start = self.npx_check.get('state') in ('absent', 'repaired')
+
+    async def _end_process(self, wait_limit=None):
+        """Kill the process tree, wait for it (best effort) and strike it from mcp_orphans."""
+        process = self.proc
+        if process is None:
+            return
+        with contextlib.suppress(Exception):
+            self._kill_tree()
+            finished = process.wait()
+            await (
+                finished if wait_limit is None else asyncio.wait_for(finished, timeout=wait_limit)
+            )
+        mcp_orphans.forget(self.key, process.pid)
 
     async def _discard_process(self):
-        """Kill this session's process tree but keep the session usable for a fresh start."""
-        if not self.proc:
-            return
-        try:
-            self._kill_tree()
-            await asyncio.wait_for(self.proc.wait(), timeout=5)
-        except Exception:      # noqa: BLE001 - best effort, close() repeats it
-            pass
-        mcp_orphans.forget(self.key, self.proc.pid)
+        """Kill the process tree but keep the session usable for a fresh start. Best effort,
+        close() tries again."""
+        await self._end_process(wait_limit=5)
+
+    async def _exchange(self, method, params, timeout, listing=False):
+        """One request after the handshake, holding the pipe until its answer is read."""
+        await self.ensure_init()
+        async with self._lock:
+            if listing:
+                # A list_changed notice read during this very request sets the flag again.
+                self.tools_changed = False
+            return await self._rpc(method, params, timeout=timeout)
 
     async def list_tools(self):
-        await self.ensure_init()
-        async with self._lock:
-            self.tools_changed = False   # a list_changed read during this request sets it again
-            res = await self._rpc("tools/list", timeout=60)
-        return ((res or {}).get("result") or {}).get("tools", []) or []
+        return _tools_of(await self._exchange('tools/list', None, 60, listing=True))
 
     async def call_tool(self, name, arguments):
-        await self.ensure_init()
-        async with self._lock:
-            res = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}}, timeout=120)
-        return _format_result(res)
+        return _format_result(
+            await self._exchange('tools/call', _call_params(name, arguments), 120)
+        )
 
     def _kill_tree(self):
-        """Giết CẢ CÂY tiến trình, không riêng launcher.
+        """Kill the whole process tree, not just the launcher.
 
-        start() đặt start_new_session=True nên trên POSIX pgid của nhóm == pid của child;
-        killpg theo số đó quét được cả cháu, KỂ CẢ khi launcher đã chết trước (nhóm còn
-        tồn tại chừng nào còn thành viên). Chốt an toàn hai lớp: không bao giờ đụng nhóm
-        của chính server, và nếu child không phải leader (bản cũ chưa có session riêng)
-        thì nhóm mang id đó không tồn tại → ProcessLookupError → rơi về kill() như cũ."""
-        if winproc.kill_tree(self.proc.pid):
-            return
-        try:
-            self.proc.kill()   # fallback: ít nhất giết launcher như cũ
-        except Exception:
-            pass
+        start() gives the child its own session, so on POSIX the group id equals the child's pid
+        and killing that group also reaches grandchildren, even after the launcher itself died
+        (a group lives as long as any member does). winproc.kill_tree never touches the server's
+        own group, and when the child is not a group leader (a process from before sessions were
+        separated) it reports failure and only the launcher is killed, as before.
+        """
+        if not winproc.kill_tree(self.proc.pid):
+            with contextlib.suppress(Exception):
+                self.proc.kill()
 
     async def close(self):
-        # KHÔNG canh alive() ở đây: launcher chết trước (crash lúc import...) thì cháu
-        # của nó vẫn sống mồ côi - vẫn phải quét nhóm.
+        # Deliberately no alive() check: when the launcher died first (a crash at import), its
+        # children can still be running as orphans, and the group must be swept anyway.
         self._closed = True
-        try:
-            if self.proc:
-                self._kill_tree()
-                await self.proc.wait()
-        except Exception:
-            pass
-        if self.proc:
-            mcp_orphans.forget(self.key, self.proc.pid)
+        await self._end_process()
 
 
-# ============================================================
-# internal - module Python trong repo (vd botcake_mcp)
-# ============================================================
 class McpInternalSession:
-    def __init__(self, name, spec):
-        self.mod = importlib.import_module(_INTERNAL[name])
+    """A connector implemented by a module of this repo (botcake_mcp and friends)."""
+
+    def __init__(self, connection_name, spec):
+        self.module = importlib.import_module(_INTERNAL[connection_name])
         self.spec = spec
 
     async def list_tools(self):
-        return await self.mod.list_tools(self.spec)
+        lister = self.module.list_tools
+        return await lister(self.spec)
 
     async def call_tool(self, name, arguments):
-        return await self.mod.call(name, arguments or {}, self.spec)
+        invoke = self.module.call
+        return await invoke(name, arguments or {}, self.spec)
 
     async def close(self):
         pass
 
 
-# ============================================================
-# Session pool
-# ============================================================
+def _sorted_items(mapping):
+    return tuple(sorted((mapping or {}).items()))
+
+
 def _spec_hash(spec):
-    t = spec.get("transport") or "http"
-    if t == "stdio":
-        core = (spec.get("command"), tuple(spec.get("args") or []),
-                tuple(sorted((spec.get("env") or {}).items())))
-    elif t == "internal":
-        core = (spec.get("internal"), tuple(sorted((spec.get("secrets") or {}).items())))
+    """Fingerprint of what a session is built from; a change means a new session."""
+    transport = spec.get('transport') or 'http'
+    if transport == 'stdio':
+        identity = (
+            spec.get('command'),
+            tuple(spec.get('args') or []),
+            _sorted_items(spec.get('env')),
+        )
+    elif transport == 'internal':
+        identity = (spec.get('internal'), _sorted_items(spec.get('secrets')))
     else:
-        hdr = dict(spec.get("headers") or {})
-        if spec.get("oauth_conn_id"):
-            # the bearer of an OAuth connection changes at every refresh. Hashing it closed the live session
-            # each time, a tool call running on it included (a Canva design mid-generation). `_get` puts the new
-            # token on the session that is already open instead.
-            hdr.pop("Authorization", None)
-        core = (spec.get("url"), tuple(sorted(hdr.items())))
-    return hash(core)
+        headers = dict(spec.get('headers') or {})
+        if spec.get('oauth_conn_id'):
+            # An OAuth bearer changes at every refresh. Counting it closed the live session each
+            # time, together with any tool call running on it (a Canva design half generated).
+            # `_get` hands the new token to the open session instead.
+            headers.pop('Authorization', None)
+        identity = (spec.get('url'), _sorted_items(headers))
+    return hash(identity)
 
 
-# Callables told when a stdio MCP process ends, each called with the session key (the connection id). Plain
-# functions, called on the event loop; they must return fast and not raise.
-STDIO_EXIT_LISTENERS: list = []
+def _pool_key(spec):
+    return spec.get('key') or _spec_hash(spec)
 
-# Số hiệu phiên MCP, tăng dần và KHÔNG bao giờ tái dùng (khác `id(obj)`, bị tái dùng sau khi GC).
-_EPOCH = itertools.count(1)
+
+def _loop_accepts_work(loop):
+    return loop is not None and not loop.is_closed() and loop.is_running()
 
 
 class SessionPool:
-    """Giữ session MCP sống giữa các tin nhắn. key = định danh connection."""
+    """Keeps MCP sessions open between messages, one per connection key.
+
+    Each entry is a dict: `obj` the session, `hash` its spec fingerprint, `last` its last use,
+    `epoch` its number, `ban` how many tool calls are running on it, `stale` when it waits to be
+    replaced, and `tools` / `tools_at` its last tool list.
+    """
 
     def __init__(self):
-        self._sessions = {}   # key -> {"obj", "hash", "last"}
-        self._down = {}       # key -> (thời điểm, spec hash, lỗi): nguồn vừa KHỞI ĐỘNG hỏng, xem `call_tool`
-        # key -> why the last handshake failed. Kept here, not only on the session: `_retry` replaces
-        # a session whose handshake failed under a waiter, and the new one must not read as a first
-        # start. Cleared by the next successful tools/list.
-        self._init_errors = {}
-        # The event loop the sessions run on, learned at each `_get`. A session dropped from a worker thread is
-        # closed there (see `_close_later`).
-        self._loop = None
-        self._closing = set()   # close tasks in flight: the loop only keeps a weak reference to a task
+        self._sessions = {}
+        # key -> (when, spec fingerprint, error) for a source whose START just failed; see call_tool.
+        self._failed_starts = {}
+        # key -> why the last handshake failed. Kept here and not only on the session, because
+        # `_retry` replaces a session whose handshake failed while others wait on it, and the new
+        # one must not look like a first start. A successful tools/list clears it.
+        self._handshake_errors = {}
+        # The event loop the sessions run on, noted at each `_get`. A session dropped from a
+        # worker thread is closed on it (see `_close_later`).
+        self._home_loop = None
+        # Close tasks in flight; the loop itself only holds weak references to tasks.
+        self._pending_closes = set()
 
     def _close_later(self, obj):
-        """Close a session the pool just dropped, without waiting for it.
+        """Close a session the pool just let go of, without waiting for it.
 
-        Field reports 19-20/11/2026: two Zalo accounts in two brains, and signing in the second one cut the first one
-        off for good ("another session of this account keeps taking the connection"). The QR sign-in saves its
-        connection from a worker thread (`zalo_login._reader`), and `mcp_hub.invalidate_cache` dropped every session
-        from there. With no running loop in that thread this method used to do nothing, so the first account's
-        `naota-zalo mcp start` kept running outside the pool while the read loop started a second one on the same
-        HOME: two sessions of one account evicting each other. Windows and macOS never reaped the orphan
-        (`mcp_orphans.reap_same_home` needs /proc). Now the close runs on the sessions' own loop, and with no loop
-        known the process tree is killed right here."""
-        try:
-            here = asyncio.get_running_loop()
-        except RuntimeError:
-            here = None
-        home = self._loop
-        if here is not None and (home is None or home is here or home.is_closed()):
-            t = here.create_task(obj.close())
-            self._closing.add(t)
-            t.add_done_callback(self._closing.discard)
+        Reported in the field: two Zalo accounts in two brains, and signing in the second one cut
+        the first off for good. The QR sign-in saves its connection from a worker thread
+        (`zalo_login._reader`), and `mcp_hub.invalidate_cache` dropped every session from there.
+        With no running loop in that thread this did nothing, so the first account's
+        `naota-zalo mcp start` kept running outside the pool while the read loop started a second
+        one on the same HOME, and the two kept pushing each other out. Windows and macOS never
+        reaped the leftover (`mcp_orphans.reap_same_home` relies on /proc). Now the close is sent
+        to the sessions' own loop, and with no loop known the process tree is killed right here.
+        """
+        current = _running_loop_or_none()
+        home = self._home_loop
+        if current is not None and (home is None or home is current or home.is_closed()):
+            closing = current.create_task(obj.close())
+            self._pending_closes.add(closing)
+            closing.add_done_callback(self._pending_closes.discard)
             return
-        if home is not None and not home.is_closed() and home.is_running():
+        if _loop_accepts_work(home):
             try:
                 asyncio.run_coroutine_threadsafe(obj.close(), home)
                 return
             except RuntimeError:
-                pass        # the loop shut down between the check and the call: kill below
-        kill = getattr(obj, "_kill_tree", None)
-        if callable(kill) and getattr(obj, "proc", None) is not None:
-            try:
-                kill()
-            except Exception as e:      # noqa: BLE001 - closing must never raise into the caller
-                print(f"[mcp_client] close from a thread: {type(e).__name__}: {e}", file=sys.stderr)
+                pass  # that loop shut down in between: kill below
+        self._kill_now(obj)
+
+    @staticmethod
+    def _kill_now(obj):
+        killer = getattr(obj, '_kill_tree', None)
+        if not callable(killer) or getattr(obj, 'proc', None) is None:
+            return
+        try:
+            killer()
+        except Exception as err:  # noqa: BLE001 - closing must never raise into the caller
+            print(f'[mcp_client] close from a thread: {type(err).__name__}: {err}', file=sys.stderr)
+
+    def _should_reap(self, key, entry, checked_at):
+        # Never while a tool call runs on it: closing a stdio session SIGKILLs its whole process
+        # tree (`McpStdioSession.close`), and the order or message being sent with it. A call
+        # longer than _IDLE_TTL is rare but real.
+        if entry.get('ban'):
+            return False
+        if checked_at - entry['last'] > _IDLE_TTL:
+            return True
+        # Marked stale while it was still starting (see `invalidate`): closed as soon as the
+        # handshake is over, used or not, since a disabled connection is never used again.
+        return bool(entry.get('stale')) and not self.is_starting_key(key)
 
     def _sweep(self):
-        now = time.time()
-        # `not v.get("ban")`: phiên đang chạy dở một tool call thì TUYỆT ĐỐI không đóng. Đóng
-        # phiên stdio là SIGKILL cả cây tiến trình (xem `McpStdioSession.close`), tức là giết
-        # luôn cái đơn/tin đang gửi dở. Một tool call dài hơn _IDLE_TTL là hiếm nhưng có thật.
-        # A session marked stale while it was still starting (see `invalidate`) is closed as
-        # soon as its handshake is over, used or not (a disabled connection is never used again).
-        for key in [k for k, v in self._sessions.items()
-                    if not v.get("ban") and (now - v["last"] > _IDLE_TTL
-                                             or (v.get("stale") and not self.is_starting_key(k)))]:
-            ent = self._sessions.pop(key, None)
-            if ent:
-                self._close_later(ent["obj"])
+        checked_at = time.time()
+        expired = [
+            key
+            for key, entry in self._sessions.items()
+            if self._should_reap(key, entry, checked_at)
+        ]
+        for key in expired:
+            dropped = self._sessions.pop(key, None)
+            if dropped:
+                self._close_later(dropped['obj'])
 
     def _make(self, spec):
-        t = spec.get("transport") or "http"
-        if t == "stdio":
-            return McpStdioSession(spec.get("command", ""), spec.get("args"), spec.get("env"),
-                                   label=spec.get("label", ""), key=spec.get("key") or "")
-        if t == "internal":
-            return McpInternalSession(spec.get("internal", ""), spec)
-        return McpHttpSession(spec.get("url", ""), spec.get("headers"))
+        transport = spec.get('transport') or 'http'
+        if transport == 'internal':
+            return McpInternalSession(spec.get('internal', ''), spec)
+        if transport != 'stdio':
+            return McpHttpSession(spec.get('url', ''), spec.get('headers'))
+        return McpStdioSession(
+            spec.get('command', ''),
+            spec.get('args'),
+            spec.get('env'),
+            label=spec.get('label', ''),
+            key=spec.get('key') or '',
+        )
+
+    def _outdated(self, key, entry, fingerprint):
+        """The entry must be replaced: its spec changed (key, URL, env), or it was marked stale
+        while starting and now that its handshake is over no tool call runs on it (closing it
+        then would kill that call). Changing env or token during a first install still closes the
+        starting process; the npx repair (`npx_cache`) cleans the half-installed folder later."""
+        if entry['hash'] != fingerprint:
+            return True
+        return bool(entry.get('stale')) and not entry.get('ban') and not self.is_starting_key(key)
 
     def _get(self, spec):
-        try:
-            self._loop = asyncio.get_running_loop()
-        except RuntimeError:
-            pass
+        current = _running_loop_or_none()
+        if current is not None:
+            self._home_loop = current
         self._sweep()
-        key = spec.get("key") or _spec_hash(spec)
-        h = _spec_hash(spec)
-        ent = self._sessions.get(key)
-        # đổi key/URL/env → session cũ vô hiệu; same for a session marked stale while starting,
-        # once its handshake is over (`invalidate(defer_if_starting=True)`) and no tool call is
-        # running on it (`ban`, as in `_sweep`): closing it would kill that call mid-flight.
-        # Changing env/token during a first install still closes the starting process here; the
-        # npx repair (`npx_cache`) catches the half-installed folder on a later start.
-        if ent and (ent["hash"] != h
-                    or (ent.get("stale") and not ent.get("ban")
-                        and not self.is_starting_key(key))):
-            self._close_later(ent["obj"])
-            ent = None
+        key, fingerprint = _pool_key(spec), _spec_hash(spec)
+        entry = self._sessions.get(key)
+        if entry and self._outdated(key, entry, fingerprint):
+            self._close_later(entry['obj'])
             self._sessions.pop(key, None)
-        if not ent:
-            ent = {"obj": self._make(spec), "hash": h, "last": time.time(), "epoch": next(_EPOCH)}
-            self._sessions[key] = ent
-        elif isinstance(ent["obj"], McpHttpSession):
-            ent["obj"].base_headers = dict(spec.get("headers") or {})   # the current OAuth bearer
-        ent["last"] = time.time()
-        return key, ent["obj"]
+            entry = None
+        if not entry:
+            entry = {
+                'obj': self._make(spec),
+                'hash': fingerprint,
+                'last': time.time(),
+                'epoch': next(_SESSION_NUMBERS),
+            }
+            self._sessions[key] = entry
+        elif isinstance(entry['obj'], McpHttpSession):
+            # Carry the current OAuth bearer over to the open session.
+            entry['obj'].base_headers = dict(spec.get('headers') or {})
+        entry['last'] = time.time()
+        return key, entry['obj']
+
+    def _entry(self, spec):
+        return self._sessions.get(_pool_key(spec))
+
+    def _session_obj(self, key):
+        return (self._sessions.get(key) or {}).get('obj')
 
     def stderr_lines(self, key) -> list:
-        """The last stderr lines of the live stdio session under `key` ([] when none)."""
-        fn = getattr((self._sessions.get(key) or {}).get("obj"), "stderr_lines", None)
-        return list(fn()) if callable(fn) else []
+        """Last stderr lines of the live stdio session under `key` ([] when there is none)."""
+        reader = getattr(self._session_obj(key), 'stderr_lines', None)
+        return list(reader()) if callable(reader) else []
 
     def session_pid(self, key) -> int:
-        """Pid (= process group, POSIX) of the live stdio session under `key`, 0 when none."""
-        proc = getattr((self._sessions.get(key) or {}).get("obj"), "proc", None)
-        return int(getattr(proc, "pid", 0) or 0) if proc is not None and proc.returncode is None else 0
+        """Pid (the process group too, on POSIX) of the live stdio session under `key`, else 0."""
+        process = getattr(self._session_obj(key), 'proc', None)
+        if process is None or process.returncode is not None:
+            return 0
+        return int(getattr(process, 'pid', 0) or 0)
 
     def epoch(self, spec) -> int:
-        """Số hiệu của phiên MCP đang sống cho spec này, 0 nếu chưa có phiên nào.
+        """Number of the live session for this spec, 0 when there is none.
 
-        Đổi mỗi khi phiên bị dựng lại (tiến trình chết, đổi cấu hình, đóng vì rảnh). Cần cho những
-        MCP giữ trạng thái TRONG tiến trình, ví dụ bộ đệm tin của naota-zalo đánh số thứ tự từ
-        1 sau mỗi lần khởi động: con trỏ đọc giữ qua một lần dựng lại phiên là bỏ qua tin mới.
+        It changes whenever the session is rebuilt (process died, config changed, idle close).
+        Servers that keep state inside their process need it: naota-zalo numbers its message
+        buffer from 1 after every start, so a read cursor carried across a rebuild would skip
+        new messages.
         """
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        return int(ent.get("epoch") or 0) if ent else 0
+        entry = self._entry(spec)
+        return int(entry.get('epoch') or 0) if entry else 0
 
-    def _danh_dau_ban(self, key, delta):
-        ent = self._sessions.get(key)
-        if ent is not None:
-            ent["ban"] = max(0, int(ent.get("ban", 0)) + delta)
-            ent["last"] = time.time()
+    def _adjust_busy(self, key, step):
+        entry = self._sessions.get(key)
+        if entry is not None:
+            entry['ban'] = max(0, int(entry.get('ban', 0)) + step)
+            entry['last'] = time.time()
 
     def dang_goi_tool(self, spec) -> bool:
-        """Phiên của spec này có đang chạy dở một tool call không.
+        """A tool call is running on this spec's session.
 
-        Dùng ở chỗ DÒ TOOL: `tools/list` quá hạn trong lúc phiên đang bận nghĩa là nó mới chỉ
-        XẾP HÀNG chờ khoá chứ chưa gửi đi byte nào - khác hẳn "server treo giữa request"."""
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        return bool(ent and ent.get("ban"))
+        Discovery needs this: a tools/list that times out on a busy session was only queued
+        behind the lock and never sent a byte, which is a different thing from a server that hung
+        in the middle of a request."""
+        return self.dang_ban_theo_key(_pool_key(spec))
+
+    @staticmethod
+    def _answer_still_good(entry, spec):
+        if not entry or entry.get('stale') or entry['hash'] != _spec_hash(spec):
+            return False
+        if not entry.get('tools') or time.time() - entry.get('tools_at', 0) > _TOOLS_TTL:
+            return False
+        session = entry['obj']
+        if getattr(session, 'tools_changed', False):
+            return False
+        alive = getattr(session, 'alive', None)
+        return not (callable(alive) and not alive())
 
     def cached_tools(self, spec):
-        """The last tools/list answer of the live session for this spec while it is recent, else None.
+        """The live session's last tools/list answer while it is recent, else None.
 
-        None when there is no session, it was replaced or marked stale, its config changed, its process died, it
-        said its tools changed, or the answer is older than _TOOLS_TTL. A hit counts as use of the session, as the
-        real tools/list it replaces did, so the idle sweep keeps treating discovery as activity."""
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        if not ent or ent.get("stale") or ent["hash"] != _spec_hash(spec):
+        None when there is no session, when it was replaced or marked stale, when its config
+        changed, its process died or it announced new tools, or when the answer is older than
+        _TOOLS_TTL. A hit counts as use of the session, as the real request would have, so the
+        idle sweep still sees discovery as activity."""
+        entry = self._entry(spec)
+        if not self._answer_still_good(entry, spec):
             return None
-        tools = ent.get("tools")
-        if not tools or time.time() - ent.get("tools_at", 0) > _TOOLS_TTL:
-            return None
-        obj = ent["obj"]
-        alive = getattr(obj, "alive", None)
-        if getattr(obj, "tools_changed", False) or (callable(alive) and not alive()):
-            return None
-        ent["last"] = time.time()
-        return tools
+        entry['last'] = time.time()
+        return entry['tools']
 
     def tool_da_biet(self, spec):
-        """Danh sách tool của lần dò gần nhất trên phiên này (None nếu chưa dò được lần nào)."""
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        return (ent or {}).get("tools")
+        """Tool list from the last successful discovery on this session (None if there was none)."""
+        return (self._entry(spec) or {}).get('tools')
 
     def is_starting(self, spec) -> bool:
-        """The session for this spec is still in its handshake (often a first package download).
+        """The session for this spec is still in its handshake, often a first package download.
 
-        A discovery or health check that gives up on it must leave it running: closing it kills
-        `npx`/`uvx` in the middle of an install. See McpStdioSession.ensure_init."""
-        return self.is_starting_key(spec.get("key") or _spec_hash(spec))
+        Discovery or a health check that stops waiting must leave it alone: closing it kills
+        `npx` / `uvx` halfway through an install. See McpStdioSession.ensure_init."""
+        return self.is_starting_key(_pool_key(spec))
 
     def holds_spec(self, spec) -> bool:
-        """A session is open for this spec's key, with this very spec, and not marked stale."""
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        return bool(ent and not ent.get("stale") and ent["hash"] == _spec_hash(spec))
+        """A session is open under this spec's key, built from this very spec, and not stale."""
+        entry = self._entry(spec)
+        return bool(entry and not entry.get('stale') and entry['hash'] == _spec_hash(spec))
 
     def is_starting_key(self, key) -> bool:
-        """`is_starting` by pool key (the connection id), for callers that have no spec."""
-        starting = getattr((self._sessions.get(key) or {}).get("obj"), "is_starting", None)
-        return bool(callable(starting) and starting())
+        """`is_starting` by pool key (the connection id), for callers without a spec."""
+        probe = getattr(self._session_obj(key), 'is_starting', None)
+        return callable(probe) and bool(probe())
 
     def init_error(self, spec) -> str:
-        """Why the last handshake for this spec failed, "" if none did since the last success."""
-        key = spec.get("key") or _spec_hash(spec)
-        own = str(getattr((self._sessions.get(key) or {}).get("obj"), "last_init_error", "") or "")
-        return own or str(self._init_errors.get(key) or "")
+        """Why the last handshake for this spec failed; '' if none failed since the last success."""
+        key = _pool_key(spec)
+        own = getattr(self._session_obj(key), 'last_init_error', '') or ''
+        return str(own) or str(self._handshake_errors.get(key) or '')
 
     def invalidate(self, key, defer_if_starting=False, defer_if_busy=False):
-        """Close the session under `key`. With `defer_if_starting`, a session still in its
-        handshake (often a first package download) is only marked stale: killing it would leave
-        a half-installed npx folder, and starting a second one now would race it in the same
-        folder. `_get` and `_sweep` close it as soon as the handshake is over.
-        With `defer_if_busy`, a session in the middle of a tool call is only marked stale too, and closed once the
-        call is over: closing kills the whole process tree, and with it a message half sent."""
-        if (defer_if_starting and self.is_starting_key(key)) or (defer_if_busy and self.dang_ban_theo_key(key)):
-            self._sessions[key]["stale"] = True
+        """Close the session under `key`.
+
+        `defer_if_starting`: a session still in its handshake (often a first package download)
+        is only marked stale, because killing it leaves a half-installed npx folder and a second
+        one started now would race it in that folder. `defer_if_busy`: the same for a session in
+        the middle of a tool call, since closing kills the process tree and a message half sent.
+        `_get` and `_sweep` close a stale session once that is over."""
+        postpone = (defer_if_starting and self.is_starting_key(key)) or (
+            defer_if_busy and self.dang_ban_theo_key(key)
+        )
+        if postpone:
+            self._sessions[key]['stale'] = True
             return
-        ent = self._sessions.pop(key, None)
-        if ent:
-            self._close_later(ent["obj"])
+        dropped = self._sessions.pop(key, None)
+        if dropped:
+            self._close_later(dropped['obj'])
 
     def dang_ban_theo_key(self, key) -> bool:
-        """Như `dang_goi_tool` nhưng tra theo KEY thay vì spec.
+        """`dang_goi_tool` by key instead of spec.
 
-        Chỗ xoá kết nối chỉ cầm mỗi conn_id: nó không dựng lại được spec (spec cần secret đã
-        giải mã, mà kết nối thì sắp bị xoá). Key của phiên chính là conn_id, nên tra thẳng."""
-        ent = self._sessions.get(key)
-        return bool(ent and ent.get("ban"))
+        Deleting a connection only knows its id and cannot rebuild the spec (that needs decrypted
+        secrets of a connection about to disappear). The pool key is that id, so look it up
+        directly."""
+        entry = self._sessions.get(key)
+        return bool(entry and entry.get('ban'))
 
     async def close_now(self, key) -> bool:
-        """Đóng phiên và CHỜ tiến trình con chết hẳn, khác `invalidate` là bắn-rồi-quên.
+        """Close the session and WAIT until its process is gone (unlike `invalidate`).
 
-        Vì sao cần cả hai: `invalidate` dùng khi đổi cấu hình, ở đó chờ hay không cũng thế.
-        Còn trước khi `rmtree` thư mục home của một kết nối thì phải chờ thật - tiến trình
-        stdio còn sống là còn giữ khoá trên file trong đó, xoá sẽ trượt trên Windows và tệ hơn
-        là xoá NỬA VỜI trên POSIX. Trả True nếu có phiên để đóng."""
-        ent = self._sessions.pop(key, None)
-        if not ent:
+        Removing a connection's home folder needs this: a live stdio process holds files open in
+        it, so deleting fails on Windows and, worse, half succeeds on POSIX. True if there was a
+        session to close."""
+        entry = self._sessions.pop(key, None)
+        if not entry:
             return False
         try:
-            await ent["obj"].close()
-        except Exception as e:
-            print(f"[mcp_client] close_now {key}: {type(e).__name__}: {e}", file=sys.stderr)
+            await entry['obj'].close()
+        except Exception as err:
+            print(f'[mcp_client] close_now {key}: {type(err).__name__}: {err}', file=sys.stderr)
         return True
 
     async def close_all(self):
-        for key in list(self._sessions):
-            ent = self._sessions.pop(key, None)
-            if ent:
-                try:
-                    await ent["obj"].close()
-                except Exception:
-                    pass
+        for key in [*self._sessions]:
+            entry = self._sessions.pop(key, None)
+            if entry:
+                with contextlib.suppress(Exception):
+                    await entry['obj'].close()
 
-    @staticmethod
-    def _pre_send_error(e):
-        """Lỗi CHẮC CHẮN xảy ra trước khi request chạm server → retry không gây side-effect đôi."""
-        return isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError))
+    def _drop_failed(self, key, session):
+        # Drop the session that failed, not whatever sits under the key by now: several callers
+        # share one handshake task and fail together, and the first one's retry may already have
+        # put a fresh session (often mid-install) there.
+        if self._session_obj(key) is not session:
+            return
+        failure = getattr(session, 'last_init_error', '')
+        if failure:
+            self._handshake_errors[key] = session.last_init_error
+        self.invalidate(key)
 
-    async def _retry(self, spec, op, idempotent=True, ban=False):
-        """Chạy op(session); lỗi → dựng session mới, thử lại ĐÚNG 1 lần.
-        Tool KHÔNG idempotent (tools/call - có thể là gửi tin/tạo đơn): CHỈ retry khi lỗi
-        thuộc pha kết nối (chưa gửi được request) - timeout giữa chừng KHÔNG gọi lại,
-        tránh người thật nhận tin 2 lần / tạo đơn trùng.
+    async def _retry(self, spec, action, idempotent=True, busy=False):
+        """Run action(session); on failure rebuild the session and run it once more.
 
-        `ban=True` bật cờ "phiên đang chạy tool" suốt lúc op chạy, để vòng dò tool và vòng
-        quét phiên rảnh biết mà TRÁNH giết phiên này."""
-        key, sess = self._get(spec)
+        A call that is not idempotent (tools/call may send a message or create an order) is only
+        tried again when the failure happened before the request was sent; a timeout halfway
+        through is not repeated, so nobody receives a message twice and no order is duplicated.
+        `busy=True` marks the session as running a tool while the action runs, so discovery and
+        the idle sweep leave it alone."""
+        key, session = self._get(spec)
         try:
-            return await self._chay(key, sess, op, ban)
-        except Exception as e:
-            # Drop the session that failed, not whichever one sits under the key by now. Several
-            # callers share one handshake task, so they fail together, and the first one's retry
-            # has already put a fresh session (often mid-install) under that key.
-            if (self._sessions.get(key) or {}).get("obj") is sess:
-                if getattr(sess, "last_init_error", ""):
-                    self._init_errors[key] = sess.last_init_error
-                self.invalidate(key)
-            if not (idempotent or self._pre_send_error(e)):
+            return await self._chay(key, session, action, busy)
+        except Exception as err:
+            self._drop_failed(key, session)
+            if not (idempotent or isinstance(err, _UNSENT_ERRORS)):
                 raise
-            key, sess = self._get(spec)
-            return await self._chay(key, sess, op, ban)   # lần 2 lỗi thì raise cho caller
+        key, session = self._get(spec)
+        # A second failure goes to the caller.
+        return await self._chay(key, session, action, busy)
 
-    async def _chay(self, key, sess, op, ban):
-        if not ban:
-            return await op(sess)
-        self._danh_dau_ban(key, 1)
-        try:
-            return await op(sess)
-        finally:
-            self._danh_dau_ban(key, -1)
-
-    @staticmethod
-    async def _oauth_fresh(spec, force=False, rejected=""):
-        """The spec with the CURRENT bearer of its OAuth connection, or the spec itself.
-
-        The hub keeps the spec of a route for up to 15 minutes (mcp_hub `_CACHE_STALE_MAX`) with the header it had at
-        discovery, so a call made after that token expired went out with it and got 401. Asking oauth_mcp here, right
-        before the request, costs nothing while the token is fresh and refreshes it when it is not."""
-        cid = spec.get("oauth_conn_id")
-        if not cid:
-            return spec
-        try:
-            import oauth_mcp
-            fresh = await oauth_mcp.auth_headers(cid, force=force, rejected=rejected)
-        except Exception as e:
-            print(f"[mcp oauth] {spec.get('label') or cid}: {type(e).__name__}: {e}", file=sys.stderr)
-            return spec
-        if not fresh:
-            return spec
-        return dict(spec, headers={**(spec.get("headers") or {}), **fresh})
+    async def _chay(self, key, session, action, busy):
+        if busy:
+            self._adjust_busy(key, 1)
+            try:
+                return await action(session)
+            finally:
+                self._adjust_busy(key, -1)
+        return await action(session)
 
     @staticmethod
-    def _is_401(e) -> bool:
-        return isinstance(e, McpHttpError) and str(e).startswith("HTTP 401")
+    async def _with_current_bearer(spec, force=False, rejected=''):
+        """The spec carrying its OAuth connection's CURRENT bearer, or the spec unchanged.
 
-    async def _with_oauth(self, spec, run):
-        """Run `run(spec)` with a fresh bearer; on 401, refresh once more and run again. A 401 means the server turned
-        the request down before doing anything, so running a tool call again cannot do it twice."""
-        spec = await self._oauth_fresh(spec)
+        The hub keeps a route's spec for up to 15 minutes (mcp_hub `_CACHE_STALE_MAX`) with the
+        header it had at discovery, so a call made after that token expired was sent with it and
+        got 401. Asking oauth_mcp right before the request costs nothing while the token is valid
+        and refreshes it when it is not."""
+        conn_id = spec.get('oauth_conn_id')
+        fresh_headers = None
+        if conn_id:
+            try:
+                import oauth_mcp
+
+                fresh_headers = await oauth_mcp.auth_headers(
+                    conn_id, force=force, rejected=rejected
+                )
+            except Exception as err:
+                label = spec.get('label') or conn_id
+                print(f'[mcp oauth] {label}: {type(err).__name__}: {err}', file=sys.stderr)
+        if not fresh_headers:
+            return spec
+        return {**spec, 'headers': {**(spec.get('headers') or {}), **fresh_headers}}
+
+    @staticmethod
+    def _bearer_of(spec):
+        return (spec.get('headers') or {}).get('Authorization', '')
+
+    async def _run_authorized(self, spec, attempt):
+        """`attempt(spec)` with a fresh bearer; after a 401, refresh once more and try again. A
+        401 means the server refused before doing anything, so repeating even a tool call cannot
+        do it twice."""
+        authorized = await self._with_current_bearer(spec)
         try:
-            return await run(spec)
-        except Exception as e:
-            if not (spec.get("oauth_conn_id") and self._is_401(e)):
+            return await attempt(authorized)
+        except McpHttpError as err:
+            if not (authorized.get('oauth_conn_id') and str(err).startswith('HTTP 401')):
                 raise
-            sent = (spec.get("headers") or {}).get("Authorization", "")
-            again = await self._oauth_fresh(spec, force=True, rejected=sent)
-            if (again.get("headers") or {}).get("Authorization", "") == sent:
-                raise                      # no new token (refresh token revoked): sign in again
-            return await run(again)
+            used = self._bearer_of(authorized)
+            renewed = await self._with_current_bearer(authorized, force=True, rejected=used)
+            if self._bearer_of(renewed) == used:
+                # No new token (the refresh token was revoked): the owner has to sign in again.
+                raise
+            return await attempt(renewed)
 
     async def list_tools(self, spec, fresh=False):
-        """Tool list of the server behind `spec`. Reuses the live session's recent answer (`cached_tools`) unless
-        `fresh`: a health check or the Test button must reach the server, not a copy."""
-        if not fresh:
-            cached = self.cached_tools(spec)
-            if cached is not None:
-                return cached
-        tools = await self._with_oauth(
-            spec, lambda sp: self._retry(sp, lambda s: s.list_tools(), idempotent=True))
-        # Dò được là nguồn đã sống lại (nút Kiểm tra, vòng quét sức khoẻ): bỏ dấu "vừa hỏng" ngay.
-        self._down.pop(spec.get("key") or _spec_hash(spec), None)
-        self._init_errors.pop(spec.get("key") or _spec_hash(spec), None)
-        # Nhớ lại để vòng dò sau còn thứ mà dùng khi phiên đang bận (xem `tool_da_biet`).
-        ent = self._sessions.get(spec.get("key") or _spec_hash(spec))
-        if ent is not None and tools:
-            ent["tools"] = tools
-            ent["tools_at"] = time.time()
-        return tools
+        """The tools of the server behind `spec`. Uses the live session's recent answer
+        (`cached_tools`) unless `fresh`: a health check or the Test button must reach the server
+        itself."""
+        recent = None if fresh else self.cached_tools(spec)
+        if recent is not None:
+            return recent
+        found = await self._run_authorized(
+            spec, lambda current: self._retry(current, _ask_tools, idempotent=True)
+        )
+        key = _pool_key(spec)
+        # Listing worked, so the source is back (Test button, health round): forget its failures.
+        self._failed_starts.pop(key, None)
+        self._handshake_errors.pop(key, None)
+        # Remembered so a later discovery still has a list while the session is busy
+        # (see `tool_da_biet`).
+        entry = self._sessions.get(key)
+        if entry is not None and found:
+            entry.update(tools=found, tools_at=time.time())
+        return found
 
-    async def call_tool(self, spec, tool, arguments):
-        # Chèn tham số kỹ thuật BẮT BUỘC của connector (catalog `inject_args`) vào đây - đây là
-        # chốt DUY NHẤT mọi đường gọi đi qua: hub `_guard`, nút Test ở `validate_connection`,
-        # meta-tool `run` của lớp lazy, và cả route legacy. Đặt ở `_guard` thôi là nút Test đi
-        # đường vòng rồi báo đỏ trong khi kết nối vẫn tốt. Model đưa gì thì giữ nguyên cái đó.
+    @staticmethod
+    def _prepare_args(spec, tool, arguments):
         args = arguments or {}
-        inject = spec.get("inject_args") or {}
-        if inject:
+        # The connector's required technical parameters (catalog `inject_args`) go in here,
+        # because every path to a tool passes through this method: the hub `_guard`, the Test
+        # button in `validate_connection`, the lazy layer's `run` meta-tool and the legacy route.
+        # Adding them in `_guard` alone made the Test button go around them and show red on a
+        # healthy connection. Whatever the model passed wins.
+        extra = spec.get('inject_args') or {}
+        if extra:
             try:
                 import mcp_catalog
-                args = mcp_catalog.merge_inject_args(args, inject)
-            except Exception as e:
-                print(f"[mcp] inject_args {spec.get('label')}: {type(e).__name__}: {e}",
-                      file=sys.stderr)
-        # Zalo tag markup never goes out as text: the model may call a Zalo send tool directly (owner chat,
-        # reminders, loops), outside the bot's own send path that already strips it.
-        if str(tool or "").startswith("zalo_send"):
+
+                args = mcp_catalog.merge_inject_args(args, extra)
+            except Exception as err:
+                label = spec.get('label')
+                print(f'[mcp] inject_args {label}: {type(err).__name__}: {err}', file=sys.stderr)
+        # Zalo tag markup must never be sent as text. A model may call a Zalo send tool directly
+        # (owner chat, reminders, loops), outside the bot's own send path that already cleans it.
+        if str(tool or '').startswith('zalo_send'):
             try:
                 import zalo_markup
-                args = zalo_markup.clean_send_args(tool, args)
-            except Exception as e:
-                print(f"[mcp] zalo markup: {type(e).__name__}: {e}", file=sys.stderr)
-        # Nguồn vừa KHỞI ĐỘNG hỏng thì trả lỗi ngay, không dựng phiên mới. Trước đây mỗi lần gọi
-        # vào một nguồn chết là một lần spawn lại: server stdio treo chờ tới 90 giây ở `initialize`, model
-        # còn gọi lại 2-3 lần, một vòng loop kẹt vài phút và tốn token vô ích. Chỉ nhớ lỗi KHỞI ĐỘNG
-        # (request chưa đi): lỗi giữa chừng có thể chỉ là server chậm. Dấu gắn với spec hash nên đổi
-        # token/cấu hình là thử lại ngay, và `list_tools` thành công thì xoá dấu.
-        key, h = spec.get("key") or _spec_hash(spec), _spec_hash(spec)
-        down = self._down.get(key)
-        if down and down[1] == h and time.time() - down[0] < _DOWN_TTL:
-            return (f"ERROR: nguồn {spec.get('label') or key} vừa không khởi động được "
-                    f"({down[2]}). Naota tạm ngừng gọi nguồn này {_DOWN_TTL} giây, đừng gọi lại "
-                    "liên tục: báo người dùng bấm Kiểm tra ở trang Kết nối.")
-        started = [False]
 
-        async def _op(s):
-            started[0] = False
-            init = getattr(s, "ensure_init", None)
-            if init:
-                await init()          # đã khởi động thì là no-op
-            started[0] = True
-            return await s.call_tool(tool, args)
+                args = zalo_markup.clean_send_args(tool, args)
+            except Exception as err:
+                print(f'[mcp] zalo markup: {type(err).__name__}: {err}', file=sys.stderr)
+        return args
+
+    def _recent_start_failure(self, spec, key, fingerprint):
+        """The error to answer at once when this source failed to START moments ago, else ''.
+
+        Every call into a dead source used to spawn it again: a stdio server can hang up to 90
+        seconds in initialize, the model retried two or three times, and a loop round stalled for
+        minutes burning tokens. Only start failures are remembered (nothing was sent); a failure
+        halfway through may just be a slow server. The mark is tied to the spec fingerprint, so a
+        new token or config is tried right away, and a successful tools/list clears it."""
+        failure = self._failed_starts.get(key)
+        if not failure:
+            return ''
+        when, failed_fingerprint, reason = failure
+        if failed_fingerprint != fingerprint or time.time() - when >= _DOWN_TTL:
+            return ''
+        return (
+            f"ERROR: nguồn {spec.get('label') or key} vừa không khởi động được "
+            f'({reason}). Naota tạm ngừng gọi nguồn này {_DOWN_TTL} giây, đừng gọi lại '
+            'liên tục: báo người dùng bấm Kiểm tra ở trang Kết nối.'
+        )
+
+    async def call_tool(self, spec, tool, arguments):
+        args = self._prepare_args(spec, tool, arguments)
+        key, fingerprint = _pool_key(spec), _spec_hash(spec)
+        refusal = self._recent_start_failure(spec, key, fingerprint)
+        if refusal:
+            return refusal
+        progress = {'started': False}
+
+        async def run_call(session):
+            progress['started'] = False
+            handshake = getattr(session, 'ensure_init', None)
+            if handshake:
+                await handshake()  # a no-op once the session is up
+            progress['started'] = True
+            return await session.call_tool(tool, args)
 
         try:
-            res = await self._with_oauth(spec, lambda sp: self._retry(sp, _op, idempotent=False, ban=True))
-            self._down.pop(key, None)
-            return res
-        except Exception as e:
-            if not started[0]:
-                self._down[key] = (time.time(), h, f"{type(e).__name__}: {str(e)[-300:]}")
-            return f"ERROR: gọi tool lỗi: {type(e).__name__}: {e}"
+            answer = await self._run_authorized(
+                spec, lambda current: self._retry(current, run_call, idempotent=False, busy=True)
+            )
+        except Exception as err:
+            if not progress['started']:
+                detail = f'{type(err).__name__}: {str(err)[-300:]}'
+                self._failed_starts[key] = (time.time(), fingerprint, detail)
+            return f'ERROR: gọi tool lỗi: {type(err).__name__}: {err}'
+        self._failed_starts.pop(key, None)
+        return answer
 
 
 pool = SessionPool()
 
 
-# ============================================================
-# Discover + route
-# ============================================================
-def _legacy_spec(s):
-    return {"key": f"legacy:{s.get('name')}:{s.get('url')}", "transport": s.get("transport") or "http",
-            "url": s.get("url"), "headers": s.get("headers") or {}, "label": s.get("name", "")}
+def _legacy_server_spec(server):
+    return {
+        'key': f"legacy:{server.get('name')}:{server.get('url')}",
+        'transport': server.get('transport') or 'http',
+        'url': server.get('url'),
+        'headers': server.get('headers') or {},
+        'label': server.get('name', ''),
+    }
 
 
 def _conn_spec(conn):
-    return {"key": conn["id"], "transport": conn.get("transport") or "http",
-            "url": conn.get("url"), "headers": dict(conn.get("headers") or {}),
-            "command": conn.get("command"), "args": conn.get("args") or [],
-            "env": conn.get("env") or {}, "internal": conn.get("internal") or "",
-            "secrets": conn.get("secrets") or {}, "config": conn.get("config") or {},
-            "inject_args": conn.get("inject_args") or {},
-            "oauth_conn_id": conn["id"] if conn.get("auth") == "oauth" else "",
-            "label": conn.get("label", "")}
+    conn_id = conn['id']
+    return {
+        'key': conn_id,
+        'transport': conn.get('transport') or 'http',
+        'url': conn.get('url'),
+        'headers': dict(conn.get('headers') or {}),
+        'command': conn.get('command'),
+        'args': conn.get('args') or [],
+        'env': conn.get('env') or {},
+        'internal': conn.get('internal') or '',
+        'secrets': conn.get('secrets') or {},
+        'config': conn.get('config') or {},
+        'inject_args': conn.get('inject_args') or {},
+        'oauth_conn_id': conn_id if conn.get('auth') == 'oauth' else '',
+        'label': conn.get('label', ''),
+    }
 
 
 def co_server_de_dial(conn) -> bool:
-    """Connection này có thứ gì để MỞ PHIÊN không. Nhận cả bản `resolved()` lẫn `_conn_spec()`.
+    """Whether this connection has a server to open a session with. Accepts both a `resolved()`
+    connection and a `_conn_spec()`.
 
-    Ba dạng CÓ: http (`url`), stdio (`command`), và **internal** (module Python trong repo,
-    xem `_INTERNAL`). Dạng KHÔNG có là connection chỉ giữ token OAuth cho một plugin dùng
-    (vd Meta Ads Graph API): trang Kết nối vẫn hiện nó, nhưng không có MCP server nào để dial.
+    Yes for http (`url`), stdio (`command`) and **internal** (a Python module of this repo, see
+    `_INTERNAL`). No for a connection that only holds an OAuth token for a plugin (Meta Ads Graph
+    API, for one): the Connections page lists it, but there is no MCP server behind it.
 
-    Vì sao phải là một hàm dùng chung chứ không viết tay ở từng chỗ: câu hỏi này được hỏi ở
-    BA nơi (dò tool ở `discover_resolved`, nút Test ở `mcp_hub.validate_connection`, vòng kiểm
-    sức khoẻ ở `connect_health`) và cả ba từng viết tay `not (url or command)`. Transport
-    internal không có url cũng không có command, nên **Substack và Botcake rơi hết vào nhánh
-    "không có server"**: vòng dò quét sạch chúng nên không bộ não nào gọi được tool, trong khi
-    hai chỗ kia lại trả về "ổn" mà chưa hề gọi thử. Kết quả là trang Kết nối báo xanh, hộp
-    công cụ thì trống, và không có một dòng lỗi nào ở đâu cả.
+    One shared function because three places ask the question: discovery in
+    `discover_resolved`, the Test button in `mcp_hub.validate_connection` and the health round
+    in `connect_health`. Each used to test url-or-command by hand, and an internal connection has
+    neither, so **Substack and Botcake were treated as having no server**: discovery dropped
+    them and no brain could call their tools, while the other two places reported "fine" without
+    trying anything. Green on the Connections page, an empty tool box, and not one error line.
     """
-    if (conn.get("url") or "").strip() or (conn.get("command") or "").strip():
+    if any((conn.get(field) or '').strip() for field in ('url', 'command')):
         return True
-    # Có tên module thì mới tính. Transport internal mà tên rỗng là bản ghi hỏng: cho đi tiếp
-    # chỉ đổi một lỗi im lặng thành một KeyError mỗi vòng dò.
-    return ((conn.get("transport") or "") == "internal"
-            and (conn.get("internal") or "").strip() in _INTERNAL)
+    if (conn.get('transport') or '') != 'internal':
+        return False
+    # Only a known module name counts. An internal record with an empty name is broken, and
+    # letting it through only swaps a silent failure for a KeyError every round.
+    return (conn.get('internal') or '').strip() in _INTERNAL
 
 
 async def _oauth_headers(conn):
-    """Connection auth=oauth → hub/oauth_mcp giữ token, merge vào headers (lazy import tránh vòng)."""
-    if conn.get("auth") != "oauth":
-        return {}
-    try:
-        import oauth_mcp
-        return await oauth_mcp.auth_headers(conn["id"])
-    except ImportError:
-        return {}
-    except Exception as e:
-        print(f"[mcp oauth] {e}", file=sys.stderr)
-        return {}
+    """Headers carrying the token oauth_mcp holds for an auth=oauth connection (imported late to
+    avoid an import cycle)."""
+    if conn.get('auth') == 'oauth':
+        try:
+            import oauth_mcp
+
+            return await oauth_mcp.auth_headers(conn['id'])
+        except ImportError:
+            pass
+        except Exception as err:
+            print(f'[mcp oauth] {err}', file=sys.stderr)
+    return {}
+
+
+def _usable_tools(tools, blocked):
+    for tool in tools:
+        name = tool.get('name')
+        if name and name not in blocked:
+            yield name, tool
+
+
+class _ToolCatalog:
+    """The (tools_spec, route) pair handed to the engines, filled one tool at a time."""
+
+    def __init__(self):
+        self.listing = []
+        self.routes = {}
+
+    def add(self, server, name, tool, route_entry, extra=None):
+        fn = _mk_fn(server, name, self.routes)
+        self.routes[fn] = route_entry
+        self.listing.append(
+            {
+                'fn': fn,
+                'server': server,
+                'name': name,
+                'description': tool.get('description') or name,
+                'schema': tool.get('inputSchema') or {'type': 'object', 'properties': {}},
+                **(extra or {}),
+            }
+        )
+
+    def result(self):
+        return self.listing, self.routes
 
 
 async def discover(servers):
-    """LEGACY: servers [{name,url,headers,transport,deny_tools}] → (tools_spec, route).
-    Giữ nguyên shape cũ; chạy qua pool nên nhanh hơn (session tái dùng)."""
-    tools_spec, route = [], {}
-    for s in servers:
-        deny = set(s.get("deny_tools") or [])
-        spec = _legacy_spec(s)
+    """Older entry point: servers [{name, url, headers, transport, deny_tools}] ->
+    (tools_spec, route), in the same shape as before, now served by the pool."""
+    catalog = _ToolCatalog()
+    for server in servers:
+        blocked = set(server.get('deny_tools') or [])
+        legacy = _legacy_server_spec(server)
         try:
-            tools = await pool.list_tools(spec)
+            offered = await pool.list_tools(legacy)
         except Exception:
             continue
-        for t in tools:
-            tname = t.get("name")
-            if not tname or tname in deny:
-                continue
-            fn = _mk_fn(s["name"], tname, route)
-            route[fn] = {"server": s, "tool": tname}
-            tools_spec.append({
-                "fn": fn, "server": s["name"], "name": tname,
-                "description": (t.get("description") or tname),
-                "schema": t.get("inputSchema") or {"type": "object", "properties": {}},
-            })
-    return tools_spec, route
+        for name, tool in _usable_tools(offered, blocked):
+            catalog.add(server['name'], name, tool, {'server': server, 'tool': name})
+    return catalog.result()
 
 
 def tran_dial():
-    """Trần dò tool cho MỘT connection (giây). Trả None = không giới hạn.
+    """Cap in seconds for discovering ONE connection during a chat turn; None means no cap.
 
-    Vì sao phải có trần: danh sách tool của hub nằm trên ĐƯỜNG GĂNG của mọi lượt chat qua
-    Claude Code. Lúc khởi động, `claude` đấu xong MCP rồi mới nhận việc, mà SDK chỉ chờ
-    `initialize` 60 giây. Một connection chết mà cứ để nó chạy hết trần riêng của transport
-    (http 60s, stdio 90s lúc init) là một mình nó thổi bay cả lượt chat - lỗi người dùng thật
-    từng gặp: "chạy rất lâu rồi báo Control request timeout: initialize".
-
-    Bỏ nguồn chậm ở vòng này KHÔNG mất gì lâu dài: cache hub hết hạn sau 60s là dò lại, và
-    nguồn khoẻ vẫn lên tool đầy đủ ngay lượt đó.
+    The hub's tool list sits on the critical path of every Claude Code turn: `claude` connects
+    its MCP servers before it takes the task, and the SDK waits only 60 seconds for
+    `initialize`. One dead connection left to run its transport's own timeout (60 s for http,
+    90 s for a stdio handshake) used up the whole turn; users saw a long wait ending in "Control
+    request timeout: initialize".
+    Skipping a slow source for one round loses nothing lasting: the hub cache expires after a
+    minute and asks again, and healthy sources still bring all their tools in this round.
     """
-    raw = os.getenv("NAOTA_MCP_DISCOVER_TIMEOUT", _DIAL_TRAN)
-    try:
-        v = float(raw)
-    except (TypeError, ValueError):
-        v = float(_DIAL_TRAN)
-    return v if v > 0 else None
+    return _optional_cap('NAOTA_MCP_DISCOVER_TIMEOUT', _DISCOVER_CAP_DEFAULT)
 
 
 def tran_warm():
-    """Trần MỘT connection ở vòng LÀM NÓNG lúc khởi động (giây). None = không giới hạn.
+    """Cap in seconds for ONE connection in the start-up warm pass; None means no cap.
 
-    Phải RỘNG HƠN HẲN `tran_dial()` vì hai vòng trả lời hai câu hỏi khác nhau. Vòng dò của
-    một lượt chat có người đang ngồi chờ, nên 20 giây là đúng: thà thiếu một nguồn còn hơn
-    treo cả lượt. Vòng làm nóng thì KHÔNG AI CHỜ - nó chạy vài giây sau khi server lên, chỉ
-    để mở sẵn phiên. Cắt nó ở 20 giây là cắt đúng thứ nó sinh ra để làm, vì mọi việc nặng
-    của một phiên nguội đều nằm quá mốc đó: `npx -y` / `uvx` phải TẢI package lần đầu (bản
-    Docker mất sạch cache npm/uv sau mỗi lần đổi ảnh), và máy chủ HTTP phía dịch vụ cũng
-    phải dựng lại phiên từ đầu.
+    Much wider than `tran_dial()` on purpose. A chat turn has someone waiting, so 20 seconds is
+    right there: better one source short than a hung turn. Nobody waits for the warm pass, which
+    runs a few seconds after the server comes up only to have sessions ready. Cutting it at 20
+    seconds would cut exactly the work it exists for: `npx -y` / `uvx` downloading a package for
+    the first time (the Docker image loses its npm and uv caches on every new image) and HTTP
+    services building a session from scratch.
     """
-    raw = os.getenv("NAOTA_MCP_WARM_TIMEOUT", _WARM_TRAN)
-    try:
-        v = float(raw)
-    except (TypeError, ValueError):
-        v = float(_WARM_TRAN)
-    return v if v > 0 else None
+    return _optional_cap('NAOTA_MCP_WARM_TIMEOUT', _WARM_CAP_DEFAULT)
 
 
 def warm_parallel() -> int:
-    """How many connections the start-up warm pass opens at the same time (see `_WARM_SONG_SONG`)."""
+    """How many connections the start-up warm pass opens at the same time (see `_WARM_DEFAULT`)."""
+    wanted = _env_number('NAOTA_MCP_WARM_PARALLEL', _WARM_DEFAULT, int)
+    if wanted is None:
+        wanted = int(_WARM_DEFAULT)
+    return min(max(wanted, 1), _DIAL_SONG_SONG)
+
+
+async def _fetch_tools(conn, conn_spec, cap):
+    """Tool list of one connection with its OAuth header filled in, within `cap` seconds
+    (None = no limit)."""
+
+    async def ask():
+        conn_spec['headers'].update(await _oauth_headers(conn))
+        return await pool.list_tools(conn_spec)
+
+    if cap is None:
+        return await ask()
+    return await asyncio.wait_for(ask(), timeout=cap)
+
+
+def _after_timeout(conn_spec):
+    """Decide what a timed-out listing means and act on it: 'busy', 'starting' or 'stuck'.
+
+    The same timeout means very different things:
+    - 'busy': a real tool call (a POS order, a message) holds the session's lock, so tools/list
+      was only queued and sent nothing; the pipe is in step. Killing the session would SIGKILL
+      the process tree and the order half placed with it, which is how "the second order drops
+      the connection" happened. The session is kept.
+    - 'starting': still in its handshake, usually `npx -y` / `uvx` downloading the package on a
+      first start, which often takes longer than the cap. The handshake runs in a task of its own
+      (McpStdioSession.ensure_init), so nothing is half read, and killing it here is what left
+      half-installed npx folders behind. The process is kept installing.
+    - 'stuck': the server hung inside a request. Cancelling from outside leaves half an answer in
+      the pipe and every later read would be out of step, so the session is thrown away.
+    """
+    if pool.dang_goi_tool(conn_spec):
+        return 'busy'
+    if pool.is_starting(conn_spec):
+        return 'starting'
+    pool.invalidate(_pool_key(conn_spec))
+    return 'stuck'
+
+
+_WARM_TIMEOUT_NOTES = {
+    'busy': '[mcp warm] {label}: đang chạy tool - để nguyên phiên',
+    'starting': '[mcp warm] {label}: still starting - keep the process',
+    'stuck': '[mcp warm] {label}: quá hạn làm nóng',
+}
+
+_DISCOVER_TIMEOUT_NOTES = {
+    'starting': '[mcp discover] {label}: still starting - keep the process, skip this round',
+    'stuck': '[mcp discover] {label}: quá hạn dò tool - bỏ qua vòng này',
+}
+
+
+async def _warm_one(conn, conn_spec, cap) -> bool:
+    label = conn.get('label')
     try:
-        v = int(os.getenv("NAOTA_MCP_WARM_PARALLEL", _WARM_SONG_SONG))
-    except (TypeError, ValueError):
-        v = int(_WARM_SONG_SONG)
-    return max(1, min(v, _DIAL_SONG_SONG))
+        await _fetch_tools(conn, conn_spec, cap)
+        return True
+    except _TIMEOUT_ERRORS:
+        print(_WARM_TIMEOUT_NOTES[_after_timeout(conn_spec)].format(label=label), file=sys.stderr)
+    except Exception as err:
+        print(f'[mcp warm] {label}: {type(err).__name__}: {err}', file=sys.stderr)
+    return False
 
 
 async def warm_pool(conns):
-    """Mở sẵn phiên MCP cho từng connection. Trả (id đã nóng, id còn nguội). Không bao giờ raise.
+    """Open a session for each connection ahead of time. Returns (warm ids, still cold ids) and
+    never raises.
 
-    Đây là vòng chạy NỀN lúc khởi động, không phải đường găng của lượt chat, nên nó khác
-    `discover_resolved` ở đúng hai chỗ: chờ theo `tran_warm()` (rộng gấp nhiều lần) và không
-    quan tâm tool là gì - chỉ cần phiên nằm sẵn trong pool để vòng dò kế tiếp trả lời tức thì.
-
-    Vì sao cần (lỗi đã gặp: "khi update rất hay bị mất kết nối với các MCP"): sau mỗi lần
-    cập nhật, pool rỗng và cache npm/uv trong ảnh Docker cũng mất theo. Nguồn nào nguội quá 20
-    giây là rơi khỏi vòng dò đầu tiên, mà danh sách tool của vòng đó lại được cache và được
-    CLI engine đọc đúng một lần lúc mở phiên - nên nguồn đó biến mất khỏi hộp công cụ suốt cả
-    phiên chat, dù kết nối chẳng hỏng gì.
+    This runs in the background at start-up, off the critical path of any chat turn, so it
+    differs from `discover_resolved` in two ways: it waits up to `tran_warm()` (many times
+    longer), and it does not care which tools come back, only that a session sits in the pool so
+    the next discovery answers at once.
+    Why it exists: after every update the pool is empty and the Docker image has lost its npm
+    and uv caches. A source that needed more than 20 seconds fell out of the first discovery, and
+    CLI engines read that cached tool list once when their session opens, so the source was
+    missing from the tool box for the whole chat even though the connection was fine.
     """
-    tran = tran_warm()
-    sem = asyncio.Semaphore(warm_parallel())
-    nong, con_lanh = [], []
+    cap = tran_warm()
+    gate = asyncio.Semaphore(warm_parallel())
+    warmed, cold = [], []
 
-    async def _mo(conn):
-        spec = _conn_spec(conn)
-        if not co_server_de_dial(spec):
-            return                      # connector ảo: không có phiên nào để mở
-
-        async def _lay():
-            spec["headers"].update(await _oauth_headers(conn))
-            return await pool.list_tools(spec)
-
-        async with sem:
-            try:
-                if tran is None:
-                    await _lay()
-                else:
-                    await asyncio.wait_for(_lay(), timeout=tran)
-                nong.append(conn["id"])
-                return
-            except (asyncio.TimeoutError, TimeoutError):
-                # Cùng lý do như `discover_resolved`: huỷ từ ngoài giữa một request NDJSON là
-                # ống stdio lệch pha vĩnh viễn - vứt phiên chứ đừng tái dùng. TRỪ khi phiên
-                # đang chạy dở một tool call: lúc đó `tools/list` mới chỉ chờ khoá, chưa gửi
-                # gì, mà giết phiên là giết luôn việc đang chạy.
-                if pool.dang_goi_tool(spec):
-                    print(f"[mcp warm] {conn.get('label')}: đang chạy tool - để nguyên phiên",
-                          file=sys.stderr)
-                elif pool.is_starting(spec):
-                    # Still in its handshake, usually a package download: the handshake runs in
-                    # its own task, so no request is half read. Keep the process installing.
-                    print(f"[mcp warm] {conn.get('label')}: still starting - keep the process",
-                          file=sys.stderr)
-                else:
-                    pool.invalidate(spec.get("key") or _spec_hash(spec))
-                    print(f"[mcp warm] {conn.get('label')}: quá hạn làm nóng", file=sys.stderr)
-            except Exception as e:
-                print(f"[mcp warm] {conn.get('label')}: {type(e).__name__}: {e}", file=sys.stderr)
-        con_lanh.append(conn["id"])
+    async def open_one(conn):
+        target = _conn_spec(conn)
+        if not co_server_de_dial(target):
+            return  # nothing to open for a token-only connector
+        async with gate:
+            ready = await _warm_one(conn, target, cap)
+        (warmed if ready else cold).append(conn['id'])
 
     if conns:
-        await asyncio.gather(*(_mo(c) for c in conns))
-    return nong, con_lanh
+        await asyncio.gather(*(open_one(conn) for conn in conns))
+    return warmed, cold
+
+
+async def _discover_one(conn, conn_spec, cap):
+    """Tools of one connection for this round, or `_MISSED`. Never raises."""
+    label = conn.get('label')
+    try:
+        return await _fetch_tools(conn, conn_spec, cap)
+    except _TIMEOUT_ERRORS:
+        state = _after_timeout(conn_spec)
+        if state != 'busy':
+            print(_DISCOVER_TIMEOUT_NOTES[state].format(label=label), file=sys.stderr)
+            return _MISSED
+        # Hand back the previous list so a busy source does not vanish from the tool box (Naota
+        # would then say "no POS connected", which is just as wrong).
+        known = pool.tool_da_biet(conn_spec)
+        print(
+            f'[mcp discover] {label}: đang chạy tool - giữ phiên, '
+            f'dùng lại danh sách tool lần trước ({len(known or [])} tool)',
+            file=sys.stderr,
+        )
+        if known:
+            return known
+    except Exception as err:
+        print(f'[mcp discover] {label}: {type(err).__name__}: {err}', file=sys.stderr)
+    return _MISSED
+
+
+def _route_conn(conn, namespace):
+    return {
+        'id': conn['id'],
+        'namespace': namespace,
+        'perm': conn.get('perm') or 'full',
+        'deny_tools': conn.get('deny_tools') or [],
+        'label': conn.get('label', ''),
+        'connector_id': conn.get('connector_id', 'custom'),
+    }
+
+
+def _add_connection_tools(catalog, conn, conn_spec, tools):
+    blocked = set(conn.get('deny_tools') or [])
+    namespace = conn.get('namespace') or conn.get('slug') or conn['id']
+    for name, tool in _usable_tools(tools, blocked):
+        catalog.add(
+            namespace,
+            name,
+            tool,
+            {'spec': conn_spec, 'tool': name, 'conn': _route_conn(conn, namespace)},
+            {
+                'conn_id': conn['id'],
+                'connector_id': conn.get('connector_id', 'custom'),
+                'namespace': namespace,
+                'label': conn.get('label', ''),
+            },
+        )
 
 
 async def discover_resolved(conns, bo_qua=None):
-    """conns = mcp_store.resolved() → (tools_spec, route) namespaced theo connection.
-    Conn nào không kết nối được thì BỎ QUA (không raise) để nguồn khác vẫn chạy.
+    """conns = mcp_store.resolved() -> (tools_spec, route), names spaced by connection. A
+    connection that cannot be reached is skipped, never raised, so the others still work.
 
-    `bo_qua`: truyền vào một set để NHẬN LẠI id những connection đã bị bỏ ở vòng này. Caller
-    cần nó để biết danh sách tool vừa dựng là bản THIẾU chứ không phải bản đủ - `mcp_hub` dùng
-    đúng chỗ đó để cache ngắn hạn thay vì đóng băng một danh sách thiếu nguồn trong 60 giây.
+    `bo_qua`: pass a set to get back the ids skipped in this round. The caller needs it to know
+    the list it just built is incomplete; `mcp_hub` then caches it briefly instead of freezing a
+    list with sources missing for a full minute.
 
-    Dò SONG SONG (trước đây là tuần tự): tổng thời gian nay xấp xỉ nguồn CHẬM NHẤT chứ
-    không còn là tổng của mọi nguồn. Máy đấu chục connector thì đây là khác biệt giữa vài giây
-    và vài phút. Thứ tự kết quả vẫn theo đúng thứ tự `conns` để tên tool (`_mk_fn` chống trùng
-    bằng hậu tố) không đổi giữa hai lần dò.
+    Connections are listed in parallel, so a round takes about as long as its SLOWEST source
+    rather than the sum of all of them: seconds instead of minutes on a machine with a dozen
+    connectors. Results keep the order of `conns`, so the names `_mk_fn` hands out (with
+    suffixes on clashes) stay the same from one round to the next.
     """
-    tran = tran_dial()
-    sem = asyncio.Semaphore(_DIAL_SONG_SONG)
+    cap = tran_dial()
+    gate = asyncio.Semaphore(_DIAL_SONG_SONG)
+    skipped = bo_qua if bo_qua is not None else set()
 
-    async def _dial(conn):
-        """(spec, tools|None) cho 1 connection. Không bao giờ raise."""
+    async def dial(conn):
         spec = _conn_spec(conn)
-        # Connection OAuth-only (giữ token, tool đến từ plugin - vd Meta Ads Graph API): không có
-        # MCP server để discover → bỏ qua sạch, không thử kết nối (khỏi log lỗi mỗi vòng).
-        # Transport `internal` KHÔNG thuộc nhóm này dù cũng không có url/command - xem
-        # `co_server_de_dial`, và xem cả cái giá đã trả khi nhầm hai thứ đó với nhau.
+        # A token-only connection (tools come from a plugin, Meta Ads Graph API for one) has no
+        # server to list: skip it quietly instead of logging an error every round. Internal
+        # transport is NOT one of these even without url or command; see `co_server_de_dial`.
         if not co_server_de_dial(spec):
             return spec, None
+        async with gate:
+            found = await _discover_one(conn, spec, cap)
+        if found is _MISSED:
+            skipped.add(conn['id'])
+            found = None
+        return spec, found
 
-        async def _lay():
-            spec["headers"].update(await _oauth_headers(conn))
-            return await pool.list_tools(spec)
+    answers = await asyncio.gather(*(dial(conn) for conn in conns)) if conns else []
 
-        async with sem:
-            try:
-                if tran is None:
-                    return spec, await _lay()
-                return spec, await asyncio.wait_for(_lay(), timeout=tran)
-            except (asyncio.TimeoutError, TimeoutError):
-                # Quá hạn ở đây có HAI nghĩa khác hẳn nhau, và trước đây cả hai bị xử như một.
-                #
-                # (a) Phiên ĐANG CHẠY DỞ một tool call thật (tạo đơn POS, gửi tin...). Khoá
-                #     phiên đang bị cái đó giữ, nên `tools/list` mới chỉ XẾP HÀNG chứ chưa gửi
-                #     đi byte nào: ống stdio không hề lệch pha. Giết phiên lúc này là SIGKILL cả
-                #     cây tiến trình, tức là giết luôn cái đơn đang lên dở - đúng lỗi "lên đơn
-                #     thứ 2 là rớt kết nối" (lỗi đã gặp). Giữ phiên, và trả
-                #     lại danh sách tool lần dò trước để nguồn KHÔNG biến mất khỏi hộp công cụ
-                #     chỉ vì nó đang bận (biến mất là Naota nói "chưa đấu POS", cũng sai nốt).
-                # (b) Server thật sự treo giữa một request: huỷ từ ngoài để lại nửa câu trả lời
-                #     trong ống, lần sau đọc là lệch pha vĩnh viễn - vứt phiên, đừng tái dùng.
-                if pool.dang_goi_tool(spec):
-                    cu = pool.tool_da_biet(spec)
-                    print(f"[mcp discover] {conn.get('label')}: đang chạy tool - giữ phiên, "
-                          f"dùng lại danh sách tool lần trước ({len(cu or [])} tool)",
-                          file=sys.stderr)
-                    if cu:
-                        return spec, cu
-                elif pool.is_starting(spec):
-                    # (c) Still in its handshake: `npx -y` / `uvx` downloading the package on a
-                    #     first start often needs more than this cap. The handshake runs in its
-                    #     own task (McpStdioSession.ensure_init), so nothing is half read; killing
-                    #     it here is what left half-installed npx folders behind.
-                    #     Skip the source this round and let the install finish.
-                    print(f"[mcp discover] {conn.get('label')}: still starting - keep the "
-                          "process, skip this round", file=sys.stderr)
-                else:
-                    pool.invalidate(spec.get("key") or _spec_hash(spec))
-                    print(f"[mcp discover] {conn.get('label')}: quá hạn dò tool - bỏ qua vòng này",
-                          file=sys.stderr)
-            except Exception as e:
-                print(f"[mcp discover] {conn.get('label')}: {type(e).__name__}: {e}", file=sys.stderr)
-        if bo_qua is not None:
-            bo_qua.add(conn["id"])
-        return spec, None
-
-    ket = await asyncio.gather(*(_dial(c) for c in conns)) if conns else []
-
-    tools_spec, route = [], {}
-    for conn, (spec, tools) in zip(conns, ket):
-        if not tools:
-            # Dial được mà KHÔNG có tool nào là một dạng hỏng, không phải một trạng thái bình
-            # thường: nguồn có máy chủ thật thì nó phải có tool, bằng không nó vô dụng. Ghi vào
-            # `bo_qua` để hub biết vòng dò này THIẾU và chỉ cache 10 giây (thay vì đóng băng 60
-            # giây một danh sách vắng nguồn), và để `naota_connections` nói thật với model thay
-            # vì im lặng. Connector ảo (không có gì để dial) không tính - nó vốn không có tool.
-            if bo_qua is not None and co_server_de_dial(spec):
-                bo_qua.add(conn["id"])
-            continue
-        deny = set(conn.get("deny_tools") or [])
-        ns = conn.get("namespace") or conn.get("slug") or conn["id"]
-        for t in tools:
-            tname = t.get("name")
-            if not tname or tname in deny:
-                continue
-            fn = _mk_fn(ns, tname, route)
-            route[fn] = {"spec": spec, "tool": tname,
-                         "conn": {"id": conn["id"], "namespace": ns, "perm": conn.get("perm") or "full",
-                                  "deny_tools": conn.get("deny_tools") or [], "label": conn.get("label", ""),
-                                  "connector_id": conn.get("connector_id", "custom")}}
-            tools_spec.append({
-                "fn": fn, "server": ns, "name": tname,
-                "description": (t.get("description") or tname),
-                "schema": t.get("inputSchema") or {"type": "object", "properties": {}},
-                "conn_id": conn["id"], "connector_id": conn.get("connector_id", "custom"),
-                "namespace": ns, "label": conn.get("label", ""),
-            })
-    return tools_spec, route
+    catalog = _ToolCatalog()
+    for conn, (conn_spec, tools) in zip(conns, answers):
+        if tools:
+            _add_connection_tools(catalog, conn, conn_spec, tools)
+        elif co_server_de_dial(conn_spec):
+            # A real server that answers with no tools is broken too: a source with a server must
+            # have tools or it is useless. Reporting it as skipped makes the hub treat the round as
+            # incomplete (cached 10 seconds, not frozen for 60) and lets `naota_connections` tell
+            # the model the truth. A token-only connector does not count; it never has tools.
+            skipped.add(conn['id'])
+    return catalog.result()
 
 
 async def call_route(route, fn, arguments):
-    """Gọi 1 tool theo fn. Entry: {"call"} (hub bọc sẵn) | {"spec","tool"} (pool) | {"server","tool"} (legacy)."""
-    ent = route.get(fn)
-    if not ent:
-        lazy = route.get("naota_run_tool")
-        if lazy and lazy.get("call") and fn not in ("naota_run_tool", "naota_search_tools"):
-            # 2026-11-19: with the hub's lazy tier on, most tools (naota_team, naota_task...) sit behind
-            # naota_search_tools. The prompt names them, so a model calls them by name, and that answered
-            # "tool không tồn tại" although the tool is there. Hand the call to naota_run_tool: it dispatches
-            # through the full guarded route (same permission, audit, owner-only filter), and a name that
+    """Call one tool by its function name. Entry kinds: {"call"} (wrapped by the hub),
+    {"spec", "tool"} (pool) or {"server", "tool"} (legacy)."""
+    payload = arguments or {}
+    entry = route.get(fn)
+    if not entry:
+        lazy = route.get('naota_run_tool')
+        if lazy and lazy.get('call') and fn not in ('naota_run_tool', 'naota_search_tools'):
+            # With the hub's lazy tier on, most tools (naota_team, naota_task...) hide behind
+            # naota_search_tools, yet the prompt names them, so models call them directly and got
+            # "tool không tồn tại" for a tool that exists. naota_run_tool dispatches through the
+            # fully guarded route (same permission, audit and owner-only filter), and a name that
             # really is missing still gets its hint to search first.
-            return await lazy["call"]({"name": fn, "args": arguments or {}})
+            return await lazy['call']({'name': fn, 'args': payload})
         return f"ERROR: tool '{fn}' không tồn tại"
     try:
-        if ent.get("call"):
-            return await ent["call"](arguments or {})
-        if ent.get("spec") is not None:
-            return await pool.call_tool(ent["spec"], ent["tool"], arguments or {})
-        if ent.get("server") is not None:
-            return await pool.call_tool(_legacy_spec(ent["server"]), ent["tool"], arguments or {})
-    except Exception as e:
-        return f"ERROR: gọi tool lỗi: {type(e).__name__}: {e}"
+        if entry.get('call'):
+            return await entry['call'](payload)
+        if entry.get('spec') is not None:
+            return await pool.call_tool(entry['spec'], entry['tool'], payload)
+        if entry.get('server') is not None:
+            legacy = _legacy_server_spec(entry['server'])
+            return await pool.call_tool(legacy, entry['tool'], payload)
+    except Exception as err:
+        return f'ERROR: gọi tool lỗi: {type(err).__name__}: {err}'
     return f"ERROR: route entry hỏng cho '{fn}'"

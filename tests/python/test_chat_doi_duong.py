@@ -376,23 +376,24 @@ def main_test(patcher, tmp) -> None:
     run_turn_src = between('        async def run_turn(', '        async def run_workflow_turn(')
     check(
         'run_turn allows at most 3 route changes',
-        '_hops_left=3,' in run_turn_src and '_hops_left=3 - _hop' in run_turn_src,
+        'hops_left=3)' in run_turn_src
+        and 'engine_pass(detour["route"], detour["tried"], 3 - hops_used)' in run_turn_src,
     )
     check(
         'run_turn sends the reroute frame before rerunning',
-        run_turn_src.index('"type": "reroute"') < run_turn_src.index('_route=_nxt["route"]'),
+        run_turn_src.index('turn_frame("reroute"') < run_turn_src.index('engine_pass(detour["route"]'),
     )
-    do_turn_src = between('        async def _do_turn(', '        async def run_turn(')
+    do_turn_src = between('class _TurnFrames:', '        async def run_turn(')
     check(
         '_do_turn changes route only before any text or tool',
-        'ws.untouched()' in do_turn_src and '_hops_left > 0' in do_turn_src,
+        'not t.ws.untouched()' in do_turn_src and 't.hops_left <= 0' in do_turn_src,
     )
     check(
         'the route decision sits BEFORE storing the notice and scheduling a rerun',
         do_turn_src.index('_chat_next_route(')
-        < do_turn_src.index('_persist_limit_notice(store, conv_sid'),
+        < do_turn_src.index('_persist_limit_notice(t.store, t.sid'),
     )
-    check('a turn that keeps its route releases the held frames', 'await ws.flush()' in do_turn_src)
+    check('a turn that keeps its route releases the held frames', 'await t.ws.flush()' in do_turn_src)
     telegram_src = between('async def _tg_answer(text', 'async def _tg_answer_engine(')
     # Since 2026-11-12 the loop also moves on after a lost sign-in
     # (tests/python/test_signin_loss_route.py), and there a bot moves too. On
@@ -400,8 +401,9 @@ def main_test(patcher, tmp) -> None:
     # (tests/python/test_bot_quota_fallback.py).
     check(
         'Telegram: a dedicated bot changes route on quota only with its switch on, and nobody changes route after a tool call',
-        'if (not bot or chatbot_store.quota_fallback_on(bot)) and _tg_quota_out(' in telegram_src
-        and 'not _hop_acted[0] and len(_tried) < REROUTE_MAX_HOPS' in telegram_src,
+        'bot_may_hop = not bot or chatbot_store.quota_fallback_on(bot)' in telegram_src
+        and 'if bot_may_hop and _tg_quota_out(' in telegram_src
+        and 'not tool_ran and len(tried) < REROUTE_MAX_HOPS' in telegram_src,
     )
 
 

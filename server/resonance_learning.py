@@ -1,43 +1,48 @@
-"""Học có kiểm chứng của Resonance (A3): chính sách thuần `learning.v2` (v2 thêm thời gian chờ sau Thu hồi).
+"""Checked learning for Resonance (A3): the pure `learning.v2` policy (v2 adds a wait after Revoke).
 
-Không I/O: nhận dữ kiện, trả quyết định. Kho (`resonance_store`) giữ reaction, bài học và sổ giữ lượt; `resonance` dựng
-tin báo và chạy phép thử. Thiết kế: resonance-a3-feedback-learning.
+No I/O here: facts in, decisions out. `resonance_store` keeps reactions, lessons and the holdout
+ledger; `resonance` builds the notices and runs trials. Design: resonance-a3-feedback-learning.
 
-Hai làn tách riêng:
-- Làn P (trình bày): reaction trên tin báo do host ghi chỉ ĐỀ XUẤT cách báo; owner xem trước rồi tự áp dụng. 0 lượt model.
-- Làn M (cách làm): bế tắc khách quan mở một phép thử M5 khi đủ ngân sách trọn vòng và có tình huống giữ riêng.
+Two separate lanes:
+- Lane P (presentation): reactions on host notices only PROPOSE how to report; the owner previews
+  and applies the change. It costs no model call.
+- Lane M (method): an objective dead end opens an M5 trial, provided the whole cycle fits the
+  budget and a held-out case exists.
 
-Tham số là hằng có phiên bản, không phải ô cài đặt. Đổi mặc định thì tăng `POLICY_VERSION`.
+The parameters are versioned constants, not settings. Changing a default means a new
+`POLICY_VERSION`.
 """
 
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional, Tuple
 
 POLICY_VERSION = 'learning.v2'
 
-DAY = 86400
+_DAY = 86400
 POLICY = {
-    'P_WINDOW_S': 30 * DAY,
+    'P_WINDOW_S': 30 * _DAY,
     'P_MIN_MESSAGES': 2,
     'P_REVERT_MIN_MESSAGES': 1,
-    'P_PROPOSAL_TTL_S': 14 * DAY,
-    'P_DISMISS_COOLDOWN_S': 14 * DAY,
-    # learning.v2 (sau pilot A3): Thu hồi cũng chờ như Bỏ qua, để phản hồi cũ không đề xuất lại ngay đúng thay đổi
-    # chủ vừa thu hồi. Chỉ chặn cùng (trợ lý, khoá, giá trị); thay đổi khác, trợ lý khác và làn cách làm không đổi.
-    'P_REVOKE_COOLDOWN_S': 14 * DAY,
+    'P_PROPOSAL_TTL_S': 14 * _DAY,
+    'P_DISMISS_COOLDOWN_S': 14 * _DAY,
+    # Added in learning.v2 after the A3 pilot: a Revoke waits like a Dismiss, so old feedback
+    # cannot re-propose the very change the owner just took back. Only the same (assistant, key,
+    # value) is held; other changes, other assistants and the method lane are unaffected.
+    'P_REVOKE_COOLDOWN_S': 14 * _DAY,
     'M_HOLDOUT_MAX': 1,
     'M_HOLDOUT_SCAN': 5,
 }
 
-# Ứng viên duy nhất khi bế tắc: cách làm có hiệu lực -> cách làm thử. Không có mục thì không đề xuất.
+# The one candidate on a dead end: effective method -> method to try. No entry, no proposal.
 METHOD_CANDIDATES = {'work.v1': 'work.checklist.v1'}
 FOLLOWUP_CALLS = 1
 
 REACTION_VALUES = ('up', 'down', 'none')
 REACTION_REASONS = ('too_long', 'too_often', 'unclear')
 
-# Mục trình bày khai báo sẵn. `kinds`: loại tin khoá này được đổi. Mọi loại tin khác giữ mặc định.
+# Declared presentation options. `kinds` lists the notice kinds a key may change; every other
+# kind keeps the default.
 PRESENTATION = {
     'notice_detail': {
         'default': 'full',
@@ -46,7 +51,8 @@ PRESENTATION = {
     },
     'notice_ping': {'default': 'ping', 'values': ('ping', 'quiet'), 'kinds': ('goal.maintained',)},
 }
-# Tin bắt buộc: luôn đầy đủ, luôn rung chuông; làn P không đụng tới (thiết kế mục 5.1). Test khoá danh sách này.
+# Mandatory notices are always full and always ring; lane P never touches them (design 5.1). A
+# test pins this list.
 MANDATORY_KINDS = (
     'goal.guard',
     'goal.monitoring_lost',
@@ -60,12 +66,9 @@ MANDATORY_KINDS = (
     'goal.method_changed',
 )
 
-# Trạng thái bài học. Đang chờ: tối đa một mỗi khoá và phạm vi; đang dùng: tối đa một (hai chỉ mục riêng).
+# Lesson states. Waiting: at most one per key and scope; in use: at most one (two separate indexes).
 PENDING_STATUSES = ('proposed', 'trial_pending', 'trialing')
-LESSON_STATUSES = (
-    'proposed',
-    'trial_pending',
-    'trialing',
+LESSON_STATUSES = PENDING_STATUSES + (
     'active',
     'superseded',
     'revoked',
@@ -78,46 +81,79 @@ LESSON_STATUSES = (
     'out_of_scope',
 )
 
+# Which feedback backs each lane P change: (reason, presentation shown, policy threshold key).
+_EVIDENCE_RULES = {
+    ('notice_detail', 'brief'): ('too_long', None, 'P_MIN_MESSAGES'),
+    ('notice_detail', 'full'): ('unclear', 'brief', 'P_REVERT_MIN_MESSAGES'),
+    ('notice_ping', 'quiet'): ('too_often', None, 'P_MIN_MESSAGES'),
+}
+
 
 def default_presentation() -> dict:
-    return {k: v['default'] for k, v in PRESENTATION.items()}
+    return dict((name, spec['default']) for name, spec in PRESENTATION.items())
+
+
+def _effective(active: Optional[dict], only_known: bool) -> dict:
+    chosen = dict(active or {})
+    if only_known:
+        chosen = {name: value for name, value in chosen.items() if name in PRESENTATION}
+    merged = default_presentation()
+    merged.update(chosen)
+    return merged
 
 
 def presentation_for(kind: str, active: Optional[dict]) -> dict:
-    """Cách dựng MỘT tin: {"detail": full|brief, "quiet": bool}. Tin bắt buộc luôn đầy đủ và rung chuông."""
-    eff = {
-        **default_presentation(),
-        **{k: v for k, v in dict(active or {}).items() if k in PRESENTATION},
-    }
+    """How to build ONE notice: {"detail": full|brief, "quiet": bool}. Mandatory kinds are
+    always full and never quiet."""
+    current = _effective(active, only_known=True)
     if kind in MANDATORY_KINDS:
         return {'detail': 'full', 'quiet': False}
-    detail = eff['notice_detail'] if kind in PRESENTATION['notice_detail']['kinds'] else 'full'
-    quiet = eff['notice_ping'] == 'quiet' and kind in PRESENTATION['notice_ping']['kinds']
-    return {
-        'detail': detail if detail in PRESENTATION['notice_detail']['values'] else 'full',
-        'quiet': bool(quiet),
-    }
+    detail_spec = PRESENTATION['notice_detail']
+    detail = current['notice_detail'] if kind in detail_spec['kinds'] else 'full'
+    if detail not in detail_spec['values']:
+        detail = 'full'
+    silenced = kind in PRESENTATION['notice_ping']['kinds'] and current['notice_ping'] == 'quiet'
+    return {'detail': detail, 'quiet': bool(silenced)}
 
 
 def _live(reactions: Iterable[dict], now: float, policy: dict) -> list:
-    lo = float(now) - float(policy['P_WINDOW_S'])
-    return [r for r in reactions if r.get('alive') and float(r.get('updated_at') or 0) >= lo]
+    """Reactions still attached to a notice and updated inside the policy window."""
+    oldest = float(now) - float(policy['P_WINDOW_S'])
+    fresh = []
+    for reaction in reactions:
+        if reaction.get('alive') and float(reaction.get('updated_at') or 0) >= oldest:
+            fresh.append(reaction)
+    return fresh
 
 
-def _msgs(rows: list, reason: str, kinds: tuple, detail: Optional[str] = None) -> list:
-    """Số TIN khác nhau có giá trị hiện tại `down` + `reason`: bấm nhiều lần trên một tin vẫn là một tin."""
-    seen = {}
-    for r in rows:
-        if (
-            r.get('value') != 'down'
-            or r.get('reason') != reason
-            or r.get('notice_kind') not in kinds
-        ):
-            continue
-        if detail is not None and r.get('presentation') != detail:
-            continue
-        seen.setdefault(r['message'], r)
-    return list(seen.values())
+def _complaints(rows: list, reason: str, kinds: tuple, detail: Optional[str] = None) -> list:
+    """One entry per MESSAGE whose current value is `down` with `reason`: several presses on the
+    same message still count once."""
+    per_message: dict = {}
+    for row in rows:
+        matches = (
+            row.get('value') == 'down'
+            and row.get('reason') == reason
+            and row.get('notice_kind') in kinds
+            and (detail is None or row.get('presentation') == detail)
+        )
+        if matches and row['message'] not in per_message:
+            per_message[row['message']] = row
+    return list(per_message.values())
+
+
+def _evidence(rows: list, key: str, to_value: str, policy: dict) -> Tuple[list, bool]:
+    reason, shown, threshold = _EVIDENCE_RULES[(key, to_value)]
+    hits = _complaints(rows, reason, PRESENTATION[key]['kinds'], detail=shown)
+    return hits, len(hits) >= int(policy[threshold])
+
+
+def _cooldown(decision: dict, policy: dict) -> float:
+    if decision.get('status') == 'revoked':
+        name = 'P_REVOKE_COOLDOWN_S'
+    else:
+        name = 'P_DISMISS_COOLDOWN_S'
+    return float(policy.get(name, policy['P_DISMISS_COOLDOWN_S']))
 
 
 def propose(
@@ -128,81 +164,60 @@ def propose(
     now: float,
     policy: dict = POLICY,
 ) -> Optional[dict]:
-    """Bộ học làn P. Đầu vào:
-    - `reactions`: giá trị HIỆN TẠI của mỗi người trên mỗi tin của một trợ lý: {message, notice_kind, presentation,
-      value, reason, alive, updated_at, ref}. `alive` False là mồ côi (tin bị xoá hay nội dung đổi): không đếm.
-    - `active`: {khoá: giá trị} đang có hiệu lực (thiếu khoá là mặc định).
-    - `pending_keys`: các khoá đang có đề xuất chờ.
-    - `dismissed`: bài học chủ đã Bỏ qua hay Thu hồi {key, to_value, decided_at, status}. `status='revoked'` chờ
-      `P_REVOKE_COOLDOWN_S`, còn lại chờ `P_DISMISS_COOLDOWN_S`; hết thời gian chờ chỉ đề xuất lại khi vẫn đủ phản hồi
-      còn sống trong cửa sổ, và vẫn chỉ là đề xuất.
-    Trả đề xuất {key, from_value, to_value, evidence} hay None. Không bao giờ tự áp dụng. Im lặng không phải tín hiệu."""
+    """Lane P learner. Inputs:
+    - `reactions`: each person's CURRENT reaction on each notice of one assistant, as {message,
+      notice_kind, presentation, value, reason, alive, updated_at, ref}. `alive` False marks an
+      orphan (notice deleted or changed) and is not counted.
+    - `active`: {key: value} in force; a missing key means its default.
+    - `pending_keys`: keys that already have a proposal waiting.
+    - `dismissed`: lessons the owner dismissed or revoked, {key, to_value, decided_at, status}.
+      A `status='revoked'` one waits `P_REVOKE_COOLDOWN_S`, the rest `P_DISMISS_COOLDOWN_S`;
+      afterwards it is proposed again only if live feedback in the window still backs it, and
+      then only as a proposal.
+    Returns {key, from_value, to_value, evidence} or None. Never applies anything itself, and
+    silence is never a signal."""
     rows = _live(reactions, now, policy)
-    eff = {**default_presentation(), **dict(active or {})}
-    pend = set(pending_keys or ())
+    current = _effective(active, only_known=False)
+    waiting = set(pending_keys or ())
+    held_back = set()
+    for decision in dismissed or ():
+        if float(decision.get('decided_at') or 0) >= float(now) - _cooldown(decision, policy):
+            held_back.add((decision.get('key'), decision.get('to_value')))
 
-    def _cool(d) -> float:
-        k = 'P_REVOKE_COOLDOWN_S' if d.get('status') == 'revoked' else 'P_DISMISS_COOLDOWN_S'
-        return float(policy.get(k, policy['P_DISMISS_COOLDOWN_S']))
-
-    blocked = {
-        (d.get('key'), d.get('to_value'))
-        for d in (dismissed or ())
-        if float(d.get('decided_at') or 0) >= float(now) - _cool(d)
-    }
-
-    def make(key, to, hits):
-        if key in pend or (key, to) in blocked or eff[key] == to:
-            return None
+    # Brief notices can go back to full; anything else may become brief. Pings may go quiet.
+    wanted: List[Tuple[str, str]] = [
+        ('notice_detail', 'full' if current['notice_detail'] == 'brief' else 'brief')
+    ]
+    if current['notice_ping'] == 'ping':
+        wanted.append(('notice_ping', 'quiet'))
+    for key, to_value in wanted:
+        hits, enough = _evidence(rows, key, to_value, policy)
+        if not enough:
+            continue
+        if key in waiting or (key, to_value) in held_back or current[key] == to_value:
+            continue
         return {
             'key': key,
-            'from_value': eff[key],
-            'to_value': to,
-            'evidence': sorted(h.get('ref') or '' for h in hits),
+            'from_value': current[key],
+            'to_value': to_value,
+            'evidence': sorted(hit.get('ref') or '' for hit in hits),
         }
-
-    det = PRESENTATION['notice_detail']
-    if eff['notice_detail'] == 'brief':
-        hits = _msgs(rows, 'unclear', det['kinds'], detail='brief')
-        if len(hits) >= int(policy['P_REVERT_MIN_MESSAGES']):
-            p = make('notice_detail', 'full', hits)
-            if p:
-                return p
-    else:
-        hits = _msgs(rows, 'too_long', det['kinds'])
-        if len(hits) >= int(policy['P_MIN_MESSAGES']):
-            p = make('notice_detail', 'brief', hits)
-            if p:
-                return p
-    if eff['notice_ping'] == 'ping':
-        hits = _msgs(rows, 'too_often', PRESENTATION['notice_ping']['kinds'])
-        if len(hits) >= int(policy['P_MIN_MESSAGES']):
-            return make('notice_ping', 'quiet', hits)
     return None
 
 
 def still_supported(
     lesson: dict, reactions: Iterable[dict], now: float, policy: dict = POLICY
 ) -> bool:
-    """Đề xuất làn P còn đủ số tin làm căn cứ (sau khi có tin bị xoá hay reaction bị thu hồi) không."""
-    rows = _live(reactions, now, policy)
-    key, to = lesson.get('key'), lesson.get('to_value')
-    if key == 'notice_detail' and to == 'brief':
-        return len(_msgs(rows, 'too_long', PRESENTATION['notice_detail']['kinds'])) >= int(
-            policy['P_MIN_MESSAGES']
-        )
-    if key == 'notice_detail' and to == 'full':
-        return len(
-            _msgs(rows, 'unclear', PRESENTATION['notice_detail']['kinds'], detail='brief')
-        ) >= int(policy['P_REVERT_MIN_MESSAGES'])
-    if key == 'notice_ping' and to == 'quiet':
-        return len(_msgs(rows, 'too_often', PRESENTATION['notice_ping']['kinds'])) >= int(
-            policy['P_MIN_MESSAGES']
-        )
-    return True
+    """Does a lane P proposal still have enough messages behind it (after deleted notices or
+    withdrawn reactions)? A change with no evidence rule is always supported."""
+    change = (lesson.get('key'), lesson.get('to_value'))
+    if change not in _EVIDENCE_RULES:
+        return True
+    _, enough = _evidence(_live(reactions, now, policy), change[0], change[1], policy)
+    return enough
 
 
-# ───────────── làn M ─────────────
+# Lane M.
 
 
 def method_candidate(effective_ref: str) -> str:
@@ -210,16 +225,18 @@ def method_candidate(effective_ref: str) -> str:
 
 
 def trial_cost(n_cases: int) -> int:
-    return 2 * max(0, int(n_cases))
+    # Each held-out case runs twice: once with the current method, once with the candidate.
+    return max(0, int(n_cases)) * 2
 
 
 def full_cycle(
     budget_calls: int, calls_used: int, explore_used: int, cost: int, explore_cap: int, reserve: int
 ) -> tuple:
-    """Ngân sách trọn vòng (thiết kế mục 6.3): phép thử trong phần khám phá, cộng một lượt làm sản phẩm giữ sẵn, cộng
-    lượt dự phòng. Trả (được, lý do)."""
-    if int(explore_used) + int(cost) > int(explore_cap):
-        return False, 'budget'
-    if int(calls_used) + int(cost) + FOLLOWUP_CALLS + int(reserve) > int(budget_calls):
-        return False, 'budget'
-    return True, ''
+    """Budget for a whole cycle (design 6.3): the trial must fit the exploration share, plus one
+    kept product turn, plus the reserve. Returns (allowed, reason)."""
+    trial = int(cost)
+    fits_exploration = int(explore_used) + trial <= int(explore_cap)
+    needed = int(calls_used) + trial + FOLLOWUP_CALLS + int(reserve)
+    if fits_exploration and needed <= int(budget_calls):
+        return True, ''
+    return False, 'budget'

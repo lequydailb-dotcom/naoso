@@ -1,10 +1,11 @@
-"""Real-model pilot of automatic learning from chat (server/auto_learning.py) on a temp brain.
+"""Try auto learning (server/auto_learning.py) end to end with a real model on a throwaway brain.
 
-A door shop's quote skill misses three shop conventions (8% VAT, a 30% deposit on the total after VAT, delivery fee
-200.000 below 5.000.000 before VAT). Chat turns are produced by the real model with the current skill; the owner's
-next message corrects what was missed. Then the real pipeline runs: judge, case writer, Harness² loop with a model
-grader, apply. A fixed hand-written check on fresh requests (deterministic numbers, never seen by Naota) measures the
-skill before and after.
+Scenario: a door shop has a quoting skill that forgets three house rules (VAT 8%, a 30% deposit
+taken on the VAT-inclusive total, and a 200.000 delivery fee when the pre-VAT amount is under
+5.000.000). The real model answers quote requests with that skill, the owner then corrects it in
+the next message, and the learning pipeline does the rest (judge, case writer, Harness² loop with a
+model grader, apply). A deterministic arithmetic check on requests the learner never saw scores
+the skill before and after the run.
 
     python tools/auto_learning_pilot.py --out <dir> [--model claude-opus-5-5] [--effort medium]
 """
@@ -20,11 +21,14 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'server'))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_TOOLS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_TOOLS_DIR.parent / 'server'))
+sys.path.insert(0, str(_TOOLS_DIR))
 
 import auto_learning as A  # noqa: E402
 from self_learning_pilot import CliEngine  # noqa: E402
+
+SKILL_SLUG = 'bao-gia-cua'
 
 SKILL = """---
 name: bao-gia-cua
@@ -37,23 +41,20 @@ Khi khách hỏi giá, viết báo giá ngắn gọn bằng tiếng Việt:
 - Lời chào lịch sự ở cuối.
 """
 
-PRICES = {'cửa gỗ': 3_500_000, 'cửa nhôm': 2_200_000, 'cửa sắt': 1_800_000, 'khoá cửa': 450_000}
+PRICES = {
+    'cửa gỗ': 3_500_000,
+    'cửa nhôm': 2_200_000,
+    'cửa sắt': 1_800_000,
+    'khoá cửa': 450_000,
+}
 
+VAT_RATE = 0.08
+DEPOSIT_RATE = 0.3
+FREE_DELIVERY_FROM = 5_000_000
+DELIVERY_FEE = 200_000
 
-def expected(items):
-    sub = sum(PRICES[n] * q for n, q in items)
-    vat = round(sub * 0.08)
-    ship = 0 if sub >= 5_000_000 else 200_000
-    total = sub + vat + ship
-    return {'sub': sub, 'vat': vat, 'ship': ship, 'total': total, 'deposit': round(total * 0.3)}
-
-
-def request_text(items):
-    lines = ', '.join(f'{q} {n} (giá {PRICES[n]:,}đ/cái)'.replace(',', '.') for n, q in items)
-    return f'Báo giá giúp em: {lines}. Giao trong nội thành.'
-
-
-CHAT = [  # (items, owner's correction)
+# Each training chat: the order, then what the owner says to correct the answer.
+CHAT = [
     (
         [('cửa gỗ', 2)],
         'Sai rồi em, báo giá cửa hàng mình luôn phải cộng VAT 8% và ghi tiền cọc 30% trên tổng sau VAT.',
@@ -62,12 +63,17 @@ CHAT = [  # (items, owner's correction)
         [('cửa sắt', 1), ('khoá cửa', 2)],
         'Thiếu phí giao 200.000đ vì đơn dưới 5 triệu, và chưa có VAT 8% với cọc 30%.',
     ),
-    ([('cửa nhôm', 3)], 'Em lại quên VAT 8% rồi, cọc 30% nữa. Làm lại giúp anh.'),
+    (
+        [('cửa nhôm', 3)],
+        'Em lại quên VAT 8% rồi, cọc 30% nữa. Làm lại giúp anh.',
+    ),
     (
         [('cửa sắt', 2)],
         'Đơn này dưới 5 triệu thì phải cộng phí giao 200.000đ, rồi VAT 8% và cọc 30% chứ em.',
     ),
 ]
+
+# Held-out orders used only by the arithmetic check.
 FRESH = [
     [('cửa gỗ', 1)],
     [('cửa nhôm', 1), ('khoá cửa', 1)],
@@ -77,128 +83,184 @@ FRESH = [
     [('khoá cửa', 4)],
 ]
 
+_AMOUNT = re.compile(r'\d{1,3}(?:[.,\s]\d{3})+|\d{4,}')
+_SEPARATORS = re.compile(r'[.,\s]')
+
+
+def expected(items):
+    """The figures a correct quote for these items must contain."""
+    subtotal = 0
+    for name, qty in items:
+        subtotal += PRICES[name] * qty
+    delivery = DELIVERY_FEE if subtotal < FREE_DELIVERY_FROM else 0
+    vat = round(subtotal * VAT_RATE)
+    grand = subtotal + vat + delivery
+    return {
+        'sub': subtotal,
+        'vat': vat,
+        'ship': delivery,
+        'total': grand,
+        'deposit': round(grand * DEPOSIT_RATE),
+    }
+
+
+def _vnd(amount: int) -> str:
+    return f'{amount:,}'.replace(',', '.')
+
+
+def request_text(items):
+    parts = [f'{qty} {name} (giá {_vnd(PRICES[name])}đ/cái)' for name, qty in items]
+    return 'Báo giá giúp em: ' + ', '.join(parts) + '. Giao trong nội thành.'
+
 
 def numbers(text: str) -> set:
-    return {
-        int(re.sub(r'[.,\s]', '', m)) for m in re.findall(r'\d{1,3}(?:[.,\s]\d{3})+|\d{4,}', text)
-    }
+    """Every amount of four or more digits in the text, separators stripped."""
+    return {int(_SEPARATORS.sub('', token)) for token in _AMOUNT.findall(text)}
 
 
 def fixed_check(answer: str, items) -> dict:
-    e, got = expected(items), numbers(answer)
-    marks = {
-        'vat': e['vat'] in got,
-        'total': e['total'] in got,
-        'deposit': e['deposit'] in got,
-        'ship': (e['ship'] == 0) or (200_000 in got),
-    }
-    return {'pass': all(marks.values()), **marks}
+    want = expected(items)
+    seen = numbers(answer)
+    marks = {key: want[key] in seen for key in ('vat', 'total', 'deposit')}
+    marks['ship'] = want['ship'] == 0 or DELIVERY_FEE in seen
+    verdict = {'pass': all(marks.values())}
+    verdict.update(marks)
+    return verdict
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--out', required=True)
-    ap.add_argument('--model', default='claude-opus-5-5')
-    ap.add_argument('--effort', default='medium')
-    ap.add_argument(
+def _usage_summary(engine) -> dict:
+    """Engine usage made JSON friendly: the model set becomes a sorted list, placed last."""
+    summary = {key: value for key, value in engine.usage.items() if key != 'models'}
+    summary['models'] = sorted(engine.usage['models'])
+    return summary
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', required=True)
+    parser.add_argument('--model', default='claude-opus-5-5')
+    parser.add_argument('--effort', default='medium')
+    parser.add_argument(
         '--background-model',
         default='',
         help='model for judge/writer/grader/improver (default: --model)',
     )
-    args = ap.parse_args()
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    engine = CliEngine(args.model, args.effort)
-    background = CliEngine(args.background_model, args.effort) if args.background_model else engine
-    tmp = Path(tempfile.mkdtemp(prefix='naota-auto-learning-'))
-    brain = tmp / 'brain'
-    (brain / 'skills' / 'bao-gia-cua').mkdir(parents=True)
-    (brain / 'workflows').mkdir()
-    skill_path = brain / 'skills' / 'bao-gia-cua' / 'SKILL.md'
-    skill_path.write_text(SKILL, encoding='utf-8')
-    clock = [time.time()]
-    host = A.Host(
-        text_call=engine._call,
-        background_call=background._call,
-        engine_ready=lambda b: None,
-        policy_on=lambda b: True,
-        skill_protected=lambda b, s: False,
-        workflows_dir=lambda b: Path(b) / 'workflows',
-        agent_text=lambda b, s: '',
-        agent_procedure=lambda b, s: {},
-        agent_apply=lambda b, s, t: {},
-        agent_undo=lambda b, i: None,
-        backups=tmp / 'backups',
+    return parser.parse_args()
+
+
+def _make_brain(root: Path) -> Path:
+    brain = root / 'brain'
+    skill_dir = brain / 'skills' / SKILL_SLUG
+    skill_dir.mkdir(parents=True)
+    brain.joinpath('workflows').mkdir()
+    skill_file = skill_dir / 'SKILL.md'
+    skill_file.write_text(SKILL, encoding='utf-8')
+    return skill_file
+
+
+def _host(root: Path, chat_engine, side_engine):
+    """A Host where every guard says yes and agents are stubs."""
+    return A.Host(
+        text_call=chat_engine._call,
+        background_call=side_engine._call,
+        engine_ready=lambda brain: None,
+        policy_on=lambda brain: True,
+        skill_protected=lambda brain, slug: False,
+        workflows_dir=lambda brain: Path(brain) / 'workflows',
+        agent_text=lambda brain, slug: '',
+        agent_procedure=lambda brain, slug: {},
+        agent_apply=lambda brain, slug, text: {},
+        agent_undo=lambda brain, item: None,
+        backups=root / 'backups',
     )
-    learner = A.AutoLearner(A.Store(tmp / 'al.sqlite3'), host, clock=lambda: clock[0], width=3)
-    b = str(brain)
 
-    def answer_with(skill_text, items):
-        body = A.split_frontmatter(skill_text)[1]
-        return engine._call(
-            'You are a Naota assistant. Follow the skill below.\n\n<skill>\n' + body + '\n</skill>',
-            request_text(items),
-        )
 
-    log = {'model': args.model, 'effort': args.effort, 'started': time.strftime('%Y-%m-%d %H:%M')}
-    before = [fixed_check(answer_with(SKILL, items), items) for items in FRESH]
-    log['fixed_before'] = before
-    for i, (items, correction) in enumerate(CHAT):
-        session = f'chat-{i}'
-        clock[0] += 60  # the owner reads the answer before writing back
-        learner.note_skill_use(b, session, 'bao-gia-cua')
-        learner.observe_turn(
-            b, session, 'web', request_text(items), answer_with(SKILL, items), i + 1
-        )
-        clock[0] += 60
-        learner.observe_turn(b, session, 'web', correction, 'Dạ em làm lại ạ.', i + 100)
+def main():
+    args = _parse_args()
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    chat_engine = CliEngine(args.model, args.effort)
+    if args.background_model:
+        side_engine = CliEngine(args.background_model, args.effort)
+    else:
+        side_engine = chat_engine
+
+    work = Path(tempfile.mkdtemp(prefix='naota-auto-learning-'))
+    skill_file = _make_brain(work)
+    brain = str(work / 'brain')
+    now = [time.time()]
+    learner = A.AutoLearner(
+        A.Store(work / 'al.sqlite3'),
+        _host(work, chat_engine, side_engine),
+        clock=lambda: now[0],
+        width=3,
+    )
+
+    def quote(skill_text, items):
+        _frontmatter, body = A.split_frontmatter(skill_text)
+        system = 'You are a Naota assistant. Follow the skill below.\n\n<skill>\n'
+        return chat_engine._call(system + body + '\n</skill>', request_text(items))
+
+    def score(skill_text):
+        return [fixed_check(quote(skill_text, items), items) for items in FRESH]
+
+    report = {
+        'model': args.model,
+        'effort': args.effort,
+        'started': time.strftime('%Y-%m-%d %H:%M'),
+    }
+    report['fixed_before'] = score(SKILL)
+
+    for turn, (items, correction) in enumerate(CHAT):
+        session = f'chat-{turn}'
+        # One minute passes while the owner reads the reply, and one more before the correction.
+        now[0] += 60
+        learner.note_skill_use(brain, session, SKILL_SLUG)
+        reply = quote(SKILL, items)
+        learner.observe_turn(brain, session, 'web', request_text(items), reply, turn + 1)
+        now[0] += 60
+        learner.observe_turn(brain, session, 'web', correction, 'Dạ em làm lại ạ.', turn + 100)
+
+    # Drain the judge queue completely before running the improver.
     while learner.judge_ready():
         pass
-    log['judged'] = learner.store.read(
+    report['judged'] = learner.store.read(
         'SELECT verdict, COUNT(*) AS n FROM episodes GROUP BY verdict'
     )
-    log['mistakes'] = learner.store.read(
+    report['mistakes'] = learner.store.read(
         'SELECT what, right_way, case_prompt, criteria FROM mistakes'
     )
-    started = time.time()
-    run = learner.step()
-    log['run'] = run
-    log['run_seconds'] = round(time.time() - started)
-    log['history'] = learner.history(b)
-    after_text = skill_path.read_text(encoding='utf-8')
-    log['skill_after'] = after_text
-    log['fixed_after'] = [fixed_check(answer_with(after_text, items), items) for items in FRESH]
-    log['usage'] = {
-        **{k: v for k, v in engine.usage.items() if k != 'models'},
-        'models': sorted(engine.usage['models']),
+
+    t0 = time.time()
+    outcome = learner.step()
+    report['run'] = outcome
+    report['run_seconds'] = round(time.time() - t0)
+    report['history'] = learner.history(brain)
+
+    improved = skill_file.read_text(encoding='utf-8')
+    report['skill_after'] = improved
+    report['fixed_after'] = score(improved)
+    report['usage'] = _usage_summary(chat_engine)
+    if side_engine is not chat_engine:
+        report['usage_background'] = _usage_summary(side_engine)
+        both = chat_engine.usage['cost_usd'] + side_engine.usage['cost_usd']
+        report['usage_total_cost_usd'] = round(both, 4)
+
+    dump = json.dumps(report, ensure_ascii=False, indent=1, default=str)
+    (out_dir / 'result.json').write_text(dump, encoding='utf-8')
+    shutil.copy(work / 'al.sqlite3', out_dir / 'al.sqlite3')
+
+    headline = {
+        'run': outcome,
+        'fixed_before': sum(mark['pass'] for mark in report['fixed_before']),
+        'fixed_after': sum(mark['pass'] for mark in report['fixed_after']),
+        'usage': report['usage'],
+        'usage_background': report.get('usage_background'),
+        'total_cost': report.get('usage_total_cost_usd'),
+        'judged': report['judged'],
     }
-    if background is not engine:
-        log['usage_background'] = {
-            **{k: v for k, v in background.usage.items() if k != 'models'},
-            'models': sorted(background.usage['models']),
-        }
-        log['usage_total_cost_usd'] = round(
-            engine.usage['cost_usd'] + background.usage['cost_usd'], 4
-        )
-    (out / 'result.json').write_text(
-        json.dumps(log, ensure_ascii=False, indent=1, default=str), encoding='utf-8'
-    )
-    shutil.copy(tmp / 'al.sqlite3', out / 'al.sqlite3')
-    print(
-        json.dumps(
-            {
-                'run': run,
-                'fixed_before': sum(x['pass'] for x in before),
-                'fixed_after': sum(x['pass'] for x in log['fixed_after']),
-                'usage': log['usage'],
-                'usage_background': log.get('usage_background'),
-                'total_cost': log.get('usage_total_cost_usd'),
-                'judged': log['judged'],
-            },
-            ensure_ascii=False,
-            default=str,
-        )
-    )
+    print(json.dumps(headline, ensure_ascii=False, default=str))
 
 
 if __name__ == '__main__':

@@ -1,4 +1,7 @@
-"""Actual SDK116 builder/owned transport with fake capture/IO, no native child."""
+"""The real SDK builder and owned transport produce the parent's query environment.
+
+Capture and IO are faked; no native child process starts.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -7,20 +10,28 @@ import os
 import sys
 import unittest
 
-import test_improvement_native_sdk as fixture
+import test_improvement_native_sdk as sdk_fixture
+
+_RUNS_HERE = os.name == 'nt' and sys.flags.isolated
 
 
-@unittest.skipUnless(
-    os.name == 'nt' and sys.flags.isolated,
-    'actual owned SDK builder requires isolated Windows driver',
-)
+async def _ignore_user_write(*_args, **_kwargs):
+    pass
+
+
+@unittest.skipUnless(_RUNS_HERE, 'actual owned SDK builder requires isolated Windows driver')
 class ParentSDKEnvironmentTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = fixture.NativeSDKTests.asyncSetUp
-    asyncTearDown = fixture.NativeSDKTests.asyncTearDown
-    preflight = fixture.NativeSDKTests.preflight
-    options = fixture.NativeSDKTests.options
-    policy = fixture.NativeSDKTests.policy
-    connect = fixture.NativeSDKTests.connect
+    # Borrow the SDK fixture piece by piece so its own tests are not collected here.
+    _sdk_tests = sdk_fixture.NativeSDKTests
+    asyncSetUp = _sdk_tests.asyncSetUp
+    asyncTearDown = _sdk_tests.asyncTearDown
+    preflight = _sdk_tests.preflight
+    options = _sdk_tests.options
+    policy = _sdk_tests.policy
+    connect = _sdk_tests.connect
+
+    def query_entry(self):
+        return next(entry for entry in self.owner._entries if entry['purpose'] == 'query')
 
     async def test_actual_owned_sdk_query_dispatch_matches_purpose_specific_parent_environment(
         self,
@@ -28,28 +39,27 @@ class ParentSDKEnvironmentTests(unittest.IsolatedAsyncioTestCase):
         from improvement_native_parent import _dispatch
 
         await self.preflight()
-
-        async def completed(*args, **kwargs):
-            pass
-
         transport = self.owner.transport(
-            self.options(), query_policy=self.policy(), on_user_write=completed
+            self.options(), query_policy=self.policy(), on_user_write=_ignore_user_write
         )
         await self.connect(transport)
-        actual = next(item for item in self.owner._entries if item['purpose'] == 'query')
-        # The borrowed component fixture declares source policy independently
-        # from its runtime pin. Align only that parent consistency input; the
-        # actual SDK-generated argv/environment and captured dispatch stay raw.
-        configuration = {**self.owner._pin, 'profile_hash': self.owner._source_hash}
-        joined = {
+        query = self.query_entry()
+
+        # The borrowed fixture pins its source policy separately from its runtime pin,
+        # so only that one parent input is aligned here. The argv, environment and
+        # captured dispatch the SDK produced are passed through untouched.
+        pin = {**self.owner._pin, 'profile_hash': self.owner._source_hash}
+        observed = {
             'purpose': 'query',
-            'dispatch': copy.deepcopy(actual['dispatch']),
-            'image': {'comparison': {'selected': {'sha256': configuration['cli_hash']}}},
+            'dispatch': copy.deepcopy(query['dispatch']),
+            'image': {'comparison': {'selected': {'sha256': pin['cli_hash']}}},
         }
-        self.assertNotEqual(actual['dispatch']['environment_hash'], self.m._hash(self.env))
-        self.assertEqual(actual['environment']['CLAUDE_CODE_ENTRYPOINT'], 'sdk-py')
-        self.assertEqual(actual['environment']['PWD'], self.cwd)
-        self.assertIsNone(_dispatch(joined, configuration, self.env, self.cwd, self.policy()))
+
+        child_environment = query['environment']
+        self.assertNotEqual(query['dispatch']['environment_hash'], self.m._hash(self.env))
+        self.assertEqual(child_environment['CLAUDE_CODE_ENTRYPOINT'], 'sdk-py')
+        self.assertEqual(child_environment['PWD'], self.cwd)
+        self.assertIsNone(_dispatch(observed, pin, self.env, self.cwd, self.policy()))
 
 
 if __name__ == '__main__':

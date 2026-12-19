@@ -86,18 +86,18 @@ check(
 
 check(
   'saving sends the revision edited and the edited fields to /webhooks/update',
-  /api\("\/webhooks\/update", body\)/.test(js) &&
-    /var body = \{ id: h\.id, revision: h\.revision, name:/.test(js),
+  /api\('\/webhooks\/update', body\)/.test(js) &&
+    /var body = \{ id: hook\.id, revision: hook\.revision \};\s*var problem = readForm\(pick, body\);/.test(js),
 );
 check(
   'a 409 says someone saved first',
-  /if \(r\._status === 409\) \{ f\("#whMsg"\)\.textContent = r\.error \|\| tw\("wh\.conflict"\)/.test(
+  /if \(reply\._status === 409\) return say\(pick, reply\.error \|\| tw\('wh\.conflict'\)\)/.test(
     js,
   ),
 );
 check(
   "the edit panel lists the hook's own brain with its workflow picked",
-  /loadWorkflows\(h\.brain, h\.workflow \|\| ""\)/.test(js),
+  /loadWorkflows\(hook\.brain, hook\.workflow \|\| ''\)/.test(js),
 );
 check(
   'both languages name the button and the panel',

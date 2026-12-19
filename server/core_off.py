@@ -1,89 +1,102 @@
-"""Năng lực MẶC ĐỊNH của Naota phải gỡ được, và trạng thái "đã gỡ" ghi ở STATE_DIR.
+"""Built-in Naota capabilities can be removed; what was removed is recorded under STATE_DIR.
 
-Vì sao cần một module cho một file JSON
----------------------------------------
-Đích đến: bao giờ có kho thì xoá bớt, để lại đúng cấu trúc mặc
-định của Naota, còn lại người dùng tự chọn cài thêm plugin, skill hay kết nối. Bây giờ chưa xoá
-gì, nhưng cấu trúc phải sẵn từ trước, nếu không thì ngày xoá là một lần vá vội giữa đường.
+Why a whole module for one JSON file
+------------------------------------
+The plan: once the store exists, Naota ships only its default core and the owner adds plugins, skills and
+connectors by choice. Nothing is removed yet, but the mechanism has to be in place first, or the day of removal
+turns into a rushed patch.
 
-Cấu trúc đó chỉ cần một ý: **"đã gỡ" là DỮ LIỆU NGƯỜI DÙNG, không phải trạng thái của mã
-nguồn.** Cây code là read-only trên Docker (`Dockerfile:81,112`) và bị `git pull` ghi đè trên
-bản native (`update.sh`), nên STATE_DIR là chỗ DUY NHẤT một lựa chọn sống được qua cập nhật.
-Đây cũng đúng khuôn `plugins_host` đã dùng cho plugin bundled: enable-state của plugin đi kèm
-app nằm ở `STATE_DIR/plugins.json`, không sửa vào `plugin.yaml` của app.
+The mechanism rests on one rule: **"removed" is owner data, not a property of the source tree.** The code is
+read-only inside Docker (``Dockerfile:81,112``) and overwritten by ``git pull`` on native installs (``update.sh``),
+so STATE_DIR is the only place a choice survives an update. ``plugins_host`` already works this way for bundled
+plugins: their on/off state lives in ``STATE_DIR/plugins.json``, never in the app's ``plugin.yaml``.
 
-"Gỡ" khác "xoá file", và khác có chủ ý
---------------------------------------
-Với thứ ship kèm app, gỡ nghĩa là biến mất khỏi danh sách chính, khỏi mọi engine, khỏi prompt;
-file vẫn nằm trong image. Xoá file thật thì trên Docker `EACCES`, còn trên bản native thì lượt
-`git pull` sau đó mọc lại - một thứ "đã xoá" mà tự quay về thì tệ hơn một thứ đang tắt. Đổi lại,
-gỡ được thì cài lại được bằng một cú bấm, và chính điều đó làm nó không đáng sợ.
+Removing is not deleting, on purpose
+------------------------------------
+For something that ships with the app, removing means it leaves the main list, every engine and every prompt,
+while the file stays in the image. Deleting the real file fails with ``EACCES`` on Docker, and on a native install
+the next ``git pull`` brings it back; a deleted thing that returns by itself is worse than one that is switched
+off. In exchange, a removed capability comes back with a single click, which is what makes removing it safe.
 
-Gỡ một connector lõi KHÔNG xoá kết nối đã đấu theo nó: kết nối là dữ liệu của người dùng,
-connector chỉ là cái khuôn. Gỡ khuôn mà kết nối còn thì kết nối thành MỒ CÔI, và `mcp_store`
-phải từ chối dựng dial spec cho nó thay vì âm thầm chạy với quyền mặc định.
+Removing a core connector does NOT delete the connections built on it: a connection is the owner's data and the
+connector is only its template. A connection whose template is gone becomes an orphan, and ``mcp_store`` must
+refuse to build a dial spec for it rather than quietly run it with default permissions.
 """
+
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import threading
 
 from config import STATE_DIR
 
-STORE = STATE_DIR / "core-off.json"
+STORE = STATE_DIR / 'core-off.json'
 
-# Các loại năng lực mặc định có thể gỡ. Khoá trong file JSON đúng bằng tên loại.
-LOAI = ("connectors",)
+# The kinds of default capability that can be removed; each is also its key in the JSON file.
+LOAI = ('connectors',)
 
-_lock = threading.RLock()
-# Cache theo (mtime_ns, size) chứ không chỉ mtime: mtime trên vài hệ tệp chỉ chính xác tới
-# giây, mà gỡ rồi cài lại liền trong cùng một giây đúng là thao tác người dùng hay làm nhất.
-# Cùng lý do với `plugins_host.invalidate`.
-_cache: dict = {"sig": None, "data": {}}
+_guard = threading.RLock()
+# Keyed on (mtime_ns, size), not mtime alone: some file systems keep whole seconds only, and removing then
+# reinstalling within one second is exactly what owners do most. plugins_host.invalidate has the same reasoning.
+_cache: dict = {'sig': None, 'data': {}}
+
+
+def _file_signature():
+    try:
+        info = STORE.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
+def _remember(sig, data: dict) -> dict:
+    _cache.update(sig=sig, data=data)
+    return _cache['data']
+
+
+def _parse_store() -> dict:
+    """Removed ids per kind from the file, sorted and de-duplicated. Raises when the file is not a JSON object."""
+    loaded = json.loads(STORE.read_text(encoding='utf-8'))
+    if not isinstance(loaded, dict):
+        raise ValueError('gốc phải là object')
+    tidy = {}
+    for kind in LOAI:
+        ids = {str(item) for item in (loaded.get(kind) or []) if str(item).strip()}
+        tidy[kind] = sorted(ids)
+    return tidy
 
 
 def _doc() -> dict:
-    with _lock:
+    with _guard:
+        sig = _file_signature()
+        if sig is None:
+            return _remember(None, {})
+        if _cache['sig'] == sig:
+            return _cache['data']
         try:
-            st = STORE.stat()
-            sig = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            _cache.update(sig=None, data={})
-            return _cache["data"]
-        if _cache["sig"] == sig:
-            return _cache["data"]
-        try:
-            d = json.loads(STORE.read_text(encoding="utf-8"))
-            if not isinstance(d, dict):
-                raise ValueError("gốc phải là object")
-        except Exception as e:
-            # File hỏng thì coi như CHƯA GỠ GÌ, không phải gỡ hết. Suy biến phải nghiêng về
-            # "người dùng thấy đủ năng lực" chứ không phải "Naota đột nhiên trống rỗng".
-            print(f"[core_off] lỗi đọc {STORE.name}: {e}", file=sys.stderr)
-            _cache.update(sig=sig, data={})
-            return _cache["data"]
-        sach = {k: sorted({str(x) for x in (d.get(k) or []) if str(x).strip()}) for k in LOAI}
-        _cache.update(sig=sig, data=sach)
-        return _cache["data"]
+            parsed = _parse_store()
+        except Exception as exc:
+            # A damaged file counts as NOTHING removed, never as everything removed: when in doubt the owner should
+            # see every capability rather than an empty Naota.
+            print(f'[core_off] lỗi đọc {STORE.name}: {exc}', file=sys.stderr)
+            return _remember(sig, {})
+        return _remember(sig, parsed)
 
 
 def signature():
-    """Chữ ký để người khác gộp vào khoá cache của họ.
+    """A value other caches fold into their own key.
 
-    `mcp_catalog.load()` cache theo mtime file catalog; nếu không gộp thêm chữ ký này thì gỡ
-    một connector sẽ không có hiệu lực cho tới khi ai đó sửa file catalog, tức là không bao giờ.
+    ``mcp_catalog.load()`` caches on the catalog file's mtime; without this value folded in, removing a connector
+    would only take effect after someone edited the catalog file, which never happens.
     """
-    with _lock:
-        try:
-            st = STORE.stat()
-            return (st.st_mtime_ns, st.st_size)
-        except OSError:
-            return None
+    with _guard:
+        return _file_signature()
 
 
 def da_go(loai: str) -> set:
-    """Tập id đã gỡ của một loại năng lực."""
+    """The set of removed ids for one kind of capability."""
     return set(_doc().get(loai) or ())
 
 
@@ -91,39 +104,42 @@ def la_da_go(loai: str, cid: str) -> bool:
     return str(cid) in da_go(loai)
 
 
-def dat(loai: str, cid: str, off: bool) -> bool:
-    """Gỡ (off=True) hoặc cài lại (off=False) một năng lực mặc định. Trả về trạng thái mới.
+def _write_store(contents: dict) -> None:
+    """Write through a temp file and a replace, like plugins_host._write_state: this file decides what the owner
+    sees, so an interrupted write must never leave broken JSON behind."""
+    try:
+        STORE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STORE.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(contents, ensure_ascii=False, indent=1), encoding='utf-8')
+        tmp.replace(STORE)
+    except OSError as exc:
+        print(f'[core_off] ghi {STORE.name}: {exc}', file=sys.stderr)
+        raise
 
-    Ghi bằng tmp + replace như `plugins_host._write_state`: file này quyết định người dùng
-    thấy gì, nên một lần ghi bị cắt giữa đường không được phép biến nó thành JSON hỏng.
-    """
+
+def dat(loai: str, cid: str, off: bool) -> bool:
+    """Remove (off=True) or reinstall (off=False) one default capability and return the new state."""
     if loai not in LOAI:
-        raise ValueError(f"loại không hợp lệ: {loai}")
-    cid = str(cid or "").strip()
-    if not cid:
-        raise ValueError("thiếu id")
-    with _lock:
-        d = {k: list(v) for k, v in _doc().items()}
-        for k in LOAI:
-            d.setdefault(k, [])
-        hien = set(d[loai])
+        raise ValueError(f'loại không hợp lệ: {loai}')
+    target = str(cid or '').strip()
+    if not target:
+        raise ValueError('thiếu id')
+    with _guard:
+        contents = {kind: list(ids) for kind, ids in _doc().items()}
+        for kind in LOAI:
+            contents.setdefault(kind, [])
+        removed = set(contents[loai])
         if off:
-            hien.add(cid)
+            removed.add(target)
         else:
-            hien.discard(cid)
-        d[loai] = sorted(hien)
-        try:
-            STORE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = STORE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-            tmp.replace(STORE)
-        except OSError as e:
-            print(f"[core_off] ghi {STORE.name}: {e}", file=sys.stderr)
-            raise
-        _cache.update(sig=None, data={})   # buộc đọc lại ở lượt sau
-        try:
+            removed.discard(target)
+        contents[loai] = sorted(removed)
+        _write_store(contents)
+        # drop the cache so the next read goes back to the file
+        _remember(None, {})
+        with contextlib.suppress(Exception):
             import mcp_catalog
-            mcp_catalog.invalidate()      # the catalog trusts its last check for a moment (mcp_catalog.CHECK_S)
-        except Exception:  # noqa: BLE001
-            pass
+
+            # the catalog trusts its last check for a short while (mcp_catalog.CHECK_S)
+            mcp_catalog.invalidate()
         return off

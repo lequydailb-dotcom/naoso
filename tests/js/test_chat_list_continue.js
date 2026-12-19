@@ -109,11 +109,11 @@ check('chat-list.js loads on the page, before app.js', napTruoc('chat-list.js', 
 const src = read('chat-list.js');
 check(
   'it listens to input, not keydown (a phone keyboard does not name its Enter key)',
-  /document\.addEventListener\("input"/.test(src) && !/addEventListener\("keydown"/.test(src),
+  /document\.addEventListener\('input'/.test(src) && !/addEventListener\(['"]keydown/.test(src),
 );
 check(
   'the edit goes through execCommand first so undo takes it back',
-  /document\.execCommand\(edit\.text \? "insertText" : "delete"/.test(src),
+  /document\.execCommand\(edit\.text \? 'insertText' : 'delete'/.test(src),
 );
 
 if (fails) {

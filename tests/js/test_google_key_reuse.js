@@ -279,7 +279,7 @@ check(
 const py = fs.readFileSync(path.join(ROOT, 'server/mcp_store.py'), 'utf8');
 check(
   'REUSE_SETS matches REUSABLE_KEY_SETS in mcp_store.py',
-  /REUSABLE_KEY_SETS = \(\("client_id", "client_secret"\), \("service_account",\)\)/.test(py) &&
+  /REUSABLE_KEY_SETS = \(\(['"]client_id['"], ['"]client_secret['"]\), \(['"]service_account['"],\)\)/.test(py) &&
     JSON.stringify(api.REUSE_SETS) ===
       JSON.stringify([['client_id', 'client_secret'], ['service_account']]),
 );

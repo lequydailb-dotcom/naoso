@@ -1,284 +1,705 @@
-/* Explicit owner controls. Cold history never starts or resumes work. */
+/* Owner-driven experiment panel. Loading old records only displays them; every write
+   needs a click, and nothing here resumes work on its own. */
 (function () {
-  'use strict';
-  const tr = key => t('improve.' + key);
-  const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
-  function node(tag, text, action) {
-    const el = document.createElement(tag);
-    if (text != null) el.textContent = String(text);
-    if (action) el.setAttribute('data-action', action);
-    return el;
-  }
-  function button(label, action, fn) {
-    const el = node('button', label, action); el.type = 'button'; el.onclick = fn; return el;
-  }
-  function info(parent, key) {
-    const toggle = button(tr('explanation'), 'experiment-explanation', null);
-    toggle.className = 'info-i with-text'; toggle.setAttribute('aria-expanded', 'false');
-    const body = node('div', tr(key)); body.className = 'info-body'; body.hidden = true;
-    parent.append(toggle, body);
-  }
-  function field(parent, key, action, choices) {
-    const label = node('label', tr(key)), input = node(choices ? 'select' : 'input', null, action);
-    if (choices) {
-      for (const [value, key] of choices) { const option = node('option', tr(key)); option.value = value; input.append(option); }
-      input.value = choices[0][0];
-    } else { input.type = 'text'; input.maxLength = 128; input.autocomplete = 'off'; }
-    label.append(input); parent.append(label); return input;
-  }
-  function mount({parent, brain, context, isCurrent, review, refreshCandidates}) {
-    const root = node('section'); root.className = 'improvement-experiment-controls'; parent.append(root);
-    const s = {closed:false, version:1, requests:new Set(), intents:new Map(), experiment:null, preview:null,
-      consents:[], outcomes:[], rows:[], busy:false, acknowledged:new Set(), loadVersion:0};
-    const base = '/improvement-experiments/' + encodeURIComponent(context.experiment_id);
-    const alive = (version = s.version) => !s.closed && s.version === version && (!isCurrent || isCurrent());
-    function dispose() {
-      s.closed = true; s.version++; root.replaceChildren(); root.remove();
-      for (const request of s.requests) request.abort(); s.requests.clear();
-      s.preview = null; s.rows = []; s.consents = []; s.outcomes = []; s.intents.clear();
-    }
-    async function request(path, body) {
-      const version = s.version;
-      if (!alive(version)) throw Error('stale_panel');
-      const controller = new AbortController(); s.requests.add(controller);
-      const timer = setTimeout(() => controller.abort(), 30000);
-      try {
-        const response = await fetch(path + (path.includes('?') ? '&' : '?') + 'brain=' + encodeURIComponent(brain), {
-          credentials:'same-origin', signal:controller.signal,
-          ...(body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)})});
-        const data = await response.json();
-        if (!alive(version)) throw Error('stale_panel');
-        if (!response.ok || data.ok !== true) { const error = Error('unavailable'); error.status = response.status; throw error; }
-        return data;
-      } finally { clearTimeout(timer); s.requests.delete(controller); }
-    }
-    function failure(error) {
-      if (alive()) status.textContent = tr(error.status === 409 ? 'stale' : error.status === 400 ? 'rejected' : 'unavailable');
-    }
-    // Retain the entire closed payload on an uncertain retry, even if a later
-    // metadata read has moved generation. An acknowledged write cannot be retried.
-    async function write(name, path, payload) {
-      let intent = s.intents.get(name);
-      if (!intent) { intent = {path,body:{...payload,event_key:'experiment-ui-' + crypto.randomUUID()}}; s.intents.set(name,intent); }
-      try {
-        const data = await request(intent.path,intent.body);
-        s.intents.delete(name); return data.result;
-      } catch(error) {
-        // Create is fixed-identity metadata in one transaction, never Operation
-        // admission. Only its first definite validation/scope refusal can be
-        // corrected. A prior uncertain response keeps even later refusals exact.
-        if(name==='experiment-create' && !intent.uncertain && [400,403].includes(error.status)) s.intents.delete(name);
-        else intent.uncertain=true;
-        throw error;
-      }
-    }
-    function action(label, name, payload, done, {path=base + '/' + name, enabled=true, refresh=true} = {}) {
-      const el = button(tr(label), name, async () => {
-        if (!alive() || el.disabled || s.busy || s.acknowledged.has(name)) return;
-        s.busy = true; el.disabled = true;
-        s.loadVersion++; // Invalidate snapshots started before this explicit write.
-        const version = s.version; let acknowledged = false;
-        try {
-          const result = await write(name,path,payload());
-          if (!alive(version)) return;
-          acknowledged = true; s.acknowledged.add(name); status.textContent = tr('write_acknowledged');
-          if (done) await done(result);
-          if (!alive(version)) return;
-          if (refresh) { await load(); if (refreshCandidates && alive(version)) await refreshCandidates(); }
-          if (alive(version)) { s.acknowledged.delete(name); render(); }
-        } catch (error) {
-          if (alive(version)) {
-            if (acknowledged) status.textContent = tr('write_refresh_required');
-            else { failure(error); el.disabled = false; }
-          }
-        } finally { if (alive(version)) s.busy = false; }
-      });
-      el.disabled = !enabled || s.acknowledged.has(name); return el;
-    }
-    root.append(node('h3', tr('experiment_title'))); info(root,'compose_scope_hint');
-    const status = node('p',tr('loading'),'experiment-status'); status.setAttribute('role','status'); root.append(status);
-    const refresh = button(tr('refresh'), 'experiment-refresh', async () => {
-      if (!alive() || refresh.disabled || s.busy) return;
-      refresh.disabled = true;
-      try { s.preview = null; evidence.replaceChildren(); render(); await load(); }
-      catch(error) { failure(error); }
-      finally { if(alive()) refresh.disabled = false; }
-    }); root.append(refresh);
-    const content = node('div'), evidence = node('div'); root.append(content,evidence);
-    const generation = () => ({expected_generation:s.experiment.generation});
-    const active = () => s.policy?.mode === 'suggest' && s.context?.grant_status === 'active'
-      && context.base_generation === context.current_generation
-      && s.context.experiment_id === context.experiment_id && s.context.context_id === context.context_id
-      && s.context.target_generations?.[context.target_id] === context.base_generation;
-    const live = () => active() && ['proposing','probing','comparing'].includes(s.experiment?.phase);
-    function facts(parent, label, value) { parent.append(node('p', tr(label) + ': ' + String(value ?? tr('unknown')))); }
-    function showEvidence(value) {
-      evidence.replaceChildren();
-      // Explicit authorized evidence only, bounded and inert. Unknown dependency
-      // facts stay unknown; the semantic projection does not supply that verdict.
-      for (const key of ['verdict','native_verdict']) facts(evidence,key,value[key]);
-      facts(evidence,'dependency_verdict',null);
-      const pre = node('pre',JSON.stringify(value,null,2).slice(0,32768),'experiment-evidence'); pre.tabIndex = 0; evidence.append(pre);
-    }
-    function showReport(value) {
-      evidence.replaceChildren();
-      const summary=value.summary;
-      facts(evidence,'report_complete',summary?.complete);
-      facts(evidence,'mechanical_verdict',summary?.mechanical_verdict);
-      facts(evidence,'business_eligibility',summary?.business_eligibility);
-      for(const [split,label] of [['tuning','tuning_result'],['qualification','final_result'],['regression','regression_result']]) {
-        evidence.append(node('h4',tr(label)),node('pre',JSON.stringify(summary?.outcomes?.[split] ?? tr('unknown'))));
-      }
-      const pre=node('pre',JSON.stringify(value,null,2).slice(0,32768),'experiment-evidence');pre.tabIndex=0;evidence.append(pre);
-    }
-    function createForm() {
-      content.append(node('p',tr('prepared_refs_required')));
-      if (!active() || s.context.target_generations?.[context.target_id] !== context.base_generation
-          || !Number.isSafeInteger(s.context.generation)) return;
-      const contract = field(content,'contract_ref','contract-ref'), cases = field(content,'case_set_ref','case-set-ref');
-      const bundle = field(content,'base_bundle_ref','base-bundle-ref');
-      const budget = field(content,'budget','candidate-budget',[['2','budget_two'],['3','budget_three']]);
-      const repeat = field(content,'repeat_policy','repeat-policy',[['feasibility','repeat_feasibility'],['pilot','repeat_pilot']]);
-      const timeout = field(content,'timeout_seconds','experiment-timeout'); timeout.type = 'number'; timeout.min = '1'; timeout.max = '300'; timeout.value = '60';
-      content.append(action('create_experiment','experiment-create',() => {
-        if (![contract.value,cases.value,bundle.value].every(id) || !['2','3'].includes(budget.value)
-            || !Number.isInteger(Number(timeout.value)) || Number(timeout.value)<1 || Number(timeout.value)>300) throw {status:400};
-        return {experiment_id:context.experiment_id,contract_id:contract.value,case_set_id:cases.value,base_bundle_id:bundle.value,
-          expected_context_generation:s.context.generation,repeat_policy:repeat.value,timeout_seconds:Number(timeout.value),
-          ...(budget.value === '3' ? {candidate_policy:'two_proposals_and_one_compose'} : {})};
-      },null,{path:'/improvement-experiments'}));
-    }
-    function render() {
-      content.replaceChildren();
-      facts(content,'policy_mode',s.policy?.mode);
-      content.append(node('p',tr('native_unverified')),node('p',tr('activation_unknown')));
-      if (!s.experiment) { createForm(); return; }
-      facts(content,'experiment_phase',s.experiment.phase); facts(content,'generation',s.experiment.generation);
-      facts(content,'budget',s.immutable.multiple_tests);
-      content.append(node('p',tr(s.immutable.multiple_tests === 3 ? 'budget_three_saved' : 'budget_two_saved')));
-      for (const outcome of s.outcomes) {
-        const labels = {keep_base:'outcome_keep_base',candidate_staged:'outcome_staged',invalid_output:'outcome_invalid',native_incomplete:'outcome_native_incomplete',operation_recorded:'outcome_recorded'};
-        content.append(node('p',tr(labels[outcome.status] || 'unknown'),'compose-outcome'));
-        facts(content,'operation_status',outcome.operation_status); facts(content,'operation_ref',outcome.operation_id);
-      }
-      for (const op of s.operations) facts(content,'operation_status',op.kind + ' · ' + op.status);
-      const scope = ['probing','comparing'].includes(s.experiment.phase) && active() && !s.outcomes.length;
-      content.append(action('compose_preview','compose-preview',generation,result => {
-        s.preview = result; s.acknowledged.delete('compose-preview'); render();
-      },{enabled:scope,refresh:false}));
-      if (s.preview) {
-        facts(content,'input_ref',s.preview.input_hash); facts(content,'basis_ref',s.preview.basis_hash);
-        for(const ref of [...s.preview.candidate_refs,...s.preview.tuning_refs]) {
-          const pre=node('pre',JSON.stringify(ref),'compose-input-ref');pre.tabIndex=0;content.append(pre);
-        }
-      }
-      const consent = s.consents.find(x=>x.status === 'active');
-      for (const saved of s.consents) {
-        facts(content,'compose_consent_status',tr(saved.status === 'active' ? 'consent_active' : 'consent_revoked'));
-        facts(content,'consent_generation',saved.generation); facts(content,'consent_experiment_generation',saved.experiment_generation);
-        if(saved.status === 'active') content.append(action('compose_revoke','compose-revoke-' + saved.authorization_id,
-          () => ({authorization_id:saved.authorization_id,expected_generation:saved.generation}),null,{path:base+'/compose-revoke'}));
-      }
-      content.append(action('compose_consent','compose-consent',generation,result=>{
-        s.consents = [result]; render();
-      },{path:base+'/compose-authorize',enabled:scope && !!s.preview && !consent}));
-      content.append(action('compose_run','compose-run',() => ({authorization_id:consent.authorization_id,expected_generation:consent.experiment_generation}),
-        result=>{s.outcomes=[result];render();}, {path:base+'/compose',enabled:scope && !!s.preview && !!consent}));
-      for (const row of s.rows) {
-        const card = node('div');card.className='experiment-candidate';
-        card.append(node('h4',tr('proposal')+' '+row.ordinal));
-        if(row.ordinal===3 && s.immutable.multiple_tests===2) card.append(node('p',tr('draft_unevaluated')));
-        facts(card,'semantic_receipts',row.receipts.length); card.append(node('p',tr('semantic_pending')));
-        card.append(button(tr('review'),'experiment-review-'+row.candidate_id,()=>{if(alive() && !s.busy) return review(row.candidate_id);}));
-        card.append(action('semantic_review','semantic-review-'+row.candidate_id,
-          ()=>({...generation(),candidate_id:row.candidate_id}),null,{path:base+'/semantic-review',enabled:live() && row.receipts.length===0
-            && !s.operations.some(op=>op.kind==='semantic' && op.candidate_id===row.candidate_id)}));
-        card.append(action('semantic_evidence','semantic-evidence-'+row.candidate_id,
-          ()=>({...generation(),candidate_id:row.candidate_id}),showEvidence,{path:base+'/semantic-evidence',enabled:active(),refresh:false}));
-        if(row.edit_authority?.status==='active') card.append(action('bind_candidate','bind-'+row.candidate_id,
-          ()=>({...generation(),candidate_id:row.candidate_id,authority_id:row.edit_authority.authority_id}),null,
-          {path:base+'/bind',enabled:active() && ['proposed','proposing','probing','comparing'].includes(s.experiment.phase)
-            && row.ordinal<=s.immutable.multiple_tests}));
-        content.append(card);
-      }
-      comparisonControls();
-    }
-    function comparisonControls() {
-      const controls=node('details');controls.append(node('summary',tr('comparison_controls')));info(controls,'comparison_hint');content.append(controls);
-      if(s.capabilities?.trial !== true) controls.append(node('p',tr('trial_unavailable')));
-      const ordinals=s.rows.filter(x=>x.ordinal<=s.immutable.multiple_tests).map(x=>[String(x.ordinal),'proposal']);
-      if(ordinals.length) {
-        const ordinal=field(controls,'proposal','comparison-ordinal',ordinals);
-        controls.append(action('select_candidate','select-candidate',()=>({...generation(),choice:'candidate',ordinal:Number(ordinal.value)}),
-          null,{path:base+'/select',enabled:live()}));
-        for(const kind of ['tuning','final']) controls.append(action('freeze_'+kind,'freeze-'+kind,
-          ()=>({...generation(),ordinal:Number(ordinal.value),kind}),result=>{s.comparison=result.comparison_id;}, {path:base+'/freeze',enabled:active()}));
-      }
-      controls.append(action('select_keep_base','select-keep-base',()=>({...generation(),choice:'keep_base',ordinal:null}),
-        null,{path:base+'/select',enabled:active() && !['completed','cancelled','rejected','inconclusive','stale','stopping'].includes(s.experiment.phase)}));
-      const comparison=field(controls,'comparison_ref','comparison-ref'); comparison.value=s.comparison || '';
-      for(const [name,label] of [['view-freeze','freeze_view'],['view-evidence','view_evidence'],['next','run_trial'],['report','publish_report']]) {
-        controls.append(action(label,name,()=>{
-          if(!id(comparison.value)) throw {status:400};return {...generation(),comparison_id:comparison.value};
-        },result=>{
-          if(result.report_id)s.report=result.report_id;
-          if(name==='view-evidence') showEvidence(result);
-        },{enabled:active() && (name!=='next' || s.capabilities?.trial===true),refresh:name!=='view-evidence'}));
-      }
-      const report=field(controls,'report_ref','report-ref');report.value=s.report || '';
-      const readReport=button(tr('read_report'),'read-report',async()=>{
-        if(!alive() || s.busy || readReport.disabled) return;
-        readReport.disabled=true;
-        try {
-          if(!id(report.value))throw {status:400};
-          const value=(await request('/improvement-comparison-reports/'+encodeURIComponent(report.value))).report;
-          if(value.experiment_id!==context.experiment_id)throw {status:403};
-          showReport(value); // Incomplete/unknown/loss stays exact data.
-          try {
-            const pilot=(await request('/improvement-pilot-reports/'+encodeURIComponent(report.value))).pilot;
-            facts(evidence,'pilot_conclusion',tr('conclusion_'+pilot.conclusion));
-            if(pilot.win_rate_interval)facts(evidence,'win_rate_interval',pilot.win_rate_interval.join(' - '));
-          } catch(_) { /* The plain report above stays the evidence when the conclusion is unavailable. */ }
-        } catch(error){failure(error);}
-        finally {if(alive())readReport.disabled=false;}
-      });controls.append(readReport);
-    }
-    async function load() {
-      const loadVersion=++s.loadVersion, acknowledged=[...s.acknowledged];
-      try {
-        evidence.replaceChildren();
-        const policy = await request('/improvement-policy');
-        let currentContext;
-        try { currentContext=(await request('/improvement-contexts/'+encodeURIComponent(context.experiment_id))).context; }
-        catch(error) { if(error.status!==403)throw error; currentContext=null; }
-        let experiment;
-        try { experiment=(await request(base)).experiment; }
-        catch(error) { if(error.status!==403)throw error; experiment=null; }
-        let immutable=null, consents=[], outcomes=[], operations=[], rows=[];
-        if(experiment) {
-          immutable=(await request(base+'/policy')).policy;
-          consents=(await request(base+'/compose-consents')).consents;
-          outcomes=(await request(base+'/compose-outcomes')).outcomes;
-          operations=(await request(base+'/operations')).operations;
-          rows=(await request('/improvement-candidates?experiment_id='+encodeURIComponent(context.experiment_id))).candidates;
-          for(const row of rows) row.receipts=(await request('/improvement-candidates/'+encodeURIComponent(row.candidate_id)+'/semantic-history')).receipts;
-        }
-        if(!alive() || loadVersion!==s.loadVersion)return;
-        if(rows.length>3 || consents.length>100 || outcomes.length>1 || operations.length>6)throw Error('bounded_metadata_required');
-        if(s.preview && s.preview.generation!==experiment?.generation)s.preview=null;
-        s.policy=policy.policy;s.capabilities=policy.capabilities;s.context=currentContext;s.experiment=experiment;s.immutable=immutable;
-        s.consents=consents;s.outcomes=outcomes;s.operations=operations;s.rows=rows;
-        // Resolve only acknowledgments covered when this latest snapshot began.
-        // Uncertain intents are separate and remain exact, never replayed here.
-        for(const name of acknowledged)s.acknowledged.delete(name);
-        render();status.textContent=tr('metadata_loaded');
-      } catch(error) {
-        if(!alive() || loadVersion!==s.loadVersion)return;
-        throw error;
-      }
-    }
-    const ready=load().catch(failure);
-    return {ready,dispose};
-  }
-  window.NaotaImprovementExperiments={mount};
+	'use strict';
+
+	const SAFE_REF = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+	const REQUEST_TIMEOUT_MS = 30000;
+	const DUMP_LIMIT = 32768;
+	const OUTCOME_LABELS = {
+		keep_base: 'outcome_keep_base',
+		candidate_staged: 'outcome_staged',
+		invalid_output: 'outcome_invalid',
+		native_incomplete: 'outcome_native_incomplete',
+		operation_recorded: 'outcome_recorded',
+	};
+	const SETTLED_PHASES = [
+		'completed',
+		'cancelled',
+		'rejected',
+		'inconclusive',
+		'stale',
+		'stopping',
+	];
+	const BINDABLE_PHASES = ['proposed', 'proposing', 'probing', 'comparing'];
+	const REPORT_SPLITS = [
+		['tuning', 'tuning_result'],
+		['qualification', 'final_result'],
+		['regression', 'regression_result'],
+	];
+	const COMPARISON_STEPS = [
+		['view-freeze', 'freeze_view'],
+		['view-evidence', 'view_evidence'],
+		['next', 'run_trial'],
+		['report', 'publish_report'],
+	];
+
+	const label = (key) => t('improve.' + key);
+	const isRef = (value) => typeof value === 'string' && SAFE_REF.test(value);
+	const refused = () => ({ status: 400 });
+
+	function make(tag, text, actionName) {
+		const element = document.createElement(tag);
+		if (text != null) element.textContent = String(text);
+		if (actionName) element.setAttribute('data-action', actionName);
+		return element;
+	}
+
+	function makeButton(text, actionName, onClick) {
+		const element = make('button', text, actionName);
+		element.type = 'button';
+		element.onclick = onClick;
+		return element;
+	}
+
+	function addExplainer(container, key) {
+		const toggle = makeButton(label('explanation'), 'experiment-explanation', null);
+		toggle.className = 'info-i with-text';
+		toggle.setAttribute('aria-expanded', 'false');
+		const panel = make('div', label(key));
+		panel.className = 'info-body';
+		panel.hidden = true;
+		container.append(toggle, panel);
+	}
+
+	// A labelled text box, or a select when choices ([value, labelKey] pairs) are given.
+	function addField(container, key, actionName, choices) {
+		const wrapper = make('label', label(key));
+		const control = make(choices ? 'select' : 'input', null, actionName);
+		if (choices) {
+			choices.forEach(([value, optionKey]) => {
+				const option = make('option', label(optionKey));
+				option.value = value;
+				control.append(option);
+			});
+			control.value = choices[0][0];
+		} else {
+			control.type = 'text';
+			control.maxLength = 128;
+			control.autocomplete = 'off';
+		}
+		wrapper.append(control);
+		container.append(wrapper);
+		return control;
+	}
+
+	function addLine(container, key, value) {
+		container.append(make('p', label(key) + ': ' + String(value ?? label('unknown'))));
+	}
+
+	// Focusable, size-capped JSON dump; textContent keeps hostile strings inert.
+	function makeDump(value, actionName, pretty) {
+		const text = pretty
+			? JSON.stringify(value, null, 2).slice(0, DUMP_LIMIT)
+			: JSON.stringify(value);
+		const block = make('pre', text, actionName);
+		block.tabIndex = 0;
+		return block;
+	}
+
+	function mount({ parent, brain, context, isCurrent, review, refreshCandidates }) {
+		const panel = make('section');
+		panel.className = 'improvement-experiment-controls';
+		parent.append(panel);
+
+		const state = {
+			closed: false,
+			version: 1,
+			requests: new Set(),
+			intents: new Map(),
+			experiment: null,
+			preview: null,
+			consents: [],
+			outcomes: [],
+			rows: [],
+			busy: false,
+			acknowledged: new Set(),
+			loadVersion: 0,
+		};
+		const experimentPath = '/improvement-experiments/' + encodeURIComponent(context.experiment_id);
+
+		const isLive = (version = state.version) =>
+			!state.closed && state.version === version && (!isCurrent || isCurrent());
+
+		panel.append(make('h3', label('experiment_title')));
+		addExplainer(panel, 'compose_scope_hint');
+		const statusLine = make('p', label('loading'), 'experiment-status');
+		statusLine.setAttribute('role', 'status');
+		panel.append(statusLine);
+
+		function dispose() {
+			state.closed = true;
+			state.version += 1;
+			panel.replaceChildren();
+			panel.remove();
+			state.requests.forEach((controller) => controller.abort());
+			state.requests.clear();
+			state.preview = null;
+			state.rows = [];
+			state.consents = [];
+			state.outcomes = [];
+			state.intents.clear();
+		}
+
+		function withBrain(path) {
+			const joiner = path.includes('?') ? '&' : '?';
+			return path + joiner + 'brain=' + encodeURIComponent(brain);
+		}
+
+		async function call(path, body) {
+			const startedAt = state.version;
+			if (!isLive(startedAt)) throw Error('stale_panel');
+			const controller = new AbortController();
+			state.requests.add(controller);
+			const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+			const options = { credentials: 'same-origin', signal: controller.signal };
+			if (body !== undefined) {
+				options.method = 'POST';
+				options.headers = { 'Content-Type': 'application/json' };
+				options.body = JSON.stringify(body);
+			}
+			try {
+				const response = await fetch(withBrain(path), options);
+				const payload = await response.json();
+				if (!isLive(startedAt)) throw Error('stale_panel');
+				if (response.ok && payload.ok === true) return payload;
+				const problem = Error('unavailable');
+				problem.status = response.status;
+				throw problem;
+			} finally {
+				clearTimeout(timer);
+				state.requests.delete(controller);
+			}
+		}
+
+		function showFailure(problem) {
+			if (!isLive()) return;
+			let key = 'unavailable';
+			if (problem.status === 409) key = 'stale';
+			else if (problem.status === 400) key = 'rejected';
+			statusLine.textContent = label(key);
+		}
+
+		// One idempotent intent per action name. When an answer was lost the exact same
+		// body (event key included) is replayed later, even if newer metadata moved on.
+		async function sendIntent(name, path, payload) {
+			let intent = state.intents.get(name);
+			if (!intent) {
+				const eventKey = 'experiment-ui-' + crypto.randomUUID();
+				intent = { path, body: { ...payload, event_key: eventKey } };
+				state.intents.set(name, intent);
+			}
+			try {
+				const data = await call(intent.path, intent.body);
+				state.intents.delete(name);
+				return data.result;
+			} catch (problem) {
+				// Creating an experiment is a single metadata transaction, so a clear
+				// 400/403 on the very first try may be fixed and resent with a new key.
+				// Every other failure, or any after an uncertain one, keeps the intent.
+				const correctable =
+					name === 'experiment-create' &&
+					!intent.uncertain &&
+					(problem.status === 400 || problem.status === 403);
+				if (correctable) state.intents.delete(name);
+				else intent.uncertain = true;
+				throw problem;
+			}
+		}
+
+		function writeButton(textKey, name, buildBody, onDone, settings = {}) {
+			const { path = experimentPath + '/' + name, enabled = true, refresh = true } = settings;
+			const control = makeButton(label(textKey), name, async () => {
+				if (!isLive() || control.disabled || state.busy || state.acknowledged.has(name)) return;
+				state.busy = true;
+				control.disabled = true;
+				// A snapshot that began before this write must not overwrite its result.
+				state.loadVersion += 1;
+				const startedAt = state.version;
+				let accepted = false;
+				try {
+					const result = await sendIntent(name, path, buildBody());
+					if (!isLive(startedAt)) return;
+					accepted = true;
+					state.acknowledged.add(name);
+					statusLine.textContent = label('write_acknowledged');
+					if (onDone) await onDone(result);
+					if (!isLive(startedAt)) return;
+					if (refresh) {
+						await load();
+						if (refreshCandidates && isLive(startedAt)) await refreshCandidates();
+					}
+					if (isLive(startedAt)) {
+						state.acknowledged.delete(name);
+						render();
+					}
+				} catch (problem) {
+					if (!isLive(startedAt)) return;
+					if (accepted) {
+						statusLine.textContent = label('write_refresh_required');
+					} else {
+						showFailure(problem);
+						control.disabled = false;
+					}
+				} finally {
+					if (isLive(startedAt)) state.busy = false;
+				}
+			});
+			control.disabled = !enabled || state.acknowledged.has(name);
+			return control;
+		}
+
+		const refreshButton = makeButton(label('refresh'), 'experiment-refresh', async () => {
+			if (!isLive() || refreshButton.disabled || state.busy) return;
+			refreshButton.disabled = true;
+			try {
+				state.preview = null;
+				evidenceArea.replaceChildren();
+				render();
+				await load();
+			} catch (problem) {
+				showFailure(problem);
+			} finally {
+				if (isLive()) refreshButton.disabled = false;
+			}
+		});
+		panel.append(refreshButton);
+
+		const body = make('div');
+		const evidenceArea = make('div');
+		panel.append(body, evidenceArea);
+
+		const atGeneration = () => ({ expected_generation: state.experiment.generation });
+
+		function grantMatches() {
+			const saved = state.context;
+			if (state.policy?.mode !== 'suggest' || saved?.grant_status !== 'active') return false;
+			if (context.base_generation !== context.current_generation) return false;
+			if (saved.experiment_id !== context.experiment_id || saved.context_id !== context.context_id)
+				return false;
+			return saved.target_generations?.[context.target_id] === context.base_generation;
+		}
+
+		const isRunning = () =>
+			grantMatches() && ['proposing', 'probing', 'comparing'].includes(state.experiment?.phase);
+
+		function showEvidence(result) {
+			evidenceArea.replaceChildren();
+			// Only the evidence the owner asked for, capped and shown as text. The
+			// dependency verdict is never inferred from the semantic projection.
+			addLine(evidenceArea, 'verdict', result.verdict);
+			addLine(evidenceArea, 'native_verdict', result.native_verdict);
+			addLine(evidenceArea, 'dependency_verdict', null);
+			evidenceArea.append(makeDump(result, 'experiment-evidence', true));
+		}
+
+		function showReport(report) {
+			evidenceArea.replaceChildren();
+			const summary = report.summary;
+			addLine(evidenceArea, 'report_complete', summary?.complete);
+			addLine(evidenceArea, 'mechanical_verdict', summary?.mechanical_verdict);
+			addLine(evidenceArea, 'business_eligibility', summary?.business_eligibility);
+			REPORT_SPLITS.forEach(([split, headingKey]) => {
+				const counts = summary?.outcomes?.[split] ?? label('unknown');
+				evidenceArea.append(make('h4', label(headingKey)), make('pre', JSON.stringify(counts)));
+			});
+			evidenceArea.append(makeDump(report, 'experiment-evidence', true));
+		}
+
+		function timeoutIsValid(raw) {
+			const seconds = Number(raw);
+			return Number.isInteger(seconds) && seconds >= 1 && seconds <= 300;
+		}
+
+		function renderCreateForm() {
+			body.append(make('p', label('prepared_refs_required')));
+			const targetReady =
+				state.context?.target_generations?.[context.target_id] === context.base_generation;
+			if (!grantMatches() || !targetReady || !Number.isSafeInteger(state.context.generation))
+				return;
+			const contractInput = addField(body, 'contract_ref', 'contract-ref');
+			const casesInput = addField(body, 'case_set_ref', 'case-set-ref');
+			const bundleInput = addField(body, 'base_bundle_ref', 'base-bundle-ref');
+			const budgetInput = addField(body, 'budget', 'candidate-budget', [
+				['2', 'budget_two'],
+				['3', 'budget_three'],
+			]);
+			const repeatInput = addField(body, 'repeat_policy', 'repeat-policy', [
+				['feasibility', 'repeat_feasibility'],
+				['pilot', 'repeat_pilot'],
+			]);
+			const timeoutInput = addField(body, 'timeout_seconds', 'experiment-timeout');
+			Object.assign(timeoutInput, { type: 'number', min: '1', max: '300', value: '60' });
+
+			const buildCreate = () => {
+				const refs = [contractInput.value, casesInput.value, bundleInput.value];
+				const budgetOk = budgetInput.value === '2' || budgetInput.value === '3';
+				if (!refs.every(isRef) || !budgetOk || !timeoutIsValid(timeoutInput.value)) throw refused();
+				const request = {
+					experiment_id: context.experiment_id,
+					contract_id: contractInput.value,
+					case_set_id: casesInput.value,
+					base_bundle_id: bundleInput.value,
+					expected_context_generation: state.context.generation,
+					repeat_policy: repeatInput.value,
+					timeout_seconds: Number(timeoutInput.value),
+				};
+				if (budgetInput.value === '3') request.candidate_policy = 'two_proposals_and_one_compose';
+				return request;
+			};
+			body.append(
+				writeButton('create_experiment', 'experiment-create', buildCreate, null, {
+					path: '/improvement-experiments',
+				}),
+			);
+		}
+
+		function renderComposeSection(canCompose) {
+			state.outcomes.forEach((outcome) => {
+				body.append(
+					make('p', label(OUTCOME_LABELS[outcome.status] || 'unknown'), 'compose-outcome'),
+				);
+				addLine(body, 'operation_status', outcome.operation_status);
+				addLine(body, 'operation_ref', outcome.operation_id);
+			});
+			state.operations.forEach((operation) => {
+				addLine(body, 'operation_status', operation.kind + ' · ' + operation.status);
+			});
+
+			const keepPreview = (result) => {
+				state.preview = result;
+				state.acknowledged.delete('compose-preview');
+				render();
+			};
+			body.append(
+				writeButton('compose_preview', 'compose-preview', atGeneration, keepPreview, {
+					enabled: canCompose,
+					refresh: false,
+				}),
+			);
+			const preview = state.preview;
+			if (preview) {
+				addLine(body, 'input_ref', preview.input_hash);
+				addLine(body, 'basis_ref', preview.basis_hash);
+				preview.candidate_refs
+					.concat(preview.tuning_refs)
+					.forEach((ref) => body.append(makeDump(ref, 'compose-input-ref', false)));
+			}
+
+			const activeConsent = state.consents.find((saved) => saved.status === 'active');
+			state.consents.forEach((saved) => {
+				const isActive = saved.status === 'active';
+				addLine(
+					body,
+					'compose_consent_status',
+					label(isActive ? 'consent_active' : 'consent_revoked'),
+				);
+				addLine(body, 'consent_generation', saved.generation);
+				addLine(body, 'consent_experiment_generation', saved.experiment_generation);
+				if (!isActive) return;
+				const revokeBody = () => ({
+					authorization_id: saved.authorization_id,
+					expected_generation: saved.generation,
+				});
+				body.append(
+					writeButton(
+						'compose_revoke',
+						'compose-revoke-' + saved.authorization_id,
+						revokeBody,
+						null,
+						{
+							path: experimentPath + '/compose-revoke',
+						},
+					),
+				);
+			});
+
+			const hasPreview = !!preview;
+			body.append(
+				writeButton(
+					'compose_consent',
+					'compose-consent',
+					atGeneration,
+					(result) => {
+						state.consents = [result];
+						render();
+					},
+					{
+						path: experimentPath + '/compose-authorize',
+						enabled: canCompose && hasPreview && !activeConsent,
+					},
+				),
+			);
+			const runBody = () => ({
+				authorization_id: activeConsent.authorization_id,
+				expected_generation: activeConsent.experiment_generation,
+			});
+			body.append(
+				writeButton(
+					'compose_run',
+					'compose-run',
+					runBody,
+					(result) => {
+						state.outcomes = [result];
+						render();
+					},
+					{
+						path: experimentPath + '/compose',
+						enabled: canCompose && hasPreview && !!activeConsent,
+					},
+				),
+			);
+		}
+
+		function renderCandidate(row) {
+			const card = make('div');
+			card.className = 'experiment-candidate';
+			const budget = state.immutable.multiple_tests;
+			const candidateBody = () => ({ ...atGeneration(), candidate_id: row.candidate_id });
+			card.append(make('h4', label('proposal') + ' ' + row.ordinal));
+			if (row.ordinal === 3 && budget === 2) card.append(make('p', label('draft_unevaluated')));
+			addLine(card, 'semantic_receipts', row.receipts.length);
+			card.append(make('p', label('semantic_pending')));
+			card.append(
+				makeButton(label('review'), 'experiment-review-' + row.candidate_id, () => {
+					if (isLive() && !state.busy) return review(row.candidate_id);
+				}),
+			);
+			const reviewPending = state.operations.some(
+				(operation) => operation.kind === 'semantic' && operation.candidate_id === row.candidate_id,
+			);
+			card.append(
+				writeButton('semantic_review', 'semantic-review-' + row.candidate_id, candidateBody, null, {
+					path: experimentPath + '/semantic-review',
+					enabled: isRunning() && row.receipts.length === 0 && !reviewPending,
+				}),
+			);
+			card.append(
+				writeButton(
+					'semantic_evidence',
+					'semantic-evidence-' + row.candidate_id,
+					candidateBody,
+					showEvidence,
+					{
+						path: experimentPath + '/semantic-evidence',
+						enabled: grantMatches(),
+						refresh: false,
+					},
+				),
+			);
+			const authority = row.edit_authority;
+			if (authority?.status === 'active') {
+				const bindBody = () => ({
+					...atGeneration(),
+					candidate_id: row.candidate_id,
+					authority_id: authority.authority_id,
+				});
+				const canBind =
+					grantMatches() &&
+					BINDABLE_PHASES.includes(state.experiment.phase) &&
+					row.ordinal <= budget;
+				card.append(
+					writeButton('bind_candidate', 'bind-' + row.candidate_id, bindBody, null, {
+						path: experimentPath + '/bind',
+						enabled: canBind,
+					}),
+				);
+			}
+			body.append(card);
+		}
+
+		function render() {
+			body.replaceChildren();
+			addLine(body, 'policy_mode', state.policy?.mode);
+			body.append(make('p', label('native_unverified')), make('p', label('activation_unknown')));
+			const experiment = state.experiment;
+			if (!experiment) {
+				renderCreateForm();
+				return;
+			}
+			const budget = state.immutable.multiple_tests;
+			addLine(body, 'experiment_phase', experiment.phase);
+			addLine(body, 'generation', experiment.generation);
+			addLine(body, 'budget', budget);
+			body.append(make('p', label(budget === 3 ? 'budget_three_saved' : 'budget_two_saved')));
+			const canCompose =
+				(experiment.phase === 'probing' || experiment.phase === 'comparing') &&
+				grantMatches() &&
+				state.outcomes.length === 0;
+			renderComposeSection(canCompose);
+			state.rows.forEach(renderCandidate);
+			renderComparison();
+		}
+
+		function renderComparison() {
+			const box = make('details');
+			box.append(make('summary', label('comparison_controls')));
+			addExplainer(box, 'comparison_hint');
+			body.append(box);
+			const trialAllowed = state.capabilities?.trial === true;
+			if (!trialAllowed) box.append(make('p', label('trial_unavailable')));
+
+			const budget = state.immutable.multiple_tests;
+			const choices = state.rows
+				.filter((row) => row.ordinal <= budget)
+				.map((row) => [String(row.ordinal), 'proposal']);
+			if (choices.length > 0) {
+				const ordinalInput = addField(box, 'proposal', 'comparison-ordinal', choices);
+				const picked = () => Number(ordinalInput.value);
+				box.append(
+					writeButton(
+						'select_candidate',
+						'select-candidate',
+						() => ({ ...atGeneration(), choice: 'candidate', ordinal: picked() }),
+						null,
+						{ path: experimentPath + '/select', enabled: isRunning() },
+					),
+				);
+				['tuning', 'final'].forEach((kind) => {
+					box.append(
+						writeButton(
+							'freeze_' + kind,
+							'freeze-' + kind,
+							() => ({ ...atGeneration(), ordinal: picked(), kind }),
+							(result) => {
+								state.comparison = result.comparison_id;
+							},
+							{ path: experimentPath + '/freeze', enabled: grantMatches() },
+						),
+					);
+				});
+			}
+			const canKeepBase = grantMatches() && !SETTLED_PHASES.includes(state.experiment.phase);
+			box.append(
+				writeButton(
+					'select_keep_base',
+					'select-keep-base',
+					() => ({ ...atGeneration(), choice: 'keep_base', ordinal: null }),
+					null,
+					{ path: experimentPath + '/select', enabled: canKeepBase },
+				),
+			);
+
+			const comparisonInput = addField(box, 'comparison_ref', 'comparison-ref');
+			comparisonInput.value = state.comparison || '';
+			const comparisonBody = () => {
+				if (!isRef(comparisonInput.value)) throw refused();
+				return { ...atGeneration(), comparison_id: comparisonInput.value };
+			};
+			COMPARISON_STEPS.forEach(([name, textKey]) => {
+				const afterStep = (result) => {
+					if (result.report_id) state.report = result.report_id;
+					if (name === 'view-evidence') showEvidence(result);
+				};
+				box.append(
+					writeButton(textKey, name, comparisonBody, afterStep, {
+						enabled: grantMatches() && (name !== 'next' || trialAllowed),
+						refresh: name !== 'view-evidence',
+					}),
+				);
+			});
+
+			const reportInput = addField(box, 'report_ref', 'report-ref');
+			reportInput.value = state.report || '';
+			const readButton = makeButton(label('read_report'), 'read-report', async () => {
+				if (!isLive() || state.busy || readButton.disabled) return;
+				readButton.disabled = true;
+				try {
+					const reportId = reportInput.value;
+					if (!isRef(reportId)) throw refused();
+					const encoded = encodeURIComponent(reportId);
+					const report = (await call('/improvement-comparison-reports/' + encoded)).report;
+					if (report.experiment_id !== context.experiment_id) throw { status: 403 };
+					// Missing, unknown or losing results are shown exactly as stored.
+					showReport(report);
+					try {
+						const pilot = (await call('/improvement-pilot-reports/' + encoded)).pilot;
+						addLine(evidenceArea, 'pilot_conclusion', label('conclusion_' + pilot.conclusion));
+						if (pilot.win_rate_interval) {
+							addLine(evidenceArea, 'win_rate_interval', pilot.win_rate_interval.join(' - '));
+						}
+					} catch (_) {
+						// Without a pilot conclusion the plain report stays as the evidence.
+					}
+				} catch (problem) {
+					showFailure(problem);
+				} finally {
+					if (isLive()) readButton.disabled = false;
+				}
+			});
+			box.append(readButton);
+		}
+
+		// A 403 on an optional record means "not visible yet", not a broken panel.
+		async function optional(path, key) {
+			try {
+				return (await call(path))[key];
+			} catch (problem) {
+				if (problem.status !== 403) throw problem;
+				return null;
+			}
+		}
+
+		async function readExperimentDetails() {
+			const immutable = (await call(experimentPath + '/policy')).policy;
+			const consents = (await call(experimentPath + '/compose-consents')).consents;
+			const outcomes = (await call(experimentPath + '/compose-outcomes')).outcomes;
+			const operations = (await call(experimentPath + '/operations')).operations;
+			const listPath =
+				'/improvement-candidates?experiment_id=' + encodeURIComponent(context.experiment_id);
+			const rows = (await call(listPath)).candidates;
+			for (const row of rows) {
+				const historyPath =
+					'/improvement-candidates/' + encodeURIComponent(row.candidate_id) + '/semantic-history';
+				row.receipts = (await call(historyPath)).receipts;
+			}
+			return { immutable, consents, outcomes, operations, rows };
+		}
+
+		async function load() {
+			const ticket = ++state.loadVersion;
+			const coveredAcks = Array.from(state.acknowledged);
+			const superseded = () => !isLive() || ticket !== state.loadVersion;
+			try {
+				evidenceArea.replaceChildren();
+				const policyReply = await call('/improvement-policy');
+				const savedContext = await optional(
+					'/improvement-contexts/' + encodeURIComponent(context.experiment_id),
+					'context',
+				);
+				const experiment = await optional(experimentPath, 'experiment');
+				const details = experiment
+					? await readExperimentDetails()
+					: { immutable: null, consents: [], outcomes: [], operations: [], rows: [] };
+				if (superseded()) return;
+				const tooMany =
+					details.rows.length > 3 ||
+					details.consents.length > 100 ||
+					details.outcomes.length > 1 ||
+					details.operations.length > 6;
+				if (tooMany) throw Error('bounded_metadata_required');
+				if (state.preview && state.preview.generation !== experiment?.generation)
+					state.preview = null;
+				Object.assign(state, details, {
+					policy: policyReply.policy,
+					capabilities: policyReply.capabilities,
+					context: savedContext,
+					experiment,
+				});
+				// Clear only the acknowledgements this snapshot already covers. Uncertain
+				// intents live elsewhere and are never resent from here.
+				coveredAcks.forEach((name) => state.acknowledged.delete(name));
+				render();
+				statusLine.textContent = label('metadata_loaded');
+			} catch (problem) {
+				if (superseded()) return;
+				throw problem;
+			}
+		}
+
+		const ready = load().catch(showFailure);
+		return { ready, dispose };
+	}
+
+	window.NaotaImprovementExperiments = { mount };
 })();

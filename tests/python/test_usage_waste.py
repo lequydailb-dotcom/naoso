@@ -190,7 +190,7 @@ check(
 
 # ---- 3. the page ----
 js = (Path(ROOT) / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
-check('usage.js draws the block', 'wasteHtml(s.waste)' in js)
+check('usage.js draws the block', 'wasteTableHtml(summary.waste)' in js)
 for lang in ('vi', 'en'):
     d = json.loads((Path(ROOT) / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     keys = [

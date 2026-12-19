@@ -767,8 +767,8 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
     async def test_nonzero_worker_exit_never_returns_readiness_and_keeps_trace(self):
         target = self.source / 'improvement_worker.py'
         text = target.read_text().replace(
-            "return asyncio.run(run_startup3(raw, entrypoint='trial'))",
-            "asyncio.run(run_startup3(raw, entrypoint='trial'))\n                return 19",
+            "return asyncio.run(startup(first, entrypoint='trial'))",
+            "asyncio.run(startup(first, entrypoint='trial'))\n                return 19",
         )
         target.write_text(text, encoding='utf-8')
         self.guardian['source']['files'][target.name] = hashlib.sha256(

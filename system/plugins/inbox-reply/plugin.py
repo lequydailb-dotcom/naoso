@@ -1,256 +1,404 @@
-"""Bundled plugin: answer a customer from chat, on any channel the inbox holds.
+"""Bundled plugin: reply to a customer from chat, on whichever channel the inbox holds them.
 
-The inbox (Hội thoại page) already lets the owner type a reply that goes out through the conversation's own channel
-(`routes.conversations.owner_reply`: Messenger and Instagram through the Page's Send API, Telegram and Zalo bots with
-their token, personal Zalo through its MCP). Before this plugin an engine had no tool for that path, so it told the
-owner "there is no Messenger send tool" and asked them to paste drafts by hand. `inbox_find` locates the conversation
-(read-only); `inbox_reply` sends into it, records the message as the owner's and takes the chat over from its bot,
-like a reply typed in the inbox. Sending reaches a real customer, hence `min_mode: full`.
+The inbox (the Hội thoại page) already sends what the owner types through the conversation's
+own channel (`routes.conversations.owner_reply`): Messenger and Instagram via the Page's Send
+API, Telegram and Zalo bots with their token, personal Zalo via its MCP. Engines had no tool for
+that path, so they told the owner "there is no Messenger send tool" and asked for drafts to be
+pasted by hand. Now `inbox_find` looks a conversation up (read-only) and `inbox_reply` sends into
+it, stored as the owner's message, as if typed in the inbox. It reaches a real customer, so it
+needs `min_mode: full`.
 
-Safety (review of PR 1554):
-- Both tools are OWNER-ONLY (`mcp_hub.OWNER_ONLY_TOOLS`): a customer chatting with a dedicated bot must never list,
-  read or message the shop's other customers through them.
-- Both stay inside the calling brain: conversations of channel accounts assigned to another brain are out of reach,
-  by the same rule as the inbox list (`channel_accounts.keys_of_other_brains`).
-- A message sent from chat does NOT take the conversation over from its bot (an inbox reply typed by hand does). The
-  owner asked Naota to pass on one message; a bot that then fell silent for that customer until someone found the
-  "hand back" button would be a surprise, not help.
+Safety rules (from the review of PR 1554):
+- Both tools are owner-only (`mcp_hub.OWNER_ONLY_TOOLS`): a customer talking to a dedicated bot
+  must never list, read or message the shop's other customers through them.
+- Both stay within the calling brain. Conversations of channel accounts assigned to another
+  brain are unreachable, following the inbox list's rule (`channel_accounts.keys_of_other_brains`).
+- Sending from chat does NOT take the conversation away from its bot, unlike a reply typed in
+  the inbox. The owner asked Naota to deliver one message; a bot that then went quiet for that
+  customer until someone found the "hand back" button would be an unpleasant surprise.
 
-Images and files: `inbox_reply` also takes `files`, paths of images or documents already in the brain
-(a price list, a product photo). They go through `routes.conversations.owner_send_file`, the one send path of the
-inbox + button, so the same refusals, size cap, platform rules (Messenger's 24-hour window) and history record apply.
-Every path must resolve, symlinks included, to a file inside the calling brain and outside hidden folders, and every
-file is checked before the first one is sent, so a bad path never leaves a customer with half a reply.
+Attachments: `inbox_reply` also accepts `files`, paths of images or documents already in the
+brain (a price list, a product photo). They go through `routes.conversations.owner_send_file`,
+the single send path behind the inbox's + button, so its refusals, size cap, platform rules
+(Messenger's 24-hour window) and history record all apply. Each path has to resolve, symlinks
+included, to a file inside the calling brain and outside hidden folders, and every file is
+checked before the first one goes out, so a bad path never leaves a customer half a reply.
 
-Never returns a token.
+No token is ever returned.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 from pathlib import Path
 
-_MAX_ROWS = 30
-MAX_FILES = 10          # files per inbox_reply call
+_LIST_CAP = 30
+MAX_FILES = 10  # files one inbox_reply call may send
+_NOTHING_SENT = ' Nothing was sent.'
+_NOT_FOUND = 'ERROR: no conversation with that id.'
+_STATUS_FILTERS = ('unread', 'need_reply', 'human')
+_MIB = 1048576
+_PATH_ERRORS = (OSError, ValueError, RuntimeError)
 
 
-def _row(c: dict) -> dict:
-    chat = str(c.get("external_chat_id") or "")
-    return {
-        "conversation_id": c.get("id"),
-        "channel": c.get("channel"),
-        "instagram": chat.startswith(("ig:", "igc:")),
-        "comment_thread": chat.startswith(("cmt:", "igc:")),
-        "account": c.get("account_name") or "",
-        "customer": c.get("customer_name") or c.get("title") or "",
-        "chat_type": c.get("chat_type"),
-        "handled_by": "human" if str(c.get("mode") or "ai") == "human" else ("bot" if c.get("bot_id") else "nobody"),
-        "unread": int(c.get("unread_count") or 0),
-        "last_from": c.get("last_sender_type") or "",
-        "last_message": str(c.get("last_message") or "")[:200],
-    }
+def _handled_by(conv: dict) -> str:
+    if str(conv.get('mode') or 'ai') == 'human':
+        return 'human'
+    return 'bot' if conv.get('bot_id') else 'nobody'
 
 
-def _out(d) -> str:
-    return json.dumps(d, ensure_ascii=False, default=str)
+def _row(conv: dict) -> dict:
+    chat_key = str(conv.get('external_chat_id') or '')
+    return dict(
+        conversation_id=conv.get('id'),
+        channel=conv.get('channel'),
+        instagram=chat_key.startswith(('ig:', 'igc:')),
+        comment_thread=chat_key.startswith(('cmt:', 'igc:')),
+        account=conv.get('account_name') or '',
+        customer=conv.get('customer_name') or conv.get('title') or '',
+        chat_type=conv.get('chat_type'),
+        handled_by=_handled_by(conv),
+        unread=int(conv.get('unread_count') or 0),
+        last_from=conv.get('last_sender_type') or '',
+        last_message=str(conv.get('last_message') or '')[:200],
+    )
 
 
-def _other_brain_accounts(ctx) -> list:
-    """Account keys of the channel accounts assigned to another brain than the caller's ([] = no filter)."""
-    brain = str(getattr(ctx, "vault_root", "") or "").strip()
-    if not brain:
-        return []
-    import channel_accounts
-    return channel_accounts.keys_of_other_brains(brain)
+def _as_json(payload) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
-def _in_this_brain(c: dict, ctx) -> bool:
-    return str(c.get("channel_account_id") or "") not in set(_other_brain_accounts(ctx))
+def _raw_brain(ctx) -> str:
+    return str(getattr(ctx, 'vault_root', '') or '')
 
 
-async def _find(args, ctx):
+def _foreign_accounts(ctx) -> list:
+    """Keys of channel accounts assigned to a brain other than the caller's; [] means no filter."""
+    brain = _raw_brain(ctx).strip()
+    keys = []
+    if brain:
+        from channel_accounts import keys_of_other_brains
+
+        keys = keys_of_other_brains(brain)
+    return keys
+
+
+def _in_this_brain(conv: dict, ctx) -> bool:
+    foreign = set(_foreign_accounts(ctx))
+    return str(conv.get('channel_account_id') or '') not in foreign
+
+
+def _bounded(value, fallback: int, ceiling: int) -> int:
+    return min(max(int(value or fallback), 1), ceiling)
+
+
+def _message_view(msg: dict) -> dict:
+    view = {'from': msg.get('sender_type'), 'name': msg.get('sender_name') or ''}
+    view['text'] = str(msg.get('text') or '')[:1000]
+    view['type'] = msg.get('message_type')
+    view['at'] = msg.get('created_at')
+    return view
+
+
+async def _find_tool(arguments, ctx):
     import conversations
-    args = args or {}
-    cid = int(args.get("conversation_id") or 0)
-    if cid:
-        c = conversations.chi_tiet(cid)
-        if not c or not _in_this_brain(c, ctx):
-            return "ERROR: no conversation with that id."
-        n = max(1, min(int(args.get("limit") or 20), 100))
-        msgs = conversations.tin_nhan(cid, limit=n)
-        return _out({"ok": True, "conversation": _row(c), "messages": [
-            {"from": m.get("sender_type"), "name": m.get("sender_name") or "", "text": str(m.get("text") or "")[:1000],
-             "type": m.get("message_type"), "at": m.get("created_at")} for m in msgs]})
-    status = str(args.get("status") or "").strip()
-    rows = conversations.danh_sach(
-        channel=str(args.get("channel") or "").strip(), q=str(args.get("q") or "").strip(),
-        status=status if status in ("unread", "need_reply", "human") else "",
-        limit=max(1, min(int(args.get("limit") or 15), _MAX_ROWS)), hidden="exclude",
-        exclude_account_ids=_other_brain_accounts(ctx) or None)
-    return _out({"ok": True, "count": len(rows), "conversations": [_row(c) for c in rows],
-                 "hint": "Several matches for one name: ask the owner which one before inbox_reply."})
+
+    params = arguments or {}
+    conv_id = int(params.get('conversation_id') or 0)
+    if conv_id:
+        conv = conversations.chi_tiet(conv_id)
+        if not conv or not _in_this_brain(conv, ctx):
+            return _NOT_FOUND
+        latest = conversations.tin_nhan(conv_id, limit=_bounded(params.get('limit'), 20, 100))
+        messages = [_message_view(msg) for msg in latest]
+        return _as_json({'ok': True, 'conversation': _row(conv), 'messages': messages})
+    status = str(params.get('status') or '').strip()
+    found = conversations.danh_sach(
+        channel=str(params.get('channel') or '').strip(),
+        q=str(params.get('q') or '').strip(),
+        status=status if status in _STATUS_FILTERS else '',
+        limit=_bounded(params.get('limit'), 15, _LIST_CAP),
+        hidden='exclude',
+        exclude_account_ids=_foreign_accounts(ctx) or None,
+    )
+    hint = 'Several matches for one name: ask the owner which one before inbox_reply.'
+    rows = [_row(conv) for conv in found]
+    return _as_json({'ok': True, 'count': len(found), 'conversations': rows, 'hint': hint})
 
 
-def _brain_files(raw_paths, brain: str):
-    """Check the `files` of an inbox_reply call against the calling brain. Returns ([Path], "") or ([], error).
+def _resolved(path: Path, strict: bool):
+    """`path` resolved, or None when it cannot be (missing, broken link, odd name)."""
+    try:
+        return path.resolve(strict=strict)
+    except _PATH_ERRORS:
+        return None
 
-    Each path is relative to the brain root (or absolute inside it) and must resolve, symlinks included, to a non-empty
-    file inside the brain, outside hidden folders, within the inbox's size cap. Blocking file checks: run in a thread."""
+
+def _check_one(given: str, root: Path, size_cap: int):
+    """(resolved path, '') for one requested file, or (None, reason) when it may not be sent."""
+    if not given:
+        return None, 'one of the files is an empty path.'
+    candidate = Path(given)
+    real = _resolved(candidate if candidate.is_absolute() else root / candidate, True)
+    if real is None:
+        return None, f"'{given}' was not found in the brain."
+    if not real.is_relative_to(root):
+        return None, f"'{given}' is outside the brain; only files inside the brain can be sent."
+    if any(part.startswith('.') for part in real.relative_to(root).parts):
+        return None, f"'{given}' is in a hidden file or folder, which is never sent to customers."
+    if not real.is_file():
+        return None, f"'{given}' is not a file."
+    byte_count = real.stat().st_size
+    if byte_count > size_cap:
+        limit_mb = size_cap // _MIB
+        return None, (
+            f"'{given}' is larger than {limit_mb} MB, the limit for a file sent to a customer."
+        )
+    if byte_count < 1:
+        return None, f"'{given}' is empty."
+    return real, ''
+
+
+def _files_in_brain(raw_paths, brain: str):
+    """Validate the `files` of an inbox_reply call against the calling brain: ([Path], "") or
+    ([], reason).
+
+    Paths are relative to the brain root (or absolute inside it) and must resolve, symlinks
+    included, to a non-empty file inside the brain, outside hidden folders, within the inbox's
+    size cap. These are blocking disk checks: call this in a thread."""
     from routes.conversations import MAX_SENT_FILE
-    if not isinstance(raw_paths, list):
-        raw_paths = [raw_paths]
-    wanted = [str(x or "").strip() for x in raw_paths]
+
+    listed = raw_paths if isinstance(raw_paths, list) else [raw_paths]
+    wanted = [str(item or '').strip() for item in listed]
+    problem = ''
     if not any(wanted):
-        return [], "files is empty; give paths inside the brain, e.g. attachments/price-list.png."
-    if len(wanted) > MAX_FILES:
-        return [], f"at most {MAX_FILES} files per call; send the rest in another call."
-    if not brain:
-        return [], "this call has no brain, so there is nowhere to take files from."
-    try:
-        root = Path(brain).resolve()
-    except (OSError, ValueError, RuntimeError):
-        return [], "the brain folder of this call cannot be read."
-    out, seen = [], set()
-    for raw in wanted:
-        if not raw:
-            return [], "one of the files is an empty path."
-        cand = Path(raw)
-        if not cand.is_absolute():
-            cand = root / cand
-        try:
-            real = cand.resolve(strict=True)
-        except (OSError, ValueError, RuntimeError):
-            return [], f"'{raw}' was not found in the brain."
-        try:
-            rel = real.relative_to(root)
-        except ValueError:
-            return [], f"'{raw}' is outside the brain; only files inside the brain can be sent."
-        if any(part.startswith(".") for part in rel.parts):
-            return [], f"'{raw}' is in a hidden file or folder, which is never sent to customers."
-        if not real.is_file():
-            return [], f"'{raw}' is not a file."
-        size = real.stat().st_size
-        if size <= 0:
-            return [], f"'{raw}' is empty."
-        if size > MAX_SENT_FILE:
-            return [], f"'{raw}' is larger than {MAX_SENT_FILE // 1048576} MB, the limit for a file sent to a customer."
-        if real not in seen:
-            seen.add(real)
-            out.append(real)
-    return out, ""
+        problem = 'files is empty; give paths inside the brain, e.g. attachments/price-list.png.'
+    elif len(wanted) > MAX_FILES:
+        problem = f'at most {MAX_FILES} files per call; send the rest in another call.'
+    elif not brain:
+        problem = 'this call has no brain, so there is nowhere to take files from.'
+    else:
+        root = _resolved(Path(brain), False)
+        if root is None:
+            problem = 'the brain folder of this call cannot be read.'
+    if problem:
+        return [], problem
+    accepted = []
+    for requested in wanted:
+        real, reason = _check_one(requested, root, MAX_SENT_FILE)
+        if reason:
+            return [], reason
+        if real not in accepted:
+            accepted.append(real)
+    return accepted, ''
 
 
-def _read_capped(path: Path, cap: int) -> bytes:
-    """At most `cap + 1` bytes, so a file that grew after the check is still refused as too big."""
-    with open(path, "rb") as f:
-        return f.read(cap + 1)
+def _read_upto(path: Path, cap: int) -> bytes:
+    """Up to `cap + 1` bytes, so a file that grew after the check still counts as too big."""
+    with open(path, 'rb') as handle:
+        return handle.read(cap + 1)
 
 
-async def _send_files(c: dict, files: list, text: str) -> dict:
-    """Send `files` into conversation `c` one by one through the inbox's send path, `text` as the caption of the first
-    (or after them, as its own message, when it is longer than a caption). Stops at the first failure and says what
-    already went, so the model never sends a file twice."""
-    from routes.conversations import MAX_CAPTION, MAX_SENT_FILE, owner_reply, owner_send_file
-    caption = text if len(text) <= MAX_CAPTION else ""
-    sent, ids = [], []
-    for i, path in enumerate(files):
-        data = await asyncio.to_thread(_read_capped, path, MAX_SENT_FILE)
-        r = await owner_send_file(c["id"], path.name, data, caption if i == 0 else "", via="tool", take_over=False)
-        if not r.get("ok"):
-            done = f" Already sent, do not send again: {', '.join(sent)}." if sent else " Nothing was sent."
-            left = [p.name for p in files[i + 1:]]
-            more = f" Not sent: {', '.join(left)}." if left else ""
-            words = " The text was not sent either." if text and (i == 0 or not caption) else ""
-            why = str(r.get("error") or "could not send").rstrip(". ")
-            return {"ok": False, "error": f"{path.name}: {why}.{done}{more}{words}"}
-        sent.append(path.name)
-        ids.append(r.get("message_id"))
-    if text and not caption:
-        r = await owner_reply(c["id"], text, via="tool", take_over=False)
-        if not r.get("ok"):
-            return {"ok": False, "error": f"the files went ({', '.join(sent)}; do not send them again) but the text "
-                                          f"did not: {r.get('error') or 'could not send'}"}
-        ids.append(r.get("message_id"))
-    return {"ok": True, "files_sent": sent, "message_ids": ids}
+def _failure_note(name: str, error, sent: list, unsent: list, text_lost: bool) -> str:
+    """What went wrong at one file, plus what already went out, so the model never resends."""
+    reason = str(error or 'could not send').rstrip('. ')
+    note = f'{name}: {reason}.'
+    note += f' Already sent, do not send again: {", ".join(sent)}.' if sent else _NOTHING_SENT
+    if unsent:
+        note += f' Not sent: {", ".join(unsent)}.'
+    if text_lost:
+        note += ' The text was not sent either.'
+    return note
 
 
-async def _reply(args, ctx):
-    """The model reads what this returns, so the errors of the send path (written for a screen in two languages)
-    come back in English whatever the machine's screen language is."""
+async def _send_files(conv: dict, files: list, text: str) -> dict:
+    """Send `files` into conversation `conv` one at a time through the inbox's send path, with
+    `text` as the first file's caption (or, when too long for a caption, as its own message
+    after them). Stops at the first failure and reports what already went, so the model never
+    sends a file twice."""
+    from routes import conversations as inbox_routes
+
+    caption = '' if len(text) > inbox_routes.MAX_CAPTION else text
+    sent_names = []
+    message_ids = []
+    for position, path in enumerate(files):
+        data = await asyncio.to_thread(_read_upto, path, inbox_routes.MAX_SENT_FILE)
+        first = position == 0
+        result = await inbox_routes.owner_send_file(
+            conv['id'], path.name, data, caption if first else '', via='tool', take_over=False
+        )
+        if not result.get('ok'):
+            unsent = [later.name for later in files[position + 1 :]]
+            text_lost = bool(text) and (first or not caption)
+            note = _failure_note(path.name, result.get('error'), sent_names, unsent, text_lost)
+            return {'ok': False, 'error': note}
+        sent_names.append(path.name)
+        message_ids.append(result.get('message_id'))
+    separate_text = bool(text) and not caption
+    if separate_text:
+        result = await inbox_routes.owner_reply(conv['id'], text, via='tool', take_over=False)
+        if not result.get('ok'):
+            went = ', '.join(sent_names)
+            problem = result.get('error') or 'could not send'
+            return {
+                'ok': False,
+                'error': f'the files went ({went}; do not send them again) but the text '
+                f'did not: {problem}',
+            }
+        message_ids.append(result.get('message_id'))
+    return {'ok': True, 'files_sent': sent_names, 'message_ids': message_ids}
+
+
+async def _reply_tool(arguments, ctx):
+    """The model reads this result, so the send path's errors (written for a two-language
+    screen) are produced in English whatever language the machine's screen uses."""
     import localefmt
-    token = localefmt.dat_ngon_ngu_yeu_cau("en")
+
+    english = localefmt.dat_ngon_ngu_yeu_cau('en')
     try:
-        return await _send_reply(args, ctx)
+        return await _deliver(arguments or {}, ctx)
     finally:
-        localefmt.bo_ngon_ngu_yeu_cau(token)
+        localefmt.bo_ngon_ngu_yeu_cau(english)
 
 
-async def _send_reply(args, ctx):
-    from routes.conversations import file_refusal, owner_reply
-    args = args or {}
-    cid = int(args.get("conversation_id") or 0)
-    if not cid:
-        return "ERROR: conversation_id is required; find it with inbox_find."
+def _sent_to(conv: dict, conv_id: int) -> dict:
+    return _row(conv) if conv else {'conversation_id': conv_id}
+
+
+async def _send_text_only(conv_id: int, text: str) -> str:
+    from routes import conversations as inbox_routes
+
+    result = await inbox_routes.owner_reply(conv_id, text, via='tool', take_over=False)
+    if not result.get('ok'):
+        return 'ERROR: ' + str(result.get('error') or 'could not send')
+    conv = result.get('conversation') or {}
+    return _as_json(
+        {'ok': True, 'sent_to': _sent_to(conv, conv_id), 'message_id': result.get('message_id')}
+    )
+
+
+async def _deliver(params: dict, ctx):
+    from routes import conversations as inbox_routes
+
+    conv_id = int(params.get('conversation_id') or 0)
+    if not conv_id:
+        return 'ERROR: conversation_id is required; find it with inbox_find.'
     import conversations
-    c0 = conversations.chi_tiet(cid)
-    if not c0 or not _in_this_brain(c0, ctx):
-        return "ERROR: no conversation with that id."
-    text = str(args.get("text") or "").strip()
-    raw_files = args.get("files")
-    if raw_files in (None, "", []):
-        r = await owner_reply(cid, text, via="tool", take_over=False)
-        if not r.get("ok"):
-            return "ERROR: " + str(r.get("error") or "could not send")
-        c = r.get("conversation") or {}
-        return _out({"ok": True, "sent_to": _row(c) if c else {"conversation_id": cid},
-                     "message_id": r.get("message_id")})
-    if len(text) > conversations.MAX_CHU:
-        return f"ERROR: text longer than {conversations.MAX_CHU} characters. Nothing was sent."
-    files, why = await asyncio.to_thread(_brain_files, raw_files, str(getattr(ctx, "vault_root", "") or ""))
-    if why:
-        return f"ERROR: {why} Nothing was sent."
-    for f in files:
-        refused = file_refusal(c0, f.name)
-        if refused:
-            return f"ERROR: {f.name}: {str(refused.get('error')).rstrip('. ')}. Nothing was sent."
-    r = await _send_files(c0, files, text)
-    if not r.get("ok"):
-        return "ERROR: " + str(r.get("error"))
-    c = conversations.chi_tiet(cid) or {}
-    return _out({"ok": True, "sent_to": _row(c) if c else {"conversation_id": cid},
-                 "files_sent": r["files_sent"], "message_ids": r["message_ids"]})
+
+    target = conversations.chi_tiet(conv_id)
+    if not target or not _in_this_brain(target, ctx):
+        return _NOT_FOUND
+    text = str(params.get('text') or '').strip()
+    raw_files = params.get('files')
+    if raw_files is None or raw_files == '' or raw_files == []:
+        return await _send_text_only(conv_id, text)
+    text_cap = conversations.MAX_CHU
+    if len(text) > text_cap:
+        return f'ERROR: text longer than {text_cap} characters.{_NOTHING_SENT}'
+    files, reason = await asyncio.to_thread(_files_in_brain, raw_files, _raw_brain(ctx))
+    if reason:
+        return f'ERROR: {reason}{_NOTHING_SENT}'
+    # Every file is checked against the channel before the first one is sent.
+    for path in files:
+        refusal = inbox_routes.file_refusal(target, path.name)
+        if refusal:
+            why = str(refusal.get('error')).rstrip('. ')
+            return f'ERROR: {path.name}: {why}.{_NOTHING_SENT}'
+    outcome = await _send_files(target, files, text)
+    if not outcome.get('ok'):
+        return 'ERROR: ' + str(outcome.get('error'))
+    fresh = conversations.chi_tiet(conv_id) or {}
+    return _as_json(
+        {
+            'ok': True,
+            'sent_to': _sent_to(fresh, conv_id),
+            'files_sent': outcome['files_sent'],
+            'message_ids': outcome['message_ids'],
+        }
+    )
+
+
+_FIND_HELP = ' '.join(
+    (
+        'Find customer conversations in the inbox (Messenger, Instagram, Telegram, Zalo...) by',
+        'customer name, words in a message, channel or status (need_reply, unread).',
+        "Pass conversation_id to read that conversation's latest messages.",
+        'Returns the conversation_id to use with inbox_reply.',
+    )
+)
+_REPLY_HELP = ' '.join(
+    (
+        'Send a reply into one customer conversation on its own channel (Messenger and Instagram',
+        'through the Page, Telegram/Zalo bots, personal Zalo), as if the owner typed it in the inbox:',
+        'text, images or files already in the brain, or both.',
+        "Recorded as the owner's message; the conversation's bot keeps running.",
+        'Send only when the owner asks; take conversation_id from inbox_find and ask back when',
+        'several match.',
+        "Messenger only accepts messages within 24 hours of the customer's last one.",
+        'A Facebook comment takes images only, an Instagram comment text only.',
+    )
+)
+
+
+def _text_field(description: str) -> dict:
+    return {'type': 'string', 'description': description}
+
+
+def _find_spec() -> dict:
+    channel_help = ' '.join(
+        (
+            'messenger | telegram | zalo | zalo_personal ... Empty = every channel.',
+            'Instagram is part of the messenger channel.',
+        )
+    )
+    conv_field = {'type': 'integer', 'description': 'Read the messages of this conversation.'}
+    properties = dict(
+        q=_text_field('Customer name, phone number or words in a message.'),
+        channel=_text_field(channel_help),
+        status=_text_field('need_reply | unread | human. Empty = all.'),
+        conversation_id=conv_field,
+        limit=dict(type='integer'),
+    )
+    schema = {'type': 'object', 'properties': properties}
+    return dict(
+        name='inbox_find',
+        description=_FIND_HELP,
+        handler=_find_tool,
+        min_mode='readonly',
+        schema=schema,
+    )
+
+
+def _reply_spec() -> dict:
+    text_help = ' '.join(
+        (
+            'What to send the customer, plain text (no markdown).',
+            'Optional when files are given: it then goes with the first file.',
+        )
+    )
+    files_help = ' '.join(
+        (
+            f'Optional, up to {MAX_FILES}: images or files inside this brain, as paths relative',
+            'to its root (e.g. attachments/price-list.png). Sent in this order.',
+        )
+    )
+    files_field = {'type': 'array', 'items': {'type': 'string'}, 'description': files_help}
+    properties = dict(
+        conversation_id=dict(type='integer'),
+        text=_text_field(text_help),
+        files=files_field,
+    )
+    schema = {'type': 'object', 'properties': properties, 'required': ['conversation_id']}
+    return dict(
+        name='inbox_reply',
+        description=_REPLY_HELP,
+        handler=_reply_tool,
+        min_mode='full',
+        schema=schema,
+    )
 
 
 def register(ctx):
-    ctx.register_tool(
-        name="inbox_find",
-        description=("Find customer conversations in the inbox (Messenger, Instagram, Telegram, Zalo...) by customer "
-                     "name, words in a message, channel or status (need_reply, unread). Pass conversation_id to read "
-                     "that conversation's latest messages. Returns the conversation_id to use with inbox_reply."),
-        handler=_find, min_mode="readonly",
-        schema={"type": "object", "properties": {
-            "q": {"type": "string", "description": "Customer name, phone number or words in a message."},
-            "channel": {"type": "string", "description": "messenger | telegram | zalo | zalo_personal ... Empty = every "
-                                                         "channel. Instagram is part of the messenger channel."},
-            "status": {"type": "string", "description": "need_reply | unread | human. Empty = all."},
-            "conversation_id": {"type": "integer", "description": "Read the messages of this conversation."},
-            "limit": {"type": "integer"}}},
-    )
-    ctx.register_tool(
-        name="inbox_reply",
-        description=("Send a reply into one customer conversation on its own channel (Messenger and Instagram through "
-                     "the Page, Telegram/Zalo bots, personal Zalo), as if the owner typed it in the inbox: text, images "
-                     "or files already in the brain, or both. Recorded as the owner's message; the conversation's bot "
-                     "keeps running. Send only when the owner asks; take conversation_id from inbox_find and ask back "
-                     "when several match. Messenger only accepts messages within 24 hours of the customer's last one. "
-                     "A Facebook comment takes images only, an Instagram comment text only."),
-        handler=_reply, min_mode="full",
-        schema={"type": "object", "properties": {
-            "conversation_id": {"type": "integer"},
-            "text": {"type": "string", "description": "What to send the customer, plain text (no markdown). Optional "
-                                                      "when files are given: it then goes with the first file."},
-            "files": {"type": "array", "items": {"type": "string"},
-                      "description": (f"Optional, up to {MAX_FILES}: images or files inside this brain, as paths "
-                                      "relative to its root (e.g. attachments/price-list.png). Sent in this order.")}},
-            "required": ["conversation_id"]},
-    )
+    for spec in (_find_spec(), _reply_spec()):
+        ctx.register_tool(**spec)

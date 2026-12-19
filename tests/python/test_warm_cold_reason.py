@@ -26,6 +26,7 @@ Run:
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import re
 import tempfile
 import time
 import types
@@ -424,7 +425,10 @@ main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 warm_source = (SERVER / 'claude_warm.py').read_text(encoding='utf-8')
 check(
     'claude_warm: a turn without a thread may use a process opened ahead',
-    'warm_pool.POOL.take(key, "claude", fp, why) if allow_warm else None' in warm_source,
+    # _claim_slot: only a failed warm start skips the pool; the take itself is not gated on a session id.
+    re.search(r"def _claim_slot\(.*?if not allow_warm:\s*return None, \{'cold': 'warm_start_failed'\}"
+              r"(?:(?!\ndef ).)*?warm_pool\.POOL\.take\(key, 'claude', digest, miss\)", warm_source, re.S) is not None
+    and not re.search(r"if [^\n]*session_id[^\n]*:\s*\n\s*pooled = warm_pool\.POOL\.take\(key, 'claude'", warm_source),
 )
 check(
     'claude_warm: the warm event carries the reason',
@@ -442,7 +446,7 @@ check('main: the Codex turn passes its reason too', 'ev.get("cold")' in main_sou
 check(
     "main: the new thread's process is asked for when the next turn will rotate",
     'compaction.next_turn_rotates(' in main_source
-    and 'claude_warm.prepare_new_thread(conv_sid)' in main_source,
+    and 'claude_warm.prepare_new_thread(t.sid)' in main_source,
 )
 # Run the helper straight from the source, so the test does not pay for importing main.
 import ast  # noqa: E402
@@ -476,8 +480,8 @@ check('an engine that gave no reason', cold_reason(None) == 'unknown')
 codex_source = (SERVER / 'codex_steer.py').read_text(encoding='utf-8')
 check(
     "codex: the session event carries the pool's reason",
-    'warm_pool.POOL.take(warm_key, "codex", fp, why)' in codex_source
-    and '"cold": why.get("cold")' in codex_source,
+    'warm_pool.POOL.take(pool_key, _POOL_KIND, opened_with, pool_note)' in codex_source
+    and "opening['cold'] = pool_note.get('cold')" in codex_source,
 )
 for module_file in ('warm_pool.py', 'claude_warm.py', 'compaction.py'):
     module_text = (SERVER / module_file).read_text(encoding='utf-8')

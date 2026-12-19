@@ -1,18 +1,20 @@
-"""Sức khoẻ kết nối - vòng check nền cho trang Kết nối.
+"""Connection health: the background check behind the Connections page, and the engine lights.
 
-Mỗi HEALTH_INTERVAL giây, ping từng connection đang bật bằng tools/list qua session
-pool (rẻ, không gọi tool thật, không tốn quota dịch vụ). Kết quả giữ IN-MEMORY:
-sau restart quét lại sớm (delay ngắn) thay vì persist - trạng thái sống mới có giá trị.
+Every HEALTH_INTERVAL seconds each enabled connection is asked for its tool list through the
+session pool. That is cheap: no real tool runs and no service quota is spent. Results live in
+memory only. After a restart the first round simply comes early; a stored old status would be
+worth less than a fresh one.
 
-Lỗi được PHÂN LOẠI SANG TIẾNG NGƯỜI ngay tại server (classify_error) để UI chỉ việc
-hiển thị, và để nhóm `auth` (hết phiên đăng nhập) kích hoạt nút "Kết nối lại" một chạm.
-Bài học: thông điệp lỗi mù mờ làm cả agent lẫn người dùng chẩn đoán sai -
-nói thẳng nguyên nhân là một tính năng, không phải trang trí.
+Errors are turned into plain words here on the server (`classify_error`), so the page only has
+to show them, and so the `auth` group can light the one-tap Reconnect button. A vague error makes
+both the agent and the owner look in the wrong place; naming the real cause is the feature.
 """
+
 import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -21,875 +23,1152 @@ from pathlib import Path
 import mcp_client
 import mcp_store
 
-HEALTH_INTERVAL = 600     # giây giữa hai vòng quét
-_STARTUP_DELAY = 25       # chờ server ổn định rồi mới quét vòng đầu
-_CHECK_TIMEOUT = 60       # trần một lần ping (stdio spawn nguội trên Windows có thể chậm)
+HEALTH_INTERVAL = 600  # seconds between two rounds
+_STARTUP_DELAY = 25  # let the server settle before the first round
+_CHECK_TIMEOUT = 60  # cap of one ping; a cold stdio start on Windows can be slow
 
-_state: dict = {}         # conn_id -> {ok, kind, message, checked_at, tools}
+# conn_id -> {ok, kind, message, checked_at, tools}
+_state: dict = {}
 _task = None
-_main_loop = None       # the event loop `start()` ran on; a worker thread hands the owner notice to it (`_send`)
+# The loop `start()` ran on. A worker thread hands the owner notice to it (see `_send`).
+_main_loop = None
 
-# naota-zalo starts by signing in with the session saved in its folder, and when Zalo turns that session down it says
-# nothing about why: the server only stops with "Not logged in. Run: naota-zalo login". Naota can still tell whether a
-# session was saved at all, and both cases have one fix, a new QR scan from the card's Reconnect (zalo_login renews the
-# connection in place).
-ZALO_SIGNED_OUT = ("Zalo đã đăng xuất phiên của tài khoản này (phiên hết hạn, đăng xuất trên điện thoại, hoặc vừa đăng "
-                   "nhập Zalo Web/PC ở nơi khác). Bấm Kết nối lại rồi quét mã QR bằng đúng nick này: kết nối và các bot "
-                   "đang gắn được giữ nguyên. Máy chạy Naota vừa mất mạng thì bấm Kiểm tra trước.")
-ZALO_NO_SESSION = ("Kết nối Zalo này chưa có phiên đăng nhập trên máy chạy Naota (thư mục phiên trống). Bấm Kết nối lại "
-                   "rồi quét mã QR: kết nối và các bot đang gắn được giữ nguyên.")
+# naota-zalo signs in with the session saved in its folder. When Zalo refuses that session the
+# server only says "Not logged in. Run: naota-zalo login", never why. Naota can still tell whether
+# any session was saved; either way the cure is the same QR scan from the card's Reconnect, which
+# renews the connection in place (zalo_login).
+ZALO_SIGNED_OUT = (
+    'Zalo đã đăng xuất phiên của tài khoản này (phiên hết hạn, đăng xuất trên điện thoại, hoặc vừa '
+    'đăng nhập Zalo Web/PC ở nơi khác). Bấm Kết nối lại rồi quét mã QR bằng đúng nick này: kết nối '
+    'và các bot đang gắn được giữ nguyên. Máy chạy Naota vừa mất mạng thì bấm Kiểm tra trước.'
+)
+ZALO_NO_SESSION = (
+    'Kết nối Zalo này chưa có phiên đăng nhập trên máy chạy Naota (thư mục phiên trống). Bấm Kết '
+    'nối lại rồi quét mã QR: kết nối và các bot đang gắn được giữ nguyên.'
+)
 
-# Bản tiếng Anh của các câu cố định bên dưới. `_state` và `_engines` vẫn GIỮ câu tiếng Việt
-# (`naota_connections` của bộ não đọc chúng), chỉ lúc trả ra màn hình (`snapshot`,
-# `engines_snapshot`, `check_by_id`) mới chọn theo ngôn ngữ giao diện. Câu có phần động
-# (thiếu quyền gì) mang sẵn `message_en` trong bản ghi.
+# Fixed sentences. The records in `_state` and `_engines` keep the Vietnamese text (the brain's
+# `naota_connections` reads it); only what goes to the screen is translated, via `_EN` below.
+_MSG_SIGNED_OUT = 'Hết phiên đăng nhập - bấm Kết nối lại để đăng nhập lại.'
+_MSG_CANNOT_START = 'Không khởi động được trình kết nối trên máy chạy Naota.'
+_MSG_NO_ANSWER = 'Dịch vụ không phản hồi - có thể do mạng hoặc máy chủ dịch vụ.'
+_MSG_UNKNOWN = 'Lỗi không rõ'
+_MSG_SIGNIN_UNFINISHED = 'Chưa hoàn tất đăng nhập - bấm Kết nối lại để đăng nhập.'
+_MSG_NO_TOOLS = (
+    'Nối được nhưng máy chủ không đưa ra công cụ nào - phiên có thể vừa bị '
+    'máy chủ xoá. Bấm Kiểm tra để nối lại.'
+)
+_MSG_BUSY = 'Đang chạy tool nên chưa ping được - không phải lỗi kết nối.'
+_MSG_NOT_FOUND = 'Không tìm thấy kết nối'
+_MSG_SIGNED_OUT_IN_RUN = 'Hết phiên đăng nhập (phát hiện khi chạy).'
+_MSG_CLAUDE_NOT_SIGNED_IN = 'Chưa đăng nhập Claude Code trên máy này.'
+_MSG_CLAUDE_UNREADABLE = 'Không đọc được thông tin đăng nhập Claude Code.'
+_MSG_CLAUDE_EXPIRED = 'Phiên đăng nhập Claude Code đã hết hạn và không tự làm mới được.'
+_MSG_CHATGPT_MISSING = 'Chưa kết nối ChatGPT (OAuth).'
+_MSG_CLAUDE_TOKEN_EXPIRED = 'Token dài hạn của Claude đã hết hạn.'
+_MSG_STARTING = (
+    'Đang khởi động (lần chạy đầu có thể phải tải gói cài đặt) - chưa phải lỗi. '
+    'Chờ một lát rồi bấm Kiểm tra.'
+)
+_MSG_BROKEN_INSTALL = (
+    'Gói cài đặt của trình kết nối bị thiếu file (cài dở). '
+    'Chờ khoảng hai phút rồi bấm Kiểm tra để Naota dọn bản hỏng và cài lại.'
+)
+_MSG_STALE_NPM_LIST = (
+    'Bộ nhớ đệm npm của trình kết nối còn danh sách phiên bản cũ. '
+    'Bấm Kiểm tra để Naota tải lại danh sách mới.'
+)
+_MSG_COMPOSIO_KEY = (
+    'Composio từ chối consumer key mà Naota đang dùng. Vào Composio For You → Connect my agent, '
+    'lấy key ck_*, nhập vào thẻ Composio trong Naota rồi bấm Kết nối hoặc Kết nối lại. Kết nối '
+    'lại riêng Calendar không thay đổi key này.'
+)
+
+# English for every fixed sentence above. A sentence with a variable part (which permissions
+# are missing) carries its own `message_en` in the record instead.
 _EN = {
-    "Hết phiên đăng nhập - bấm Kết nối lại để đăng nhập lại.":
-        "Signed out - click Reconnect to sign in again.",
-    "Không khởi động được trình kết nối trên máy chạy Naota.":
-        "Could not start the connector on the machine running Naota.",
-    "Dịch vụ không phản hồi - có thể do mạng hoặc máy chủ dịch vụ.":
-        "The service is not responding - possibly the network or the service's server.",
-    "Lỗi không rõ": "Unknown error",
-    "Chưa hoàn tất đăng nhập - bấm Kết nối lại để đăng nhập.":
-        "Sign-in not completed - click Reconnect to sign in.",
-    "Nối được nhưng máy chủ không đưa ra công cụ nào - phiên có thể vừa bị máy chủ xoá. "
-    "Bấm Kiểm tra để nối lại.":
-        "Connected, but the server offers no tools - the session may have just been dropped "
-        "by the server. Click Check to reconnect.",
-    "Đang chạy tool nên chưa ping được - không phải lỗi kết nối.":
-        "A tool is running so it could not be pinged yet - this is not a connection error.",
-    "Không tìm thấy kết nối": "Connection not found",
-    "Hết phiên đăng nhập (phát hiện khi chạy).": "Signed out (detected while running).",
-    "Chưa đăng nhập Claude Code trên máy này.": "Claude Code is not signed in on this machine.",
-    "Không đọc được thông tin đăng nhập Claude Code.": "Could not read the Claude Code sign-in data.",
-    "Phiên đăng nhập Claude Code đã hết hạn và không tự làm mới được.":
-        "The Claude Code session has expired and could not refresh itself.",
-    "Chưa kết nối ChatGPT (OAuth).": "ChatGPT (OAuth) is not connected.",
-    "Token dài hạn của Claude đã hết hạn.": "The long-lived Claude token has expired.",
-    "Đang khởi động (lần chạy đầu có thể phải tải gói cài đặt) - chưa phải lỗi. Chờ một lát rồi "
-    "bấm Kiểm tra.":
-        "Still starting (a first run may be downloading its package) - not an error yet. Wait a "
-        "moment, then click Check.",
-    "Gói cài đặt của trình kết nối bị thiếu file (cài dở). Chờ khoảng hai phút rồi bấm Kiểm tra "
-    "để Naota dọn bản hỏng và cài lại.":
-        "The connector's installed package is missing files (an interrupted install). Wait about "
-        "two minutes, then click Check and Naota removes the broken copy and installs it again.",
-    "Bộ nhớ đệm npm của trình kết nối còn danh sách phiên bản cũ. Bấm Kiểm tra để Naota tải "
-    "lại danh sách mới.":
-        "The connector's npm cache holds an old list of package versions. Click Check and Naota "
-        "fetches a fresh one.",
-    ZALO_SIGNED_OUT:
-        "Zalo signed this account's session out (it ran out, the phone signed it out, or Zalo Web/PC was just signed "
-        "in somewhere else). Click Reconnect and scan the QR code with this same account: the connection and the bots "
-        "on it stay as they are. If the machine running Naota just lost its network, click Check first.",
-    ZALO_NO_SESSION:
-        "This Zalo connection has no saved sign-in on the machine running Naota (its session folder is empty). Click "
-        "Reconnect and scan the QR code: the connection and the bots on it stay as they are.",
-    "Composio từ chối consumer key mà Naota đang dùng. Vào Composio "
-    "For You → Connect my agent, lấy key ck_*, nhập vào thẻ Composio "
-    "trong Naota rồi bấm Kết nối hoặc Kết nối lại. Kết nối lại riêng "
-    "Calendar không thay đổi key này.":
-        "Composio rejected the consumer key Naota is using. In Composio go to "
-        "For You → Connect my agent, get a ck_* key, enter it on the Composio card "
-        "in Naota, then click Connect or Reconnect. Reconnecting only "
-        "Calendar does not change this key.",
+    _MSG_SIGNED_OUT: 'Signed out - click Reconnect to sign in again.',
+    _MSG_CANNOT_START: 'Could not start the connector on the machine running Naota.',
+    _MSG_NO_ANSWER: "The service is not responding - possibly the network or the service's server.",
+    _MSG_UNKNOWN: 'Unknown error',
+    _MSG_SIGNIN_UNFINISHED: 'Sign-in not completed - click Reconnect to sign in.',
+    _MSG_NO_TOOLS: (
+        'Connected, but the server offers no tools - the session may have just been dropped by '
+        'the server. Click Check to reconnect.'
+    ),
+    _MSG_BUSY: 'A tool is running so it could not be pinged yet - this is not a connection error.',
+    _MSG_NOT_FOUND: 'Connection not found',
+    _MSG_SIGNED_OUT_IN_RUN: 'Signed out (detected while running).',
+    _MSG_CLAUDE_NOT_SIGNED_IN: 'Claude Code is not signed in on this machine.',
+    _MSG_CLAUDE_UNREADABLE: 'Could not read the Claude Code sign-in data.',
+    _MSG_CLAUDE_EXPIRED: 'The Claude Code session has expired and could not refresh itself.',
+    _MSG_CHATGPT_MISSING: 'ChatGPT (OAuth) is not connected.',
+    _MSG_CLAUDE_TOKEN_EXPIRED: 'The long-lived Claude token has expired.',
+    _MSG_STARTING: (
+        'Still starting (a first run may be downloading its package) - '
+        'not an error yet. Wait a moment, then click Check.'
+    ),
+    _MSG_BROKEN_INSTALL: (
+        "The connector's installed package is missing files (an interrupted install). "
+        'Wait about two minutes, then click Check and Naota removes the broken copy and '
+        'installs it again.'
+    ),
+    _MSG_STALE_NPM_LIST: (
+        "The connector's npm cache holds an old list of package versions. "
+        'Click Check and Naota fetches a fresh one.'
+    ),
+    ZALO_SIGNED_OUT: (
+        "Zalo signed this account's session out (it ran out, the phone signed it out, or Zalo "
+        'Web/PC was just signed in somewhere else). Click Reconnect and scan the QR code with this '
+        'same account: the connection and the bots on it stay as they are. If the machine running '
+        'Naota just lost its network, click Check first.'
+    ),
+    ZALO_NO_SESSION: (
+        'This Zalo connection has no saved sign-in on the machine running Naota (its session '
+        'folder is empty). Click Reconnect and scan the QR code: the connection and the bots on '
+        'it stay as they are.'
+    ),
+    _MSG_COMPOSIO_KEY: (
+        'Composio rejected the consumer key Naota is using. In Composio go to For You → Connect '
+        'my agent, get a ck_* key, enter it on the Composio card in Naota, then click Connect or '
+        'Reconnect. Reconnecting only Calendar does not change this key.'
+    ),
 }
 
 
-def _hien(rec: dict) -> dict:
-    """Bản ghi cho MÀN HÌNH: `message` theo ngôn ngữ giao diện, bỏ trường phụ `message_en`."""
-    d = dict(rec)
-    d.pop("key_failed", None)          # internal: which key a failed key check was made with
-    en = d.pop("message_en", "")
-    vi = d.get("message") or ""
-    if vi:
+def _for_screen(record: dict) -> dict:
+    """Copy of a record for display: `message` in the interface language, internal fields gone."""
+    shown_rec = dict(record)
+    shown_rec.pop('key_failed', None)  # which key a failed key check used; internal only
+    english = shown_rec.pop('message_en', '')
+    text = shown_rec.get('message') or ''
+    if text:
         import localefmt
-        d["message"] = localefmt.chu(vi, en or _EN.get(vi) or vi)
-    if d.get("expires_at"):
+
+        shown_rec['message'] = localefmt.chu(text, english or _EN.get(text) or text)
+    expires_at = shown_rec.get('expires_at')
+    if expires_at:
         import oauth_expiry
-        d["expiry_note"] = oauth_expiry.card_note(d["expires_at"], bool(d.get("expires_soon")))
-    return d
 
-
-# Thứ tự các nhánh CÓ Ý NGHĨA: auth soi trước (chuỗi 401/unauthorized đặc trưng),
-# spawn trước net (lỗi spawn stdio hay kèm chữ chung chung như "connection closed").
-_AUTH_HINTS = ("unauthorized", "invalid_grant", "oauth session expired",
-               "token expired", "invalid token", "invalid_token", "authentication",
-               "hết phiên đăng nhập")
-_SPAWN_HINTS = ("filenotfounderror", "no such file", "not recognized", "enoent",
-                "spawn", "exited with", "exit code", "notimplementederror")
-_BROKEN_INSTALL_HINTS = ("module_not_found", "cannot find module", "err_module_not_found")
-_NET_HINTS = ("timeout", "timed out", "getaddrinfo", "connection refused",
-              "connecterror", "connectionerror", "ssl", "network", "unreachable",
-              "connection closed", "server disconnected")
-_NET_STATUS = ("502", "503", "504")
+        soon = bool(shown_rec.get('expires_soon'))
+        shown_rec['expiry_note'] = oauth_expiry.card_note(expires_at, soon)
+    return shown_rec
 
 
 def shown(vi: str) -> str:
-    """One of the fixed sentences below in the interface language."""
+    """One of the fixed sentences of this module in the interface language."""
     import localefmt
+
     return localefmt.chu(vi, _EN.get(vi) or vi)
 
 
+# --------------------------------------------------------------------------------------------
+# Error classification
+# --------------------------------------------------------------------------------------------
+# The order of the checks in `classify_error` matters: sign-in words first (they are the most
+# specific), start failures before network ones (a failed stdio start often also says something
+# generic like "connection closed").
+_AUTH_WORDS = (
+    'unauthorized',
+    'invalid_grant',
+    'oauth session expired',
+    'token expired',
+    'invalid token',
+    'invalid_token',
+    'authentication',
+    'hết phiên đăng nhập',
+)
+_START_FAILURE_WORDS = (
+    'filenotfounderror',
+    'no such file',
+    'not recognized',
+    'enoent',
+    'spawn',
+    'exited with',
+    'exit code',
+    'notimplementederror',
+)
+_MISSING_MODULE_WORDS = ('module_not_found', 'cannot find module', 'err_module_not_found')
+_NETWORK_WORDS = (
+    'timeout',
+    'timed out',
+    'getaddrinfo',
+    'connection refused',
+    'connecterror',
+    'connectionerror',
+    'ssl',
+    'network',
+    'unreachable',
+    'connection closed',
+    'server disconnected',
+)
+_GATEWAY_CODES = ('502', '503', '504')
+# What may NOT touch a status code for it to count as one (see `_has_status`).
+_CODE_EDGE = r'[\w/\\.\-]'
+
+
+def _mentions(text: str, words) -> bool:
+    return any(word in text for word in words)
+
+
 def zalo_signed_out(err: str, conn=None) -> str:
-    """The sentence for a personal Zalo connection whose naota-zalo stopped because it is not signed in, else ""."""
-    c = conn or {}
-    if c.get("connector_id") != "zalo" or "not logged in" not in (err or "").lower():
-        return ""
+    """The sentence for a personal Zalo connection whose naota-zalo stopped signed out, else ""."""
+    details = conn or {}
+    if details.get('connector_id') != 'zalo':
+        return ''
+    if 'not logged in' not in (err or '').lower():
+        return ''
     import zalo_login
-    return ZALO_SIGNED_OUT if zalo_login.account_ids(zalo_login.conn_home(c)) else ZALO_NO_SESSION
+
+    has_session = zalo_login.account_ids(zalo_login.conn_home(details))
+    return ZALO_SIGNED_OUT if has_session else ZALO_NO_SESSION
 
 
-def _has_status(low: str, *codes: str) -> bool:
-    """One of these HTTP status codes stands in the error text AS a code, not as digits inside something else.
+def _has_status(text: str, *codes: str) -> bool:
+    """True when one of `codes` appears in the error as an HTTP status, not as digits elsewhere.
 
-    The codes used to be plain substrings. An error text often carries a path, and a path can hold any digits: a
-    missing binary under `/tmp/jt-24013-x/` read as "401", so "could not start" was shown as "sign-in expired, click
-    Reconnect" (found 2026-11-10 through a CI run whose runner pid contained 401; the same happens to a user whose
-    install path does). A code counts only when no letter, digit, path separator, dot, dash or underscore touches it:
-    "HTTP 401", "(401)", "status_code=401" and "401 Unauthorized" still match."""
-    return any(re.search(r"(?<![\w/\\.\-])" + c + r"(?![\w/\\.\-])", low) for c in codes)
+    Plain substring matching once read a pid inside a temp path (`/tmp/jt-24013-x/`) as "401" and
+    told the owner to sign in again when the connector simply could not start. A code counts only
+    when no letter, digit, slash, backslash, dot, dash or underscore sits right next to it, so
+    `HTTP 401`, `(401)`, `status_code=401` and `401 Unauthorized` are all still found.
+    """
+    for code in codes:
+        pattern = f'(?<!{_CODE_EDGE}){code}(?!{_CODE_EDGE})'
+        if re.search(pattern, text):
+            return True
+    return False
 
 
 def _is_npx(conn) -> bool:
-    """The connection runs `npx ...`: only then can Check repair a broken install (npx_cache)."""
+    """The connection is started with `npx ...`; only then can Check repair its install."""
     import npx_cache
-    c = conn or {}
-    return npx_cache.package_specs(c.get("command") or "", c.get("args") or []) is not None
+
+    details = conn or {}
+    specs = npx_cache.package_specs(details.get('command') or '', details.get('args') or [])
+    return specs is not None
+
+
+def _stale_npm_list(text: str, conn) -> bool:
+    """npm trusted an old cached package list and found no version for a range now asked for.
+
+    Only a connection started with `--prefer-offline` gets a fresh fetch on its next start (the
+    failed start already arranged it, npx_cache.want_online); anywhere else ETARGET means the
+    version is really gone.
+    """
+    import npx_cache
+
+    if not npx_cache.stale_metadata(text) or not _is_npx(conn):
+        return False
+    return '--prefer-offline' in ((conn or {}).get('args') or [])
 
 
 def classify_error(err: str, conn=None) -> tuple[str, str]:
-    """Chuỗi lỗi kỹ thuật -> (kind, thông điệp tiếng người).
+    """Technical error text -> (kind, plain sentence).
 
-    kind: auth | install | spawn | net | unknown (check_one adds `starting` for a server still
-    in its first download). Nhóm `auth` là nhóm duy nhất UI gắn hành động
-    (nút Kết nối lại) nên thà bỏ sót (rơi vào unknown) còn hơn bắt nhầm."""
-    low = (err or "").lower()
-    if (conn or {}).get("connector_id") == "composio" and (
-            _has_status(low, "401") or "bearer token rejected" in low):
-        message = ("Composio từ chối consumer key mà Naota đang dùng. Vào Composio "
-                   "For You → Connect my agent, lấy key ck_*, nhập vào thẻ Composio "
-                   "trong Naota rồi bấm Kết nối hoặc Kết nối lại. Kết nối lại riêng "
-                   "Calendar không thay đổi key này.")
-        return "auth", message
-    zalo = zalo_signed_out(err, conn)
-    if zalo:
-        return "auth", zalo
-    if _has_status(low, "401") or any(s in low for s in _AUTH_HINTS):
-        return "auth", "Hết phiên đăng nhập - bấm Kết nối lại để đăng nhập lại."
-    # Node cannot load a module of the connector's own package: an install that was cut short
-    # (see npx_cache). Checked before the generic spawn hints, which would only say "could not
-    # start" and send people looking at the wrong thing.
-    if any(s in low for s in _BROKEN_INSTALL_HINTS) and _is_npx(conn):
-        # "Wait about two minutes": npx_cache leaves a folder touched in the last QUIET_SECONDS
-        # alone (it may still be mid-install), so a Check right away would repair nothing.
-        return "install", ("Gói cài đặt của trình kết nối bị thiếu file (cài dở). Chờ khoảng hai "
-                           "phút rồi bấm Kiểm tra để Naota dọn bản hỏng và cài lại.")
-    # npm trusted an old cached package list (`--prefer-offline`) and found no version for a range the package now
-    # asks for. The failed start already made the next one fetch fresh metadata (npx_cache.want_online).
-    import npx_cache
-    # Only a connection started with `--prefer-offline` gets the fresh start; elsewhere ETARGET means the version is gone.
-    if npx_cache.stale_metadata(low) and _is_npx(conn) and "--prefer-offline" in ((conn or {}).get("args") or []):
-        return "install", ("Bộ nhớ đệm npm của trình kết nối còn danh sách phiên bản cũ. Bấm Kiểm tra để Naota tải "
-                           "lại danh sách mới.")
-    if any(s in low for s in _SPAWN_HINTS):
-        return "spawn", "Không khởi động được trình kết nối trên máy chạy Naota."
-    if _has_status(low, *_NET_STATUS) or any(s in low for s in _NET_HINTS):
-        return "net", "Dịch vụ không phản hồi - có thể do mạng hoặc máy chủ dịch vụ."
-    return "unknown", (err or "Lỗi không rõ").strip()[:160]
+    kind is auth | install | spawn | net | unknown (check_one adds `starting` for a server still in
+    its first download). `auth` is the only kind the page attaches an action to (Reconnect), so a
+    doubtful case is left as unknown rather than sent there.
+    """
+    lowered = (err or '').lower()
+    is_composio = (conn or {}).get('connector_id') == 'composio'
+    if is_composio and (_has_status(lowered, '401') or 'bearer token rejected' in lowered):
+        return 'auth', _MSG_COMPOSIO_KEY
+    zalo_sentence = zalo_signed_out(err, conn)
+    if zalo_sentence:
+        return 'auth', zalo_sentence
+    if _has_status(lowered, '401') or _mentions(lowered, _AUTH_WORDS):
+        return 'auth', _MSG_SIGNED_OUT
+    # Node cannot load a module of the connector's own package: an install cut short (npx_cache).
+    # This goes before the start-failure words, which would only say "could not start".
+    # "Wait about two minutes" because npx_cache leaves a folder touched within QUIET_SECONDS
+    # alone (it may still be installing), so an immediate Check would repair nothing.
+    if _mentions(lowered, _MISSING_MODULE_WORDS) and _is_npx(conn):
+        return 'install', _MSG_BROKEN_INSTALL
+    if _stale_npm_list(lowered, conn):
+        return 'install', _MSG_STALE_NPM_LIST
+    if _mentions(lowered, _START_FAILURE_WORDS):
+        return 'spawn', _MSG_CANNOT_START
+    if _has_status(lowered, *_GATEWAY_CODES) or _mentions(lowered, _NETWORK_WORDS):
+        return 'net', _MSG_NO_ANSWER
+    return 'unknown', (err or _MSG_UNKNOWN).strip()[:160]
 
 
+# --------------------------------------------------------------------------------------------
+# Checking connections
+# --------------------------------------------------------------------------------------------
 def _oauth_facts(oauth_mcp, conn_id) -> tuple:
-    """(signed in, missing scopes) of one OAuth connection. The missing scopes are only asked for when signed in."""
-    if not oauth_mcp.status(conn_id).get("connected"):
+    """(signed in, missing scopes) of an OAuth connection; scopes are only asked when signed in."""
+    state = oauth_mcp.status(conn_id)
+    if not state.get('connected'):
         return False, []
-    return True, list(oauth_mcp.scope_report(conn_id).get("missing") or [])
+    scopes = oauth_mcp.scope_report(conn_id)
+    return True, list(scopes.get('missing') or [])
 
 
-async def check_one(conn, pool=None) -> dict:
-    """Ping MỘT connection, cập nhật _state và trả bản ghi kết quả."""
-    pool = pool or mcp_client.pool
-    rec = {"ok": False, "kind": "", "message": "", "checked_at": time.time(), "tools": 0}
-    # Connection OAuth CHƯA TỪNG có token (đăng nhập bỏ dở giữa chừng) → đỏ với lý do
-    # thật, khỏi dial cho tốn công. Soi TRƯỚC nhánh connector ảo: meta-ads-graph/facebook-
-    # pages cũng là oauth ảo, chưa đăng nhập mà báo xanh là nói dối.
-    if (conn.get("auth") == "oauth"):
-        try:
-            import oauth_mcp
-            # Both calls read the token store: on a worker thread (2026-11-13, see `_loop`).
-            connected, missing = await asyncio.to_thread(_oauth_facts, oauth_mcp, conn["id"])
-            if not connected:
-                rec.update(kind="auth",
-                           message="Chưa hoàn tất đăng nhập - bấm Kết nối lại để đăng nhập.")
-                _state[conn["id"]] = rec
-                return rec
-            # A sign-in Naota cannot renew (Meta's ~60-day token): its end date goes on the card, and the owner is
-            # reminded in the bell before it runs out (oauth_expiry.py).
-            import oauth_expiry
-            rec.update(await oauth_expiry.review(conn["id"], conn.get("label") or "", oauth_mcp))
-            # Đăng nhập rồi nhưng token THIẾU PHẠM VI QUYỀN: tools/list của Google không cần
-            # token nên ping bên dưới vẫn xanh, chỉ tool thật mới chết. Không soi ở đây thì
-            # trang Kết nối nói dối là mọi thứ ổn (vụ Lịch thiếu calendar.events.freebusy).
-            if missing:
-                rec.update(kind="auth",
-                           message="Thiếu quyền: " + ", ".join(oauth_mcp.short_scopes(missing))
-                                   + " - bấm Kết nối lại và tick đủ mọi ô quyền. Google không"
-                                   " hiện ô tick nào (quyền cũ đã cấp) thì gỡ Naota tại"
-                                   " myaccount.google.com/permissions rồi kết nối lại.",
-                           message_en="Missing permissions: "
-                                      + ", ".join(oauth_mcp.short_scopes(missing))
-                                      + " - click Reconnect and tick every permission box. If Google"
-                                      " shows no boxes (old permissions already granted), remove Naota at"
-                                      " myaccount.google.com/permissions and reconnect.")
-                _state[conn["id"]] = rec
-                return rec
-        except Exception:
-            pass
-    # Connector ẢO (không URL, không command, không phải internal): tool do plugin phục vụ (vd
-    # Meta Ads Graph), không có server nào để dial - coi là sống, khỏi báo đỏ oan.
-    #
-    # Connector `internal` (Substack, Botcake) có module Python thật để gọi nên KHÔNG đi lối
-    # này: nó phải được dial như mọi connector khác, không thì đèn sức khoẻ xanh vĩnh viễn kể
-    # cả lúc tool chết hẳn.
-    if not mcp_client.co_server_de_dial(conn):
-        rec["ok"] = True
-        _state[conn["id"]] = rec
-        return rec
-    spec = mcp_client._conn_spec(conn)
+def _missing_scope_texts(scopes: str) -> dict:
+    return {
+        'message': (
+            f'Thiếu quyền: {scopes} - bấm Kết nối lại và tick đủ mọi ô quyền. Google không hiện ô '
+            'tick nào (quyền cũ đã cấp) thì gỡ Naota tại myaccount.google.com/permissions rồi kết '
+            'nối lại.'
+        ),
+        'message_en': (
+            f'Missing permissions: {scopes} - click Reconnect and tick every permission box. If '
+            'Google shows no boxes (old permissions already granted), remove '
+            'Naota at myaccount.google.com/permissions and reconnect.'
+        ),
+    }
+
+
+async def _oauth_verdict(conn, rec: dict) -> bool:
+    """Fill `rec` for an OAuth connection that cannot be green; True when the check ends there.
+
+    Runs before the virtual-connector shortcut: the Meta Ads Graph and Facebook Pages connectors
+    are virtual OAuth ones, and showing them green while never signed in would be a lie.
+    """
     try:
-        spec["headers"].update(await mcp_client._oauth_headers(conn))
-        tools = await asyncio.wait_for(pool.list_tools(spec, fresh=True), timeout=_CHECK_TIMEOUT)
-        rec.update(ok=True, tools=len(tools))
-        # Nối được nhưng hộp công cụ RỖNG thì không được tô xanh. Đèn xanh ghi "Hoạt động
-        # bình thường (0 công cụ)" là câu nói dối tai hại nhất trang này: người dùng tin là
-        # nguồn ổn nên đi tìm lỗi ở chỗ khác, còn bộ não thì đọc `naota_connections` thấy
-        # "ổn" rồi kết luận bừa (vụ: "POS ổn nhưng không có tool nào" - model quay ra
-        # đổ cho brain chưa gắn nguồn). Máy chủ có thật mà không có tool là hỏng, nói thẳng.
-        if not tools:
-            rec.update(ok=False, kind="empty",
-                       message="Nối được nhưng máy chủ không đưa ra công cụ nào - phiên có "
-                               "thể vừa bị máy chủ xoá. Bấm Kiểm tra để nối lại.")
-        # A real call already turned this key down (see `note_key_check`): listing tools proves nothing about the key on
-        # a server that lists them to anyone (Google Maps), so the sweep keeps the red until the key changes or a person
-        # runs Test again and it passes.
-        prev = _state.get(conn["id"]) or {}
-        if rec.get("ok") and prev.get("key_failed") and prev["key_failed"] == _key_sig(conn):
-            rec = dict(prev, checked_at=rec["checked_at"])
-    except Exception as e:
-        # Quá hạn TRONG LÚC phiên đang chạy dở một tool call thật (lên đơn POS, gửi tin): ping
-        # chỉ đang xếp hàng chờ khoá chứ nguồn không hề hỏng. Báo đỏ ở đây là trang Kết nối nói
-        # dối đúng lúc nguồn đang LÀM VIỆC, rồi người dùng đi sửa một thứ không hỏng.
-        timed_out = isinstance(e, (asyncio.TimeoutError, TimeoutError))
-        ban = timed_out and pool.dang_goi_tool(spec)
-        if ban:
-            rec.update(ok=True, kind="ban",
-                       message="Đang chạy tool nên chưa ping được - không phải lỗi kết nối.")
-        elif timed_out and pool.is_starting(spec) and not pool.init_error(spec):
-            # Still in its first handshake, often an `npx -y` / `uvx` download. The process is
-            # left running (the handshake has its own task), so a later check finds it ready.
-            # An earlier handshake of this session that already failed means it is not a first
-            # download: that error is reported instead (the branch below).
-            rec.update(kind="starting",
-                       message="Đang khởi động (lần chạy đầu có thể phải tải gói cài đặt) - chưa "
-                               "phải lỗi. Chờ một lát rồi bấm Kiểm tra.")
-        elif timed_out and pool.init_error(spec):
-            kind, msg = classify_error(pool.init_error(spec), conn)
-            rec.update(kind=kind, message=msg)
-        else:
-            kind, msg = classify_error(f"{type(e).__name__}: {e}", conn)
-            rec.update(kind=kind, message=msg)
-    _state[conn["id"]] = rec
+        import oauth_mcp
+
+        # Both calls read the token store, so they go to a worker thread (2026-11-13, see `_loop`).
+        signed_in, lacking = await asyncio.to_thread(_oauth_facts, oauth_mcp, conn['id'])
+        if not signed_in:
+            # Sign-in abandoned halfway: say so instead of dialling for nothing.
+            rec.update(kind='auth', message=_MSG_SIGNIN_UNFINISHED)
+            return True
+        # A sign-in Naota cannot renew (Meta's ~60-day token) shows its end date on the card, and
+        # the owner hears about it in the bell before it runs out (oauth_expiry.py).
+        import oauth_expiry
+
+        rec.update(await oauth_expiry.review(conn['id'], conn.get('label') or '', oauth_mcp))
+        # Signed in but with too few scopes. Google lists its tools without any token, so the
+        # ping below would be green while every real call fails (the calendar freebusy case).
+        if lacking:
+            names = ', '.join(oauth_mcp.short_scopes(lacking))
+            rec.update(kind='auth', **_missing_scope_texts(names))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _failure_update(exc: BaseException, pool, spec, conn) -> dict:
+    """Fields for a ping that raised `exc`."""
+    timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+    if timed_out:
+        # A timeout while the session runs a real tool (placing an order, sending a message) only
+        # means the ping is queued behind it. Red here would send the owner to fix a working
+        # source at the very moment it is busy working.
+        if pool.dang_goi_tool(spec):
+            return {'ok': True, 'kind': 'ban', 'message': _MSG_BUSY}
+        earlier_error = pool.init_error(spec)
+        if earlier_error:
+            kind, message = classify_error(earlier_error, conn)
+            return {'kind': kind, 'message': message}
+        if pool.is_starting(spec):
+            # Still in its first handshake, often an `npx -y` or `uvx` download. The process keeps
+            # going (the handshake is its own task), so a later check finds it ready. A handshake
+            # that already failed is not a first download, hence the branch above comes first.
+            return {'kind': 'starting', 'message': _MSG_STARTING}
+    kind, message = classify_error(f'{type(exc).__name__}: {exc}', conn)
+    return {'kind': kind, 'message': message}
+
+
+def _blank_record() -> dict:
+    return dict(ok=False, kind='', message='', checked_at=time.time(), tools=0)
+
+
+def _store(conn_id, rec: dict) -> dict:
+    _state[conn_id] = rec
     return rec
 
 
+async def check_one(conn, pool=None) -> dict:
+    """Ping ONE connection, store the result in `_state` and return it."""
+    active = pool or mcp_client.pool
+    conn_id = conn['id']
+    rec = _blank_record()
+    if conn.get('auth') == 'oauth' and await _oauth_verdict(conn, rec):
+        return _store(conn_id, rec)
+    # A virtual connector (no URL, no command, not internal) is served by a plugin and has no
+    # server to dial, so it counts as alive. An `internal` one (Substack, Botcake) has a real
+    # Python module behind it and is dialled like any other, or its light would stay green
+    # even with every tool dead.
+    if not mcp_client.co_server_de_dial(conn):
+        rec.update(ok=True)
+        return _store(conn_id, rec)
+    spec = mcp_client._conn_spec(conn)
+    try:
+        bearer = await mcp_client._oauth_headers(conn)
+        spec['headers'].update(bearer)
+        listing = active.list_tools(spec, fresh=True)
+        tools = await asyncio.wait_for(listing, timeout=_CHECK_TIMEOUT)
+        rec['ok'] = True
+        rec['tools'] = len(tools)
+        # Connected with an EMPTY toolbox is not green. "Working normally (0 tools)" was the most
+        # harmful lie on this page: the owner looked elsewhere for the fault and the brain read
+        # "fine" from naota_connections and blamed something unrelated.
+        if not tools:
+            rec.update(ok=False, kind='empty', message=_MSG_NO_TOOLS)
+        # A real call already refused this key (`note_key_check`). Listing tools proves nothing
+        # about a key on a server that lists them to anyone (Google Maps), so the red stays until
+        # the key changes or a manual Test passes.
+        previous = _state.get(conn_id) or {}
+        failed_with = previous.get('key_failed')
+        if rec.get('ok') and failed_with and failed_with == _key_sig(conn):
+            rec = dict(previous, checked_at=rec['checked_at'])
+    except Exception as exc:
+        rec.update(_failure_update(exc, active, spec, conn))
+    return _store(conn_id, rec)
+
+
+async def _find_connection(conn_id):
+    every = await asyncio.to_thread(mcp_store.resolved, False)
+    return next((item for item in every if item['id'] == conn_id), None)
+
+
 async def check_by_id(conn_id, pool=None) -> dict:
-    """Ép check ngay một connection theo id (nút test trên UI)."""
-    conn = next((c for c in await asyncio.to_thread(mcp_store.resolved, False)
-                 if c["id"] == conn_id), None)
-    if not conn:
-        return _hien({"ok": False, "kind": "unknown", "message": "Không tìm thấy kết nối",
-                      "checked_at": time.time(), "tools": 0})
-    return _hien(await check_one(conn, pool))
+    """Check one connection right now by id (the Test button)."""
+    conn = await _find_connection(conn_id)
+    if conn is None:
+        missing = {
+            'ok': False,
+            'kind': 'unknown',
+            'message': _MSG_NOT_FOUND,
+            'checked_at': time.time(),
+            'tools': 0,
+        }
+        return _for_screen(missing)
+    return _for_screen(await check_one(conn, pool))
 
 
 async def sweep(pool=None) -> int:
-    """Quét mọi connection đang bật. Trả số connection đã check."""
-    n = 0
+    """Check every enabled connection; returns how many were checked."""
+    done = 0
     for conn in await asyncio.to_thread(mcp_store.resolved, True):
         try:
             await check_one(conn, pool)
-            n += 1
-        except Exception as e:   # lỗi 1 connection không được giết cả vòng
-            print(f"[connect health] {conn.get('label')}: {type(e).__name__}: {e}",
-                  file=sys.stderr)
-    return n
+        except Exception as exc:  # one broken connection must not end the round
+            print(
+                f'[connect health] {conn.get("label")}: {type(exc).__name__}: {exc}',
+                file=sys.stderr,
+            )
+            continue
+        done += 1
+    return done
 
 
 def snapshot() -> dict:
-    """Trạng thái hiện có cho GET /connect/health. Connection chưa check thì vắng mặt
-    (UI hiểu là 'chưa rõ' - chấm vàng)."""
-    return {cid: _hien(rec) for cid, rec in _state.items()}
+    """Current state for GET /connect/health.
+
+    A connection not checked yet is simply absent; the page reads that as unknown (yellow dot).
+    """
+    return {conn_id: _for_screen(rec) for conn_id, rec in _state.items()}
 
 
 def forget(conn_id) -> None:
-    """Xoá trạng thái khi connection bị xoá (khỏi hiện ma)."""
+    """Drop the state of a deleted connection so no ghost card lingers."""
     _state.pop(conn_id, None)
 
 
 def _key_sig(conn) -> str:
-    """What a key check vouches for: the connection's own address and credentials. Not an OAuth bearer, which is renewed
-    every hour; a changed key or address gives a new signature, so an old failure never sticks to a new key."""
+    """Fingerprint of what a key check vouches for: the connection's address and credentials.
+
+    An OAuth bearer is left out (it is renewed hourly). A changed key or address gives a new
+    fingerprint, so an old failure never sticks to a new key.
+    """
     import hashlib
-    raw = json.dumps([conn.get("url") or "", conn.get("command") or "", list(conn.get("args") or []),
-                      sorted((conn.get("headers") or {}).items()), sorted((conn.get("env") or {}).items()),
-                      sorted((conn.get("secrets") or {}).items())], default=str, ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def pairs(field):
+        return sorted((conn.get(field) or {}).items())
+
+    parts = [
+        conn.get('url') or '',
+        conn.get('command') or '',
+        list(conn.get('args') or []),
+        pairs('headers'),
+        pairs('env'),
+        pairs('secrets'),
+    ]
+    text = json.dumps(parts, default=str, ensure_ascii=False)
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
 
 
 async def note_key_check(conn_id, res) -> dict | None:
-    """Record what a real call of the connector's `validate` tool said (`mcp_hub.validate_connection`, run by Test and
-    by a manual check). Some servers list their tools to anyone (Google Maps answers tools/list with no key), so the
-    ping alone stays green on a wrong key. A failure of that call is kept as the connection's state, flagged with the
-    key it was made with, and returned for display. A pass clears an earlier failure. Any other outcome (the server
-    could not be reached at all) is left to `check_one`, which tells a network fault from a sign-in one."""
-    conn_id = (conn_id or "").strip()
-    conn = next((c for c in await asyncio.to_thread(mcp_store.resolved, False) if c["id"] == conn_id), None)
-    if not conn:
+    """Record what a real call of the connector's `validate` tool said.
+
+    That call (`mcp_hub.validate_connection`, run by Test and by a manual check) exists because
+    some servers list their tools to anyone, so the ping alone stays green on a wrong key. A
+    failure is stored as the connection's state, tagged with the key it was made with, and
+    returned for display; a pass clears an earlier failure. Any other outcome (server not reached
+    at all) is left to `check_one`, which can tell a network fault from a sign-in one.
+    """
+    conn_id = (conn_id or '').strip()
+    conn = await _find_connection(conn_id)
+    if conn is None:
         return None
-    if (res or {}).get("ok"):
-        if (_state.get(conn_id) or {}).get("key_failed"):
+    outcome = res or {}
+    if outcome.get('ok'):
+        if (_state.get(conn_id) or {}).get('key_failed'):
             _state.pop(conn_id, None)
         return None
-    if (res or {}).get("stage") != "validate":
+    if outcome.get('stage') != 'validate':
         return None
-    msg = str(res.get("error") or "")
-    rec = {"ok": False, "kind": "auth", "message": msg, "message_en": msg, "checked_at": time.time(),
-           "tools": int(res.get("tools") or 0), "key_failed": _key_sig(conn)}
+    error_text = str(res.get('error') or '')
+    rec = {
+        'ok': False,
+        'kind': 'auth',
+        'message': error_text,
+        'message_en': error_text,
+        'checked_at': time.time(),
+        'tools': int(res.get('tools') or 0),
+        'key_failed': _key_sig(conn),
+    }
     _state[conn_id] = rec
-    return _hien(rec)
+    return _for_screen(rec)
 
 
-# ─────────────── Đèn báo não (engine health) ───────────────
-# Não chết thì chính não KHÔNG tự báo được (mọi thông báo thông minh đều đi qua engine),
-# nên tín hiệu phải do server tự thắp: (1) probe hạn token định kỳ trong sweep,
-# (2) cờ phản ứng khi một lượt chạy engine trả lỗi đăng nhập (flag_engine_auth_error).
+# --------------------------------------------------------------------------------------------
+# Engine lights
+# --------------------------------------------------------------------------------------------
+# A dead engine cannot report itself (every smart notice goes through an engine), so the server
+# lights these on its own: (1) a periodic probe of the sign-in state in each round, and (2) a
+# flag raised when a turn comes back with a sign-in error (`flag_engine_auth_error`).
 
-_engines: dict = {}       # name -> {ok, message, source, ts, notified}
-on_engine_down = None     # main.py gắn: async fn(text) gửi Telegram MỘT lần khi não chuyển chết
-# main.py sets it: fn(token_info) when the long-lived Claude token has TOKEN_REMIND_DAYS or fewer days left.
-# Called on every probe in that window; the receiver keeps it to one notice a day.
+# name -> {ok, message, source, ts, notified}
+_engines: dict = {}
+# Hooks main.py fills in.
+# async fn(text): tell the owner once when the engine in use goes down.
+on_engine_down = None
+# fn(token_info): the long-lived Claude token has TOKEN_REMIND_DAYS or fewer days left. Called on
+# every probe inside that window; the receiver keeps it to one notice a day.
 on_claude_token_soon = None
 TOKEN_REMIND_DAYS = 7
-# main.py sets it: fn() run on every probe, for checks of their own (the tokens of extra Claude accounts). Never raises.
+# fn(): extra checks run with every probe (tokens of extra Claude accounts). Never raises.
 on_probe = None
-# main.py sets it: fn() -> the provider id a chat turn runs on right now (MAIN, or the first card of the
-# usage order that can run when MAIN cannot). The light that counts is that card's, see engines_in_use.
+# fn() -> provider id a chat turn would run on right now: MAIN, or the first card of the usage
+# order that can run when MAIN cannot. Its light is the one that counts (engines_in_use).
 chat_route = None
-# main.py sets it: fn() run on a worker thread before every round's probe, for checks slow enough to spawn
-# a CLI. on_probe also runs from request handlers (engine_reconnected), so it must stay quick. Never raises.
+# fn(): run on a worker thread before each round's probe, for checks slow enough to start a CLI.
+# on_probe also runs inside request handlers (engine_reconnected) and must stay quick.
 on_round = None
 
-# Mẫu lỗi đăng nhập trong OUTPUT một lượt chạy engine (vụ: Claude CLI hết phiên,
-# mọi task trả "Failed to authenticate: OAuth session expired and could not be refreshed").
-# Vụ khác: Codex CLI trả "Your access token could not be refreshed because your
-# refresh token was already used. Please log out and sign in again." Không câu nào khớp
-# mẫu cũ, nên đèn không sáng và user chỉ thấy ba bong bóng lỗi khó hiểu liên tiếp - đúng
-# thứ tính năng này sinh ra để tránh. Thêm cả ba cách nói của Codex.
-_ENGINE_AUTH_PATTERNS = ("failed to authenticate", "oauth session expired",
-                         "oauth token has expired", "please run /login",
-                         "api key not found", "not logged in", "invalid api key",
-                         "could not be refreshed", "refresh token was already used",
-                         "log out and sign in again")
+# Sign-in failures as they appear in a turn's output. Claude CLI once failed every task with
+# "Failed to authenticate: OAuth session expired and could not be refreshed"; Codex CLI says
+# "Your access token could not be refreshed because your refresh token was already used. Please
+# log out and sign in again." Neither matched the first list, so no light came on and the owner
+# only saw a row of puzzling error bubbles. Hence the Codex wordings too.
+_ENGINE_AUTH_PATTERNS = (
+    'failed to authenticate',
+    'oauth session expired',
+    'oauth token has expired',
+    'please run /login',
+    'api key not found',
+    'not logged in',
+    'invalid api key',
+    'could not be refreshed',
+    'refresh token was already used',
+    'log out and sign in again',
+)
 
-# Việc người dùng CẦN LÀM khi một bộ não hỏng. Mọi đường đều dẫn về trang Models: đó là chỗ
-# kết nối duy nhất giờ đây, kể cả Claude (trước đây phải mở terminal gõ /login - hướng dẫn đó
-# đã sai và từng làm người dùng đi nhầm đường).
-ENGINE_FIX = {
-    "claude": "Vào trang Models để kết nối lại.",
-    "codex": "Vào trang Models để kết nối lại ChatGPT.",
+# What the owner has to do, as (Vietnamese, English). Every path leads to the Models page, which
+# is the only place to connect now (Claude once said to type /login in a terminal, which sent
+# people the wrong way).
+_ENGINE_FIX_STEPS = {
+    'claude': ('Vào trang Models để kết nối lại.', 'Go to the Models page to reconnect.'),
+    'codex': (
+        'Vào trang Models để kết nối lại ChatGPT.',
+        'Go to the Models page to reconnect ChatGPT.',
+    ),
 }
-ENGINE_FIX_DEFAULT = "Vào trang Models để kết nối và sử dụng Naota."
-ENGINE_FIX_EN = {
-    "claude": "Go to the Models page to reconnect.",
-    "codex": "Go to the Models page to reconnect ChatGPT.",
-}
-ENGINE_FIX_DEFAULT_EN = "Go to the Models page to connect and use Naota."
+_ENGINE_FIX_FALLBACK = (
+    'Vào trang Models để kết nối và sử dụng Naota.',
+    'Go to the Models page to connect and use Naota.',
+)
 
-
-_ENGINE_NOTICE_FILE = "engine_down_notified.json"   # in STATE_DIR
+_NOTICE_FILE_NAME = 'engine_down_notified.json'  # in STATE_DIR
 _notice_lock = threading.Lock()
 
 
-def _engine_notice_path():
+def _notice_file() -> Path:
     import config
-    return Path(config.STATE_DIR) / _ENGINE_NOTICE_FILE
+
+    return Path(config.STATE_DIR) / _NOTICE_FILE_NAME
 
 
 def _engine_notified_saved() -> dict:
-    """{engine name: time} of the down notices already sent and not yet followed by a recovery. Kept on disk
-    so a restart while an engine is still down does not send the same "Naota is not usable" notice again."""
+    """{engine: time} of down notices sent and not yet followed by a recovery.
+
+    Kept on disk so a restart while an engine is still down does not repeat the same
+    "Naota is not usable" notice.
+    """
     try:
-        d = json.loads(_engine_notice_path().read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        saved = json.loads(_notice_file().read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
+    return saved if isinstance(saved, dict) else {}
 
 
-def _engine_notified_set(name: str, on: bool) -> None:
-    # Under a lock and written whole (2026-11-13): the periodic probe now runs on a worker thread while a chat turn
-    # can report an engine on the event loop, and a half-written file read by the other one would send the same
-    # "Naota is not usable" notice twice.
+def _remember_notice(name: str, on: bool) -> None:
+    # The periodic probe runs on a worker thread while a chat turn may report an engine on the
+    # loop. One of them reading a half-written file would send the notice twice, hence the lock
+    # and the whole-file replace (2026-11-13).
     with _notice_lock:
-        d = _engine_notified_saved()
-        if bool(d.get(name)) == on:
+        saved = _engine_notified_saved()
+        if bool(saved.get(name)) == on:
             return
         if on:
-            d[name] = time.time()
+            saved[name] = time.time()
         else:
-            d.pop(name, None)
+            saved.pop(name, None)
+        target = _notice_file()
+        scratch = target.with_name(target.name + '.tmp')
         try:
-            path = _engine_notice_path()
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(d), encoding="utf-8")
-            os.replace(tmp, path)
-        except OSError as e:
-            print(f"[engine health] cannot save notice state: {e}", file=sys.stderr)
+            scratch.write_text(json.dumps(saved), encoding='utf-8')
+            os.replace(scratch, target)
+        except OSError as exc:
+            print(f'[engine health] cannot save notice state: {exc}', file=sys.stderr)
 
 
 def looks_like_error_line(text) -> bool:
-    """A result short enough to be an error line rather than an answer. A real sign-in failure comes back as
-    one short line ("Invalid API key · Please run /login"); an answer that merely mentions those words is longer."""
-    t = str(text or "").strip()
-    return bool(t) and len(t) <= 300 and t.count("\n") <= 2
+    """Short enough to be an error line rather than an answer.
+
+    A real sign-in failure is one short line ("Invalid API key · Please run /login"); an answer
+    that merely mentions those words is longer.
+    """
+    stripped = str(text or '').strip()
+    if not stripped or len(stripped) > 300:
+        return False
+    return stripped.count('\n') <= 2
 
 
-def _set_engine(name, ok, message="", source="probe"):
-    prev = _engines.get(name) or {}
-    rec = {"ok": ok, "message": message, "source": source, "ts": time.time(),
-           "notified": bool(prev.get("notified")) or bool(_engine_notified_saved().get(name))}
+def _engine_down_text(name: str, message: str) -> str:
+    import localefmt
+
+    fix_vi, fix_en = _ENGINE_FIX_STEPS.get(name, _ENGINE_FIX_FALLBACK)
+    # Told from the owner's side: one fact (Naota cannot be used yet) and one thing to do. The
+    # engine name goes in brackets at the end for whoever wants to look it up.
+    vietnamese = (
+        f'⚠ Naota chưa dùng được: chưa kết nối được Model AI. {fix_vi} '
+        f'(chi tiết: {name} - {message})'
+    )
+    english = (
+        f'⚠ Naota is not usable yet: no AI model is connected. {fix_en} '
+        f'(details: {name} - {_EN.get(message) or message})'
+    )
+    return localefmt.chu(vietnamese, english)
+
+
+def _set_engine(name, ok, message='', source='probe'):
+    previous = _engines.get(name) or {}
+    already_told = bool(previous.get('notified')) or bool(_engine_notified_saved().get(name))
+    light = {'ok': ok, 'message': message, 'source': source, 'ts': time.time()}
     if ok:
-        rec["notified"] = False   # hồi sinh → lần chết sau lại được báo
-        _engine_notified_set(name, False)
-    _engines[name] = rec
-    if not ok and not rec["notified"] and on_engine_down:
-        # Chỉ báo Telegram khi bộ não này ĐANG là Main Model. Đèn của bộ não khác (vd lượt
-        # chạy việc nền bằng Claude phát hiện mất đăng nhập trên máy Main Codex) vẫn được
-        # ghi lại, nhưng câu "Naota chưa dùng được" là SAI với người dùng đó - việc nền đã
-        # tự chạy tiếp bằng bộ não chat (_FallbackChain).
-        try:
-            if name not in engines_in_use():
-                return
-        except Exception:
-            pass
-        rec["notified"] = True
-        _engine_notified_set(name, True)
-        try:
-            # Nói theo góc NGƯỜI DÙNG: với họ chỉ có một sự thật là chưa dùng được Naota,
-            # và một việc phải làm. Tên engine để trong ngoặc cho ai cần đi tra, không đặt
-            # lên đầu câu.
-            import localefmt
-            coro = on_engine_down(localefmt.chu(
-                "⚠ Naota chưa dùng được: chưa kết nối được Model AI. "
-                + ENGINE_FIX.get(name, ENGINE_FIX_DEFAULT)
-                + f" (chi tiết: {name} - {message})",
-                "⚠ Naota is not usable yet: no AI model is connected. "
-                + ENGINE_FIX_EN.get(name, ENGINE_FIX_DEFAULT_EN)
-                + f" (details: {name} - {_EN.get(message) or message})"))
-            if asyncio.iscoroutine(coro):
-                _send(coro)
-        except Exception as e:
-            print(f"[engine health] notify lỗi: {e}", file=sys.stderr)
+        # Back alive: the next failure may be reported again.
+        light['notified'] = False
+        _remember_notice(name, False)
+    else:
+        light['notified'] = already_told
+    _engines[name] = light
+    if ok or light['notified'] or not on_engine_down:
+        return
+    # Only the engine in use gets a notice. Another engine's light (say a background turn on
+    # Claude losing its sign-in on a machine whose MAIN is Codex) is still recorded, but telling
+    # that owner "Naota is not usable" would be false: background work has already moved on to
+    # the chat engine (_FallbackChain).
+    try:
+        if name not in engines_in_use():
+            return
+    except Exception:
+        pass
+    light['notified'] = True
+    _remember_notice(name, True)
+    try:
+        coro = on_engine_down(_engine_down_text(name, message))
+        if asyncio.iscoroutine(coro):
+            _send(coro)
+    except Exception as exc:
+        print(f'[engine health] notify lỗi: {exc}', file=sys.stderr)
 
 
-def _send(coro) -> None:
-    """Start the owner notice. `_set_engine` runs on the event loop for a chat turn and on a worker thread for the
-    periodic probe (`_loop`), and only the loop can start a coroutine: from a thread it is handed to the loop that
-    `start()` saw."""
+def _on_a_loop() -> bool:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        if _main_loop is not None and not _main_loop.is_closed():
-            asyncio.run_coroutine_threadsafe(coro, _main_loop)
-        else:
-            coro.close()
-            print("[engine health] notice not sent: no event loop to send it from", file=sys.stderr)
+        return False
+    return True
+
+
+def _send(coro) -> None:
+    """Start the owner notice from wherever `_set_engine` happens to run.
+
+    A chat turn calls it on the event loop, the periodic probe (`_loop`) on a worker thread, and
+    only a loop can start a coroutine, so from a thread it goes to the loop `start()` saw.
+    """
+    if _on_a_loop():
+        asyncio.ensure_future(coro)
         return
-    asyncio.ensure_future(coro)
+    target = _main_loop
+    if target is not None and not target.is_closed():
+        asyncio.run_coroutine_threadsafe(coro, target)
+        return
+    coro.close()
+    print('[engine health] notice not sent: no event loop to send it from', file=sys.stderr)
 
 
 def flag_engine_auth_error(name, raw) -> bool:
-    """Gọi từ engine khi một lượt chạy kết thúc: text khớp mẫu lỗi đăng nhập thì bật đèn đỏ.
-    Trả True nếu đã bật (caller khỏi phân tích lại).
+    """End-of-turn hook of an engine: a sign-in error lights the red light. True when it did.
 
-    Only a short error line counts (`looks_like_error_line`). The engine passes the result of every turn, so
-    a normal answer that quoted "not logged in" or "invalid api key" used to light the red light and tell the owner
-    that Naota is not usable. The check lives here, not in the engine: `claude_sdk_engine.py` is part of the pinned
-    improvement profile (`improvement_claude.PROFILE_SOURCES`)."""
+    Only a short error line counts (`looks_like_error_line`): every turn's result passes through
+    here, and a normal answer that happened to quote "not logged in" once told the owner Naota was
+    unusable. The check lives here, not in the engine, because `claude_sdk_engine.py` belongs to
+    the pinned improvement profile (`improvement_claude.PROFILE_SOURCES`).
+    """
     if not looks_like_error_line(raw):
         return False
-    low = (raw or "").lower()
-    if not any(p in low for p in _ENGINE_AUTH_PATTERNS):
+    if not _mentions((raw or '').lower(), _ENGINE_AUTH_PATTERNS):
         return False
-    if name == "claude":
-        # The machine's login ran this turn with the long-lived token as backup (claude_auth.login_first):
-        # the token takes the next turns, chat and background alike, so the light stays green.
+    if name == 'claude':
+        # The machine's login ran this turn with the long-lived token as backup
+        # (claude_auth.login_first). The token carries the next turns, so the light stays green.
         try:
             import claude_auth
+
             if claude_auth.note_login_failed(claim=False):
-                print("[engine health] Claude Code's login is gone: the long-lived token takes over", file=sys.stderr)
+                print(
+                    "[engine health] Claude Code's login is gone: the long-lived token takes over",
+                    file=sys.stderr,
+                )
                 return True
-        except Exception as e:  # noqa: BLE001 - the light below still tells the owner
-            print(f"[engine health] login to token: {type(e).__name__}: {e}", file=sys.stderr)
-    _set_engine(name, False, "Hết phiên đăng nhập (phát hiện khi chạy).", "run")
+        except Exception as exc:  # noqa: BLE001 - the light below still tells the owner
+            print(f'[engine health] login to token: {type(exc).__name__}: {exc}', file=sys.stderr)
+    _set_engine(name, False, _MSG_SIGNED_OUT_IN_RUN, 'run')
     return True
 
 
 def engine_run_ok(name) -> None:
-    """Một lượt chạy thành công → não sống, tắt đèn (rẻ, chỉ ghi khi đang đỏ)."""
-    rec = _engines.get(name)
-    if rec and not rec.get("ok"):
-        _set_engine(name, True, "", "run")
+    """A turn succeeded, so the engine is alive. Only writes when the light was red."""
+    current = _engines.get(name)
+    if current and not current.get('ok'):
+        _set_engine(name, True, '', 'run')
 
 
 def _mac_keychain_creds() -> tuple[dict | None, bool]:
-    """macOS: Claude Code KHÔNG ghi ~/.claude/.credentials.json mà cất OAuth trong Keychain
-    (generic password, service 'Claude Code-credentials'). Đọc CHỈ-ĐỌC qua CLI `security`.
-    Trả (creds, known): known=False = KHÔNG XÁC ĐỊNH ĐƯỢC (security bị chặn/treo/JSON hỏng)
-    - caller phải coi như não sống, thà bỏ sót còn hơn báo đỏ oan (vụ trên Mac: banner
-    'mất đăng nhập' treo vĩnh viễn dù đã đăng nhập)."""
-    import json as _json
-    import subprocess
+    """macOS keeps Claude Code's OAuth in the Keychain, not in ~/.claude/.credentials.json.
+
+    Read-only, through the `security` CLI. Returns (creds, known). known=False means nothing could
+    be concluded (security blocked, hung, bad JSON), and the caller then treats the engine as
+    alive: a missed light beats a red banner that never goes away on a Mac that is signed in.
+    """
     try:
         import winproc
-        r = subprocess.run(
-            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            capture_output=True, text=True, timeout=5, creationflags=winproc.no_window())
+
+        done = subprocess.run(
+            ['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=winproc.no_window(),
+        )
     except Exception:
         return None, False
-    if r.returncode != 0:
-        # errSecItemNotFound: keychain khẳng định KHÔNG có item → thật sự chưa đăng nhập.
-        if "could not be found" in (r.stderr or "").lower():
-            return None, True
-        return None, False   # bị từ chối quyền / lỗi lạ → không kết luận
-    try:
-        return _json.loads(r.stdout.strip()), True
-    except Exception:
-        return None, False
+    if done.returncode == 0:
+        try:
+            return json.loads(done.stdout.strip()), True
+        except Exception:
+            return None, False
+    # errSecItemNotFound: the Keychain is sure there is no item, so truly not signed in. Any other
+    # failure (permission refused, something odd) proves nothing.
+    certain_absent = 'could not be found' in (done.stderr or '').lower()
+    return None, certain_absent
 
 
 def probe_claude_credentials(path=None) -> tuple[bool, str]:
-    """Đọc hạn token Claude CLI (~/.claude/.credentials.json; macOS rơi về Keychain).
-    CHỈ ĐỌC - tuyệt đối không tự refresh (tự refresh làm user bị đăng xuất, xem bài học cũ).
-    Có refreshToken → CLI tự làm mới được, coi là sống dù access token đã quá hạn."""
-    from pathlib import Path
-    p = Path(path) if path else Path.home() / ".claude" / ".credentials.json"
-    data = None
+    """Is the Claude CLI sign-in usable? Reads ~/.claude/.credentials.json (the Keychain on macOS).
+
+    READ ONLY: never refresh here, a refresh from outside signs the user out. A refresh token
+    means the CLI renews itself, so that counts as alive even with an expired access token.
+    """
+    cred_path = Path(path) if path else Path.home() / '.claude' / '.credentials.json'
     try:
-        import json as _json
-        data = _json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(cred_path.read_text(encoding='utf-8'))
     except FileNotFoundError:
-        if sys.platform == "darwin":
-            creds, known = _mac_keychain_creds()
-            if not known:
-                return True, ""   # không xác định được → coi là sống; đèn do lượt chạy thật lo
-            if not creds:
-                return False, "Chưa đăng nhập Claude Code trên máy này."
-            data = creds
-        else:
-            return False, "Chưa đăng nhập Claude Code trên máy này."
+        if sys.platform != 'darwin':
+            return False, _MSG_CLAUDE_NOT_SIGNED_IN
+        data, known = _mac_keychain_creds()
+        if not known:
+            # Nothing to conclude: treat as alive and let a real turn light the lamp if needed.
+            return True, ''
+        if not data:
+            return False, _MSG_CLAUDE_NOT_SIGNED_IN
     except Exception:
-        return False, "Không đọc được thông tin đăng nhập Claude Code."
-    oa = (data or {}).get("claudeAiOauth") or {}
-    if not oa:
-        return False, "Chưa đăng nhập Claude Code trên máy này."
-    if oa.get("refreshToken"):
-        return True, ""
-    exp = oa.get("expiresAt") or 0
-    if exp / 1000 > time.time():
-        return True, ""
-    return False, "Phiên đăng nhập Claude Code đã hết hạn và không tự làm mới được."
+        return False, _MSG_CLAUDE_UNREADABLE
+    oauth = (data or {}).get('claudeAiOauth') or {}
+    if not oauth:
+        return False, _MSG_CLAUDE_NOT_SIGNED_IN
+    if oauth.get('refreshToken'):
+        return True, ''
+    expires_ms = oauth.get('expiresAt') or 0
+    if expires_ms / 1000 > time.time():
+        return True, ''
+    return False, _MSG_CLAUDE_EXPIRED
 
 
-# Provider nào có "phiên đăng nhập CLI" để mà mất. Các provider API (openrouter, openai,
-# anthropic-api, gemini) chạy bằng API key: key sai thì lượt chạy báo lỗi ngay tại chỗ,
-# không có phiên nào hết hạn ngầm, nên chúng KHÔNG có đèn báo não.
-_PROVIDER_ENGINE = {"anthropic-cli": "claude", "openai-oauth": "codex",
-                    "grok-cli": "grok-cli"}
+# Providers that have a CLI sign-in to lose. The API providers (openrouter, openai, anthropic-api,
+# gemini...) run on a key: a wrong key fails right in the turn and nothing expires silently, so
+# they have no engine light.
+_PROVIDER_ENGINE = {'anthropic-cli': 'claude', 'openai-oauth': 'codex', 'grok-cli': 'grok-cli'}
 
 
 def engines_in_use() -> set:
-    """Tên đèn của bộ não MAIN MODEL - thứ DUY NHẤT banner 'Chưa kết nối Model AI' nói về.
+    """Light names of the engine a chat turn runs on: the only thing the banner talks about.
 
-    Model việc nền KHÔNG soi ở đây nữa. Việc nền có _FallbackChain:
-    Claude không sẵn sàng thì nó tự chạy bằng chính bộ não chat - tức 'model việc nền
-    chưa đăng nhập' KHÔNG còn nghĩa là 'Naota chưa dùng được'. Trong khi đó banner đọc
-    đúng nghĩa đen như vậy, và trong một ngày đã hai lần bắt oan máy Main Model
-    Codex chỉ vì cấu hình việc nền còn trỏ một model Claude (bản đầu lọc mỗi ca
-    'anthropic-cli + model rỗng' của nút Về mặc định - vẫn sót ca chọn hẳn haiku theo
-    gợi ý 'model rẻ đỡ hạn mức' của chính UI). Sức khoẻ việc nền có chỗ riêng của nó:
-    thẻ Model việc nền ở trang Models.
+    The background model is not looked at. Background work has _FallbackChain, so a signed-out
+    background model does NOT mean Naota is unusable, while the banner says exactly that; it once
+    flagged a Codex machine twice in a day just because the background setting still named a
+    Claude model. Background health has its own card on the Models page.
 
-    2026-12-03: the card a chat turn RUNS on, not the card saved as MAIN (`chat_route`). A machine with OpenRouter
-    connected and Claude Code installed but never signed in had Claude Code as MAIN (the app's default): the bar said
-    "No AI model connected" and the owner was told Naota was not usable, while every turn ran on OpenRouter. The light
-    now means what the bar says: no card can take a chat turn."""
+    Since 2026-12-03 it is the card a chat turn RUNS on (`chat_route`), not the card saved as
+    MAIN: a machine with OpenRouter connected and Claude Code installed but never signed in kept
+    the default MAIN of Claude Code, and the owner was told Naota was unusable while every turn
+    ran on OpenRouter. The light now means what the bar says: no card can take a chat turn.
+    """
     try:
-        import config as _cfg
-        m = (_cfg.read_settings().get("model") or {})
+        import config
+
+        model_cfg = config.read_settings().get('model') or {}
     except Exception:
-        return {"claude"}
-    prov = (m.get("main") or {}).get("provider") or "anthropic-cli"
+        return {'claude'}
+    provider = (model_cfg.get('main') or {}).get('provider') or 'anthropic-cli'
     if chat_route:
         try:
-            prov = chat_route() or prov
-        except Exception as e:  # noqa: BLE001 - MAIN then decides, as before
-            print(f"[engine health] chat route: {type(e).__name__}: {e}", file=sys.stderr)
-    return {_PROVIDER_ENGINE[prov]} if prov in _PROVIDER_ENGINE else set()
+            provider = chat_route() or provider
+        except Exception as exc:  # noqa: BLE001 - MAIN decides then, as before
+            print(f'[engine health] chat route: {type(exc).__name__}: {exc}', file=sys.stderr)
+    engine = _PROVIDER_ENGINE.get(provider)
+    return {engine} if engine else set()
+
+
+def _red_from_a_run(name: str) -> bool:
+    """The light is red because a real turn failed; a probe must not paint it green."""
+    current = _engines.get(name) or {}
+    return current.get('source') == 'run' and not current.get('ok')
+
+
+def _probe_codex() -> None:
+    # Reading the settings only (is there a token?), no network, so a flaky line cannot paint
+    # it red. Before this probe existed, disconnecting ChatGPT showed no banner at all.
+    try:
+        import openai_oauth
+
+        connected = bool(openai_oauth.status().get('connected'))
+        if connected and _red_from_a_run('codex'):
+            return
+        _set_engine('codex', connected, '' if connected else _MSG_CHATGPT_MISSING, 'probe')
+    except Exception:
+        pass
+
+
+def _remind_token_end(token_state: dict) -> None:
+    """Anthropic ends the long-lived token after a year and only a new sign-in makes another, so
+    the owner hears it in the bell a week ahead and the bots never stop over it."""
+    if not token_state.get('expires_at'):
+        return
+    # A days_left that is not a number raises here on purpose: the caller then falls back to the
+    # login file, as it always has.
+    if int(token_state.get('days_left', 999)) > TOKEN_REMIND_DAYS or not on_claude_token_soon:
+        return
+    try:
+        on_claude_token_soon(token_state)
+    except Exception as exc:  # noqa: BLE001 - a missed reminder never touches the light
+        print(f'[engine health] token reminder: {type(exc).__name__}: {exc}', file=sys.stderr)
+
+
+def _claude_state() -> tuple[bool, str]:
+    # Claude Code on an API KEY (chosen on the Models page) has no CLI sign-in to lose. Probing the
+    # login file then looks in the wrong place; it once kept the banner up on a machine with a
+    # perfectly good key. A wrong key is caught by the turn itself, like any API provider.
+    try:
+        import claude_auth
+
+        auth_mode = claude_auth.che_do()
+        if auth_mode == claude_auth.API_KEY and claude_auth.api_key():
+            return True, ''
+        if auth_mode == claude_auth.TOKEN and claude_auth.oauth_token():
+            # A long-lived token has no login file; it holds until its year is up. One Anthropic
+            # refuses earlier is caught by the run (flag_engine_auth_error).
+            token_state = claude_auth.token_info()
+            if token_state.get('expired'):
+                return False, _MSG_CLAUDE_TOKEN_EXPIRED
+            _remind_token_end(token_state)
+            return True, ''
+        return probe_claude_credentials()
+    except Exception:
+        return probe_claude_credentials()
 
 
 def probe_engines() -> None:
-    """Probe định kỳ (gọi trong sweep). Chỉ soi bộ não người dùng đang giao việc, và
-    XOÁ đèn của bộ não không còn được giao việc nữa.
+    """Periodic probe (each round): look only at the engine in use, and DROP the other lights.
 
-    Xoá là phần quan trọng: _engines nằm trong RAM và không ai dọn, nên đèn đỏ thắp hồi
-    Claude còn là Main Model sẽ treo vĩnh viễn sau khi người dùng đổi sang OpenRouter -
-    đúng lỗi khách gặp (banner đỏ 'bộ não claude mất đăng nhập' trên máy chưa từng cài
-    Claude). Đèn do lượt chạy bật (source=run) không bị probe đè sang xanh - lỗi lúc
-    chạy là bằng chứng mạnh hơn suy đoán từ file token."""
+    Dropping matters: `_engines` lives in memory and nobody else clears it, so a red light from
+    when Claude was MAIN would hang forever after a switch to OpenRouter, which is exactly what a
+    customer saw on a machine that never had Claude. A light raised by a run (source=run) is not
+    turned green by a probe: a failed run is stronger evidence than a token file.
+    """
     if on_probe:
         try:
             on_probe()
-        except Exception as e:  # noqa: BLE001 - a side check never touches the lights
-            print(f"[engine health] probe hook: {type(e).__name__}: {e}", file=sys.stderr)
-    live = engines_in_use()
-    for name in [n for n in _engines if n not in live]:
-        _engines.pop(name, None)
-    # Đèn Codex (Main Model là gói ChatGPT): trước đây đèn này KHÔNG TỒN TẠI - không
-    # probe, và flag_engine_auth_error("codex") không có ai gọi - nên ngắt ChatGPT thật
-    # cũng không banner nào báo. Probe rẻ: status() chỉ đọc settings (có token hay không),
-    # không gọi mạng, nên không có ca báo đỏ oan vì mạng chập chờn.
-    if "codex" in live:
-        try:
-            import openai_oauth
-            ok = bool(openai_oauth.status().get("connected"))
-            cur = _engines.get("codex") or {}
-            if not (ok and cur.get("source") == "run" and not cur.get("ok")):
-                _set_engine("codex", ok,
-                            "" if ok else "Chưa kết nối ChatGPT (OAuth).", "probe")
-        except Exception:
-            pass
-    if "claude" not in live:
+        except Exception as exc:  # noqa: BLE001 - a side check never touches the lights
+            print(f'[engine health] probe hook: {type(exc).__name__}: {exc}', file=sys.stderr)
+    in_use = engines_in_use()
+    for stale in [name for name in _engines if name not in in_use]:
+        _engines.pop(stale, None)
+    if 'codex' in in_use:
+        _probe_codex()
+    if 'claude' not in in_use:
         return
-    # Gói Claude Code chạy bằng API KEY (chọn ở trang Models) thì không có "phiên đăng nhập
-    # CLI" nào để mà mất - probe file token lúc này là soi nhầm chỗ, và nó từng làm banner
-    # 'chưa kết nối' treo mãi trên máy đã dán key đầy đủ. Key sai thì lượt chạy báo tại chỗ
-    # (flag_engine_auth_error có mẫu "invalid api key"), giống mọi provider API khác.
-    try:
-        import claude_auth
-        mode = claude_auth.che_do()
-        if mode == claude_auth.API_KEY and claude_auth.api_key():
-            ok, msg = True, ""
-        elif mode == claude_auth.TOKEN and claude_auth.oauth_token():
-            # A long-lived token has no login file to read; it is good until its year is up. A token
-            # Anthropic refused before then is caught by the run itself (flag_engine_auth_error).
-            info = claude_auth.token_info()
-            ok = not info.get("expired")
-            msg = "" if ok else "Token dài hạn của Claude đã hết hạn."
-            # Anthropic ends the token after a year and only a new sign-in makes another: a week before, the owner
-            # hears it in the bell, so the bots never stop over it.
-            if ok and info.get("expires_at") and int(info.get("days_left", 999)) <= TOKEN_REMIND_DAYS \
-                    and on_claude_token_soon:
-                try:
-                    on_claude_token_soon(info)
-                except Exception as e:  # noqa: BLE001 - a missed reminder never touches the light
-                    print(f"[engine health] token reminder: {type(e).__name__}: {e}", file=sys.stderr)
-        else:
-            ok, msg = probe_claude_credentials()
-    except Exception:
-        ok, msg = probe_claude_credentials()
-    cur = _engines.get("claude") or {}
-    if ok and cur.get("source") == "run" and not cur.get("ok"):
-        return   # đèn đỏ do lượt chạy thật - chờ engine_run_ok tắt, probe không đè
-    _set_engine("claude", ok, msg, "probe")
+    ok, message = _claude_state()
+    if ok and _red_from_a_run('claude'):
+        # Red from a real run: engine_run_ok turns it off, the probe does not.
+        return
+    _set_engine('claude', ok, message, 'probe')
 
 
 def engine_reconnected(name) -> None:
-    """Người dùng vừa đăng nhập lại / đổi cấu hình bộ não này ở trang Models: mọi bằng
-    chứng cũ (kể cả đèn đỏ do lượt chạy bật) đã lỗi thời, xoá đi rồi probe lại ngay.
+    """The owner just signed in again or changed this engine on the Models page.
 
-    Không có hàm này thì banner 'chưa kết nối Model AI' treo thêm tới 10 phút sau khi
-    người dùng ĐÃ kết nối xong (probe chỉ chạy mỗi HEALTH_INTERVAL), và đèn đỏ
-    source=run còn treo vô hạn vì probe không được đè nó."""
+    All earlier evidence is stale, the red light of a run included, so it is dropped and the
+    probe runs at once. Without this the banner stayed up to ten minutes after a successful
+    connect (the probe only runs each HEALTH_INTERVAL), and a run's red light forever.
+    """
     _engines.pop(name, None)
     try:
         probe_engines()
-    except Exception as e:
-        print(f"[engine health] probe sau kết nối lỗi: {e}", file=sys.stderr)
+    except Exception as exc:
+        print(f'[engine health] probe sau kết nối lỗi: {exc}', file=sys.stderr)
 
 
 def engines_snapshot() -> dict:
-    """Lọc lại theo bộ não ĐANG dùng ngay lúc hỏi, không chờ vòng quét kế tiếp.
+    """Lights of the engine in use at the moment of asking, without waiting for the next round.
 
-    probe_engines() cũng dọn, nhưng nó chạy mỗi HEALTH_INTERVAL (10 phút): đổi Main Model
-    xong mà banner đỏ còn treo thêm 10 phút thì người dùng tưởng đổi không ăn. read_settings
-    có cache theo mtime nên lọc ở đây gần như không tốn gì."""
-    live = engines_in_use()
-    return {n: _hien(r) for n, r in _engines.items() if n in live}
+    probe_engines cleans up too, but only every ten minutes; a banner that stays red that long
+    after switching MAIN makes the switch look broken. read_settings is cached by mtime, so
+    filtering here costs next to nothing.
+    """
+    in_use = engines_in_use()
+    return {name: _for_screen(rec) for name, rec in _engines.items() if name in in_use}
 
 
 async def _loop():
     await asyncio.sleep(_STARTUP_DELAY)
-    first = True
+    first_round = True
     while True:
         try:
-            # 2026-11-13: the probe reads the sign-in files and the notice state, and the rounds below read the
-            # connection store, the token store and the smoke state. All of it ran on the event loop, and the
-            # first round starts 25 s after a restart, when the disk is busiest: GET /health/loop on the owner's
-            # VPS named this module among the five that froze the server. Now on worker threads.
+            # Everything below reads files (sign-in files, notice state, connection and token
+            # stores, smoke state), and the first round lands 25 s after a restart when the disk
+            # is busiest. On the loop this froze the server (GET /health/loop named this module,
+            # 2026-11-13), so it all runs on worker threads now.
             if on_round:
                 try:
                     await asyncio.to_thread(on_round)
-                except Exception as e:  # noqa: BLE001 - the probe and the sweep still run
-                    print(f"[engine health] round hook: {type(e).__name__}: {e}", file=sys.stderr)
+                except Exception as exc:  # noqa: BLE001 - probe and sweep still run
+                    print(
+                        f'[engine health] round hook: {type(exc).__name__}: {exc}', file=sys.stderr
+                    )
             await asyncio.to_thread(probe_engines)
-            # The first round after a restart or an update is the smoke test (it pings every
-            # source like a sweep, then retries and reports); the next ones are plain sweeps.
-            if first:
+            # The first round after a restart or update is the smoke test (ping all, retry, report);
+            # later rounds are plain sweeps.
+            if first_round:
                 await startup_smoke(await asyncio.to_thread(_app_version))
             else:
                 await sweep()
-        except Exception as e:
-            print(f"[connect health] vòng quét lỗi: {type(e).__name__}: {e}",
-                  file=sys.stderr)
-        first = False
+        except Exception as exc:
+            print(f'[connect health] vòng quét lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+        first_round = False
         await asyncio.sleep(HEALTH_INTERVAL)
 
 
 def start() -> None:
-    """Gọi từ startup của app. Idempotent."""
+    """Called at app startup. Safe to call twice."""
     global _task, _main_loop
     _main_loop = asyncio.get_running_loop()
-    if _task is None or _task.done():
-        _task = asyncio.create_task(_loop())
+    if _task is not None and not _task.done():
+        return
+    _task = asyncio.create_task(_loop())
 
 
-# ─────────────── Smoke test after a restart or an update ───────────────
-# The periodic sweep only paints the Connections page, and nobody opens that page right after an
-# update. A connector that died at boot then stays broken without a word: a
-# Google Search Console connector once failed on every start for days.
+# --------------------------------------------------------------------------------------------
+# Smoke test after a restart or update
+# --------------------------------------------------------------------------------------------
+# The sweep only paints the Connections page, and nobody opens it right after an update. A
+# connector that died at boot then stayed broken in silence: a Google Search Console connector
+# once failed on every start for days.
 
-# async fn(text) for the owner notice. Left None, the notice goes through `on_engine_down`,
-# which main.py already wires to the owner's system notice (`_loop_notify`).
+# Hook main.py fills in: async fn(text) that tells the owner about broken connections. When it
+# is not set, `on_engine_down` (already routed to the owner's system notice) is used instead.
 on_connections_down = None
-_SMOKE_RETRY_AFTER = 30      # seconds before failed or still-starting sources get a second ping
-_SMOKE_FILE = "connect_smoke.json"   # in STATE_DIR: what the last notice reported
+# Pause before the sources that failed, or were still starting, are pinged a second time.
+_SMOKE_RETRY_AFTER = 30
+_SMOKE_FILE_NAME = 'connect_smoke.json'  # in STATE_DIR: what the last notice reported
 _smoke: dict = {}
 
 
-def _smoke_state_path():
+def _smoke_file() -> Path:
     import config
-    return Path(config.STATE_DIR) / _SMOKE_FILE
+
+    return Path(config.STATE_DIR) / _SMOKE_FILE_NAME
 
 
 def _last_notified() -> list:
     try:
-        return list(json.loads(_smoke_state_path().read_text(encoding="utf-8")).get("notified") or [])
+        saved = json.loads(_smoke_file().read_text(encoding='utf-8'))
+        return list(saved.get('notified') or [])
     except (OSError, ValueError, AttributeError):
         return []
 
 
 def _save_notified(fingerprint: list) -> None:
+    payload = json.dumps({'notified': fingerprint, 'at': time.time()})
     try:
-        _smoke_state_path().write_text(json.dumps({"notified": fingerprint, "at": time.time()}),
-                                       encoding="utf-8")
-    except OSError as e:
-        print(f"[connect smoke] cannot save state: {e}", file=sys.stderr)
+        _smoke_file().write_text(payload, encoding='utf-8')
+    except OSError as exc:
+        print(f'[connect smoke] cannot save state: {exc}', file=sys.stderr)
 
 
 def last_smoke() -> dict:
-    """Result of the last startup smoke test ({} before the first one)."""
+    """What the most recent boot check found; an empty dict until one has run."""
     return dict(_smoke)
 
 
 def _app_version() -> str:
+    version_file = Path(__file__).resolve().parent.parent / 'VERSION'
     try:
-        return (Path(__file__).resolve().parent.parent / "VERSION").read_text(encoding="utf-8").strip()
+        return version_file.read_text(encoding='utf-8').strip()
     except OSError:
-        return ""
+        return ''
 
 
-async def startup_smoke(version: str = "", pool=None, retry_after: float | None = None) -> dict:
-    """Ping every enabled connection once after boot, retry the failures once, tell the owner.
-
-    Runs as the first round of the health loop, `_STARTUP_DELAY` after boot, next to the boot
-    warm-up. A second ping goes to sources that failed or were still starting: the first ping may
-    have found a half-installed npx folder and moved it aside (npx_cache), so the retry is the
-    one that sees the fresh install. A source still in its first download gets until the end of
-    its handshake budget before that second ping. Only sources that still fail after that are reported, and a
-    set of failures already reported after an earlier restart is not reported again (a source
-    that stays broken would otherwise send a notice on every restart or crash loop).
-    """
-    global _smoke
-    wait = _SMOKE_RETRY_AFTER if retry_after is None else retry_after
-    conns = [c for c in await asyncio.to_thread(mcp_store.resolved, True)
-             if mcp_client.co_server_de_dial(c)]
-    results = {}
+async def _ping_into(results: dict, conns, pool) -> None:
     for conn in conns:
         try:
-            results[conn["id"]] = await check_one(conn, pool)
-        except Exception as e:      # noqa: BLE001 - one source must not stop the test
-            results[conn["id"]] = {"ok": False, "kind": "unknown", "message": f"{type(e).__name__}: {e}"}
-    again = [c for c in conns if not results[c["id"]].get("ok")]
-    if again:
-        await asyncio.sleep(wait)
-        p = pool or mcp_client.pool
-        budget = mcp_client._env_seconds("NAOTA_MCP_INSTALL_TIMEOUT", mcp_client._INSTALL_TIMEOUT)
-        deadline = time.time() + budget
-        while time.time() < deadline and any(p.is_starting(mcp_client._conn_spec(c)) for c in again):
-            await asyncio.sleep(min(5.0, max(0.1, wait)))
-        for conn in again:
-            try:
-                results[conn["id"]] = await check_one(conn, pool)
-            except Exception as e:  # noqa: BLE001
-                results[conn["id"]] = {"ok": False, "kind": "unknown", "message": f"{type(e).__name__}: {e}"}
-    labels = {c["id"]: c.get("label") or c["id"] for c in conns}
-    # a source still in its first download ("starting") is not broken; it used to be reported as one.
-    failed = [{"id": cid, "label": labels[cid], "kind": rec.get("kind") or "",
-               "message": rec.get("message") or "", "message_en": rec.get("message_en") or ""}
-              for cid, rec in results.items() if not rec.get("ok") and rec.get("kind") != "starting"]
-    fingerprint = sorted(f"{f['id']}:{f['kind']}" for f in failed)
-    already = fingerprint == await asyncio.to_thread(_last_notified)
-    _smoke = {"version": version, "at": time.time(), "checked": len(conns),
-              "ok": len(conns) - len(failed), "failed": failed, "notified": False}
+            results[conn['id']] = await check_one(conn, pool)
+        except Exception as exc:  # noqa: BLE001 - one source must not stop the test
+            results[conn['id']] = {
+                'ok': False,
+                'kind': 'unknown',
+                'message': f'{type(exc).__name__}: {exc}',
+            }
+
+
+async def _wait_for_installs(conns, pool, pause: float) -> None:
+    """Give sources still in their first download until the end of their handshake budget."""
+    active_pool = pool or mcp_client.pool
+    budget = mcp_client._env_seconds('NAOTA_MCP_INSTALL_TIMEOUT', mcp_client._INSTALL_TIMEOUT)
+    give_up_at = time.time() + budget
+    step = min(5.0, max(0.1, pause))
+
+    def any_starting() -> bool:
+        return any(active_pool.is_starting(mcp_client._conn_spec(conn)) for conn in conns)
+
+    while time.time() < give_up_at and any_starting():
+        await asyncio.sleep(step)
+
+
+def _smoke_failures(results: dict, conns) -> list:
+    labels = {conn['id']: conn.get('label') or conn['id'] for conn in conns}
+    failures = []
+    for conn_id, rec in results.items():
+        # A source still in its first download is not broken (it used to be reported as such).
+        if rec.get('ok') or rec.get('kind') == 'starting':
+            continue
+        failures.append(
+            {
+                'id': conn_id,
+                'label': labels[conn_id],
+                'kind': rec.get('kind') or '',
+                'message': rec.get('message') or '',
+                'message_en': rec.get('message_en') or '',
+            }
+        )
+    return failures
+
+
+async def _tell_owner(notify, failed: list, version: str) -> bool:
+    """Send the smoke notice; True when it went out."""
+    import localefmt
+
+    shown_part = failed[:5]
+    in_version_vi = f' (bản {version})' if version else ''
+    in_version_en = f' (version {version})' if version else ''
+    list_vi = '; '.join(f'{item["label"]}: {item["message"]}' for item in shown_part)
+    list_en = '; '.join(
+        f'{item["label"]}: {item["message_en"] or _EN.get(item["message"]) or item["message"]}'
+        for item in shown_part
+    )
+    count = len(failed)
+    text = localefmt.chu(
+        f'⚠ Sau khi Naota khởi động lại{in_version_vi}, {count} kết nối chưa chạy: {list_vi}. '
+        'Mở trang Kết nối và bấm Kiểm tra.',
+        f'⚠ After Naota restarted{in_version_en}, {count} connection(s) are not working: '
+        f'{list_en}. Open the Connections page and click Check.',
+    )
+    try:
+        coro = notify(text)
+        if asyncio.iscoroutine(coro):
+            await coro
+    except Exception as exc:  # noqa: BLE001 - a failed notice must not break the boot
+        print(f'[connect smoke] notify failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return False
+    return True
+
+
+async def startup_smoke(version: str = '', pool=None, retry_after: float | None = None) -> dict:
+    """After boot: ping each enabled connection, ping the failures again once, report what is left.
+
+    It is the health loop's first round, `_STARTUP_DELAY` after boot, beside the boot warm-up.
+    Failed or still-starting sources get a second ping: the first one may have found a
+    half-installed npx folder and moved it aside (npx_cache), so only the retry sees the fresh
+    install, and a source still downloading gets its whole handshake budget first. Only what
+    still fails is reported, and a failure set already reported after an earlier restart is not
+    sent again (a source that stays broken would otherwise notify on every restart or crash loop).
+    """
+    global _smoke
+    pause = _SMOKE_RETRY_AFTER if retry_after is None else retry_after
+    every = await asyncio.to_thread(mcp_store.resolved, True)
+    conns = [conn for conn in every if mcp_client.co_server_de_dial(conn)]
+    results: dict = {}
+    await _ping_into(results, conns, pool)
+    retry = [conn for conn in conns if not results[conn['id']].get('ok')]
+    if retry:
+        await asyncio.sleep(pause)
+        await _wait_for_installs(retry, pool, pause)
+        await _ping_into(results, retry, pool)
+    failed = _smoke_failures(results, conns)
+    fingerprint = sorted(f'{item["id"]}:{item["kind"]}' for item in failed)
+    repeated = fingerprint == await asyncio.to_thread(_last_notified)
+    _smoke = {
+        'version': version,
+        'at': time.time(),
+        'checked': len(conns),
+        'ok': len(conns) - len(failed),
+        'failed': failed,
+        'notified': False,
+    }
     sent = False
     if failed:
-        print(f"[connect smoke] {len(failed)}/{len(conns)} connections fail after start: "
-              + ", ".join(f"{f['label']} ({f['kind']})" for f in failed)
-              + (" (same as the last notice, not sent again)" if already else ""), file=sys.stderr)
-        notify = on_connections_down or on_engine_down
-        if notify and not already:
-            import localefmt
-            ban = f" (bản {version})" if version else ""
-            ver = f" (version {version})" if version else ""
-            vi = "; ".join(f"{f['label']}: {f['message']}" for f in failed[:5])
-            en = "; ".join(f"{f['label']}: {f['message_en'] or _EN.get(f['message']) or f['message']}"
-                           for f in failed[:5])
-            try:
-                coro = notify(localefmt.chu(
-                    f"⚠ Sau khi Naota khởi động lại{ban}, {len(failed)} kết nối chưa chạy: {vi}. "
-                    "Mở trang Kết nối và bấm Kiểm tra.",
-                    f"⚠ After Naota restarted{ver}, {len(failed)} connection(s) are not working: "
-                    f"{en}. Open the Connections page and click Check."))
-                if asyncio.iscoroutine(coro):
-                    await coro
-                sent = True
-            except Exception as e:  # noqa: BLE001 - a failed notice must not break the boot
-                print(f"[connect smoke] notify failed: {type(e).__name__}: {e}", file=sys.stderr)
-    # Remember a failure set only once the owner was actually told (or there is nothing to
-    # report): saved while no notifier is wired yet, or after a notice that failed, that set
-    # would never be reported on a later restart.
+        summary = ', '.join(f'{item["label"]} ({item["kind"]})' for item in failed)
+        repeat_note = ' (same as the last notice, not sent again)' if repeated else ''
+        print(
+            f'[connect smoke] {len(failed)}/{len(conns)} connections fail after start: '
+            f'{summary}{repeat_note}',
+            file=sys.stderr,
+        )
+        notifier = on_connections_down or on_engine_down
+        if notifier and not repeated:
+            sent = await _tell_owner(notifier, failed, version)
+    # Remember a failure set only once the owner was really told, or when there is nothing to
+    # report. Saved with no notifier wired yet, or after a notice that failed, that set would
+    # never be reported on a later restart.
     if sent or not failed:
         await asyncio.to_thread(_save_notified, fingerprint)
-    _smoke["notified"] = sent
+    _smoke['notified'] = sent
     return last_smoke()

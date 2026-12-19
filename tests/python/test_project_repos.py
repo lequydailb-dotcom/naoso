@@ -354,12 +354,12 @@ check(
 )
 
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-turn = src[src.index('async def _do_turn(') :]
-seed_at = turn.index('await _seed_chat_repos(ws, _row0, brain, _persona)')
+turn = src[src.index('async def _turn_pick_route(t):') :]
+seed_at = turn.index('await _seed_chat_repos(t.ws, t.row, t.brain, t.persona)')
 check(
     "the seeding runs before the route is chosen and before any engine reads the chat's folder",
-    seed_at < turn.index('_chat_provider_for_session(mcfg, _row0)')
-    and seed_at < turn.index('_cwd_luot_chat(_row0, brain)'),
+    seed_at < turn.index('_chat_provider_for_session(t.mcfg, t.row)')
+    and seed_at < turn.index('_cwd_luot_chat(t.row, t.brain)'),
 )
 
 # ============================================================
@@ -386,7 +386,9 @@ gh = (ROOT / 'dashboard' / 'team-github.js').read_text(encoding='utf-8')
 # The list is the shared one (github-connect.js); a project saves its names through opts.save as before.
 check(
     'the team picker can save somewhere other than a chat',
-    'Promise.resolve(opts.save(next))' in gh and 'if (opts.save) return saveList(' in gh,
+    'Promise.resolve(opts.save(names))' in gh
+    and re.search(r'if \(opts\.save\) \{\s*var now = chosen\(\);\s*return store\(', gh) is not None
+    and re.search(r'if \(opts\.save\) \{\s*return store\(', gh) is not None,
 )
 tm = (ROOT / 'dashboard' / 'teams.js').read_text(encoding='utf-8')
 check(

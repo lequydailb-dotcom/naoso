@@ -1,450 +1,549 @@
-"""Kho TÀI KHOẢN KÊNH dạng token (Telegram Bot, Zalo Bot, và kênh `kind == "bot"` sau này).
+"""Store of token-based CHANNEL ACCOUNTS (Telegram Bot, Zalo Bot, and any later `kind == "bot"`).
 
-Trước đây, token nằm TRONG bản ghi bot (`chatbot_store`): một bot = một token = một kênh.
-Điều đó trộn hai thứ khác bản chất: TÀI KHOẢN (danh tính ở nền tảng, có token) và PHÂN CÔNG
-(Agent nào đứng trực, mức quyền nào). Tách ra thì một nhân viên AI trực được nhiều tài khoản
-(bot Telegram và bot Zalo cùng một vai), tài khoản đổi bot mà không mất lịch sử, và tab Tài khoản bot của
-trang Hội thoại liệt kê mọi tài khoản như nhau bất kể kênh.
+The token used to live INSIDE the bot record (`chatbot_store`): one bot, one token, one channel.
+That mixed two different things. An ACCOUNT is an identity on a platform and owns a token; an
+ASSIGNMENT says which Agent is on duty and with what rights. With the two apart, one AI staff
+member can serve several accounts (a Telegram bot and a Zalo bot in the same role), an account can
+change bots without losing its history, and the bot-account tab of the Conversations page lists
+every account the same way whatever the channel.
 
-Hình dạng theo đúng khuôn `chatbot_store`: bản ghi ở JSON, token qua `secrets_store`, không bao
-giờ trả token ra giao diện.
+The layout follows `chatbot_store`: records in JSON, tokens through `secrets_store`, and a token is
+never handed to the interface.
 
-Tài khoản DI TRÚ từ bot cũ giữ NGUYÊN id của bot (`bot_xxx`) làm id tài khoản: kho hội thoại
-đang khoá tài khoản theo `f"{kenh}:{bot_id}"`, giữ id là mọi hội thoại cũ vẫn thuộc đúng tài
-khoản mà không phải sửa một dòng nào trong SQLite. Tài khoản tạo mới có id `acc_xxx`.
+An account MIGRATED from an old bot keeps that bot's id (`bot_xxx`) as its own id. The
+conversation store keys an account as `f"{channel}:{bot_id}"`, so keeping the id leaves every old
+conversation with the right account without touching a single SQLite row. New accounts get an id
+of the form `acc_xxx`.
 
-Tài khoản của kênh `kind == "account"` (Zalo cá nhân) KHÔNG ở đây: chúng sống ở trang Kết nối
-(`mcp_store`) và module kênh tự liệt kê. Kho này chỉ giữ thứ có token.
+Accounts of a `kind == "account"` channel (personal Zalo) are NOT kept here: they live on the
+Connections page (`mcp_store`) and their channel module lists them. This store holds only what
+has a token.
 
-Nhưng một bot gắn được vào Zalo cá nhân, và bot lưu tài khoản của nó bằng id. Nên
-`get_account` / `get_token` / `tai_khoan_ao` cho tài khoản kiểu đó một bản ẢO dựng từ kết nối
-Zalo đang bật, mang đúng id kết nối (không đổi id, để hội thoại do vòng đọc ghi và hội thoại do
-bot ghi cùng khoá về một cuộc). Không ghi gì xuống kho.
+A bot can still be attached to a personal Zalo, though, and a bot remembers its accounts by id.
+So `get_account`, `get_token` and `tai_khoan_ao` give such an account a VIRTUAL copy built from the
+enabled Zalo connection and carrying that connection's id unchanged, so that conversations written
+by the reader loop and by the bot land on the same key. Nothing is written to the store for it.
 """
+
 from __future__ import annotations
 
+import contextlib
 import json
-import kept
 import os
-import threading
-import time
-import uuid
-from typing import Any, Dict, List, Optional
+from threading import RLock
+from time import time as _clock
+from uuid import uuid4
 
 import brain_ident
 import channels
+import kept
 import localefmt
 import secrets_store
 from config import STATE_DIR
 
-STORE_PATH = STATE_DIR / "channel_accounts.json"
-_lock = threading.RLock()
+STORE_PATH = STATE_DIR / 'channel_accounts.json'
+_store_lock = RLock()
 
 LABEL_MAX = 80
-LOI_KHONG_CO = "Không có tài khoản kênh nào id đó"
+LOI_KHONG_CO = 'Không có tài khoản kênh nào id đó'
+
+_NOT_FOUND = (False, LOI_KHONG_CO)
+_SECRET_FIELDS = ('token', 'token_enc')
+_PATCHABLE = ('label', 'token', 'external_id', 'meta', 'brain')
+_PERSONAL_ZALO = 'zalo_personal'
+_EXTERNAL_MAX = 120
+_BRAIN_MAX = 200
 
 
-def _now() -> float:
-    return time.time()
+def _stamp() -> float:
+    """Wall-clock seconds, the unit of `created_at` and `updated_at`."""
+    return _clock()
 
 
-def _read_text():
-    """The store file as text, None when there is none. Any other read error goes to `_load`."""
+def _empty_store() -> dict[str, object]:
+    return {'version': 1, 'accounts': []}
+
+
+def _read_text() -> str | None:
+    """The store file as text, or None when it does not exist. Other read errors reach `_load`."""
     try:
-        return STORE_PATH.read_text(encoding="utf-8")
+        return STORE_PATH.read_text(encoding='utf-8')
     except FileNotFoundError:
         return None
 
 
-# 2026-11-13: every lookup (each incoming bot message, each bot list) read and parsed this file again, on the event
-# loop for most callers; GET /health/loop on the owner's VPS named this module among the five that froze the server.
-# The event loop now gets the text from memory (kept.py). Only this module writes the file, and `_save` drops the
-# kept text, so a change is seen by the very next lookup. The text is parsed again per call on purpose: callers
-# edit the dict they get.
-_TEXT = kept.Value(lambda: _read_text(), key=lambda: str(STORE_PATH), name="channel_accounts.json")
+# 2026-11-13: every lookup (each incoming bot message, each bot list) used to read and parse this
+# file again, mostly on the event loop, and GET /health/loop on the owner's VPS named this module
+# among the five that froze the server. The text now comes from memory (kept.py). This module is
+# the only writer and `_save` drops the kept text, so the very next lookup sees a change. Parsing
+# still happens on every call on purpose: callers edit the dict they receive.
+_TEXT = kept.Value(lambda: _read_text(), key=lambda: str(STORE_PATH), name='channel_accounts.json')
 
 
-def _load() -> dict:
-    try:
-        text = _TEXT.get()
-        if text is None:
-            return {"version": 1, "accounts": []}
-        d = json.loads(text)
-    except Exception:
-        try:
-            STORE_PATH.rename(STORE_PATH.with_suffix(".json.hong"))
-        except Exception:
-            pass
-        _TEXT.drop()
-        return {"version": 1, "accounts": []}
-    if not isinstance(d, dict) or not isinstance(d.get("accounts"), list):
-        return {"version": 1, "accounts": []}
-    return d
-
-
-def _save(d: dict) -> None:
-    STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STORE_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, STORE_PATH)
+def _set_aside_broken_file() -> None:
+    with contextlib.suppress(Exception):
+        STORE_PATH.rename(STORE_PATH.with_suffix('.json.hong'))
     _TEXT.drop()
 
 
-def _clean_kenh(v: Any) -> str:
-    s = str(v or "").strip().lower()
-    return s if s in channels.bot_token_ids() else ""
-
-
-def _clean_label(v: Any) -> str:
-    return " ".join(str(v or "").split())[:LABEL_MAX]
-
-
-def _clean_external(v: Any) -> str:
-    return str(v or "").strip().lstrip("@")[:120]
-
-
-def _clean_brain(v: Any) -> str:
-    return " ".join(str(v or "").split())[:200]
-
-
-def _public(a: dict) -> dict:
-    out = {k: v for k, v in a.items() if k not in ("token", "token_enc")}
-    out["token_set"] = bool(a.get("token_enc"))
-    out["kind"] = "bot"
-    s = channels.spec(a.get("channel") or "")
-    out["channel_label"] = s.nhan if s else str(a.get("channel") or "")
-    out["logo"] = s.logo if s else ""
-    out.setdefault("meta", {})
-    # A channel may keep provider details in meta that the page must not see: `PUBLIC_META` lists what may leave.
-    # Account settings the channel declares (`account_settings_spec`) are always kept: the form edits them.
-    m = channels.module(a.get("channel") or "")
-    keep = getattr(m, "PUBLIC_META", None)
-    if isinstance(keep, (tuple, list, set, frozenset)):
-        # `network` is the core's own record of the account's social network (see `covered_networks`).
-        keep = set(keep) | {str(x.get("key")) for x in channels._account_settings(m)} | {"network"}
-        out["meta"] = {k: v for k, v in (out["meta"] or {}).items() if k in keep}
-    return out
-
-
-# ============================================================
-# Đọc
-# ============================================================
-def list_accounts(channel: str = "", brain: str = "") -> List[dict]:
-    """`brain` rỗng = mọi brain (hành vi cũ, và là thứ mã nội bộ cần: poller phải thấy hết).
-
-    Có `brain` thì trả tài khoản của brain đó CỘNG tài khoản chưa gán brain nào. Tài khoản
-    chưa gán là bản ghi cũ mà lúc di trú không suy ra được chủ (không bot nào trực) - cho nó
-    hiện ở mọi brain, vì thà thấy thừa một thẻ còn hơn có một token tồn tại mà không màn hình
-    nào hiện ra, không ai xoá hay gắn lại được.
-    """
-    k = str(channel or "").strip().lower()
-    br = _clean_brain(brain)
-    out = []
-    with _lock:
-        for a in _load()["accounts"]:
-            if k and a.get("channel") != k:
-                continue
-            # Same brain in any spelling ("brain" from the dashboard, an absolute path from older
-            # records), never a different one. Unassigned accounts still show everywhere.
-            mine = _clean_brain(a.get("brain"))
-            if br and mine and mine != br and not brain_ident.same_brain(mine, br):
-                continue
-            out.append(_public(a))
-    return out
-
-
-def keys_of_other_brains(brain: str) -> List[str]:
-    """Conversation account keys ("<channel>:<id>") of the bot accounts assigned to a brain OTHER than `brain`.
-
-    The Conversations list of a brain leaves these out. It is a deny list on purpose, the same rule as `list_accounts`:
-    an account with no brain, a Zalo personal connection (not in this store, it belongs to no brain) and the chats of an
-    account deleted since stay visible everywhere, so moving a Page to another brain never makes a chat disappear from
-    every screen. Empty `brain` = no filter."""
-    br = _clean_brain(brain)
-    if not br:
-        return []
-    out = []
-    with _lock:
-        for a in _load()["accounts"]:
-            mine = _clean_brain(a.get("brain"))
-            if mine and mine != br and not brain_ident.same_brain(mine, br):
-                out.append(f"{a.get('channel')}:{a.get('id')}")
-    return out
-
-
-def _ao_cua(conn_id: str, label: str = "") -> dict:
-    """Bản ảo của một tài khoản kênh kiểu "account" (Zalo cá nhân), cùng hình với `_public`."""
-    s = channels.spec("zalo_personal")
-    return {
-        "id": conn_id, "channel": "zalo_personal", "label": label or (s.nhan if s else "Zalo"),
-        "external_id": "", "brain": "", "meta": {}, "token_set": True, "kind": "account",
-        "channel_label": (channels.nhan_giao_dien("zalo_personal") if s
-                          else localefmt.chu("Zalo cá nhân", "Personal Zalo")), "logo": s.logo if s else "zalo",
-        "ao": True,
-    }
-
-
-def tai_khoan_ao() -> List[dict]:
-    """Tài khoản Zalo cá nhân đang có ở trang Kết nối, dưới dạng tài khoản kênh để CHỌN cho bot."""
+def _load() -> dict[str, object]:
     try:
-        import zalo_personal_channel
-        return [_ao_cua(str(a["id"]), a.get("label") or "") for a in zalo_personal_channel.tai_khoan()]
+        text = _TEXT.get()
+        if text is None:
+            return _empty_store()
+        store = json.loads(text)
     except Exception:
+        _set_aside_broken_file()
+        return _empty_store()
+    if isinstance(store, dict) and isinstance(store.get('accounts'), list):
+        return store
+    return _empty_store()
+
+
+def _save(store: dict) -> None:
+    """Replace the store file atomically and forget the kept text."""
+    STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    staging = STORE_PATH.with_suffix('.json.tmp')
+    body = json.dumps(store, ensure_ascii=False, indent=2)
+    staging.write_text(body + '\n', encoding='utf-8')
+    os.replace(staging, STORE_PATH)
+    _TEXT.drop()
+
+
+def _accounts() -> list:
+    return _load()['accounts']
+
+
+def _one_line(value: object) -> str:
+    return ' '.join(str(value or '').split())
+
+
+def _clean_kenh(v: object) -> str:
+    """The channel id, lower-cased, when it is a channel that takes a bot token; else ''."""
+    channel = str(v or '').strip().lower()
+    return channel if channel in channels.bot_token_ids() else ''
+
+
+def _clean_label(v: object) -> str:
+    return _one_line(v)[:LABEL_MAX]
+
+
+def _clean_external(v: object) -> str:
+    return str(v or '').strip().lstrip('@')[:_EXTERNAL_MAX]
+
+
+def _clean_brain(v: object) -> str:
+    return _one_line(v)[:_BRAIN_MAX]
+
+
+def _foreign_brain(owner: str, wanted: str) -> bool:
+    """True when `owner` names a brain other than `wanted` (an unassigned owner never does)."""
+    return bool(owner) and owner != wanted and not brain_ident.same_brain(owner, wanted)
+
+
+def _public_meta(module, meta):
+    """The meta a page may see. A channel lists what may leave in `PUBLIC_META`.
+
+    Settings the channel declares (`account_settings_spec`) always stay, because the form edits
+    them, and so does `network`, the core's own note of the account's social network (see
+    `covered_networks`). A channel without `PUBLIC_META` shows its meta unchanged.
+    """
+    allowed = getattr(module, 'PUBLIC_META', None)
+    if not isinstance(allowed, (tuple, list, set, frozenset)):
+        return meta
+    declared = {str(setting.get('key')) for setting in channels._account_settings(module)}
+    visible = set(allowed) | declared | {'network'}
+    return {key: value for key, value in (meta or {}).items() if key in visible}
+
+
+def _public(record: dict) -> dict:
+    channel = record.get('channel') or ''
+    shown = {key: value for key, value in record.items() if key not in _SECRET_FIELDS}
+    shown['token_set'] = bool(record.get('token_enc'))
+    shown['kind'] = 'bot'
+    spec = channels.spec(channel)
+    shown['channel_label'] = spec.nhan if spec else str(record.get('channel') or '')
+    shown['logo'] = spec.logo if spec else ''
+    shown.setdefault('meta', {})
+    shown['meta'] = _public_meta(channels.module(channel), shown['meta'])
+    return shown
+
+
+def _find(accounts: list, account_id: str) -> dict | None:
+    return next((entry for entry in accounts if entry.get('id') == account_id), None)
+
+
+# ------------------------------------------------------------
+# Reading
+# ------------------------------------------------------------
+def list_accounts(channel: str = '', brain: str = '') -> list[dict]:
+    """Accounts, optionally of one channel; an empty `brain` means every brain.
+
+    Every brain is the old behaviour and what internal code needs (the poller has to see them
+    all). With `brain`, the result is that brain's accounts PLUS those assigned to no brain. An
+    unassigned account is an old record whose owner the migration could not infer (no bot on
+    duty); it shows in every brain, since one card too many beats a live token that no screen
+    shows and nobody can delete or reattach.
+    """
+    wanted_channel = str(channel or '').strip().lower()
+    wanted_brain = _clean_brain(brain)
+
+    def listed(entry):
+        if wanted_channel and entry.get('channel') != wanted_channel:
+            return False
+        # The same brain however it is spelled ("brain" from the dashboard, an absolute path in
+        # older records) is kept; a different one is not. Unassigned shows anywhere.
+        mine = _clean_brain(entry.get('brain'))
+        return not (wanted_brain and _foreign_brain(mine, wanted_brain))
+
+    with _store_lock:
+        return [_public(entry) for entry in _accounts() if listed(entry)]
+
+
+def keys_of_other_brains(brain: str) -> list[str]:
+    """Conversation account keys ("<channel>:<id>") of bot accounts owned by a brain OTHER than `brain`.
+
+    The Conversations list of a brain hides these. It is a deny list on purpose, the same rule
+    as `list_accounts`: an account without a brain, a personal Zalo connection (not in this
+    store, so it belongs to no brain) and chats of an account deleted since all stay visible
+    everywhere, so moving a Page to another brain never makes a chat vanish from every screen.
+    An empty `brain` filters nothing.
+    """
+    wanted = _clean_brain(brain)
+    if not wanted:
         return []
+    with _store_lock:
+        return [
+            '%s:%s' % (entry.get('channel'), entry.get('id'))
+            for entry in _accounts()
+            if _foreign_brain(_clean_brain(entry.get('brain')), wanted)
+        ]
 
 
-def get_account(account_id: str) -> Optional[dict]:
-    with _lock:
-        for a in _load()["accounts"]:
-            if a.get("id") == account_id:
-                return _public(a)
-    # Không có trong kho: có thể là kết nối Zalo cá nhân (chỉ tra khi trượt kho, để đường
-    # thường - id `bot_...`/`acc_...` - không phải đọc cấu hình kết nối).
-    for a in tai_khoan_ao():
-        if a["id"] == account_id:
-            return a
-    return None
+def _ao_cua(conn_id: str, label: str = '') -> dict:
+    """Virtual copy of a `kind == "account"` channel account (personal Zalo), shaped like `_public`."""
+    spec = channels.spec(_PERSONAL_ZALO)
+    if spec:
+        default_label, channel_label, logo = (
+            spec.nhan,
+            channels.nhan_giao_dien(_PERSONAL_ZALO),
+            spec.logo,
+        )
+    else:
+        default_label = 'Zalo'
+        channel_label = localefmt.chu('Zalo cá nhân', 'Personal Zalo')
+        logo = 'zalo'
+    return dict(
+        id=conn_id,
+        channel=_PERSONAL_ZALO,
+        label=label or default_label,
+        external_id='',
+        brain='',
+        meta={},
+        token_set=True,
+        kind='account',
+        channel_label=channel_label,
+        logo=logo,
+        ao=True,
+    )
+
+
+def tai_khoan_ao() -> list[dict]:
+    """Personal Zalo accounts from the Connections page, as channel accounts a bot can PICK."""
+    with contextlib.suppress(Exception):
+        import zalo_personal_channel
+
+        listed = zalo_personal_channel.tai_khoan()
+        return [_ao_cua(str(entry['id']), entry.get('label') or '') for entry in listed]
+    return []
+
+
+def _virtual(account_id: str) -> dict | None:
+    return _find(tai_khoan_ao(), account_id)
+
+
+def get_account(account_id: str) -> dict | None:
+    with _store_lock:
+        stored = _find(_accounts(), account_id)
+        if stored is not None:
+            return _public(stored)
+    # Not in the store: maybe a personal Zalo connection. It is only looked up after a miss, so
+    # the usual `bot_...` or `acc_...` path never has to read the connection settings.
+    return _virtual(account_id)
 
 
 def get_token(account_id: str) -> str:
-    """Token THẬT - chỉ cho mã nội bộ. TUYỆT ĐỐI không trả ra giao diện.
+    """The REAL token, for internal code only. It must NEVER reach the interface.
 
-    Tài khoản ảo (Zalo cá nhân) không có token: trả chính id kết nối làm "chìa" để bộ giám sát
-    coi là có thứ để chạy, và Transport dùng nó để tìm kết nối. Không phải bí mật gì.
+    A virtual account (personal Zalo) has no token. It returns the connection id itself as the
+    "key", so the supervisor sees something to run and the Transport can find the connection
+    with it. That is no secret.
     """
-    with _lock:
-        for a in _load()["accounts"]:
-            if a.get("id") == account_id:
-                return secrets_store.decrypt(a.get("token_enc", "")) or ""
-    for a in tai_khoan_ao():
-        if a["id"] == account_id:
-            return account_id
-    return ""
+    with _store_lock:
+        stored = _find(_accounts(), account_id)
+        if stored is not None:
+            return secrets_store.decrypt(stored.get('token_enc', '')) or ''
+    return account_id if _virtual(account_id) is not None else ''
 
 
-def owner_of(username: str, channel: str, exclude_id: str = "") -> Optional[dict]:
-    """Tài khoản nào đang giữ đúng con bot này (so theo tên tài khoản từ getMe, THEO KÊNH).
+def owner_of(username: str, channel: str, exclude_id: str = '') -> dict | None:
+    """Which account already holds this exact bot, matched on the getMe account name PER CHANNEL.
 
-    Một token chỉ được MỘT tiến trình long-polling; hai poller cùng token thì máy chủ trả 409
-    và cả hai cùng chết. Tên tài khoản là không gian tên riêng của từng nền tảng.
+    Only ONE long-polling process may use a token; with two pollers on the same token the server
+    answers 409 and both die. Account names are a namespace of their own on each platform.
     """
-    u = _clean_external(username).lower()
-    k = _clean_kenh(channel)
-    if not u:
+    name = _clean_external(username).lower()
+    wanted_channel = _clean_kenh(channel)
+    if not name:
         return None
-    with _lock:
-        for a in _load()["accounts"]:
-            if a.get("id") == exclude_id:
-                continue
-            if k and a.get("channel") != k:
-                continue
-            if _clean_external(a.get("external_id")).lower() == u:
-                return _public(a)
-    return None
+
+    def holds(entry):
+        if entry.get('id') == exclude_id:
+            return False
+        if wanted_channel and entry.get('channel') != wanted_channel:
+            return False
+        return _clean_external(entry.get('external_id')).lower() == name
+
+    with _store_lock:
+        holder = next(filter(holds, _accounts()), None)
+        return None if holder is None else _public(holder)
 
 
-# ============================================================
-# Ghi
-# ============================================================
-def create_account(data: dict, account_id: str = "") -> tuple[Optional[str], str]:
-    """Tạo tài khoản token. Trả (id, "") hoặc (None, lý do).
+# ------------------------------------------------------------
+# Writing
+# ------------------------------------------------------------
+def _channel_refused(raw) -> str:
+    vi = f"Kênh '{raw}' không gắn được tài khoản token. Kênh có: "
+    en = f"Channel '{raw}' cannot take a token account. Available channels: "
+    return localefmt.chu(vi, en) + ', '.join(channels.bot_token_ids())
 
-    `account_id` chỉ dùng khi DI TRÚ từ bot cũ (giữ id bot làm id tài khoản); bình thường để
-    trống để sinh `acc_...`.
+
+def _already_taken(channel_name: str, external: str, holder: dict) -> str:
+    held_by = holder.get('label') or external
+    return localefmt.chu(
+        f'Bot {channel_name} "{external}" đã có ở tài khoản "{held_by}" rồi. Mỗi token một tài khoản.',
+        f'{channel_name} bot "{external}" is already in account "{held_by}". One account per token.',
+    )
+
+
+def create_account(data: dict, account_id: str = '') -> tuple[str | None, str]:
+    """Create a token account. Returns (id, "") or (None, reason).
+
+    `account_id` is only for MIGRATING an old bot (its id becomes the account id); leave it
+    empty normally and an `acc_...` id is generated.
     """
-    kenh = _clean_kenh(data.get("channel"))
-    if not kenh:
-        return None, (localefmt.chu(f"Kênh '{data.get('channel')}' không gắn được tài khoản token. Kênh có: ",
-                                    f"Channel '{data.get('channel')}' cannot take a token account. Available channels: ")
-                      + ", ".join(channels.bot_token_ids()))
-    tok = str(data.get("token") or "").strip()
-    if not tok:
-        return None, localefmt.chu(f"Thiếu token {channels.nhan(kenh)}", f"Missing {channels.nhan(kenh)} token")
-    ext = _clean_external(data.get("external_id"))
-    trung = owner_of(ext, kenh) if ext else None
-    if trung:
-        return None, localefmt.chu(f"Bot {channels.nhan(kenh)} \"{ext}\" đã có ở tài khoản "
-                                   f"\"{trung.get('label') or ext}\" rồi. Mỗi token một tài khoản.",
-                                   f"{channels.nhan(kenh)} bot \"{ext}\" is already in account "
-                                   f"\"{trung.get('label') or ext}\". One account per token.")
-    with _lock:
-        d = _load()
-        aid = str(account_id or "").strip() or ("acc_" + uuid.uuid4().hex[:10])
-        if any(a.get("id") == aid for a in d["accounts"]):
-            return None, localefmt.chu("Trùng id tài khoản", "Duplicate account id")
-        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-        a = {
-            "id": aid, "channel": kenh,
-            # BRAIN CHỦ của tài khoản. Trước đây tài khoản là toàn cục nên tab
-            # Tài khoản bot trộn của mọi brain, nhìn không biết cái nào của mình.
-            # Rỗng = chưa gán, hiện ở mọi brain cho tới khi có bot nhận.
-            "brain": _clean_brain(data.get("brain")),
-            "label": _clean_label(data.get("label")) or ext or channels.nhan(kenh),
-            "external_id": ext,
-            "token_enc": secrets_store.encrypt(tok),
-            "meta": meta,
-            "created_at": _now(), "updated_at": _now(),
+    channel = _clean_kenh(data.get('channel'))
+    if not channel:
+        return None, _channel_refused(data.get('channel'))
+    secret = str(data.get('token') or '').strip()
+    channel_name = channels.nhan(channel)
+    if not secret:
+        return None, localefmt.chu(f'Thiếu token {channel_name}', f'Missing {channel_name} token')
+    external = _clean_external(data.get('external_id'))
+    holder = owner_of(external, channel) if external else None
+    if holder:
+        return None, _already_taken(channel_name, external, holder)
+    with _store_lock:
+        store = _load()
+        new_id = str(account_id or '').strip() or 'acc_' + uuid4().hex[:10]
+        if _find(store['accounts'], new_id) is not None:
+            return None, localefmt.chu('Trùng id tài khoản', 'Duplicate account id')
+        given_meta = data.get('meta')
+        record = {
+            'id': new_id,
+            'channel': channel,
+            # The OWNING brain. Accounts used to be global, so the bot-account tab mixed every
+            # brain and nobody could tell which were theirs. Empty means unassigned: it shows in
+            # every brain until some bot takes it.
+            'brain': _clean_brain(data.get('brain')),
+            'label': _clean_label(data.get('label')) or external or channel_name,
+            'external_id': external,
+            'token_enc': secrets_store.encrypt(secret),
+            'meta': given_meta if isinstance(given_meta, dict) else {},
+            'created_at': _stamp(),
+            'updated_at': _stamp(),
         }
-        d["accounts"].append(a)
-        _save(d)
-        return aid, ""
+        store['accounts'].append(record)
+        _save(store)
+        return new_id, ''
 
 
-_PATCHABLE = ("label", "token", "external_id", "meta", "brain")
+def _apply_patch(entry: dict, patch: dict, account_id: str) -> str:
+    """Write `patch` into `entry`; returns a refusal message, or '' once applied."""
+    if 'external_id' in patch:
+        external = _clean_external(patch.get('external_id'))
+        if external and owner_of(external, entry.get('channel') or '', exclude_id=account_id):
+            return localefmt.chu(
+                f'Bot "{external}" đã có ở một tài khoản khác.',
+                f'Bot "{external}" is already in another account.',
+            )
+        entry['external_id'] = external
+    if 'label' in patch:
+        label = _clean_label(patch.get('label'))
+        if label:
+            entry['label'] = label
+    if 'brain' in patch:
+        # Moving the account to another brain. Setting it back to EMPTY (unassigned, shown in
+        # every brain) is allowed: it is the way out after assigning the wrong brain and then
+        # deleting that brain.
+        entry['brain'] = _clean_brain(patch.get('brain'))
+    if 'token' in patch:
+        secret = str(patch.get('token') or '').strip()
+        if secret:
+            entry['token_enc'] = secrets_store.encrypt(secret)
+    if 'meta' in patch and isinstance(patch.get('meta'), dict):
+        entry['meta'] = {**(entry.get('meta') or {}), **patch['meta']}
+    return ''
 
 
 def update_account(account_id: str, patch: dict) -> tuple[bool, str]:
-    with _lock:
-        d = _load()
-        for a in d["accounts"]:
-            if a.get("id") != account_id:
-                continue
-            if "external_id" in patch:
-                ext = _clean_external(patch.get("external_id"))
-                if ext and owner_of(ext, a.get("channel") or "", exclude_id=account_id):
-                    return False, localefmt.chu(f"Bot \"{ext}\" đã có ở một tài khoản khác.",
-                                                f"Bot \"{ext}\" is already in another account.")
-                a["external_id"] = ext
-            if "label" in patch:
-                lb = _clean_label(patch.get("label"))
-                if lb:
-                    a["label"] = lb
-            if "brain" in patch:
-                # Chuyển tài khoản sang brain khác. Cho phép đặt về RỖNG (= chưa gán, hiện ở
-                # mọi brain): đó là lối thoát khi lỡ gán nhầm vào một brain rồi xoá brain đó.
-                a["brain"] = _clean_brain(patch.get("brain"))
-            if "token" in patch:
-                tok = str(patch.get("token") or "").strip()
-                if tok:
-                    a["token_enc"] = secrets_store.encrypt(tok)
-            if "meta" in patch and isinstance(patch.get("meta"), dict):
-                m = dict(a.get("meta") or {})
-                m.update(patch["meta"])
-                a["meta"] = m
-            a["updated_at"] = _now()
-            _save(d)
-            return True, ""
-    return False, LOI_KHONG_CO
+    with _store_lock:
+        store = _load()
+        entry = _find(store['accounts'], account_id)
+        if entry is None:
+            return _NOT_FOUND
+        refusal = _apply_patch(entry, patch, account_id)
+        if refusal:
+            return False, refusal
+        entry['updated_at'] = _stamp()
+        _save(store)
+        return True, ''
+
+
+def _auto_label(entry: dict) -> bool:
+    """Whether the label is still one the system made up (empty, the id, or the channel name)."""
+    label = str(entry.get('label') or '')
+    generated = ('', str(entry.get('external_id') or ''), channels.nhan(entry.get('channel') or ''))
+    return label in generated
 
 
 def ghi_ten_that(account_id: str, ten: str) -> bool:
-    """Ghi tên thật của tài khoản (tên Fanpage...) mà kênh vừa hỏi được lúc bot khởi động. Trả True nếu có đổi.
+    """Record the account's real name (a Fanpage title...) that the channel learned at bot start.
 
-    Lưu vào `meta.bot_name`. Nhãn chỉ bị thay khi nó còn là nhãn tự sinh (rỗng, trùng id, hay tên kênh),
-    không bao giờ đè nhãn người dùng tự đặt (tên viết tắt...). Chủ repo 19/11/2026: chip kênh trên thẻ bot
-    hiện Page ID dạng số thay vì tên Trang, vì Trang gắn bằng cách dán token chỉ lưu id.
+    Returns True when something changed. The name goes into `meta.bot_name`. The label is only
+    replaced while it is still a generated one (empty, the id, or the channel name), never over a
+    label the user chose (an abbreviation...). Repo owner, 19/11/2026: the channel chip on the
+    bot card showed a numeric Page ID instead of the Page title, because a Page attached by
+    pasting a token only stored its id.
     """
-    ten = _clean_label(ten)
-    if not account_id or not ten:
+    name = _clean_label(ten)
+    if not account_id or not name:
         return False
-    with _lock:
-        d = _load()
-        for a in d["accounts"]:
-            if a.get("id") != account_id:
-                continue
-            m = dict(a.get("meta") or {})
-            doi = False
-            if m.get("bot_name") != ten:
-                m["bot_name"] = ten
-                a["meta"] = m
-                doi = True
-            nhan = str(a.get("label") or "")
-            if nhan != ten and nhan in ("", str(a.get("external_id") or ""), channels.nhan(a.get("channel") or "")):
-                a["label"] = ten
-                doi = True
-            if doi:
-                a["updated_at"] = _now()
-                _save(d)
-            return doi
-    return False
+    with _store_lock:
+        store = _load()
+        entry = _find(store['accounts'], account_id)
+        if entry is None:
+            return False
+        changed = False
+        meta = dict(entry.get('meta') or {})
+        if meta.get('bot_name') != name:
+            meta['bot_name'] = name
+            entry['meta'] = meta
+            changed = True
+        if str(entry.get('label') or '') != name and _auto_label(entry):
+            entry['label'] = name
+            changed = True
+        if changed:
+            entry['updated_at'] = _stamp()
+            _save(store)
+        return changed
 
 
 def delete_account(account_id: str) -> tuple[bool, str]:
-    with _lock:
-        d = _load()
-        n = len(d["accounts"])
-        d["accounts"] = [a for a in d["accounts"] if a.get("id") != account_id]
-        if len(d["accounts"]) == n:
-            return False, LOI_KHONG_CO
-        _save(d)
-        return True, ""
+    with _store_lock:
+        store = _load()
+        kept_entries = [entry for entry in store['accounts'] if entry.get('id') != account_id]
+        if len(kept_entries) == len(store['accounts']):
+            return _NOT_FOUND
+        store['accounts'] = kept_entries
+        _save(store)
+        return True, ''
 
 
-def ensure_from_bot(bot: dict) -> Optional[str]:
-    """DI TRÚ: tài khoản cho một bản ghi bot cũ còn mang `token_enc`. Trả id tài khoản.
+def ensure_from_bot(bot: dict) -> str | None:
+    """MIGRATION: the account for an old bot record that still carries `token_enc`; returns its id.
 
-    Id tài khoản = id bot, để khoá `f"{kenh}:{bot_id}"` của kho hội thoại giữ nguyên. Chép
-    thẳng `token_enc` (đã mã hoá) chứ không giải mã rồi mã hoá lại: máy không có key thì
-    giải mã trả chuỗi rỗng và di trú xong bot mất token trong im lặng.
+    The account id is the bot id, so the conversation store's `f"{channel}:{bot_id}"` key stays
+    the same. The encrypted `token_enc` is copied as is rather than decrypted and encrypted
+    again: on a machine without the key, decrypting gives an empty string and the bot would
+    silently lose its token in the migration.
     """
-    bid = str(bot.get("id") or "")
-    if not bid or not bot.get("token_enc"):
+    bot_id = str(bot.get('id') or '')
+    if not bot_id or not bot.get('token_enc'):
         return None
-    with _lock:
-        d = _load()
-        for a in d["accounts"]:
-            if a.get("id") == bid:
-                return bid
-        kenh = _clean_kenh(bot.get("channel")) or (channels.bot_token_ids() or ("telegram",))[0]
-        d["accounts"].append({
-            "id": bid, "channel": kenh,
-            "label": _clean_label(bot.get("name")) or channels.nhan(kenh),
-            "external_id": _clean_external(bot.get("bot_username")),
-            "token_enc": bot["token_enc"],
-            "brain": _clean_brain(bot.get("brain")),
-            "meta": {"di_tru_tu_bot": True},
-            "created_at": float(bot.get("created_at") or _now()), "updated_at": _now(),
-        })
-        _save(d)
-        return bid
+    with _store_lock:
+        store = _load()
+        if _find(store['accounts'], bot_id) is not None:
+            return bot_id
+        fallback = (channels.bot_token_ids() or ('telegram',))[0]
+        channel = _clean_kenh(bot.get('channel')) or fallback
+        store['accounts'].append(
+            {
+                'id': bot_id,
+                'channel': channel,
+                'label': _clean_label(bot.get('name')) or channels.nhan(channel),
+                'external_id': _clean_external(bot.get('bot_username')),
+                'token_enc': bot['token_enc'],
+                'brain': _clean_brain(bot.get('brain')),
+                'meta': {'di_tru_tu_bot': True},
+                'created_at': float(bot.get('created_at') or _stamp()),
+                'updated_at': _stamp(),
+            }
+        )
+        _save(store)
+        return bot_id
+
+
+def _may_take(entry: dict, wanted: str, take_over: bool) -> bool:
+    """An unowned account may always be taken; an owned one only on `take_over` from elsewhere."""
+    current = _clean_brain(entry.get('brain'))
+    if not current:
+        return True
+    return take_over and not brain_ident.same_brain(current, wanted)
 
 
 def nhan_brain(account_id: str, brain: str, take_over: bool = False) -> bool:
-    """Tài khoản CHƯA gán brain thì nhận brain này. Đã có chủ rồi thì không đụng, trừ khi `take_over`.
+    """An account with NO brain yet takes this one; an owned account is left alone unless `take_over`.
 
-    Gọi khi một bot nhận tài khoản: brain của bot chính là brain của tài khoản. `take_over=True` chỉ dành cho kênh người
-    dùng VỪA tick vào bot (form bot hiện kênh của mọi brain, tick kênh của brain khác là tự chuyển nó sang
-    brain của bot). Sửa bot mà không thêm kênh thì không bao giờ đổi chủ sau lưng.
+    Called when a bot takes an account: the bot's brain becomes the account's brain.
+    `take_over=True` is only for a channel the user JUST ticked on the bot (the bot form shows
+    channels of every brain, and ticking one of another brain moves it to the bot's brain).
+    Editing a bot without adding channels never changes an owner behind the user's back.
     """
-    br = _clean_brain(brain)
-    if not account_id or not br:
+    wanted = _clean_brain(brain)
+    if not account_id or not wanted:
         return False
-    with _lock:
-        d = _load()
-        for a in d["accounts"]:
-            cu = _clean_brain(a.get("brain"))
-            if a.get("id") != account_id or (cu and not take_over) or (cu and brain_ident.same_brain(cu, br)):
-                continue
-            a["brain"] = br
-            a["updated_at"] = _now()
-            _save(d)
-            return True
+    with _store_lock:
+        store = _load()
+        for entry in store['accounts']:
+            if entry.get('id') == account_id and _may_take(entry, wanted, take_over):
+                entry['brain'] = wanted
+                entry['updated_at'] = _stamp()
+                _save(store)
+                return True
     return False
 
 
 def dien_brain_con_thieu(brain_cua) -> int:
-    """DI TRÚ một lần: điền `brain` cho tài khoản có từ bản cũ. Trả số bản ghi đã điền.
+    """One-time MIGRATION: fill in `brain` on accounts from the old format; returns how many.
 
-    `brain_cua(account_id)` do NGƯỜI GỌI cấp (main.py, chỗ nhìn thấy cả `chatbot_store`). Module
-    này không tự tra bot được: `chatbot_store` đã import nó, tra ngược là vòng import.
+    The CALLER supplies `brain_cua(account_id)` (main.py, which can see `chatbot_store` too).
+    This module cannot look bots up itself: `chatbot_store` already imports it, so a lookup the
+    other way would be an import cycle.
 
-    Không suy ra được (không bot nào trực) thì để RỖNG chứ không đoán đại vào brain mặc định:
-    tài khoản rỗng brain hiện ở mọi brain, nên người dùng vẫn thấy và gắn lại được; đoán sai
-    thì nó biến mất khỏi đúng cái brain mà người ta đang tìm.
+    When nothing can be inferred (no bot on duty) the brain stays EMPTY rather than a guess at
+    the default brain: an account without a brain shows in every brain, so the user still sees
+    it and can reattach it, whereas a wrong guess hides it from the very brain being searched.
     """
-    n = 0
-    with _lock:
-        d = _load()
-        for a in d["accounts"]:
-            if "brain" in a:
-                continue
-            br = ""
+    with _store_lock:
+        store = _load()
+        missing = [entry for entry in store['accounts'] if 'brain' not in entry]
+        for entry in missing:
             try:
-                br = _clean_brain(brain_cua(a.get("id") or ""))
-            except Exception:      # noqa: BLE001 - tra hỏng thì để rỗng, đừng chặn khởi động
-                br = ""
-            a["brain"] = br
-            n += 1
-        if n:
-            _save(d)
-    return n
+                owner = _clean_brain(brain_cua(entry.get('id') or ''))
+            except Exception:  # noqa: BLE001 - a failed lookup leaves it empty; never block startup
+                owner = ''
+            entry['brain'] = owner
+        if missing:
+            _save(store)
+    return len(missing)

@@ -142,13 +142,14 @@ check(
 bg = MAIN[MAIN.index('async def _voice_bg_task(') : MAIN.index('async def _start_resumed_turn(')]
 check(
     'việc nền giọng: kết quả mang thẻ',
-    'push_to_chat(conv_sid, out or "(việc nền xong nhưng không có nội dung)", viec=viec)' in bg,
+    'push_to_chat(conv_sid, result or empty_note, viec=card_state)' in bg
+    and 'empty_note = "(việc nền xong nhưng không có nội dung)"' in bg,
 )
 check(
     'việc nền giọng: lỗi không còn in tên lớp ngoại lệ Python ra khung chat',
     'Việc nền lỗi: {type(e).__name__}' not in bg,
 )
-check('việc nền giọng: bị dừng cũng là thẻ', 'viec=dict(viec, status="cancelled")' in bg)
+check('việc nền giọng: bị dừng cũng là thẻ', 'viec=dict(card_state, status="cancelled")' in bg)
 check('giao việc bằng giọng: lưu dòng giao để mở lại còn thấy', '"status": "giao"' in voice)
 
 # Kanban: giữ dòng trống, kèm thẻ + bản web

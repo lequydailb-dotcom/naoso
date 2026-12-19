@@ -1,52 +1,50 @@
-"""Tiến trình nền do engine bỏ lại: Naota nhận theo dõi, xong thì tự báo và tự làm tiếp.
+"""Việc chạy ngầm mà engine để lại sau một lượt: Naota theo dõi, báo khi xong và làm tiếp phần còn lại.
 
-Vì sao có file này
-==================
-Lỗi đã gặp: nhờ Naota làm video, Naota trả lời "Đang render
-nền, xong mình ghép tiếng và gửi video" rồi im. Video render xong lúc 14:57 mà phải tới 16:14,
-khi chủ hỏi "xong video chưa", Naota mới biết.
+Chuyện đã xảy ra
+================
+Chủ nhờ làm video. Naota đáp "đang render nền, xong mình ghép tiếng và gửi" rồi không nói gì
+nữa. Video xong lúc 14:57, nhưng phải đến 16:14 chủ hỏi lại thì Naota mới biết.
 
-Gốc rễ: engine có shell (Codex, Grok Build, Antigravity) tự bật lệnh dài chạy ngầm (`cmd &`,
-`nohup cmd &`) rồi kết thúc lượt. Naota chỉ biết tự báo về cho việc Kanban, loop và nhắc hẹn.
-Một tiến trình do engine tự bật thì Naota không hề biết nó tồn tại, nên không có gì đánh thức
-khung chat khi nó xong. Còn lời hứa "xong mình gửi" là lời của model, không có cơ chế nào đứng
-sau.
+Lý do: các engine có shell (Codex, Grok Build, Antigravity) hay bật một lệnh dài chạy ngầm
+(`cmd &`, `nohup cmd &`) rồi kết thúc lượt. Trước đây chỉ việc Kanban, loop và nhắc hẹn mới tự
+báo kết quả. Một tiến trình engine tự bật thì Naota không hay biết, nên khi nó xong chẳng có gì
+gọi khung chat dậy. Câu "xong mình gửi" chỉ là lời của model.
 
-Cách làm
-========
-Engine CLI được chạy với `start_new_session=True`, nên mọi tiến trình con của nó, kể cả con
-chạy ngầm bằng `&` hay `nohup`, nằm chung NHÓM tiến trình có mã bằng pid của engine. Engine
-thoát rồi mà nhóm đó còn sống nghĩa là engine đã bỏ lại việc chạy ngầm. Không cần đoán qua lời
-model, không cần model nhớ gọi tool nào: đây là sự thật đọc từ hệ điều hành.
+Cách giải
+=========
+Engine CLI chạy với `start_new_session=True`. Mọi tiến trình con của nó, kể cả con chạy ngầm,
+thuộc cùng một NHÓM tiến trình mang mã bằng pid của engine. Engine đã thoát mà nhóm còn sống
+tức là còn việc chạy ngầm. Đây là điều đọc thẳng từ hệ điều hành, không phải đoán qua lời model.
 
-  1. Engine ghi pid của mình theo tag lượt (`ghi_nhom`).
-  2. Hết lượt, `nhan_nuoi_theo_tag` xem nhóm nào còn sống và nhận theo dõi.
-  3. Một vòng lặp nền (`_vong_theo_doi`) hỏi hệ điều hành mỗi vài giây; nhóm chết hết là việc
-     xong. Gọi `_KHI_XONG` do main đặt: báo về đúng khung chat + hòm thư + thông báo đẩy, và nếu
-     cần thì mở một lượt nối tiếp trong cùng phiên để làm nốt (ghép tiếng, kiểm tra, gửi file).
+  1. Engine ghi lại pid theo tag của lượt (`ghi_nhom`).
+  2. Hết lượt, `nhan_nuoi_theo_tag` nhận theo dõi những nhóm còn sống.
+  3. Vòng lặp nền hỏi hệ điều hành vài giây một lần. Nhóm chết hết là việc xong: gọi hàm main
+     đăng ký (`dat_khi_xong`) để báo về khung chat, hòm thư, thông báo đẩy, và khi cần thì mở một
+     lượt nối tiếp trong cùng phiên để làm nốt (ghép tiếng, kiểm tra, gửi file).
 
-Lượt nối tiếp chạy khi: model đã dặn rõ bằng tool `naota_job` op=then, HOẶC câu trả lời của
-lượt vừa rồi có hứa "xong em làm tiếp/gửi" (bộ bắt lời hứa của background_status). Nhờ vậy lời
-hứa của model thành sự thật, thay vì chỉ bị dán nhãn là hứa suông.
+Lượt nối tiếp được mở khi model đã dặn bằng tool `naota_job` op=then, hoặc khi câu trả lời của
+lượt trước có hứa làm tiếp (bộ bắt lời hứa trong background_status). Lời hứa nhờ vậy được giữ.
 
-Giới hạn có chủ ý
-=================
-- Chỉ POSIX. Windows không có nhóm tiến trình kiểu này; ở đó mọi hàm là no-op an toàn.
-- Tiến trình tự `setsid` thoát khỏi nhóm thì không theo dõi được. Hiếm với lệnh render/build.
-- Không biết mã thoát của tiến trình nhận nuôi (nó không phải con của máy chủ). Thay vào đó
-  liệt kê file mới sinh trong thư mục làm việc, là thứ người dùng thật sự cần thấy.
-- Theo dõi tối đa `TRAN_THEO_DOI` giây. Quá đó thì báo "vẫn chạy, ngừng theo dõi" chứ không
-  treo mãi (một dev server bị bỏ lại sẽ không bao giờ tự thoát). Việc đó vẫn dừng được (issue
-  2139): lúc ngừng theo dõi, sổ ghi dấu các tiến trình của nhóm (pid kèm thời điểm khởi động),
-  nên sau này chỉ dừng đúng nhóm đó, không dừng nhầm nhóm khác mượn lại mã nhóm cũ.
-- Lượt nối tiếp có trần độ sâu `TRAN_NOI_TIEP`: lượt nối tiếp lại bỏ việc nền mới là bình thường
-  (render xong thì ghép tiếng), nhưng không được thành vòng lặp vô tận.
+Những giới hạn biết trước
+=========================
+- Chỉ chạy trên POSIX. Windows không có nhóm tiến trình kiểu này, mọi hàm ở đó không làm gì.
+- Tiến trình tự gọi `setsid` để ra khỏi nhóm thì không theo dõi được (hiếm với render, build).
+- Không có mã thoát của tiến trình được nhận nuôi vì nó không phải con của máy chủ. Báo cáo kê
+  file mới trong thư mục làm việc, là thứ người dùng thật sự cần.
+- Mỗi việc chỉ được theo dõi tối đa `TRAN_THEO_DOI` giây, sau đó báo "vẫn chạy, ngừng theo dõi"
+  (một dev server bị bỏ lại sẽ không bao giờ tự thoát). Lúc đó sổ ghi dấu từng tiến trình của
+  nhóm (pid và thời điểm khởi động) để sau này vẫn dừng được đúng nhóm ấy (issue 2139), không
+  dừng nhầm một nhóm khác tình cờ dùng lại mã nhóm cũ.
+- Chuỗi lượt nối tiếp có trần `TRAN_NOI_TIEP`: một lượt nối tiếp lại bật việc nền là chuyện
+  thường (render xong thì ghép tiếng), nhưng không được thành vòng lặp không dứt.
 
-Module KHÔNG import main hay FastAPI: chỉ os/asyncio, để test được bằng tiến trình thật.
+Module không import main hay FastAPI, chỉ dùng os và asyncio, để test bằng tiến trình thật.
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -56,50 +54,57 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import config as _cfg
+
     _STATE_DIR = Path(_cfg.STATE_DIR)
-except Exception:          # chạy lẻ trong test
-    _STATE_DIR = Path(os.getenv("NAOTA_STATE_DIR", str(Path(__file__).parent)))
+except Exception:  # test nạp module này riêng lẻ
+    _STATE_DIR = Path(os.getenv('NAOTA_STATE_DIR', str(Path(__file__).parent)))
 
-POSIX = os.name != "nt"
+POSIX = os.name != 'nt'
 
-# Nhịp hỏi hệ điều hành. Vài giây là đủ: người dùng chờ phút, không chờ mili giây.
+# Mấy giây hỏi hệ điều hành một lần; người dùng chờ tính bằng phút nên không cần nhanh hơn.
 NHIP_GIAY = 3.0
-# Theo dõi tối đa bao lâu cho một việc (render dài nhất thường vài chục phút).
+# Thời gian theo dõi tối đa của một việc (render dài thường chỉ vài chục phút).
 TRAN_THEO_DOI = 6 * 3600
-# Độ sâu tối đa của chuỗi lượt nối tiếp.
+# Số lượt nối tiếp tối đa trong một chuỗi.
 TRAN_NOI_TIEP = 3
-# Lời dặn "khi xong thì làm gì" đặt trong lượt mà hết lượt không có việc nào để gắn thì bỏ.
+# Lời dặn "xong thì làm gì" chưa gắn được vào việc nào sẽ hết hạn sau ngần này giây.
 TUOI_LOI_DAN = 3600
-# Số file mới liệt kê trong báo cáo.
+# Báo cáo kê tối đa ngần này file mới.
 TRAN_FILE_MOI = 6
 
-_FILE = _STATE_DIR / "tien_trinh_nen.json"
-_KHOA = threading.Lock()
+_LEDGER = _STATE_DIR / 'tien_trinh_nen.json'
+# Một khoá chung cho mọi sổ trong bộ nhớ. Tên cũ _KHOA vẫn giữ vì nơi khác còn dùng.
+_LOCK = _KHOA = threading.Lock()
+# Các sổ ghi nhớ theo tag chỉ giữ ngần này tag gần nhất.
+_TAG_LIMIT = 200
+_DEFAULT_LABEL = 'tiến trình nền'
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-_NHOM_THEO_TAG: Dict[str, List[int]] = {}      # tag lượt -> pid engine (= mã nhóm)
-_VIEC: Dict[str, dict] = {}                     # mã việc -> bản ghi
-_LOI_DAN: Dict[str, dict] = {}                  # chat_id -> {"text", "ts"} (naota_job op=then)
-_KHI_XONG: Optional[Callable[[dict], Any]] = None
-_VONG: Optional[asyncio.Task] = None
-# The server's event loop, where the watcher runs. Remembered so a job registered from a worker
-# thread (naota_terminal background=true runs in asyncio.to_thread) can still start the watcher.
-_LOOP: Optional[asyncio.AbstractEventLoop] = None
+# tag của lượt -> các pid engine (cũng là mã nhóm)
+_NHOM_THEO_TAG: Dict[str, List[int]] = {}
+# mã việc -> bản ghi của việc đó (ghi xuống _LEDGER)
+_VIEC: Dict[str, dict] = {}
+# chat_id -> {"text", "ts"}: lời dặn của naota_job op=then, chờ gắn vào việc
+_LOI_DAN: Dict[str, dict] = {}
+_on_finish: Optional[Callable[[dict], Any]] = None
+_watcher: Optional[asyncio.Task] = None
+# Event loop của máy chủ, nơi vòng theo dõi chạy. Việc đăng ký từ một luồng phụ (naota_terminal
+# background=true chạy trong asyncio.to_thread) chuyển việc khởi động vòng về loop này.
+_server_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-# ---------------------------------------------------------------------------------------
-# Hệ điều hành
-# ---------------------------------------------------------------------------------------
+# ---- đọc thông tin tiến trình từ hệ điều hành ----
 def nhom_con_song(pgid: int) -> bool:
-    """Còn ÍT NHẤT MỘT tiến trình ĐANG CHẠY trong nhóm không. Tín hiệu 0 không gửi gì, chỉ hỏi.
+    """True khi nhóm còn ít nhất một tiến trình đang chạy thật.
 
-    Tiến trình đã chết mà chưa ai dọn (zombie, trạng thái Z) vẫn làm killpg(0) thành công. Máy
-    thật có tiến trình số 1 dọn chúng (tini trong Docker, systemd, launchd), nhưng một container
-    chạy thẳng uvicorn làm PID 1 thì không: khi đó việc đã xong mà Naota tưởng còn chạy mãi. Nên
-    có /proc thì hỏi thêm trạng thái từng thành viên, chỉ tính người còn sống thật.
+    killpg với tín hiệu 0 chỉ hỏi chứ không gửi gì. Nhưng một tiến trình đã chết mà chưa được dọn
+    (zombie, trạng thái Z) vẫn làm lời hỏi đó thành công. Thường có tiến trình số 1 dọn zombie
+    (tini, systemd, launchd); một container chạy uvicorn làm PID 1 thì không, và việc đã xong sẽ bị
+    tưởng là chạy mãi. Vì vậy có /proc thì xét thêm trạng thái từng thành viên.
     """
     if not POSIX or not pgid:
         return False
@@ -108,754 +113,899 @@ def nhom_con_song(pgid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass                 # có tiến trình, chỉ là không phải của mình để gửi tín hiệu
+        pass  # nhóm tồn tại, chỉ là của người dùng khác
     except Exception:
         return False
-    if not Path("/proc").is_dir():
+    if not Path('/proc').is_dir():
         return True
-    tv = _thanh_vien(pgid)
-    return (not tv) or any(m.get("state") != "Z" for m in tv)
+    members = _thanh_vien(pgid)
+    if not members:
+        return True
+    return any(member.get('state') != 'Z' for member in members)
+
+
+def _stat_fields(stat: str) -> List[str]:
+    # Dòng stat có dạng "pid (comm) state ppid pgrp ...", và comm có thể chứa dấu cách lẫn ngoặc,
+    # nên cắt từ dấu ")" cuối cùng.
+    return stat[stat.rindex(')') + 2 :].split()
+
+
+def _command_and_cwd(entry: Path, stat: str) -> tuple:
+    raw = (entry / 'cmdline').read_bytes()
+    command = raw.replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+    if not command:
+        # Tiến trình vừa fork, chưa exec: cmdline còn rỗng, lấy tên trong ngoặc của stat.
+        command = stat[stat.index('(') + 1 : stat.rindex(')')]
+    try:
+        workdir = os.readlink(str(entry / 'cwd'))
+    except Exception:
+        workdir = ''
+    return command, workdir
+
+
+def _process_dirs():
+    return (entry for entry in Path('/proc').iterdir() if entry.name.isdigit())
 
 
 def _thanh_vien(pgid: int) -> List[dict]:
-    """Các tiến trình còn sống của nhóm: pid, lệnh, thư mục làm việc. Best-effort.
+    """Các tiến trình của nhóm, mỗi cái có pid, lệnh, thư mục làm việc. Làm hết sức có thể.
 
-    Đọc /proc khi có (Linux, kể cả container slim không có `ps`), không có thì hỏi `ps`
-    (macOS). Hỏng cả hai thì trả rỗng: mô tả là để đọc cho dễ, không phải điều kiện theo dõi.
+    Có /proc (Linux, cả container tối giản không có `ps`) thì đọc /proc, không thì gọi `ps`
+    (macOS). Cả hai đều hỏng thì trả danh sách rỗng: phần này để mô tả cho dễ đọc, việc theo dõi
+    không phụ thuộc vào nó.
     """
-    out: List[dict] = []
-    proc = Path("/proc")
-    if proc.is_dir():
-        for d in proc.iterdir():
-            if not d.name.isdigit():
-                continue
+    members: List[dict] = []
+    if Path('/proc').is_dir():
+        for entry in _process_dirs():
             try:
-                stat = (d / "stat").read_text()
-                # "pid (comm) state ppid pgrp ..." - comm có thể chứa dấu cách và ngoặc.
-                sau = stat[stat.rindex(")") + 2:].split()
-                if int(sau[2]) != int(pgid):
+                stat = (entry / 'stat').read_text()
+                fields = _stat_fields(stat)
+                if int(fields[2]) != int(pgid):
                     continue
-                cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-                # Tiến trình vừa fork chưa kịp exec thì cmdline rỗng: lấy tên trong ngoặc của stat.
-                if not cmd:
-                    cmd = stat[stat.index("(") + 1:stat.rindex(")")]
-                try:
-                    cwd = os.readlink(str(d / "cwd"))
-                except Exception:
-                    cwd = ""
-                out.append({"pid": int(d.name), "cmd": cmd, "cwd": cwd, "state": sau[0],
-                            "ppid": int(sau[1]), "start": sau[19]})
+                command, workdir = _command_and_cwd(entry, stat)
+                members.append(
+                    {
+                        'pid': int(entry.name),
+                        'cmd': command,
+                        'cwd': workdir,
+                        'state': fields[0],
+                        'ppid': int(fields[1]),
+                        'start': fields[19],
+                    }
+                )
             except Exception:
                 continue
-        return out
+        return members
     try:
-        r = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,command="], capture_output=True,
-                           text=True, timeout=5,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        for dong in r.stdout.splitlines():
-            parts = dong.split(None, 2)
-            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) == int(pgid):
-                out.append({"pid": int(parts[0]), "cmd": parts[2] if len(parts) > 2 else "", "cwd": ""})
+        listing = subprocess.run(
+            ['ps', '-A', '-o', 'pid=,pgid=,command='],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=_NO_WINDOW,
+        )
+        for row in listing.stdout.splitlines():
+            columns = row.split(None, 2)
+            if len(columns) < 2 or not columns[1].isdigit() or int(columns[1]) != int(pgid):
+                continue
+            command = columns[2] if len(columns) > 2 else ''
+            members.append({'pid': int(columns[0]), 'cmd': command, 'cwd': ''})
     except Exception:
         pass
-    return out
+    return members
 
 
-_VO_VI = re.compile(r"^(/\S*/)?(sh|bash|zsh|dash|nohup|env|timeout|sleep)$")
+# Lớp vỏ bọc ngoài lệnh thật: shell, nohup, env, timeout, sleep.
+_WRAPPER = re.compile(r'^(/\S*/)?(sh|bash|zsh|dash|nohup|env|timeout|sleep)$')
+
+
+def _is_wrapper(word: str) -> bool:
+    return bool(_WRAPPER.match(word))
+
+
+def _unwrap_claude_shell(command: str) -> str:
+    # Bash tool của Claude Code bọc lệnh ("bash -c source <snapshot> ... eval '<cmd>' ..."): lấy
+    # phần <cmd>. Trong eval mỗi dấu ' được viết thành '"'"' hoặc '\'', đổi lại cho dễ đọc.
+    if not _CLAUDE_SHELL.search(command):
+        return command
+    found = _EVAL_INNER.search(command)
+    if not found or not found.group(1).strip():
+        return command
+    return found.group(1).strip().replace("'\"'\"'", "'").replace("'\\''", "'")
 
 
 def mo_ta_lenh(members: List[dict]) -> str:
-    """Một dòng người đọc hiểu được: lệnh "thật" nhất của nhóm, bỏ qua lớp vỏ sh/nohup."""
-    tot = ""
-    for m in members:
-        cmd = str(m.get("cmd") or "").strip()
-        # Claude Code's Bash tool wraps the command ("bash -c source <snapshot> ... eval '<cmd>' ..."): show <cmd>.
-        inner = _EVAL_INNER.search(cmd) if _CLAUDE_SHELL.search(cmd) else None
-        if inner and inner.group(1).strip():
-            # Inside eval '...' every ' was written as '"'"' (or '\''): turn it back so the line
-            # reads as typed instead of a run of quote marks.
-            cmd = inner.group(1).strip().replace("'\"'\"'", "'").replace("'\\''", "'")
-        if not cmd:
+    """Một dòng dễ đọc: lệnh "thật" nhất của nhóm, bỏ qua lớp vỏ như sh hay nohup."""
+    best = ''
+    for member in members:
+        command = _unwrap_claude_shell(str(member.get('cmd') or '').strip())
+        if not command:
             continue
-        dau = cmd.split()[0]
-        if not tot or (_VO_VI.match(tot.split()[0]) and not _VO_VI.match(dau)):
-            tot = cmd
-    tot = re.sub(r"\s+", " ", tot)
-    return (tot[:157] + "...") if len(tot) > 160 else tot
+        if not best or (_is_wrapper(best.split()[0]) and not _is_wrapper(command.split()[0])):
+            best = command
+    best = re.sub(r'\s+', ' ', best)
+    if len(best) > 160:
+        return best[:157] + '...'
+    return best
+
+
+_SCRATCH_FILE = re.compile(r'\.(tmp|part|lock|log)$', re.I)
 
 
 def file_moi(thu_muc: str, tu_luc: float, tran: int = TRAN_FILE_MOI) -> List[str]:
-    """File được ghi SAU `tu_luc` trong thư mục làm việc (sâu 2 tầng), mới nhất trước.
+    """File ghi sau mốc `tu_luc` trong thư mục làm việc và thư mục con trực tiếp, mới nhất trước.
 
-    Bỏ file ẩn, thư mục ẩn và file tạm hay gặp của trình render. Đây là thứ người dùng cần:
-    "video ra ở đâu", không phải mã thoát.
+    Bỏ file và thư mục ẩn cùng file tạm của trình render: người dùng muốn biết video nằm ở đâu.
     """
-    goc = Path(str(thu_muc or ""))
-    if not thu_muc or not goc.is_dir():
+    root = Path(str(thu_muc or ''))
+    if not thu_muc or not root.is_dir():
         return []
-    ds = []
+    found = []
     try:
-        for p in list(goc.iterdir()) + [q for d in goc.iterdir() if d.is_dir() and not d.name.startswith(".")
-                                        for q in d.iterdir()]:
-            if p.name.startswith(".") or not p.is_file():
-                continue
-            if re.search(r"\.(tmp|part|lock|log)$", p.name, re.I):
+        candidates = list(root.iterdir())
+        for sub in root.iterdir():
+            if sub.is_dir() and not sub.name.startswith('.'):
+                candidates.extend(sub.iterdir())
+        for path in candidates:
+            if path.name.startswith('.') or not path.is_file() or _SCRATCH_FILE.search(path.name):
                 continue
             try:
-                mt = p.stat().st_mtime
+                modified = path.stat().st_mtime
             except Exception:
                 continue
-            if mt >= tu_luc - 1:
-                ds.append((mt, str(p)))
+            if modified >= tu_luc - 1:
+                found.append((modified, str(path)))
     except Exception:
         return []
-    ds.sort(reverse=True)
-    return [x[1] for x in ds[:tran]]
+    found.sort(reverse=True)
+    return [path for _, path in found[:tran]]
 
 
-# ---------------------------------------------------------------------------------------
-# Sổ
-# ---------------------------------------------------------------------------------------
-def _luu() -> None:
-    try:
-        _FILE.parent.mkdir(parents=True, exist_ok=True)
-        tam = _FILE.with_suffix(".tmp")
-        tam.write_text(json.dumps(list(_VIEC.values()), ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tam, _FILE)
-    except Exception:
-        pass
+# ---- sổ việc trên đĩa ----
+def _save_ledger() -> None:
+    # Ghi hỏng thì thôi: sổ chỉ để nối lại sau khi máy chủ khởi động lại.
+    with contextlib.suppress(Exception):
+        _LEDGER.parent.mkdir(parents=True, exist_ok=True)
+        staging = _LEDGER.with_suffix('.tmp')
+        payload = json.dumps(list(_VIEC.values()), ensure_ascii=False, indent=1)
+        staging.write_text(payload, encoding='utf-8')
+        os.replace(staging, _LEDGER)
 
 
 def _nap() -> None:
     try:
-        ds = json.loads(_FILE.read_text(encoding="utf-8"))
+        records = json.loads(_LEDGER.read_text(encoding='utf-8'))
     except Exception:
         return
-    for v in ds if isinstance(ds, list) else []:
-        if isinstance(v, dict) and v.get("id"):
-            _VIEC[str(v["id"])] = v
+    if not isinstance(records, list):
+        return
+    for record in records:
+        if isinstance(record, dict) and record.get('id'):
+            _VIEC[str(record['id'])] = record
+
+
+def _trim_oldest(book: dict) -> None:
+    # Tag của việc Kanban, quy trình... không bao giờ qua bước nhận nuôi của khung chat, nên sổ
+    # theo tag cần trần, không thì phình mãi theo thời gian máy chủ chạy.
+    while len(book) > _TAG_LIMIT:
+        book.pop(next(iter(book)))
 
 
 def ghi_nhom(tag: str, pid: int) -> None:
-    """Engine CLI vừa chạy: nhớ pid (cũng là mã nhóm) theo tag của lượt."""
+    """Engine CLI vừa khởi động: ghi pid của nó (cũng là mã nhóm) theo tag của lượt."""
     if not POSIX or not tag or not pid:
         return
-    with _KHOA:
-        ds = _NHOM_THEO_TAG.setdefault(str(tag), [])
-        if int(pid) not in ds:
-            ds.append(int(pid))
-        # Tag của việc Kanban, quy trình... không bao giờ đi qua bước nhận nuôi của khung chat.
-        # Không có trần thì sổ phình mãi theo thời gian chạy máy chủ.
-        while len(_NHOM_THEO_TAG) > 200:
-            _NHOM_THEO_TAG.pop(next(iter(_NHOM_THEO_TAG)))
+    with _LOCK:
+        pids = _NHOM_THEO_TAG.setdefault(str(tag), [])
+        if int(pid) not in pids:
+            pids.append(int(pid))
+        _trim_oldest(_NHOM_THEO_TAG)
 
 
-# ---------------------------------------------------------------------------------------
-# Engines that do not exit at the end of a turn (Claude Code)
-# ---------------------------------------------------------------------------------------
-# Reason: a long video render or edit started from the chat never
-# reported back, neither in the chat nor in the bell. The process group test above cannot see
-# Claude Code's work: Naota keeps its `claude` process warm between turns (it does not exit), the
-# SDK starts it without a session of its own, and its Bash tool runs every command in a NEW
-# session. So `nohup ffmpeg ... &` left behind by Claude Code was never adopted, and
-# `naota_job op=then` silently dropped its instruction at the end of the turn.
+# ---- engine không thoát khi hết lượt (Claude Code) ----
+# Một lần render hay dựng video bật từ khung chat chạy xong mà không báo gì, cả trong chat lẫn
+# chuông. Cách xét nhóm tiến trình ở trên không thấy việc của Claude Code: Naota giữ tiến trình
+# `claude` sống giữa các lượt nên nó không thoát, SDK khởi động nó không kèm session riêng, và
+# Bash tool của nó chạy mỗi lệnh trong một session MỚI. Thế là `nohup ffmpeg ... &` do Claude
+# Code để lại không bao giờ được nhận nuôi, và `naota_job op=then` mất lời dặn khi hết lượt.
 #
-# Instead the engine starts with ENV_MARK=<mark> in its environment. Every process it starts
-# inherits it (Claude Code filters only its own CLAUDE_CODE_* and BUN_* variables from its shell),
-# so at the end of a turn the processes carrying the mark are that conversation's work. A group is
-# "left behind" when one of its root processes is an orphan (its parent no longer carries the
-# mark: the shell that started it has exited), or when the root is a command Claude Code's Bash
-# tool is still running in the background (a turn that ended with its background tasks running).
-# The engine itself, its MCP servers and anything else still owned by a live engine process are
-# not orphans and are left alone.
-ENV_MARK = "NAOTA_BG_MARK"
+# Thay vào đó engine được khởi động với ENV_MARK=<dấu> trong môi trường. Mọi tiến trình nó bật
+# đều thừa hưởng biến này (Claude Code chỉ lọc CLAUDE_CODE_* và BUN_* khỏi shell của nó), nên hết
+# lượt, tiến trình nào mang dấu là việc của cuộc trò chuyện đó. Một nhóm được coi là bị bỏ lại khi
+# một tiến trình gốc của nhóm mồ côi (cha nó không còn mang dấu vì shell bật nó đã thoát), hoặc
+# khi tiến trình gốc là lệnh mà Bash tool của Claude Code vẫn đang chạy nền. Bản thân engine, các
+# máy chủ MCP của nó và mọi thứ một engine còn sống đang giữ thì không tính.
+ENV_MARK = 'NAOTA_BG_MARK'
 _MARKS_BY_TAG: Dict[str, List[str]] = {}
-_CLAUDE_SHELL = re.compile(r"shell-snapshots/snapshot-|pwd -P >\| \S*claude-[0-9a-f]+-cwd")
+_CLAUDE_SHELL = re.compile(r'shell-snapshots/snapshot-|pwd -P >\| \S*claude-[0-9a-f]+-cwd')
 _EVAL_INNER = re.compile(r"\beval '(.*?)'(?: < /dev/null)?(?: && pwd -P|$)", re.S)
-
-
-_SHELL_C = re.compile(r"^(/\S*/)?(sh|bash|zsh|dash)\s+(-\S+\s+)*-c\b")
+_SHELL_DASH_C = re.compile(r'^(/\S*/)?(sh|bash|zsh|dash)\s+(-\S+\s+)*-c\b')
 
 
 def _engine_shell(cmd: str) -> bool:
-    """A command the engine's shell tool is still running (Claude Code's background task), not one of its servers."""
-    return bool(_CLAUDE_SHELL.search(cmd) or _SHELL_C.match(cmd))
+    """Lệnh mà shell tool của engine còn đang chạy (tác vụ nền của Claude Code), không phải máy chủ của nó."""
+    return _CLAUDE_SHELL.search(cmd) is not None or _SHELL_DASH_C.match(cmd) is not None
 
 
 def _clean_mark(mark) -> str:
-    return re.sub(r"[^\w:.-]", "_", str(mark or ""))[:120]
+    return re.sub(r'[^\w:.-]', '_', str(mark or ''))[:120]
 
 
 def env_mark(mark) -> dict:
-    """The environment entry an engine process is started with so its work can be found later."""
-    m = _clean_mark(mark)
-    return {ENV_MARK: m} if POSIX and m else {}
+    """Biến môi trường gắn cho tiến trình engine để sau này tìm lại được việc nó bật."""
+    cleaned = _clean_mark(mark)
+    if not POSIX or not cleaned:
+        return {}
+    return {ENV_MARK: cleaned}
 
 
 def mark_for(tag) -> str:
-    """The mark of a turn's conversation: a dashboard tag "chat:<sid>:<turn>" -> "chat:<sid>" (an engine process kept
-    warm between turns keeps the mark it started with), any other tag (telegram:<id>, a job) as it is."""
-    parts = str(tag or "").split(":")
-    if parts[0] == "chat" and len(parts) >= 3:
-        return ":".join(parts[:2])
-    return str(tag or "")
+    """Dấu của cuộc trò chuyện mà lượt `tag` thuộc về.
+
+    Tag dashboard "chat:<sid>:<lượt>" cho ra "chat:<sid>", vì tiến trình engine giữ ấm giữa các
+    lượt mang mãi dấu lúc nó khởi động. Tag khác (telegram:<id>, một việc) giữ nguyên.
+    """
+    text = str(tag or '')
+    parts = text.split(':')
+    if parts[0] != 'chat' or len(parts) < 3:
+        return text
+    return ':'.join(parts[:2])
 
 
 def mark_env(env, tag):
-    """The environment to start an engine process of turn `tag` with: `env` (None = the server's) plus the mark of
-    its conversation, noted for the turn so what the engine leaves running is adopted (see ENV_MARK). Every CLI
-    engine goes through here, not only Claude Code: a shell tool that starts commands in a session of their own hides
-    them from the process group check. Off POSIX, `env` comes back untouched."""
-    m = mark_for(tag)
-    extra = env_mark(m)
+    """Môi trường để khởi động engine cho lượt `tag`: `env` (None là môi trường của máy chủ) thêm
+    dấu của cuộc trò chuyện, đồng thời ghi dấu cho lượt để nhận nuôi việc engine bỏ lại.
+
+    Mọi engine CLI đều đi qua đây chứ không riêng Claude Code: shell tool nào bật lệnh trong
+    session riêng cũng giấu chúng khỏi phép xét nhóm. Ngoài POSIX, `env` được trả lại nguyên vẹn.
+    """
+    mark = mark_for(tag)
+    extra = env_mark(mark)
     if not extra:
         return env
-    note_mark(tag, m)
-    return {**(os.environ if env is None else env), **extra}
+    note_mark(tag, mark)
+    base = os.environ if env is None else env
+    return {**base, **extra}
 
 
 def note_mark(tag: str, mark) -> None:
-    """This turn runs on an engine started with env_mark(mark): adopt what it leaves behind."""
-    m = _clean_mark(mark)
-    if not POSIX or not tag or not m:
+    """Lượt `tag` chạy trên một engine khởi động với env_mark(mark): nhận nuôi việc nó bỏ lại."""
+    cleaned = _clean_mark(mark)
+    if not POSIX or not tag or not cleaned:
         return
-    with _KHOA:
-        ds = _MARKS_BY_TAG.setdefault(str(tag), [])
-        if m not in ds:
-            ds.append(m)
-        while len(_MARKS_BY_TAG) > 200:
-            _MARKS_BY_TAG.pop(next(iter(_MARKS_BY_TAG)))
+    with _LOCK:
+        marks = _MARKS_BY_TAG.setdefault(str(tag), [])
+        if cleaned not in marks:
+            marks.append(cleaned)
+        _trim_oldest(_MARKS_BY_TAG)
 
 
 def _proc_entry(d: Path) -> Optional[dict]:
     try:
-        stat = (d / "stat").read_text()
-        rest = stat[stat.rindex(")") + 2:].split()
-        cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-        if not cmd:
-            cmd = stat[stat.index("(") + 1:stat.rindex(")")]
-        try:
-            cwd = os.readlink(str(d / "cwd"))
-        except Exception:
-            cwd = ""
-        return {"pid": int(d.name), "state": rest[0], "ppid": int(rest[1]), "pgid": int(rest[2]),
-                "cmd": cmd, "cwd": cwd}
+        stat = (d / 'stat').read_text()
+        fields = _stat_fields(stat)
+        command, workdir = _command_and_cwd(d, stat)
+        return {
+            'pid': int(d.name),
+            'state': fields[0],
+            'ppid': int(fields[1]),
+            'pgid': int(fields[2]),
+            'cmd': command,
+            'cwd': workdir,
+        }
     except Exception:
         return None
 
 
 def _marked(mark: str) -> List[dict]:
-    """Live processes whose environment carries ENV_MARK=mark. /proc on Linux, `ps -E` on macOS."""
-    needle = f"{ENV_MARK}={mark}"
-    out: List[dict] = []
-    proc = Path("/proc")
-    if proc.is_dir():
-        want = needle.encode("utf-8")
-        for d in proc.iterdir():
-            if not d.name.isdigit():
-                continue
+    """Tiến trình còn sống có ENV_MARK=mark trong môi trường. Linux đọc /proc, macOS dùng `ps -E`."""
+    needle = f'{ENV_MARK}={mark}'
+    found: List[dict] = []
+    if Path('/proc').is_dir():
+        wanted = needle.encode('utf-8')
+        for entry in _process_dirs():
             try:
-                if want not in (d / "environ").read_bytes().split(b"\0"):
-                    continue
+                variables = (entry / 'environ').read_bytes().split(b'\0')
             except Exception:
                 continue
-            e = _proc_entry(d)
-            if e:
-                out.append(e)
-        return out
-    try:
-        r = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "pid=,ppid=,pgid=,stat=,command="],
-                           capture_output=True, text=True, timeout=5,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        for line in r.stdout.splitlines():
-            parts = line.split(None, 4)
-            if len(parts) < 5 or needle not in parts[4].split():
+            if wanted not in variables:
                 continue
-            cmd = parts[4].split(f" {ENV_MARK}=")[0]
-            out.append({"pid": int(parts[0]), "ppid": int(parts[1]), "pgid": int(parts[2]),
-                        "state": parts[3][:1], "cmd": cmd, "cwd": ""})
+            parsed = _proc_entry(entry)
+            if parsed:
+                found.append(parsed)
+        return found
+    try:
+        listing = subprocess.run(
+            ['ps', '-A', '-E', '-ww', '-o', 'pid=,ppid=,pgid=,stat=,command='],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=_NO_WINDOW,
+        )
+        for row in listing.stdout.splitlines():
+            columns = row.split(None, 4)
+            if len(columns) < 5 or needle not in columns[4].split():
+                continue
+            found.append(
+                {
+                    'pid': int(columns[0]),
+                    'ppid': int(columns[1]),
+                    'pgid': int(columns[2]),
+                    'state': columns[3][:1],
+                    'cmd': columns[4].split(f' {ENV_MARK}=')[0],
+                    'cwd': '',
+                }
+            )
     except Exception:
         pass
-    return out
+    return found
+
+
+def _watched_groups() -> set:
+    with _LOCK:
+        return {
+            int(job.get('pgid') or 0)
+            for job in _VIEC.values()
+            if job.get('trang_thai') in ('run', 'bo_theo_doi')
+        }
 
 
 def groups_left_by_mark(mark) -> List[int]:
-    """Process groups the engine marked `mark` left running (see ENV_MARK). Groups Naota already
-    tracks, the server's own group and groups holding an engine the server started are skipped."""
-    m = _clean_mark(mark)
-    if not POSIX or not m:
+    """Các nhóm tiến trình mà engine mang dấu `mark` bỏ lại (xem ENV_MARK).
+
+    Bỏ qua nhóm Naota đang theo dõi, nhóm của chính máy chủ và nhóm có tiến trình do máy chủ bật.
+    """
+    cleaned = _clean_mark(mark)
+    if not POSIX or not cleaned:
         return []
-    procs = [p for p in _marked(m) if p.get("state") != "Z"]
-    if not procs:
+    alive = [proc for proc in _marked(cleaned) if proc.get('state') != 'Z']
+    if not alive:
         return []
-    marked = {p["pid"] for p in procs}
+    marked_pids = {proc['pid'] for proc in alive}
     try:
-        own = os.getpgrp()
+        server_group = os.getpgrp()
     except Exception:
-        own = -1
-    me = os.getpid()
-    with _KHOA:
-        taken = {int(v.get("pgid") or 0) for v in _VIEC.values()
-                 if v.get("trang_thai") in ("run", "bo_theo_doi")}
-    groups: Dict[int, List[dict]] = {}
-    for p in procs:
-        groups.setdefault(int(p["pgid"]), []).append(p)
-    out = []
-    for pgid, members in groups.items():
-        if pgid <= 1 or pgid == own or pgid in taken or any(p["ppid"] == me for p in members):
+        server_group = -1
+    server_pid = os.getpid()
+    watched = _watched_groups()
+    by_group: Dict[int, List[dict]] = {}
+    for proc in alive:
+        by_group.setdefault(int(proc['pgid']), []).append(proc)
+    left = []
+    for pgid, members in by_group.items():
+        if pgid <= 1 or pgid == server_group or pgid in watched:
             continue
-        pids = {p["pid"] for p in members}
-        roots = [p for p in members if p["ppid"] not in pids]
-        if any(r["ppid"] not in marked or _engine_shell(str(r.get("cmd") or "")) for r in roots):
-            out.append(pgid)
-    return sorted(out)
+        if any(proc['ppid'] == server_pid for proc in members):
+            continue
+        in_group = {proc['pid'] for proc in members}
+        roots = [proc for proc in members if proc['ppid'] not in in_group]
+        for root in roots:
+            if root['ppid'] not in marked_pids or _engine_shell(str(root.get('cmd') or '')):
+                left.append(pgid)
+                break
+    return sorted(left)
 
 
+# ---- lời dặn "xong thì làm tiếp" ----
 def dat_loi_dan(chat_id: str, text: str) -> None:
-    """Model dặn "khi việc nền của lượt này xong thì làm tiếp X" (tool naota_job op=then)."""
-    cid = str(chat_id or "").strip()
-    t = str(text or "").strip()
-    if not cid or not t:
+    """Model dặn: khi việc nền của lượt này xong thì làm tiếp `text` (tool naota_job op=then)."""
+    chat = str(chat_id or '').strip()
+    instruction = str(text or '').strip()
+    if not chat or not instruction:
         return
-    with _KHOA:
-        _LOI_DAN[cid] = {"text": t[:2000], "ts": time.time()}
+    with _LOCK:
+        _LOI_DAN[chat] = {'text': instruction[:2000], 'ts': time.time()}
 
 
 def _lay_loi_dan(chat_id: str) -> str:
-    with _KHOA:
-        d = _LOI_DAN.pop(str(chat_id or ""), None)
-    if not d or time.time() - float(d.get("ts") or 0) > TUOI_LOI_DAN:
-        return ""
-    return str(d.get("text") or "")
+    with _LOCK:
+        pending = _LOI_DAN.pop(str(chat_id or ''), None)
+    if not pending:
+        return ''
+    if time.time() - float(pending.get('ts') or 0) > TUOI_LOI_DAN:
+        return ''
+    return str(pending.get('text') or '')
+
+
+def _started_at(job: dict) -> float:
+    return float(job.get('bat_dau') or 0)
 
 
 def gan_loi_dan_cho_viec_dang_chay(chat_id: str, text: str) -> Optional[dict]:
-    """Model dặn "khi xong thì..." cho việc ĐÃ đang theo dõi (lượt sau mới nhớ ra). Gắn vào việc
-    mới nhất còn chạy của khung chat này; không có thì trả None để người gọi giữ làm lời dặn."""
-    cid = str(chat_id or "")
-    with _KHOA:
-        ds = [v for v in _VIEC.values() if v.get("chat_id") == cid and v.get("trang_thai") == "run"]
-        if not ds:
+    """Gắn lời dặn "xong thì..." vào việc ĐANG theo dõi (model nhớ ra ở lượt sau).
+
+    Chọn việc mới nhất còn chạy của khung chat này. Không có thì trả None để người gọi giữ nó
+    làm lời dặn chờ.
+    """
+    chat = str(chat_id or '')
+    with _LOCK:
+        running = [
+            job
+            for job in _VIEC.values()
+            if job.get('chat_id') == chat and job.get('trang_thai') == 'run'
+        ]
+        if not running:
             return None
-        v = max(ds, key=lambda x: float(x.get("bat_dau") or 0))
-        v["sau_khi_xong"] = str(text or "")[:2000]
-        v["noi_tiep"] = True
-    _luu()
-    return dict(v)
+        newest = max(running, key=_started_at)
+        newest['sau_khi_xong'] = str(text or '')[:2000]
+        newest['noi_tiep'] = True
+    _save_ledger()
+    return dict(newest)
 
 
 def drop_stopped_followups(chat_id: str, since: Optional[float] = None) -> int:
-    """The owner pressed Stop in this chat: what the stopped turn asked to do after its background work no longer
-    starts a turn by itself. Two things only:
+    """Chủ bấm Dừng trong khung chat này: phần "làm tiếp" mà lượt bị dừng đã hẹn sẽ không tự mở lượt.
 
-    - the pending instruction (naota_job op=then) of this chat, which a stopped turn never hands to a job because it
-      never reaches the adoption step; left there it would attach to a later turn's job for up to TUOI_LOI_DAN;
-    - the follow-up of a job of this chat that is still running and was started during the stopped turn
-      (`bat_dau >= since`, `since` = when that turn started; None = no turn was running, so no job qualifies).
+    Chỉ bỏ hai thứ:
+    - lời dặn chờ (naota_job op=then) của khung chat. Lượt bị dừng không tới bước nhận nuôi nên
+      không bao giờ trao nó cho việc nào; để lại thì nó gắn nhầm vào việc của lượt sau trong
+      tối đa TUOI_LOI_DAN giây;
+    - phần làm tiếp của việc còn chạy bắt đầu trong lượt bị dừng (`bat_dau >= since`, `since` là
+      lúc lượt đó bắt đầu; None là không có lượt nào chạy nên không việc nào bị đụng).
 
-    A job started in an earlier turn keeps its follow-up, and every job keeps running and still reports when it ends:
-    Stop stops the turn, not the background work. Returns how many follow-ups were dropped."""
-    cid = str(chat_id or "").strip()
-    if not cid:
+    Việc bắt đầu từ lượt trước giữ nguyên phần làm tiếp, và mọi việc vẫn chạy và vẫn báo khi xong:
+    Dừng là dừng lượt, không dừng việc nền. Trả về số phần làm tiếp đã bỏ.
+    """
+    chat = str(chat_id or '').strip()
+    if not chat:
         return 0
-    dropped, changed = 0, False
-    with _KHOA:
-        if _LOI_DAN.pop(cid, None) is not None:
+    dropped = 0
+    changed = False
+    with _LOCK:
+        if _LOI_DAN.pop(chat, None) is not None:
             dropped += 1
         if since is not None:
-            for v in _VIEC.values():
-                if (v.get("chat_id") == cid and v.get("trang_thai") == "run"
-                        and float(v.get("bat_dau") or 0) >= float(since)
-                        and (v.get("noi_tiep") or v.get("sau_khi_xong"))):
-                    v["noi_tiep"], v["sau_khi_xong"] = False, ""
-                    dropped += 1
-                    changed = True
+            for job in _VIEC.values():
+                if job.get('chat_id') != chat or job.get('trang_thai') != 'run':
+                    continue
+                if _started_at(job) < float(since):
+                    continue
+                if not (job.get('noi_tiep') or job.get('sau_khi_xong')):
+                    continue
+                job['noi_tiep'], job['sau_khi_xong'] = False, ''
+                dropped += 1
+                changed = True
     if changed:
-        _luu()
+        _save_ledger()
     return dropped
 
 
-def nhan_nuoi_theo_tag(tag: str, brain_root: str, chat_id: str, *, hua: bool = False,
-                       do_sau: int = 0) -> List[dict]:
-    """Hết lượt: nhóm tiến trình nào của engine còn sống thì nhận theo dõi.
+# ---- nhận theo dõi ----
+def _new_job(pgid, label, workdir, brain_root, chat_id, followup, continues, depth) -> dict:
+    return {
+        'id': 'j' + uuid.uuid4().hex[:8],
+        'pgid': int(pgid),
+        'mo_ta': label,
+        'cwd': workdir,
+        'brain_root': str(brain_root or ''),
+        'chat_id': str(chat_id or ''),
+        'bat_dau': time.time(),
+        'trang_thai': 'run',
+        'sau_khi_xong': followup,
+        'noi_tiep': continues,
+        'do_sau': depth,
+    }
 
-    `hua` = câu trả lời của lượt có hứa "xong em làm tiếp/gửi". Khi đó xong việc nền là mở
-    lượt nối tiếp dù model không dặn gì, để lời hứa thành thật.
-    Trả về các bản ghi vừa nhận (rỗng = không có gì chạy ngầm). Lời dặn đang chờ của khung chat
-    luôn được lấy ra khỏi hàng: không có việc thì nó không còn nghĩa gì.
+
+def _register(jobs: List[dict]) -> None:
+    with _LOCK:
+        for job in jobs:
+            _VIEC[job['id']] = job
+    _save_ledger()
+    _dam_bao_vong()
+
+
+def _only_wrappers(members: List[dict]) -> bool:
+    return all(_is_wrapper(str(member.get('cmd') or 'x').split()[0]) for member in members)
+
+
+def nhan_nuoi_theo_tag(
+    tag: str, brain_root: str, chat_id: str, *, hua: bool = False, do_sau: int = 0
+) -> List[dict]:
+    """Hết lượt: nhận theo dõi các nhóm tiến trình của engine còn sống.
+
+    `hua` nghĩa là câu trả lời của lượt có hứa làm tiếp; khi đó việc nền xong sẽ mở lượt nối tiếp
+    dù model không dặn gì. Trả về các việc vừa nhận (rỗng là không có gì chạy ngầm). Lời dặn chờ
+    của khung chat luôn bị lấy khỏi hàng, vì không có việc thì nó vô nghĩa.
     """
-    with _KHOA:
-        pids = list(_NHOM_THEO_TAG.pop(str(tag or ""), []))
-        marks = _MARKS_BY_TAG.pop(str(tag or ""), [])
-    loi_dan = _lay_loi_dan(chat_id)
-    moi: List[dict] = []
+    key = str(tag or '')
+    with _LOCK:
+        pids = list(_NHOM_THEO_TAG.pop(key, []))
+        marks = _MARKS_BY_TAG.pop(key, [])
+    followup = _lay_loi_dan(chat_id)
+    adopted: List[dict] = []
     if not POSIX:
-        return moi
+        return adopted
     for mark in marks:
-        pids.extend(g for g in groups_left_by_mark(mark) if g not in pids)
+        pids.extend(group for group in groups_left_by_mark(mark) if group not in pids)
     for pgid in pids:
         if not nhom_con_song(pgid):
             continue
-        tv = _thanh_vien(pgid)
-        if is_engine_helper(tv):
+        members = _thanh_vien(pgid)
+        if is_engine_helper(members):
             continue
-        if not mo_ta_lenh(tv) or all(_VO_VI.match(str(m.get("cmd") or "x").split()[0]) for m in tv):
-            time.sleep(0.15)          # vừa fork chưa kịp exec: đợi một nhịp ngắn rồi đọc lại
-            tv = _thanh_vien(pgid) or tv
-            if is_engine_helper(tv):  # what it exec'd into may be a helper too
+        if not mo_ta_lenh(members) or _only_wrappers(members):
+            # Vừa fork, chưa kịp exec: đợi một chút rồi đọc lại.
+            time.sleep(0.15)
+            members = _thanh_vien(pgid) or members
+            if is_engine_helper(members):  # thứ nó exec thành cũng có thể là tiến trình phụ
                 continue
-        cwd = next((m["cwd"] for m in tv if m.get("cwd")), "") or str(brain_root or "")
-        v = {
-            "id": "j" + uuid.uuid4().hex[:8],
-            "pgid": int(pgid),
-            "mo_ta": mo_ta_lenh(tv) or "tiến trình nền",
-            "cwd": cwd,
-            "brain_root": str(brain_root or ""),
-            "chat_id": str(chat_id or ""),
-            "bat_dau": time.time(),
-            "trang_thai": "run",
-            "sau_khi_xong": loi_dan,
-            "noi_tiep": bool(loi_dan) or bool(hua),
-            "do_sau": int(do_sau or 0),
-        }
-        moi.append(v)
-    if moi:
-        with _KHOA:
-            for v in moi:
-                _VIEC[v["id"]] = v
-        _luu()
-        _dam_bao_vong()
-    return [dict(v) for v in moi]
+        workdir = next((member['cwd'] for member in members if member.get('cwd')), '')
+        job = _new_job(
+            pgid,
+            mo_ta_lenh(members) or _DEFAULT_LABEL,
+            workdir or str(brain_root or ''),
+            brain_root,
+            chat_id,
+            followup,
+            bool(followup) or bool(hua),
+            int(do_sau or 0),
+        )
+        adopted.append(job)
+    if adopted:
+        _register(adopted)
+    return [dict(job) for job in adopted]
 
 
 def theo_doi_nhom(pgid: int, mo_ta: str, cwd: str, brain_root: str, chat_id: str) -> str:
-    """Nhận theo dõi NGAY một nhóm tiến trình Naota tự bật (terminal của engine API).
+    """Theo dõi NGAY một nhóm tiến trình chính Naota bật (terminal của engine API).
 
-    Khác `nhan_nuoi_theo_tag`: không cần đợi hết lượt rồi dò nhóm còn sống, vì chính Naota bật
-    tiến trình và biết chắc mã nhóm. Trả mã việc (rỗng nếu không theo dõi được).
+    Khác `nhan_nuoi_theo_tag` ở chỗ không cần chờ hết lượt để dò, vì Naota đã biết chắc mã nhóm.
+    Trả về mã việc, hoặc chuỗi rỗng nếu không theo dõi được.
     """
     if not POSIX or not pgid or not chat_id:
-        return ""
-    v = {
-        "id": "j" + uuid.uuid4().hex[:8],
-        "pgid": int(pgid),
-        "mo_ta": str(mo_ta or "tiến trình nền")[:200],
-        "cwd": str(cwd or ""),
-        "brain_root": str(brain_root or ""),
-        "chat_id": str(chat_id or ""),
-        "bat_dau": time.time(),
-        "trang_thai": "run",
-        "sau_khi_xong": _lay_loi_dan(chat_id),
-        "noi_tiep": False,
-        "do_sau": 0,
-    }
-    v["noi_tiep"] = bool(v["sau_khi_xong"])
-    with _KHOA:
-        _VIEC[v["id"]] = v
-    _luu()
-    _dam_bao_vong()
-    return v["id"]
+        return ''
+    followup = _lay_loi_dan(chat_id)
+    job = _new_job(
+        pgid,
+        str(mo_ta or _DEFAULT_LABEL)[:200],
+        str(cwd or ''),
+        brain_root,
+        chat_id,
+        followup,
+        bool(followup),
+        0,
+    )
+    _register([job])
+    return job['id']
 
 
 def ngung_theo_doi(job_id: str) -> None:
-    """Bỏ một việc khỏi sổ, KHÔNG báo gì. Dùng khi chính model vừa dừng tiến trình đó: báo lại
-    "đã dừng việc chạy nền" cho thứ model vừa tự tay dừng là tin nhắn thừa."""
-    with _KHOA:
-        _VIEC.pop(str(job_id or ""), None)
-    _luu()
+    """Xoá một việc khỏi sổ mà không báo gì: model vừa tự tay dừng nó, báo lại là thừa."""
+    with _LOCK:
+        _VIEC.pop(str(job_id or ''), None)
+    _save_ledger()
 
 
-# Tiến trình phụ của chính engine (máy chủ MCP chạy stdio) có khi nán lại một nhịp sau khi
-# engine thoát. Đó không phải "việc chạy nền" của người dùng: nhận nuôi là báo nhầm một cái
-# "việc đã xong sau 3 giây: node mcp-server...". Nhóm chỉ gồm những tiến trình kiểu này thì bỏ.
-_ENGINE_HELPER = re.compile(r"(\bmcp\b|mcp-server|modelcontextprotocol|mcp_hub|codex mcp)", re.I)
+# Máy chủ MCP chạy stdio của chính engine có khi còn nán lại một chút sau khi engine thoát. Đó
+# không phải việc của người dùng; nhận nuôi nó là báo nhầm "việc đã xong sau 3 giây: node
+# mcp-server...". Nhóm chỉ gồm tiến trình kiểu này thì bỏ qua.
+_ENGINE_HELPER = re.compile(r'(\bmcp\b|mcp-server|modelcontextprotocol|mcp_hub|codex mcp)', re.I)
 
-# Helpers a TOOL leaves running for itself once its own command is done: HyperFrames keeps the browser warm
-# for 5 minutes (`node .../hyperframes/dist/warmCheck.js 300000`), and build tools keep a daemon for the next build
-# (esbuild's service, the Gradle and Kotlin daemons, MSBuild's reusable nodes). They are not the owner's work: adopting
-# one opened a follow-up turn about nothing ("[Background job finished] warmCheck.js 300000") or kept a job "running"
-# until the watch limit. Matched on a ROOT process only (see is_engine_helper), so `gradle build` itself is still work.
+# Tiến trình phụ mà một CÔNG CỤ giữ lại cho chính nó sau khi lệnh đã xong: HyperFrames giữ trình
+# duyệt ấm 5 phút (`node .../hyperframes/dist/warmCheck.js 300000`), công cụ build giữ daemon cho
+# lần build sau (service của esbuild, daemon Gradle và Kotlin, node dùng lại của MSBuild). Nhận
+# nuôi chúng từng mở một lượt nối tiếp vô nghĩa ("[Background job finished] warmCheck.js
+# 300000") hoặc giữ việc ở trạng thái chạy tới hết thời gian theo dõi. Chỉ xét tiến trình GỐC
+# (xem is_engine_helper), nên bản thân `gradle build` vẫn được tính là việc.
 _TOOL_HELPER = re.compile(
-    r"(hyperframes[/\\]dist[/\\]warmCheck\.js"
-    r"|\besbuild\b.*\s--service="
-    r"|org\.gradle\.launcher\.daemon\.bootstrap\.GradleDaemon"
-    r"|KotlinCompileDaemon"
-    r"|MSBuild\.dll\b.*[/-]nodemode:)", re.I)
+    r'(hyperframes[/\\]dist[/\\]warmCheck\.js'
+    r'|\besbuild\b.*\s--service='
+    r'|org\.gradle\.launcher\.daemon\.bootstrap\.GradleDaemon'
+    r'|KotlinCompileDaemon'
+    r'|MSBuild\.dll\b.*[/-]nodemode:)',
+    re.I,
+)
 
 
 def is_tool_helper(command: str) -> bool:
-    """A command line that is a tool's own helper (_TOOL_HELPER), never the owner's work."""
-    return bool(_TOOL_HELPER.search(str(command or "")))
+    """Dòng lệnh là tiến trình phụ của một công cụ (_TOOL_HELPER), không bao giờ là việc của chủ."""
+    return _TOOL_HELPER.search(str(command or '')) is not None
+
+
+def _is_helper_command(command: str) -> bool:
+    return _ENGINE_HELPER.search(command) is not None or is_tool_helper(command)
 
 
 def is_engine_helper(members: List[dict]) -> bool:
-    """The group is helpers only: every ROOT process (its parent is not in the group, i.e. what was left behind when
-    the engine or the tool exited) is an MCP server or a tool's own helper. Their children may be named anything."""
-    alive = [m for m in members if m.get("state") != "Z"]
+    """Nhóm chỉ gồm tiến trình phụ: mọi tiến trình GỐC (cha không thuộc nhóm, tức thứ còn lại khi
+    engine hay công cụ đã thoát) đều là máy chủ MCP hoặc tiến trình phụ của công cụ. Con của
+    chúng tên gì cũng được."""
+    alive = [member for member in members if member.get('state') != 'Z']
     if not alive:
         return False
-    pids = {m.get("pid") for m in alive}
-    roots = [m for m in alive if m.get("ppid") not in pids]
-    return bool(roots) and all(_ENGINE_HELPER.search(str(m.get("cmd") or ""))
-                               or is_tool_helper(str(m.get("cmd") or "")) for m in roots)
+    in_group = {member.get('pid') for member in alive}
+    roots = [member for member in alive if member.get('ppid') not in in_group]
+    if not roots:
+        return False
+    return all(_is_helper_command(str(root.get('cmd') or '')) for root in roots)
 
 
 def co_nhom_song(tag: str) -> bool:
-    """Tag này còn nhóm tiến trình nào sống không (KHÔNG lấy ra khỏi sổ). Để người gọi quyết
-    định có cần đợi một nhịp ân hạn trước khi nhận nuôi hay không."""
-    with _KHOA:
-        pids = list(_NHOM_THEO_TAG.get(str(tag or ""), []))
-        marks = list(_MARKS_BY_TAG.get(str(tag or ""), []))
-    return any(nhom_con_song(p) for p in pids) or any(groups_left_by_mark(m) for m in marks)
+    """Tag còn nhóm tiến trình nào sống không, KHÔNG lấy khỏi sổ. Người gọi dùng để quyết có đợi
+    một nhịp trước khi nhận nuôi hay không."""
+    key = str(tag or '')
+    with _LOCK:
+        pids = list(_NHOM_THEO_TAG.get(key, []))
+        marks = list(_MARKS_BY_TAG.get(key, []))
+    if any(nhom_con_song(pid) for pid in pids):
+        return True
+    return any(groups_left_by_mark(mark) for mark in marks)
 
 
 def bo_tag(tag: str) -> None:
-    """Lượt không đi tới bước nhận nuôi (lỗi, bị dừng): bỏ ghi nhớ để sổ không phình."""
-    with _KHOA:
-        _NHOM_THEO_TAG.pop(str(tag or ""), None)
-        _MARKS_BY_TAG.pop(str(tag or ""), None)
-        _EXITING_BY_TAG.pop(str(tag or ""), None)
+    """Lượt không tới bước nhận nuôi (lỗi, bị dừng): quên tag để sổ không phình."""
+    key = str(tag or '')
+    with _LOCK:
+        for book in (_NHOM_THEO_TAG, _MARKS_BY_TAG, _EXITING_BY_TAG):
+            book.pop(key, None)
 
 
-# ---------------------------------------------------------------------------------------
-# Engines that answer before they exit (Antigravity)
-# ---------------------------------------------------------------------------------------
-# Naota closes an Antigravity turn as soon as agy prints its result line, while agy
-# still spends 2-3 s shutting its own language server down. Adopted at that moment, agy's own
-# process group would pass for work the turn left behind. So the turn notes the event its reader
-# sets once agy is gone, and adoption waits for it first.
+# ---- engine trả lời trước khi thoát (Antigravity) ----
+# Naota đóng lượt Antigravity ngay khi agy in dòng kết quả, trong khi agy còn mất 2-3 giây tắt
+# language server của nó. Nhận nuôi đúng lúc đó thì nhóm của chính agy trông như việc bị bỏ lại.
+# Vì vậy lượt ghi lại event mà bộ đọc đặt khi agy đã thoát hẳn, và bước nhận nuôi chờ nó trước.
 _EXITING_BY_TAG: Dict[str, List[threading.Event]] = {}
 
 
 def note_engine_exiting(tag: str, gone: threading.Event) -> None:
-    """The engine of turn `tag` has answered and is still exiting; `gone` is set once it has."""
+    """Engine của lượt `tag` đã trả lời và đang thoát; `gone` được đặt khi nó thoát xong."""
     if not POSIX or not tag or gone is None:
         return
-    with _KHOA:
+    with _LOCK:
         _EXITING_BY_TAG.setdefault(str(tag), []).append(gone)
-        while len(_EXITING_BY_TAG) > 200:
-            _EXITING_BY_TAG.pop(next(iter(_EXITING_BY_TAG)))
+        _trim_oldest(_EXITING_BY_TAG)
 
 
 def wait_engine_exit(tag: str, timeout: float = 30.0) -> None:
-    """Block until every engine noted for `tag` has exited, at most `timeout` seconds in all."""
-    with _KHOA:
-        events = _EXITING_BY_TAG.pop(str(tag or ""), [])
-    end = time.monotonic() + max(0.0, timeout)
+    """Chờ mọi engine ghi cho `tag` thoát xong, tổng cộng không quá `timeout` giây."""
+    with _LOCK:
+        events = _EXITING_BY_TAG.pop(str(tag or ''), [])
+    deadline = time.monotonic() + max(0.0, timeout)
     for gone in events:
-        gone.wait(max(0.0, end - time.monotonic()))
+        gone.wait(max(0.0, deadline - time.monotonic()))
 
 
-def dang_chay(chat_id: str = "", brain_root: str = "") -> List[dict]:
-    with _KHOA:
-        ds = [dict(v) for v in _VIEC.values() if v.get("trang_thai") == "run"]
+# ---- tra cứu và dừng việc ----
+def dang_chay(chat_id: str = '', brain_root: str = '') -> List[dict]:
+    with _LOCK:
+        jobs = [dict(job) for job in _VIEC.values() if job.get('trang_thai') == 'run']
     if chat_id:
-        ds = [v for v in ds if v.get("chat_id") == chat_id]
+        jobs = [job for job in jobs if job.get('chat_id') == chat_id]
     if brain_root:
-        ds = [v for v in ds if v.get("brain_root") == brain_root]
-    return sorted(ds, key=lambda v: float(v.get("bat_dau") or 0))
+        jobs = [job for job in jobs if job.get('brain_root') == brain_root]
+    return sorted(jobs, key=_started_at)
 
 
-def gan_day(chat_id: str = "", tran: int = 10) -> List[dict]:
-    with _KHOA:
-        ds = [v for v in _VIEC.values() if not chat_id or v.get("chat_id") == chat_id]
-        ds = sorted(ds, key=lambda v: -float(v.get("bat_dau") or 0))[:tran]
-        changed = _settle_unwatched(ds)
-        ds = [dict(v) for v in ds]
+def gan_day(chat_id: str = '', tran: int = 10) -> List[dict]:
+    with _LOCK:
+        jobs = [job for job in _VIEC.values() if not chat_id or job.get('chat_id') == chat_id]
+        jobs = sorted(jobs, key=lambda job: -_started_at(job))[:tran]
+        changed = _settle_unwatched(jobs)
+        jobs = [dict(job) for job in jobs]
     if changed:
-        _luu()
-    return ds
+        _save_ledger()
+    return jobs
 
 
 def _member_ids(members: List[dict]) -> List[str]:
-    """Fingerprint of a group: "pid:start time" of its live members (start time is empty without /proc)."""
-    return sorted({f"{m.get('pid')}:{m.get('start') or ''}" for m in members if m.get("state") != "Z"})
+    """Dấu nhận diện một nhóm: "pid:thời điểm khởi động" của các thành viên còn sống (không có
+    /proc thì phần thời điểm để trống)."""
+    return sorted(
+        {
+            f'{member.get("pid")}:{member.get("start") or ""}'
+            for member in members
+            if member.get('state') != 'Z'
+        }
+    )
 
 
 def _unwatched_state(v: dict) -> str:
-    """A job past its watch time: "ours" while its group is still the one Naota watched, "gone" once it is not,
-    "unknown" for a live group with no fingerprint (unwatched before the fingerprint existed). Once unwatched, a
-    pgid can die and be reused by an unrelated group (a container restart resets pids), so a live pgid is not
-    enough: a member fingerprinted when watching stopped must still be there. Refreshes the fingerprint."""
-    pgid = int(v.get("pgid") or 0)
+    """Trạng thái của việc đã quá thời gian theo dõi.
+
+    "ours" khi nhóm vẫn đúng là nhóm Naota từng theo dõi, "gone" khi không còn, "unknown" khi
+    nhóm sống nhưng không có dấu nhận diện (ngừng theo dõi trước khi có dấu). Sau khi ngừng theo
+    dõi, mã nhóm có thể chết rồi được một nhóm khác dùng lại (khởi động lại container là pid về
+    đầu), nên mã nhóm còn sống chưa đủ: phải còn ít nhất một thành viên đã ghi dấu. Cập nhật dấu.
+    """
+    pgid = int(v.get('pgid') or 0)
     if not nhom_con_song(pgid):
-        return "gone"
-    if not any(not i.endswith(":") for i in v.get("ids") or ()):
-        # No start time (no /proc, as on macOS) means "pid:" only, and a reused pgid's own leader would match it.
-        return "unknown"
-    now_ids = _member_ids(_thanh_vien(pgid))
-    if not set(v["ids"]) & set(now_ids):
-        return "gone"
-    v["ids"] = now_ids
-    return "ours"
+        return 'gone'
+    recorded = v.get('ids') or ()
+    # Không có thời điểm khởi động (không /proc, như macOS) thì dấu chỉ là "pid:", và trưởng nhóm
+    # của một nhóm dùng lại mã cũ cũng khớp được.
+    if all(item.endswith(':') for item in recorded):
+        return 'unknown'
+    current = _member_ids(_thanh_vien(pgid))
+    if not set(v['ids']) & set(current):
+        return 'gone'
+    v['ids'] = current
+    return 'ours'
 
 
 def _settle_unwatched(ds: List[dict]) -> bool:
-    """Jobs past their watch time whose group is gone are marked "gone", so a list never says they still run."""
+    """Việc quá thời gian theo dõi mà nhóm đã mất thì đánh dấu "gone", để danh sách không báo còn chạy."""
     changed = False
-    for v in ds:
-        if v.get("trang_thai") == "bo_theo_doi" and _unwatched_state(v) == "gone":
-            v["trang_thai"] = "gone"
+    for job in ds:
+        if job.get('trang_thai') != 'bo_theo_doi':
+            continue
+        if _unwatched_state(job) == 'gone':
+            job['trang_thai'] = 'gone'
             changed = True
     return changed
 
 
 def huy(job_id: str) -> Optional[dict]:
-    """Dừng một việc: TERM cả nhóm. Vòng theo dõi sẽ thấy nhóm chết và báo như thường.
+    """Dừng một việc bằng TERM cho cả nhóm; vòng theo dõi thấy nhóm chết sẽ báo như thường.
 
-    A job past its watch time (bo_theo_doi) can still be stopped while its own group is alive: it is watched
-    again from now, so the stop is reported like any other."""
-    with _KHOA:
-        v = _VIEC.get(str(job_id or ""))
-        if not v or v.get("trang_thai") not in ("run", "bo_theo_doi"):
+    Việc đã quá thời gian theo dõi (bo_theo_doi) vẫn dừng được khi nhóm của chính nó còn sống: nó
+    được theo dõi lại từ lúc này để việc dừng cũng được báo như mọi việc khác.
+    """
+    with _LOCK:
+        job = _VIEC.get(str(job_id or ''))
+        if not job or job.get('trang_thai') not in ('run', 'bo_theo_doi'):
             return None
-        if v["trang_thai"] == "bo_theo_doi":
-            state = _unwatched_state(v)
-            if state != "ours":
-                if state == "gone":
-                    v["trang_thai"] = "gone"
-                    _luu()
+        if job['trang_thai'] == 'bo_theo_doi':
+            state = _unwatched_state(job)
+            if state == 'gone':
+                job['trang_thai'] = 'gone'
+                _save_ledger()
+            if state != 'ours':
                 return None
-            v.update(trang_thai="run", watch_from=time.time())
-            v.pop("ket_thuc", None)
-        v["huy"] = True
-    try:
-        os.killpg(int(v["pgid"]), signal.SIGTERM)
-    except Exception:
-        pass
-    _luu()
+            job.update(trang_thai='run', watch_from=time.time())
+            job.pop('ket_thuc', None)
+        job['huy'] = True
+    with contextlib.suppress(Exception):
+        os.killpg(int(job['pgid']), signal.SIGTERM)
+    _save_ledger()
     _dam_bao_vong()
-    return dict(v)
+    return dict(job)
 
 
 def thoi_luong(giay: float) -> str:
-    g = max(0, int(giay))
-    if g < 60:
-        return f"{g} giây"
-    if g < 3600:
-        return f"{g // 60} phút" + (f" {g % 60} giây" if g % 60 and g < 600 else "")
-    return f"{g // 3600} giờ {(g % 3600) // 60} phút"
+    seconds = max(0, int(giay))
+    if seconds < 60:
+        return f'{seconds} giây'
+    if seconds >= 3600:
+        return f'{seconds // 3600} giờ {(seconds % 3600) // 60} phút'
+    text = f'{seconds // 60} phút'
+    if seconds % 60 and seconds < 600:
+        text += f' {seconds % 60} giây'
+    return text
 
 
-# ---------------------------------------------------------------------------------------
-# Vòng theo dõi
-# ---------------------------------------------------------------------------------------
+# ---- vòng theo dõi ----
 def dat_khi_xong(cb: Callable[[dict], Any]) -> None:
-    global _KHI_XONG
-    _KHI_XONG = cb
+    global _on_finish
+    _on_finish = cb
+
+
+def _needs_better_label(label) -> bool:
+    if label in ('', _DEFAULT_LABEL):
+        return True
+    return _is_wrapper(str(label or '').split(' ')[0])
+
+
+def _drop(job: dict) -> None:
+    with _LOCK:
+        _VIEC.pop(job.get('id'), None)
 
 
 def kiem_mot_luot(now: float = 0.0) -> List[dict]:
-    """Một nhịp của vòng theo dõi, tách ra để test gọi thẳng. Trả các việc vừa KẾT THÚC."""
-    moc = float(now) or time.time()
-    xong: List[dict] = []
-    with _KHOA:
-        chay = [v for v in _VIEC.values() if v.get("trang_thai") == "run"]
+    """Một nhịp của vòng theo dõi, tách riêng để test gọi trực tiếp. Trả về các việc vừa KẾT THÚC."""
+    moment = float(now) or time.time()
+    finished: List[dict] = []
+    with _LOCK:
+        running = [job for job in _VIEC.values() if job.get('trang_thai') == 'run']
     dropped = False
-    for v in chay:
-        if is_tool_helper(v.get("mo_ta")):
-            # A tool's own helper, adopted before it exec'd or by a version without this check: stop watching
-            # it without a word, whether it still runs or not. Reporting it would open a follow-up turn about nothing.
-            with _KHOA:
-                _VIEC.pop(v.get("id"), None)
+    for job in running:
+        if is_tool_helper(job.get('mo_ta')):
+            # Tiến trình phụ của một công cụ (nhận nuôi trước khi nó exec, hoặc bởi bản cũ chưa có
+            # phép xét này): bỏ theo dõi lặng lẽ, báo ra là mở một lượt nối tiếp vô nghĩa.
+            _drop(job)
             dropped = True
             continue
-        if nhom_con_song(v.get("pgid") or 0):
-            # Lúc nhận nuôi, lệnh ngầm có khi mới fork xong (chỉ thấy vỏ "sh"). Nhịp sau đã exec
-            # thành lệnh thật: cập nhật mô tả và thư mục làm việc cho báo cáo cuối dễ đọc.
-            if v.get("mo_ta") in ("", "tiến trình nền") or _VO_VI.match(str(v.get("mo_ta") or "").split(" ")[0]):
-                tv = _thanh_vien(v.get("pgid") or 0)
-                if is_engine_helper(tv):
-                    with _KHOA:
-                        _VIEC.pop(v.get("id"), None)
-                    dropped = True
-                    continue
-                moi = mo_ta_lenh(tv)
-                if moi and moi != v.get("mo_ta"):
-                    v["mo_ta"] = moi
-                    cwd = next((m["cwd"] for m in tv if m.get("cwd")), "")
-                    if cwd:
-                        v["cwd"] = cwd
-            if moc - float(v.get("watch_from") or v.get("bat_dau") or moc) > TRAN_THEO_DOI:
-                v["trang_thai"] = "bo_theo_doi"
-                v["ket_thuc"] = moc
-                v["ids"] = _member_ids(_thanh_vien(v.get("pgid") or 0))   # so it can still be stopped later
-                xong.append(v)
+        pgid = job.get('pgid') or 0
+        if not nhom_con_song(pgid):
+            job['trang_thai'] = 'huy' if job.get('huy') else 'xong'
+            job['ket_thuc'] = moment
+            workdir = job.get('cwd') or job.get('brain_root') or ''
+            job['file_moi'] = file_moi(workdir, float(job.get('bat_dau') or moment))
+            finished.append(job)
             continue
-        v["trang_thai"] = "huy" if v.get("huy") else "xong"
-        v["ket_thuc"] = moc
-        v["file_moi"] = file_moi(v.get("cwd") or v.get("brain_root") or "", float(v.get("bat_dau") or moc))
-        xong.append(v)
-    if xong or dropped:
-        _luu()
-    return [dict(v) for v in xong]
+        # Lúc nhận nuôi, lệnh có khi mới fork (chỉ thấy vỏ "sh"); tới nhịp này nó đã exec thành
+        # lệnh thật, nên cập nhật mô tả và thư mục cho báo cáo cuối dễ đọc.
+        if _needs_better_label(job.get('mo_ta')):
+            members = _thanh_vien(pgid)
+            if is_engine_helper(members):
+                _drop(job)
+                dropped = True
+                continue
+            label = mo_ta_lenh(members)
+            if label and label != job.get('mo_ta'):
+                job['mo_ta'] = label
+                workdir = next((member['cwd'] for member in members if member.get('cwd')), '')
+                if workdir:
+                    job['cwd'] = workdir
+        watched_since = float(job.get('watch_from') or job.get('bat_dau') or moment)
+        if moment - watched_since > TRAN_THEO_DOI:
+            job['trang_thai'] = 'bo_theo_doi'
+            job['ket_thuc'] = moment
+            # Ghi dấu nhóm để sau này vẫn dừng được đúng nhóm này.
+            job['ids'] = _member_ids(_thanh_vien(pgid))
+            finished.append(job)
+    if finished or dropped:
+        _save_ledger()
+    return [dict(job) for job in finished]
 
 
 async def _goi_khi_xong(v: dict) -> None:
-    cb = _KHI_XONG
-    if cb is None:
+    callback = _on_finish
+    if callback is None:
         return
     try:
-        r = cb(v)
-        if asyncio.iscoroutine(r):
-            await r
-    except Exception as e:
-        print(f"[tien trinh nen] báo xong lỗi: {type(e).__name__}: {e}")
+        outcome = callback(v)
+        if asyncio.iscoroutine(outcome):
+            await outcome
+    except Exception as exc:
+        print(f'[tien trinh nen] báo xong lỗi: {type(exc).__name__}: {exc}')
 
 
-async def _vong_theo_doi() -> None:
+async def _watch_loop() -> None:
     while True:
         try:
-            for v in kiem_mot_luot():
-                await _goi_khi_xong(v)
-        except Exception as e:
-            print(f"[tien trinh nen] vòng theo dõi lỗi: {type(e).__name__}: {e}")
+            for job in kiem_mot_luot():
+                await _goi_khi_xong(job)
+        except Exception as exc:
+            print(f'[tien trinh nen] vòng theo dõi lỗi: {type(exc).__name__}: {exc}')
         if not dang_chay():
-            return          # hết việc thì nghỉ; việc mới sẽ đánh thức lại
+            return  # hết việc thì dừng; việc mới sẽ khởi động lại vòng
         await asyncio.sleep(NHIP_GIAY)
 
 
 def _remember_loop() -> Optional[asyncio.AbstractEventLoop]:
-    """Return the running loop of this thread (None in a worker thread), and remember it as the
-    server loop when no live server loop is known yet."""
-    global _LOOP
+    """Loop đang chạy của luồng này (None ở luồng phụ). Nhớ nó làm loop máy chủ khi chưa biết loop
+    máy chủ nào còn sống."""
+    global _server_loop
     try:
-        here = asyncio.get_running_loop()
+        current = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    if _LOOP is None or not _LOOP.is_running():
-        _LOOP = here
-    return here
+    if _server_loop is None or not _server_loop.is_running():
+        _server_loop = current
+    return current
 
 
 def _dam_bao_vong() -> None:
-    """Make sure exactly one watcher runs, on the server loop, whichever thread calls this.
+    """Bảo đảm có đúng một vòng theo dõi chạy trên loop máy chủ, dù gọi từ luồng nào.
 
-    `theo_doi_nhom` is reached from `coding_terminal.chay_nen`, which the hub runs in
-    `asyncio.to_thread`. That thread has no running loop, so the watcher was never started and
-    the job stayed "running" until the next server restart. Now the start is handed to the
-    server loop with `call_soon_threadsafe`; this function runs again there and starts it.
+    `theo_doi_nhom` được gọi từ `coding_terminal.chay_nen`, mà hub chạy trong `asyncio.to_thread`.
+    Luồng đó không có loop nên trước đây vòng không bao giờ khởi động và việc cứ "đang chạy" tới
+    lần khởi động lại máy chủ. Giờ việc khởi động được chuyển sang loop máy chủ bằng
+    `call_soon_threadsafe`, hàm này chạy lại ở đó và bật vòng.
     """
-    global _VONG
-    here = _remember_loop()
-    loop = _LOOP
-    if loop is None or loop.is_closed() or not loop.is_running():
-        return          # no live server loop: khoi_dong() picks the job up at the next start
-    if here is not loop:
+    global _watcher
+    current = _remember_loop()
+    target = _server_loop
+    if target is None or target.is_closed() or not target.is_running():
+        return  # chưa có loop máy chủ sống: khoi_dong() sẽ nhận việc ở lần bật sau
+    if current is not target:
         try:
-            loop.call_soon_threadsafe(_dam_bao_vong)
+            target.call_soon_threadsafe(_dam_bao_vong)
         except RuntimeError:
-            pass        # the loop closed in between: same as above
+            pass  # loop vừa đóng giữa chừng: như trường hợp trên
         return
-    if _VONG is None or _VONG.done() or _VONG.get_loop() is not loop:
-        _VONG = loop.create_task(_vong_theo_doi())
+    if _watcher is None or _watcher.done() or _watcher.get_loop() is not target:
+        _watcher = target.create_task(_watch_loop())
 
 
 def khoi_dong() -> None:
-    """Máy chủ vừa bật: nạp sổ cũ. Việc còn "run" mà nhóm vẫn sống thì theo dõi tiếp (engine
-    chạy với session riêng nên việc nền sống sót qua lần khởi động lại máy chủ). Nhóm đã chết
-    thì vòng theo dõi sẽ báo "xong" ở nhịp đầu tiên, kèm file mới như thường."""
-    _remember_loop()     # runs on the server loop at startup: worker threads hand the watcher to it
+    """Máy chủ vừa bật: nạp sổ cũ và theo dõi tiếp các việc còn "run".
+
+    Engine chạy trong session riêng nên việc nền sống qua lần khởi động lại máy chủ. Nhóm đã chết
+    thì nhịp đầu của vòng theo dõi báo "xong", kèm file mới như thường.
+    """
+    _remember_loop()  # gọi trên loop máy chủ lúc khởi động, để luồng phụ chuyển vòng về đây
     _nap()
     if dang_chay():
         _dam_bao_vong()

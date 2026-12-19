@@ -65,9 +65,10 @@ check(
 const aj = read('agent-jobs.js');
 check(
   'Done, Restore and Delete go through /jobs/marks',
-  aj.includes('jsonPost("/jobs/marks", { brain: opts.brain(), ids: ids, state: state })') &&
-    aj.includes('markJobs([d.ajArchive], "archived")') &&
-    aj.includes('markJobs([d.ajDelete], "deleted")'),
+  aj.includes("var payload = { brain: opts.brain(), ids: ids, state: state };") &&
+    aj.includes("jsonPost('/jobs/marks', payload)") &&
+    aj.includes("markJobs([data.ajArchive], 'archived')") &&
+    aj.includes("markJobs([data.ajDelete], 'deleted')"),
 );
 
 // ---- a team's Jobs tab ----
@@ -142,20 +143,21 @@ const mp = read('model-picker.js');
 // the chip starts from the assistant's level but sets THIS window's own level only.
 check(
   "in an assistant's chat the effort chip shows the assistant's level and sets the window's own",
-  mp.includes('agentEff = d && d.agent_slug ?') &&
-    mp.includes('(agentEff ? agentEff.level : state.reasoning)') &&
-    mp.includes('await pinEffort(sid, v)') &&
+  mp.includes('agentChat = meta.agent_slug') &&
+    mp.includes('(agentChat ? agentChat.level : settings.reasoning)') &&
+    mp.includes('await postChatEffort(chatId, level)') &&
     !mp.includes('saveAgentEffort'),
 );
 // Choosing a model in any assistant's chat pins that chat only, never the main chat's model.
 // No chat touches the main model any more (it reordered the usage order).
 check(
   "in an assistant's chat a model choice does not touch the main chat's model",
-  !mp.includes('saveModel({ main:') && mp.includes('await pinToSession(sid, prov, model);'),
+  !mp.includes('postModelSettings({ main:') &&
+    mp.includes('await postChatModel(chatId, provider, model);'),
 );
 check(
   "an assistant's chat with its own model can go back to following the main chat's model",
-  mp.includes('class="mb-follow"') && mp.includes('await pinToSession(sid, "", "")'),
+  mp.includes('class="mb-follow"') && mp.includes("await postChatModel(chatId, '', '')"),
 );
 const css = read('console.css');
 check(

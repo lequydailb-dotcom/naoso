@@ -533,14 +533,14 @@ check(
 
 # ─────────── 11. Dashboard hiện delta, không in lại câu đã hiện ───────────
 main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-i = main_src.find('elif ev["type"] == "delta":')
+i = main_src.find('elif kind == "delta":', main_src.find('async def _api_attempts('))
 blk = main_src[i : i + 1400]
 check(
     'dashboard gửi delta thành khung stream, không cộng vào final_text',
     i > 0
     and '"type": "stream", "content": ev["content"], "tts": False'
-    in blk.split('elif ev["type"] == "text"')[0]
-    and 'final_text' not in blk.split('elif ev["type"] == "text"')[0].split('\n', 3)[-1],
+    in blk.split('elif kind == "text"')[0]
+    and 't.answer' not in blk.split('elif kind == "text"')[0].split('\n', 3)[-1],
 )
 check('text đã streamed thì không gửi lại', 'if not ev.get("streamed"):' in blk)
 

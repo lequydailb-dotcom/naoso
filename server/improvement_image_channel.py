@@ -1,13 +1,14 @@
-"""One metadata-only image exchange over an exclusively owned connected socket.
+"""A single image metadata exchange over a connected socket this object owns outright.
 
-No cross-process socket sharing or peer-process authority is established here.
-The guardian binding must come from its retained original live worker handle.
-No other reader/writer/makefile wrapper may use the transferred socket.
+The socket is never shared across processes and no authority over a peer process is set up here.
+The guardian side must bind to the original live worker handle it kept. Once handed over, the
+socket may not be used by any other reader, writer or makefile wrapper.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import re
@@ -15,10 +16,11 @@ import socket
 import struct
 import sys
 
-_MAX_FRAME = 8192
-_RETAINED = set()
-_CREATE = frozenset(
-    (
+_FRAME_LIMIT = 8192
+# Channels whose cleanup could not be proven stay referenced here, so they are never collected.
+_UNSETTLED = set()
+_CREATE_KEYS = frozenset(
+    {
         'version',
         'type',
         'nonce',
@@ -34,13 +36,21 @@ _CREATE = frozenset(
         'hthread',
         'bootstrap_count',
         'kill_on_exit',
-    )
+    }
 )
-_ACK = frozenset(('version', 'type', 'nonce', 'worker_birth', 'native_birth', 'decision'))
+_ACK_KEYS = frozenset({'version', 'type', 'nonce', 'worker_birth', 'native_birth', 'decision'})
+_ID32_FIELDS = ('worker_pid', 'creator_thread', 'native_pid', 'native_tid')
+_ID64_FIELDS = ('native_birth', 'native_thread_birth', 'hfile', 'hprocess', 'hthread')
+_HANDLE_FIELDS = ('hfile', 'hprocess', 'hthread')
+_INVALID_HANDLE = 2**64 - 1
+_DECISIONS = ('allow', 'deny')
+_LENGTH = struct.Struct('!I')
+_OPEN, _CLOSE, _QUOTE, _BACKSLASH = b'{}"\\'
+_BRACKETS = frozenset(b'[]')
 
 
 class ImageChannelError(OSError):
-    """Closed public protocol error, never raw packet or underlying error text."""
+    """Protocol error with a fixed public code; packet bytes and inner error text never leak."""
 
 
 class ImageChannelCleanupError(ImageChannelError):
@@ -49,381 +59,401 @@ class ImageChannelCleanupError(ImageChannelError):
         self.owner = owner
 
 
-def _uint(value, bits):
-    return type(value) is int and 0 < value < (1 << bits)
+def _fail(code):
+    raise ImageChannelError(code)
 
 
-def _pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ImageChannelError('image_channel_duplicate_key')
-        result[key] = value
-    return result
+def _bounded_uint(value, bits):
+    """A real int strictly between 0 and 2**bits."""
+    return type(value) is int and 0 < value < 2**bits
 
 
-def _integer(raw):
-    if len(raw) > 20:
-        raise ImageChannelError('image_channel_integer_invalid')
-    return int(raw)
+def _unique_object(pairs):
+    seen = {}
+    for key, item in pairs:
+        if key in seen:
+            _fail('image_channel_duplicate_key')
+        seen[key] = item
+    return seen
 
 
-def _no_number(raw):
-    raise ImageChannelError('image_channel_number_invalid')
+def _short_int(text):
+    if len(text) > 20:
+        _fail('image_channel_integer_invalid')
+    return int(text)
 
 
-def _flat_ascii(raw):
-    # A closed schema has one object and scalar values. Bound nesting before
-    # calling json.loads, rather than relying on its recursion limit.
-    if not raw or raw[0] != 123 or raw[-1] != 125 or any(byte > 127 for byte in raw):
-        raise ImageChannelError('image_channel_json_invalid')
-    quoted = escaped = False
-    depth = 0
-    for byte in raw:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif byte == 92:
-                escaped = True
-            elif byte == 34:
-                quoted = False
-        elif byte == 34:
-            quoted = True
-        elif byte == 123:
-            depth += 1
-            if depth != 1:
-                raise ImageChannelError('image_channel_depth_invalid')
-        elif byte == 125:
-            depth -= 1
-            if depth != 0:
-                raise ImageChannelError('image_channel_depth_invalid')
-        elif byte in (91, 93):
-            raise ImageChannelError('image_channel_depth_invalid')
-    if quoted or depth != 0:
-        raise ImageChannelError('image_channel_json_invalid')
+def _refuse_number(text):
+    _fail('image_channel_number_invalid')
+
+
+def _flat_ascii(payload):
+    """Accept only one flat ASCII JSON object, checked byte by byte before json.loads runs.
+
+    The schema is closed (one object, scalar values), so nesting is bounded here instead of
+    trusting the parser's recursion limit.
+    """
+    if not payload or payload[0] != _OPEN or payload[-1] != _CLOSE or max(payload) > 127:
+        _fail('image_channel_json_invalid')
+    in_string = after_backslash = False
+    level = 0
+    for code in payload:
+        if in_string:
+            if after_backslash:
+                after_backslash = False
+            elif code == _BACKSLASH:
+                after_backslash = True
+            elif code == _QUOTE:
+                in_string = False
+            continue
+        if code == _QUOTE:
+            in_string = True
+        elif code == _OPEN or code == _CLOSE:
+            level += 1 if code == _OPEN else -1
+            if level != (1 if code == _OPEN else 0):
+                _fail('image_channel_depth_invalid')
+        elif code in _BRACKETS:
+            _fail('image_channel_depth_invalid')
+    if in_string or level:
+        _fail('image_channel_json_invalid')
+
+
+def _valid_deadline(value):
+    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= 60
+
+
+def _argument_problem(role, nonce, worker_pid, worker_birth, timeouts):
+    """Error code for the first bad constructor argument, or None when all are fine."""
+    if type(role) is not str or role not in ('worker', 'guardian'):
+        return 'image_channel_role_invalid'
+    if type(nonce) is not str or not re.fullmatch('[0-9a-f]{64}', nonce):
+        return 'image_channel_nonce_invalid'
+    if not (_bounded_uint(worker_pid, 32) and _bounded_uint(worker_birth, 64)):
+        return 'image_channel_worker_binding_invalid'
+    if not all(_valid_deadline(value) for value in timeouts):
+        return 'image_channel_deadline_invalid'
+    return None
+
+
+def _adopt_socket(sock):
+    """Check a connected, private stream socket, make it non-blocking and return the loop."""
+    running = None
+    try:
+        usable = sock.fileno() >= 0 and not sock.get_inheritable()
+        usable = usable and sock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
+        if usable:
+            sock.getpeername()
+            running = asyncio.get_running_loop()
+            sock.setblocking(False)
+    except (OSError, RuntimeError):
+        usable = False
+    if not usable:
+        raise ValueError('image_channel_socket_invalid') from None
+    return running
 
 
 class ImageMetadataChannel:
-    """Worker exchange(CREATE), or guardian receive_create()/send_ack(decision).
+    """The worker calls exchange(CREATE); the guardian calls receive_create(), then send_ack().
 
-    One invocation only. Any error poisons the channel; it cannot resynchronize.
-    Pending I/O tasks are not cancelled: shutdown/close interrupts their I/O,
-    and cleanup retains them until actual completion. Lost close authority
-    is permanently unproven and requires enclosing process drain.
+    Each object serves one exchange. Any error poisons it for good, since the stream cannot be
+    resynchronised. Pending I/O tasks are never cancelled: shutdown or close interrupts their I/O
+    and cleanup holds on to them until they really finish. When close authority is lost the close
+    stays unproven forever and the enclosing process has to drain.
     """
 
     def __init__(
         self, owned_socket, *, role, nonce, worker_pid, worker_birth, timeout=8, close_timeout=8
     ):
-        if type(role) is not str or role not in ('worker', 'guardian'):
-            raise ValueError('image_channel_role_invalid')
-        if type(nonce) is not str or re.fullmatch('[0-9a-f]{64}', nonce) is None:
-            raise ValueError('image_channel_nonce_invalid')
-        if not _uint(worker_pid, 32) or not _uint(worker_birth, 64):
-            raise ValueError('image_channel_worker_binding_invalid')
-        for value in (timeout, close_timeout):
-            if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 60:
-                raise ValueError('image_channel_deadline_invalid')
+        problem = _argument_problem(role, nonce, worker_pid, worker_birth, (timeout, close_timeout))
+        if problem is not None:
+            raise ValueError(problem)
         if type(owned_socket) is not socket.socket:
             raise TypeError('image_channel_socket_invalid')
-        try:
-            if (
-                owned_socket.fileno() < 0
-                or owned_socket.get_inheritable()
-                or owned_socket.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
-            ):
-                raise ValueError('image_channel_socket_invalid')
-            owned_socket.getpeername()
-            loop = asyncio.get_running_loop()
-            owned_socket.setblocking(False)
-        except (OSError, RuntimeError):
-            raise ValueError('image_channel_socket_invalid') from None
-        # Ownership transfers only after the strict constructor checks succeed.
-        self._socket, self._loop = owned_socket, loop
-        self._role, self._nonce = role, nonce
-        self._worker_pid, self._worker_birth = worker_pid, worker_birth
-        self._timeout, self._close_timeout = timeout, close_timeout
-        self._deadline = None
-        self._state, self._creation = 'fresh', None
-        self._closing = self._closed = self._poisoned = self._close_authority_lost = False
-        self._socket_close_succeeded = False
-        self._io_completion_unknown = False
-        self._io_tasks, self._buffers = [], []
-        self._cleanup_task = None
+        event_loop = _adopt_socket(owned_socket)
+        # The socket becomes ours only now, after every strict check above has passed.
+        self._socket = owned_socket
+        self._event_loop = event_loop
+        self._role = role
+        self._nonce = nonce
+        self._worker_pid = worker_pid
+        self._worker_birth = worker_birth
+        self._io_timeout = timeout
+        self._close_wait = close_timeout
+        self._expires_at = None
+        self._phase = 'fresh'
+        self._held_create = None
+        self._shutting_down = False
+        self._is_closed = False
+        self._broken = False
+        self._lost_close_authority = False
+        self._socket_closed_ok = False
+        self._io_unsettled = False
+        self._io_tasks = []
+        self._buffers = []
+        self._closer = None
 
-    @property
-    def state(self):
-        return self._state
+    state = property(lambda self: self._phase)
+    closed = property(lambda self: self._is_closed)
+    poisoned = property(lambda self: self._broken)
+    close_authority_lost = property(lambda self: self._lost_close_authority)
+    io_completion_unknown = property(lambda self: self._io_unsettled)
 
-    @property
-    def closed(self):
-        return self._closed
+    def _require_own_loop(self):
+        if self._event_loop is not asyncio.get_running_loop():
+            _fail('image_channel_loop_changed')
 
-    @property
-    def poisoned(self):
-        return self._poisoned
+    def _enter_phase(self, role, expected, entered):
+        self._require_own_loop()
+        ended = self._is_closed or self._shutting_down or self._broken
+        if ended or role != self._role or expected != self._phase:
+            _fail('image_channel_order_invalid')
+        clock = self._event_loop.time
+        if self._expires_at is None:
+            self._expires_at = clock() + self._io_timeout
+        if clock() >= self._expires_at:
+            _fail('image_channel_deadline_exceeded')
+        self._phase = entered
 
-    @property
-    def close_authority_lost(self):
-        return self._close_authority_lost
+    def _ensure_io_allowed(self):
+        if self._shutting_down or self._broken:
+            _fail('image_channel_poisoned')
 
-    @property
-    def io_completion_unknown(self):
-        return self._io_completion_unknown
-
-    def _same_loop(self):
-        if asyncio.get_running_loop() is not self._loop:
-            raise ImageChannelError('image_channel_loop_changed')
-
-    def _begin(self, role, phase, next_phase):
-        self._same_loop()
-        if (
-            self._closed
-            or self._closing
-            or self._poisoned
-            or self._role != role
-            or self._state != phase
-        ):
-            raise ImageChannelError('image_channel_order_invalid')
-        if self._deadline is None:
-            self._deadline = self._loop.time() + self._timeout
-        if self._loop.time() >= self._deadline:
-            raise ImageChannelError('image_channel_deadline_exceeded')
-        self._state = next_phase
-
-    def _check_io(self):
-        if self._closing or self._poisoned:
-            raise ImageChannelError('image_channel_poisoned')
-
-    def _validate(self, value, kind, native_birth=None):
-        keys = _CREATE if kind == 'create' else _ACK
-        if (
-            type(value) is not dict
-            or any(type(key) is not str for key in value)
-            or value.keys() != keys
-        ):
-            raise ImageChannelError('image_channel_schema_invalid')
-        if (
-            type(value['version']) is not int
-            or value['version'] != 1
-            or type(value['type']) is not str
-            or value['type'] != ('native_create_held' if kind == 'create' else 'native_image_ack')
-            or type(value['nonce']) is not str
-            or value['nonce'] != self._nonce
-            or not _uint(value['worker_birth'], 64)
-            or value['worker_birth'] != self._worker_birth
-        ):
-            raise ImageChannelError('image_channel_binding_invalid')
-        if kind == 'create':
-            for name in ('worker_pid', 'creator_thread', 'native_pid', 'native_tid'):
-                if not _uint(value[name], 32):
-                    raise ImageChannelError('image_channel_identity_invalid')
-            for name in ('native_birth', 'native_thread_birth', 'hfile', 'hprocess', 'hthread'):
-                if not _uint(value[name], 64):
-                    raise ImageChannelError('image_channel_identity_invalid')
-            if (
-                value['worker_pid'] != self._worker_pid
-                or type(value['bootstrap_count']) is not int
-                or value['bootstrap_count'] != 1
-                or value['kill_on_exit'] is not True
-                or any(value[name] == (1 << 64) - 1 for name in ('hfile', 'hprocess', 'hthread'))
-            ):
-                raise ImageChannelError('image_channel_identity_invalid')
-        elif (
-            not _uint(value['native_birth'], 64)
-            or value['native_birth'] != native_birth
-            or type(value['decision']) is not str
-            or value['decision'] not in ('allow', 'deny')
-        ):
-            raise ImageChannelError('image_channel_ack_invalid')
-        return dict(value)
-
-    def _encode(self, value, kind, native_birth=None):
-        value = self._validate(value, kind, native_birth)
-        raw = json.dumps(
-            value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False
-        ).encode('ascii')
-        if not 0 < len(raw) <= _MAX_FRAME:
-            raise ImageChannelError('image_channel_size_invalid')
-        return raw
-
-    async def _read_exact(self, size):
-        raw = bytearray()
-        self._buffers.append(raw)
-        while len(raw) < size:
-            self._check_io()
-            part = await self._loop.sock_recv(self._socket, size - len(raw))
-            if not part or len(part) > size - len(raw):
-                raise ImageChannelError('image_channel_eof')
-            raw.extend(part)
-        return bytes(raw)
-
-    async def _receive(self, kind, native_birth=None):
-        header = await self._read_exact(4)
-        size = struct.unpack('!I', header)[0]
-        if not 0 < size <= _MAX_FRAME:
-            raise ImageChannelError('image_channel_size_invalid')
-        raw = await self._read_exact(size)
-        _flat_ascii(raw)
-        value = json.loads(
-            raw.decode('ascii'),
-            object_pairs_hook=_pairs,
-            parse_int=_integer,
-            parse_float=_no_number,
-            parse_constant=_no_number,
+    def _bound_to_us(self, frame, kind):
+        wanted_type = 'native_create_held' if kind == 'create' else 'native_image_ack'
+        return (
+            type(frame['version']) is int
+            and frame['version'] == 1
+            and type(frame['type']) is str
+            and frame['type'] == wanted_type
+            and type(frame['nonce']) is str
+            and frame['nonce'] == self._nonce
+            and _bounded_uint(frame['worker_birth'], 64)
+            and frame['worker_birth'] == self._worker_birth
         )
-        canonical = self._encode(value, kind, native_birth)
-        if raw != canonical:
-            raise ImageChannelError('image_channel_noncanonical')
-        return dict(value)
 
-    async def _send(self, value, kind, native_birth=None):
-        raw = self._encode(value, kind, native_birth)
-        packet = struct.pack('!I', len(raw)) + raw
-        self._buffers.append(packet)
-        self._check_io()
-        await self._loop.sock_sendall(self._socket, packet)
+    def _create_identity_ok(self, frame):
+        return (
+            all(_bounded_uint(frame[name], 32) for name in _ID32_FIELDS)
+            and all(_bounded_uint(frame[name], 64) for name in _ID64_FIELDS)
+            and frame['worker_pid'] == self._worker_pid
+            and type(frame['bootstrap_count']) is int
+            and frame['bootstrap_count'] == 1
+            and frame['kill_on_exit'] is True
+            and all(frame[name] != _INVALID_HANDLE for name in _HANDLE_FIELDS)
+        )
 
-    async def _worker_exchange(self, frame):
-        frame = self._validate(frame, 'create')
-        await self._send(frame, 'create')
-        return await self._receive('ack', frame['native_birth'])
-
-    async def _operate(self, role, phase, next_phase, operation, result_phase):
-        self._same_loop()
-        try:
-            self._begin(role, phase, next_phase)
-            task = asyncio.create_task(operation())
-            self._io_tasks.append(task)
-            # asyncio.wait, unlike wait_for or awaiting task directly, does not
-            # propagate caller cancellation to the retained socket I/O task.
-            done, _ = await asyncio.wait(
-                (task,), timeout=max(0, self._deadline - self._loop.time())
+    def _validate(self, frame, kind, native_birth=None):
+        expected_keys = _CREATE_KEYS if kind == 'create' else _ACK_KEYS
+        well_formed = type(frame) is dict and all(type(key) is str for key in frame)
+        if not well_formed or frame.keys() != expected_keys:
+            _fail('image_channel_schema_invalid')
+        if not self._bound_to_us(frame, kind):
+            _fail('image_channel_binding_invalid')
+        if kind != 'create':
+            ack_ok = (
+                _bounded_uint(frame['native_birth'], 64)
+                and frame['native_birth'] == native_birth
+                and type(frame['decision']) is str
+                and frame['decision'] in _DECISIONS
             )
-            if task not in done:
-                raise ImageChannelError('image_channel_deadline_exceeded')
-            result = task.result()
-            self._check_io()
-            self._state = result_phase
-            return result
-        except asyncio.CancelledError:
-            self._poisoned = True
+            if not ack_ok:
+                _fail('image_channel_ack_invalid')
+        elif not self._create_identity_ok(frame):
+            _fail('image_channel_identity_invalid')
+        return dict(frame)
+
+    def _encode(self, frame, kind, native_birth=None):
+        checked = self._validate(frame, kind, native_birth)
+        text = json.dumps(
+            checked, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False
+        )
+        encoded = text.encode('ascii')
+        if len(encoded) == 0 or len(encoded) > _FRAME_LIMIT:
+            _fail('image_channel_size_invalid')
+        return encoded
+
+    async def _recv_exactly(self, size):
+        collected = bytearray()
+        self._buffers.append(collected)
+        while len(collected) < size:
+            self._ensure_io_allowed()
+            missing = size - len(collected)
+            chunk = await self._event_loop.sock_recv(self._socket, missing)
+            if not chunk or len(chunk) > missing:
+                _fail('image_channel_eof')
+            collected += chunk
+        return bytes(collected)
+
+    async def _receive_frame(self, kind, native_birth=None):
+        (length,) = _LENGTH.unpack(await self._recv_exactly(_LENGTH.size))
+        if length == 0 or length > _FRAME_LIMIT:
+            _fail('image_channel_size_invalid')
+        body = await self._recv_exactly(length)
+        _flat_ascii(body)
+        frame = json.loads(
+            body.decode('ascii'),
+            object_pairs_hook=_unique_object,
+            parse_int=_short_int,
+            parse_float=_refuse_number,
+            parse_constant=_refuse_number,
+        )
+        if self._encode(frame, kind, native_birth) != body:
+            _fail('image_channel_noncanonical')
+        return dict(frame)
+
+    async def _send(self, frame, kind, native_birth=None):
+        body = self._encode(frame, kind, native_birth)
+        framed = _LENGTH.pack(len(body)) + body
+        self._buffers.append(framed)
+        self._ensure_io_allowed()
+        await self._event_loop.sock_sendall(self._socket, framed)
+
+    async def _worker_round_trip(self, create_frame):
+        checked = self._validate(create_frame, 'create')
+        await self._send(checked, 'create')
+        return await self._receive_frame('ack', checked['native_birth'])
+
+    async def _run_step(self, role, expected, entered, work, finished):
+        self._require_own_loop()
+        try:
+            self._enter_phase(role, expected, entered)
+            io_task = asyncio.create_task(work())
+            self._io_tasks.append(io_task)
+            # asyncio.wait keeps a cancellation of the caller away from the socket I/O task,
+            # which wait_for or a direct await would forward to it.
+            remaining = max(0, self._expires_at - self._event_loop.time())
+            finished_tasks, _ = await asyncio.wait((io_task,), timeout=remaining)
+            if io_task not in finished_tasks:
+                _fail('image_channel_deadline_exceeded')
+            outcome = io_task.result()
+            self._ensure_io_allowed()
+            self._phase = finished
+            return outcome
+        except BaseException as failure:
+            self._broken = True
             await self.aclose()
-            raise
-        except BaseException:
-            self._poisoned = True
-            await self.aclose()
+            if isinstance(failure, asyncio.CancelledError):
+                raise
             raise ImageChannelError('image_channel_exchange_failed') from None
 
     async def exchange(self, create_frame):
-        return await self._operate(
-            'worker', 'fresh', 'exchanging', lambda: self._worker_exchange(create_frame), 'done'
-        )
+        def work():
+            return self._worker_round_trip(create_frame)
+
+        return await self._run_step('worker', 'fresh', 'exchanging', work, 'done')
 
     async def receive_create(self):
-        result = await self._operate(
-            'guardian', 'fresh', 'receiving', lambda: self._receive('create'), 'held'
-        )
-        self._creation = dict(result)
-        return dict(result)
+        def work():
+            return self._receive_frame('create')
+
+        held = await self._run_step('guardian', 'fresh', 'receiving', work, 'held')
+        self._held_create = dict(held)
+        return dict(held)
 
     async def send_ack(self, decision):
-        async def send():
-            if type(decision) is not str or decision not in ('allow', 'deny'):
-                raise ImageChannelError('image_channel_decision_invalid')
-            frame = {
-                'version': 1,
-                'type': 'native_image_ack',
-                'nonce': self._nonce,
-                'worker_birth': self._worker_birth,
-                'native_birth': self._creation['native_birth'],
-                'decision': decision,
-            }
-            await self._send(frame, 'ack', self._creation['native_birth'])
+        async def work():
+            if type(decision) is not str or decision not in _DECISIONS:
+                _fail('image_channel_decision_invalid')
+            birth = self._held_create['native_birth']
+            ack = dict(
+                version=1,
+                type='native_image_ack',
+                nonce=self._nonce,
+                worker_birth=self._worker_birth,
+                native_birth=birth,
+                decision=decision,
+            )
+            await self._send(ack, 'ack', birth)
 
-        await self._operate('guardian', 'held', 'sending_ack', send, 'done')
+        await self._run_step('guardian', 'held', 'sending_ack', work, 'done')
 
-    async def _cleanup(self):
-        self._closing = True
-        if self._close_authority_lost:
-            raise ImageChannelError('image_channel_close_authority_lost')
-        pending = [task for task in self._io_tasks if not task.done()]
-        if pending and not self._socket_close_succeeded:
-            self._poisoned = True
-            self._socket.shutdown(socket.SHUT_RDWR)
-            if sys.platform != 'win32' and isinstance(self._loop, asyncio.SelectorEventLoop):
-                # Keep the descriptor registered until shutdown wakes the actual
-                # reader/writer. Closing it first removes the kernel readiness
-                # event while the selector's public sock_* future is still live.
-                _, remaining = await asyncio.wait(pending, timeout=self._close_timeout)
-                if remaining:
-                    raise ImageChannelError('image_channel_io_completion_unproven')
-        if not self._socket_close_succeeded:
-            if self._socket.fileno() < 0:
-                self._close_authority_lost = True
-                raise ImageChannelError('image_channel_close_authority_lost')
-            try:
-                self._socket.close()
-            except BaseException:
-                if self._socket.fileno() < 0:
-                    self._close_authority_lost = True
-                raise
-            if self._socket.fileno() >= 0:
-                raise ImageChannelError('image_channel_close_unproven')
-            self._socket_close_succeeded = True
-        # Windows shutdown alone need not finish an outstanding WSARecv. A
-        # successful closesocket initiates completion; it is not completion.
-        # Keep the uncancelled tasks/buffers until the public loop API settles.
-        if pending:
-            done, remaining = await asyncio.wait(pending, timeout=self._close_timeout)
-            if remaining:
-                raise ImageChannelError('image_channel_io_completion_unproven')
-        if any(task.cancelled() for task in self._io_tasks):
-            self._io_completion_unknown = True
-        if self._io_completion_unknown:
-            raise ImageChannelError('image_channel_io_completion_unproven')
-        for task in self._io_tasks:
-            try:
-                task.result()
-            except BaseException:
-                pass  # Observe, but do not expose peer/buffer error text.
-        self._closed = True
-        self._buffers.clear()
-        _RETAINED.discard(self)
+    async def _await_settled(self, tasks):
+        _, unfinished = await asyncio.wait(tasks, timeout=self._close_wait)
+        if unfinished:
+            _fail('image_channel_io_completion_unproven')
+
+    def _close_socket(self):
+        sock = self._socket
+        if sock.fileno() < 0:
+            self._lost_close_authority = True
+            _fail('image_channel_close_authority_lost')
+        try:
+            sock.close()
+        except BaseException:
+            # Close may fail after the descriptor is already gone: then authority is lost.
+            self._lost_close_authority = self._lost_close_authority or sock.fileno() < 0
+            raise
+        if sock.fileno() >= 0:
+            _fail('image_channel_close_unproven')
+        self._socket_closed_ok = True
+
+    async def _settle_and_close(self):
+        self._shutting_down = True
+        if self._lost_close_authority:
+            _fail('image_channel_close_authority_lost')
+        in_flight = [task for task in self._io_tasks if not task.done()]
+        if in_flight and not self._socket_closed_ok:
+            self._broken = True
+            self._socket.shutdown(socket.SHUT_RDWR)  # wakes any reader or writer still waiting
+            selector = isinstance(self._event_loop, asyncio.SelectorEventLoop)
+            if selector and sys.platform != 'win32':
+                # The descriptor must stay registered until shutdown has woken the real reader or
+                # writer: closing it first would drop the kernel readiness event while the
+                # selector's public sock_* future is still waiting.
+                await self._await_settled(in_flight)
+        if not self._socket_closed_ok:
+            self._close_socket()
+        # On Windows a shutdown alone may leave a WSARecv outstanding, and a successful
+        # closesocket only starts its completion. The uncancelled tasks and their buffers are kept
+        # until the public loop API reports them settled.
+        if in_flight:
+            await self._await_settled(in_flight)
+        if any(io.cancelled() for io in self._io_tasks):
+            self._io_unsettled = True
+        if self._io_unsettled:
+            _fail('image_channel_io_completion_unproven')
+        for finished in self._io_tasks:
+            # Collect each outcome so none goes unobserved; the error text is not exposed.
+            with contextlib.suppress(BaseException):
+                finished.result()
+        self._is_closed = True
+        del self._buffers[:]
+        _UNSETTLED.discard(self)
+
+    def _cleanup_unproven(self):
+        self._broken = True
+        _UNSETTLED.add(self)
+        return ImageChannelCleanupError(self)
 
     async def aclose(self):
-        self._same_loop()
-        if self._closed:
+        self._require_own_loop()
+        if self._is_closed:
             return
-        if self._cleanup_task is None or self._cleanup_task.done():
-            self._cleanup_task = asyncio.create_task(self._cleanup())
-        cancelled = False
-        while True:
+        if self._closer is None or self._closer.done():
+            self._closer = asyncio.create_task(self._settle_and_close())
+        # A cancelled caller keeps waiting for the shielded cleanup and is told only afterwards.
+        interrupted = settled = False
+        while not settled:
             try:
-                await asyncio.shield(self._cleanup_task)
-                break
+                await asyncio.shield(self._closer)
+                settled = True
             except asyncio.CancelledError:
-                if self._cleanup_task.done():
+                interrupted = True
+                if self._closer.done():
+                    settled = True
                     try:
-                        self._cleanup_task.result()
+                        self._closer.result()
                     except BaseException:
-                        self._poisoned = True
-                        _RETAINED.add(self)
-                        raise ImageChannelCleanupError(self) from None
-                    cancelled = True
-                    break
-                cancelled = True
+                        raise self._cleanup_unproven() from None
             except BaseException:
-                self._poisoned = True
-                _RETAINED.add(self)
-                raise ImageChannelCleanupError(self) from None
-        if cancelled:
+                raise self._cleanup_unproven() from None
+        if interrupted:
             raise asyncio.CancelledError
 
     async def __aenter__(self):
-        self._same_loop()
-        if self._closed or self._closing:
-            raise ImageChannelError('image_channel_closed')
+        self._require_own_loop()
+        if self._is_closed or self._shutting_down:
+            _fail('image_channel_closed')
         return self
 
     async def __aexit__(self, *_):

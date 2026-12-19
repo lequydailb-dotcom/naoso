@@ -1,4 +1,8 @@
-"""Compile reuse never caches live-source readability or a runtime match verdict."""
+"""The dashboard may reuse compiled code, but never a cached 'file readable' or 'matches' answer.
+
+Each verification must still read the live source file and compare it to the running
+function; only the compile step of byte-identical source is allowed to be skipped.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -14,117 +18,128 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-_BOOT = Path(tempfile.mkdtemp(prefix='dc-'))
-for key, child in {
+# The dashboard module reads these paths at import time, so point them at a scratch
+# folder before importing it.
+_SCRATCH = Path(tempfile.mkdtemp(prefix='dc-'))
+_PATH_VARIABLES = {
     'NAOTA_STATE_DIR': 'state',
     'BRAINS_DIR': 'brains',
     'BRAIN_PATH': 'brain',
     'OBSIDIAN_VAULT_PATH': 'vault',
     'SOURCES_PATH': 'sources',
     'NAOTA_SESSIONS_DB': 'sessions.db',
-}.items():
-    os.environ[key] = str(_BOOT / child)
+}
+for variable, leaf in _PATH_VARIABLES.items():
+    os.environ[variable] = str(_SCRATCH / leaf)
 
 import improvement_trial_dashboard as D
+
+PUBLIC_SOURCE = b'def read_public():\n    return 1\n'
+EDITED_SOURCE = b'def read_public():\n    return 2\n'
+CACHE_LIMIT = 32
+
+
+def counting_compiles():
+    return patch.object(D, 'compile', wraps=builtins.compile, create=True)
 
 
 class CompiledSourceCacheTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.stack = ExitStack()
-        self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.object(D, '_SERVER', self.root))
-        self.module = self.module_at('_public_cache_test')
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        self.patches = ExitStack()
+        self.addCleanup(self.patches.close)
+        self.patches.enter_context(patch.object(D, '_SERVER', self.root))
+        self.module = self.make_module('_public_cache_test')
 
-    def module_at(self, name):
-        path = self.root / (name + '.py')
-        raw = b'def read_public():\n    return 1\n'
-        path.write_bytes(raw)
+    def make_module(self, name):
+        """Write a tiny module under the fake server folder and register it as imported."""
+        source_file = self.root / (name + '.py')
+        source_file.write_bytes(PUBLIC_SOURCE)
         module = types.ModuleType(name)
-        module.__file__ = str(path)
-        exec(compile(raw, str(path), 'exec', dont_inherit=True), module.__dict__)
-        self.stack.enter_context(patch.dict(sys.modules, {name: module}))
+        module.__file__ = str(source_file)
+        code = compile(PUBLIC_SOURCE, str(source_file), 'exec', dont_inherit=True)
+        exec(code, module.__dict__)
+        self.patches.enter_context(patch.dict(sys.modules, {name: module}))
         return module
 
     def verify(self, module=None):
-        module = self.module if module is None else module
+        target = self.module if module is None else module
         D._verified_function(
-            module.read_public, module, 'read_public', {}, 'runtime_source_changed'
+            target.read_public, target, 'read_public', {}, 'runtime_source_changed'
         )
 
     def test_fresh_scans_read_source_twice_but_compile_identical_bytes_once(self):
         with (
-            patch.object(D, 'compile', wraps=builtins.compile, create=True) as compiler,
+            counting_compiles() as compiles,
             patch.object(D, '_read_stable', wraps=D._read_stable) as reads,
         ):
             self.verify()
             self.verify()
         self.assertEqual(reads.call_count, 2)
         self.assertEqual(
-            compiler.call_count,
+            compiles.call_count,
             1,
             'Identical public source must not compile again on the next scan',
         )
 
-    def test_same_mtime_and_size_changed_bytes_do_not_reuse_old_code(self):
+    def test_same_mtime_and_size_modified_bytes_do_not_reuse_old_code(self):
         self.verify()
-        path = Path(self.module.__file__)
-        before = path.stat()
-        path.write_bytes(path.read_bytes().replace(b'return 1', b'return 2'))
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        self.assertEqual(path.stat().st_size, before.st_size)
-        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        source_file = Path(self.module.__file__)
+        original = source_file.stat()
+        # Same length edit, then put the old timestamps back: only the bytes differ.
+        source_file.write_bytes(source_file.read_bytes().replace(b'return 1', b'return 2'))
+        os.utime(source_file, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(source_file.stat().st_size, original.st_size)
+        self.assertEqual(source_file.stat().st_mtime_ns, original.st_mtime_ns)
         with self.assertRaises(ValueError):
             self.verify()
 
     def test_warm_compile_does_not_cache_live_function_match(self):
         self.verify()
-        replacement = compile(
-            b'def read_public():\n    return 2\n', self.module.__file__, 'exec', dont_inherit=True
-        )
+        # Swap the running function's code; the file on disk is unchanged.
+        edited = compile(EDITED_SOURCE, self.module.__file__, 'exec', dont_inherit=True)
         self.module.read_public.__code__ = next(
-            code for code in replacement.co_consts if isinstance(code, types.CodeType)
+            constant for constant in edited.co_consts if isinstance(constant, types.CodeType)
         )
         with self.assertRaises(ValueError):
             self.verify()
 
-    def test_warm_compile_still_requires_actual_readable_regular_source_path(self):
+    def test_warm_compile_still_requires_actual_readable_regular_source_file_path(self):
         self.verify()
-        path = Path(self.module.__file__)
-        path.unlink()
+        source_file = Path(self.module.__file__)
+        source_file.unlink()
         with self.assertRaises(ValueError):
             self.verify()
-        path.mkdir()
+        # A directory with the same name is not a source file either.
+        source_file.mkdir()
         with self.assertRaises(ValueError):
             self.verify()
 
     def test_concurrent_fresh_reads_compile_one_immutable_source_tuple(self):
-        gate = threading.Barrier(2)
+        start_together = threading.Barrier(2)
 
-        def verify(_):
-            gate.wait()
+        def verify_in_thread(_worker):
+            start_together.wait()
             self.verify()
 
-        with (
-            patch.object(D, 'compile', wraps=builtins.compile, create=True) as compiler,
-            ThreadPoolExecutor(max_workers=2) as pool,
-        ):
-            list(pool.map(verify, (1, 2)))
-        self.assertEqual(compiler.call_count, 1)
+        with counting_compiles() as compiles, ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(verify_in_thread, (1, 2)))
+        self.assertEqual(compiles.call_count, 1)
 
-    def test_cache_retains_at_most_32_paths_and_eviction_recompiles(self):
+    def test_cache_retains_at_most_32_file_paths_and_eviction_recompiles(self):
         cache = getattr(D, '_COMPILED_CODE_CACHE', None)
         self.assertIsNotNone(cache, 'Bounded compile cache is absent')
-        first = self.module_at('_public_cache_first')
-        self.verify(first)
-        for index in range(33):
-            self.verify(self.module_at('_public_cache_' + str(index)))
+        oldest = self.make_module('_public_cache_first')
+        self.verify(oldest)
+        # One more module than the cache holds pushes the oldest entry out.
+        for index in range(CACHE_LIMIT + 1):
+            self.verify(self.make_module('_public_cache_' + str(index)))
         self.assertLessEqual(len(cache), 32)
-        with patch.object(D, 'compile', wraps=builtins.compile, create=True) as compiler:
-            self.verify(first)
-        self.assertEqual(compiler.call_count, 1)
+        with counting_compiles() as compiles:
+            self.verify(oldest)
+        self.assertEqual(compiles.call_count, 1)
 
 
 if __name__ == '__main__':

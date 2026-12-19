@@ -1,19 +1,21 @@
-"""M6 agent-skill bundle: one owner-applied pointer over a skill-body overlay and a procedure for one assistant.
+"""M6 agent-skill bundles: one owner-applied pointer covering a skill-body overlay plus a procedure
+for the same assistant.
 
-The members are the existing M2E skill activation (the assistant's chat) and the M5 procedure overlay. Each
-keeps its own checks; the bundle adds what a group needs (spec 14.3, 16.3):
+Its two members are the M2E skill activation (the assistant's chat) and the M5 procedure overlay.
+Each still runs its own checks; the bundle adds the group rules (spec 14.3, 16.3):
 
-- Validation before anything is written (A04): unique member keys and kinds, dependencies only between members,
-  no cycle, members of this brain and assistant, and the procedure only on surfaces the skill overlay reaches
-  (the M2E skill overlay serves the assistant's private chat only), so the procedure never refers to steps the
-  assistant cannot see.
-- All or nothing at read time (S02): while a bundle is applying, every overlay of that assistant stays canonical;
-  a bundle member is served only while the bundle is active and every member pointer is still active and on its
-  ground. A per-kind revert or a member drift therefore takes the whole bundle down.
-- Recovery: an apply interrupted mid-way is rolled back from the members' deterministic event keys and the
-  bundle is marked failed; nothing half new is ever served.
+- Checked before any write (A04): member keys and kinds are unique, dependencies stay inside the
+  bundle and form no cycle, every member belongs to this brain and assistant, and the procedure
+  only targets surfaces the skill overlay reaches (M2E serves it in the assistant's private chat
+  only), so the procedure never points at steps the assistant cannot see.
+- All or nothing when read (S02): while a bundle is being applied, every overlay of that assistant
+  reads as canonical; a member is served only while its bundle is active and every member pointer
+  is still active and on its ground. A per-kind revert or a drifted member takes the whole bundle
+  down with it.
+- Recovery: an apply cut off half way is undone through the members' deterministic event keys and
+  the bundle is marked failed, so nothing half new is ever served.
 
-Attribution (Q06, Q07) is a pure report over arms the owner ran; it never runs trials itself.
+Attribution (Q06, Q07) only reports on arms the owner already ran; it never runs a trial.
 """
 
 from __future__ import annotations
@@ -30,543 +32,649 @@ from pathlib import Path
 import improvement_store as IM
 
 KINDS = ('skill', 'procedure')
-SKILL_SURFACES = ('dm',)  # where the M2E skill overlay is served
+SKILL_SURFACES = ('dm',)  # surfaces where the M2E skill overlay is served
 RECOVER_AFTER_S = 120.0
+_BUNDLE_SCHEMA = 15  # first store schema version with the bundle tables
 _KEY = re.compile(r'[a-z][a-z0-9_-]{0,31}')
+_CANDIDATE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+_PROCEDURE_ID = re.compile(r'iap_[0-9a-f]{32}')
+_BUNDLE_ID = re.compile(r'iba_[0-9a-f]{32}')
+_MEMBER_FIELDS = {
+    'skill': {'key', 'kind', 'candidate_id'},
+    'procedure': {'key', 'kind', 'procedure_id', 'surfaces'},
+}
+_ARM_RESULTS = ('win', 'tie', 'loss', 'unknown')
+_POINTER_TABLE = {'skill': 'improvement_activations', 'procedure': 'improvement_agent_overlays'}
+_BUNDLE_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE name='improvement_bundle_activations'"
+
+
+def _matches(pattern, value) -> bool:
+    return type(value) is str and pattern.fullmatch(value) is not None
+
+
+def _clean_member(member, seen_keys, seen_kinds) -> dict:
+    """One manifest member checked and normalised; raises ValueError."""
+    if type(member) is not dict or not _matches(_KEY, member.get('key')):
+        raise ValueError('invalid_bundle_member')
+    kind = member.get('kind')
+    # Anything that is not a skill is held to the procedure field set (and then fails KINDS).
+    expected = _MEMBER_FIELDS['skill' if kind == 'skill' else 'procedure']
+    if kind not in KINDS or set(member) != expected or member['key'] in seen_keys:
+        raise ValueError('invalid_bundle_member')
+    if kind in seen_kinds:
+        raise ValueError('bundle_member_kind_repeated')
+    seen_kinds.add(kind)
+    if kind == 'skill':
+        if not _matches(_CANDIDATE_ID, member['candidate_id']):
+            raise ValueError('invalid_bundle_member')
+        return member
+    if not _matches(_PROCEDURE_ID, member['procedure_id']):
+        raise ValueError('invalid_bundle_member')
+    import improvement_agent
+
+    surfaces = improvement_agent.surfaces(member['surfaces'])
+    if not set(surfaces) <= set(SKILL_SURFACES):
+        # The skill half is absent there, so the assistant would follow steps it cannot load.
+        raise ValueError('bundle_surface_not_covered')
+    return {**member, 'surfaces': surfaces}
+
+
+def _check_dependencies(depends, members) -> None:
+    if type(depends) is not dict:
+        raise ValueError('invalid_bundle_dependencies')
+    if not all(type(needs) is list for needs in depends.values()):
+        raise ValueError('invalid_bundle_dependencies')
+    for dependent, needs in depends.items():
+        known = dependent in members and all(
+            type(need) is str and need in members and need != dependent for need in needs
+        )
+        if not known or len(needs) != len(set(needs)):
+            raise ValueError('bundle_dependency_unknown')
+
+
+def _dependency_order(keys, depends) -> list:
+    """Depth-first order with every dependency ahead of what needs it; a cycle raises."""
+    order = []
+    visiting, finished = set(), set()
+
+    def place(node):
+        if node in visiting:
+            raise ValueError('bundle_dependency_cycle')
+        if node not in finished:
+            visiting.add(node)
+            for prerequisite in sorted(depends.get(node, [])):
+                place(prerequisite)
+            visiting.discard(node)
+            finished.add(node)
+            order.append(node)
+
+    for node in sorted(keys):
+        place(node)
+    return order
 
 
 def validate(manifest) -> dict:
-    """Closed manifest -> normalized manifest with `order` (dependencies first). Raises ValueError."""
-    if (
-        type(manifest) is not dict
-        or set(manifest) - {'agent', 'members', 'depends_on'}
-        or 'members' not in manifest
-    ):
+    """A closed manifest, normalised, with `order` listing dependencies first. Raises ValueError."""
+    shaped = (
+        type(manifest) is dict
+        and set(manifest) <= {'agent', 'members', 'depends_on'}
+        and 'members' in manifest
+    )
+    if not shaped:
         raise ValueError('invalid_bundle_manifest')
-    members = manifest['members']
-    if type(members) is not list or not 2 <= len(members) <= len(KINDS):
+    listed = manifest['members']
+    if type(listed) is not list or not 2 <= len(listed) <= len(KINDS):
         raise ValueError('bundle_needs_two_members')
-    clean, kinds = {}, set()
-    for member in members:
-        if (
-            type(member) is not dict
-            or type(member.get('key')) is not str
-            or not _KEY.fullmatch(member['key'])
-        ):
-            raise ValueError('invalid_bundle_member')
-        kind = member.get('kind')
-        allowed = (
-            {'key', 'kind', 'candidate_id'}
-            if kind == 'skill'
-            else {'key', 'kind', 'procedure_id', 'surfaces'}
-        )
-        if kind not in KINDS or set(member) != allowed or member['key'] in clean:
-            raise ValueError('invalid_bundle_member')
-        if kind in kinds:
-            raise ValueError('bundle_member_kind_repeated')
-        kinds.add(kind)
-        if kind == 'skill' and (
-            type(member['candidate_id']) is not str
-            or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', member['candidate_id'])
-        ):
-            raise ValueError('invalid_bundle_member')
-        if kind == 'procedure':
-            if type(member['procedure_id']) is not str or not re.fullmatch(
-                r'iap_[0-9a-f]{32}', member['procedure_id']
-            ):
-                raise ValueError('invalid_bundle_member')
-            import improvement_agent
-
-            surfaces = improvement_agent.surfaces(member['surfaces'])
-            if set(surfaces) - set(SKILL_SURFACES):
-                # The skill half would be missing there: the assistant would follow steps it cannot load.
-                raise ValueError('bundle_surface_not_covered')
-            member = {**member, 'surfaces': surfaces}
-        clean[member['key']] = member
+    members, kinds = {}, set()
+    for raw in listed:
+        member = _clean_member(raw, members, kinds)
+        members[member['key']] = member
     depends = manifest.get('depends_on', {})
-    if type(depends) is not dict or any(type(v) is not list for v in depends.values()):
-        raise ValueError('invalid_bundle_dependencies')
-    for key, needs in depends.items():
-        if (
-            key not in clean
-            or any(type(n) is not str or n not in clean or n == key for n in needs)
-            or len(set(needs)) != len(needs)
-        ):
-            raise ValueError('bundle_dependency_unknown')
-    order, state = [], {}
-
-    def visit(key):
-        if state.get(key) == 'done':
-            return
-        if state.get(key) == 'open':
-            raise ValueError('bundle_dependency_cycle')
-        state[key] = 'open'
-        for need in sorted(depends.get(key, [])):
-            visit(need)
-        state[key] = 'done'
-        order.append(key)
-
-    for key in sorted(clean):
-        visit(key)
+    _check_dependencies(depends, members)
+    order = _dependency_order(members, depends)
+    keys = sorted(members)
     return {
-        'members': [clean[k] for k in sorted(clean)],
-        'depends_on': {k: sorted(v) for k, v in sorted(depends.items())},
+        'members': [members[key] for key in keys],
+        'depends_on': {key: sorted(needs) for key, needs in sorted(depends.items())},
         'order': order,
     }
 
 
 def attribution(arms: dict) -> dict:
-    """Arms the owner ran -> what may be claimed. Each value: win|tie|loss|unknown against baseline.
+    """What may be claimed from the arms the owner ran; each arm is win|tie|loss|unknown against the
+    baseline.
 
-    Only baseline vs combined: the bundle as a whole is compared, components are confounded (Q07). A combined
-    result never inherits a single arm's pass (Q06): good alone but broken together is `conflict`."""
-    if (
-        type(arms) is not dict
-        or set(arms) - {'agent_only', 'skill_only', 'combined'}
-        or 'combined' not in arms
-    ):
+    Only baseline against combined is compared: the bundle counts as a whole and its parts are
+    confounded (Q07). A combined result never borrows a single arm's pass (Q06): fine alone but
+    broken together is reported as `conflict`."""
+    if type(arms) is not dict or 'combined' not in arms:
         raise ValueError('invalid_bundle_arms')
-    if any(v not in ('win', 'tie', 'loss', 'unknown') for v in arms.values()):
+    if not set(arms) <= {'agent_only', 'skill_only', 'combined'}:
+        raise ValueError('invalid_bundle_arms')
+    if not all(result in _ARM_RESULTS for result in arms.values()):
         raise ValueError('invalid_bundle_arms')
     combined = arms['combined']
-    if not {'agent_only', 'skill_only'} <= set(arms):
+    if 'agent_only' not in arms or 'skill_only' not in arms:
         return {
             'bundle': combined,
             'agent': 'confounded',
             'skill': 'confounded',
             'interaction': 'not_measured',
         }
-    singles = (arms['agent_only'], arms['skill_only'])
-    if 'unknown' in singles or combined == 'unknown':
+    agent, skill = arms['agent_only'], arms['skill_only']
+    single_won = 'win' in (agent, skill)
+    if combined == 'unknown' or 'unknown' in (agent, skill):
         interaction = 'unknown'
-    elif combined == 'win' and 'win' not in singles:
-        interaction = 'synergy'
-    elif combined != 'win' and 'win' in singles:
-        interaction = 'conflict'
+    elif combined == 'win':
+        interaction = 'consistent' if single_won else 'synergy'
     else:
-        interaction = 'consistent'
-    return {
-        'bundle': combined,
-        'agent': arms['agent_only'],
-        'skill': arms['skill_only'],
-        'interaction': interaction,
-    }
+        interaction = 'conflict' if single_won else 'consistent'
+    return {'bundle': combined, 'agent': agent, 'skill': skill, 'interaction': interaction}
+
+
+_PUBLIC_COLUMNS = (
+    'agent_key',
+    'agent_slug',
+    'manifest_hash',
+    'state',
+    'reason',
+    'generation',
+    'created_at',
+    'updated_at',
+)
 
 
 def _public(row, members) -> dict:
-    keys = (
-        'agent_key',
-        'agent_slug',
-        'manifest_hash',
-        'state',
-        'reason',
-        'generation',
-        'created_at',
-        'updated_at',
-    )
-    # No bundle has its own qualification yet (real combined/ablation arms need engine runs): a manual trial.
-    return {
-        **{k: row[k] for k in keys},
-        'bundle_id': row['id'],
-        'manifest': json.loads(row['manifest_json']),
-        'evidence_level': 'manual_trial',
-        'attribution': 'not_measured',
-        'members': [
-            {'member_key': m['member_key'], 'kind': m['kind'], 'pointer_id': m['pointer_id']}
-            for m in members
-        ],
-    }
+    view = {column: row[column] for column in _PUBLIC_COLUMNS}
+    view['bundle_id'] = row['id']
+    view['manifest'] = json.loads(row['manifest_json'])
+    # No bundle has a qualification of its own yet (true combined/ablation arms need engine
+    # runs), so the evidence is a manual trial.
+    view['evidence_level'] = 'manual_trial'
+    view['attribution'] = 'not_measured'
+    view['members'] = [
+        {'member_key': item['member_key'], 'kind': item['kind'], 'pointer_id': item['pointer_id']}
+        for item in members
+    ]
+    return view
+
+
+def _member_event_key(bundle_id, member_key) -> str:
+    """The deterministic event key a member apply is logged under (used again on recovery)."""
+    return f'bundle-{bundle_id}-{member_key}'
 
 
 class Bundles:
-    """Owner commands over bundle pointers; members go through their own services."""
+    """Owner commands on bundle pointers; each member goes through its own service."""
 
     def __init__(self, assets, *, activations, procedures, clock=time.time):
         if type(assets) is not IM.ImprovementStore:
             raise TypeError('concrete_bundle_assets_required')
-        self.assets, self.store, self.clock = assets, assets.store, clock
-        self.activations, self.procedures = activations, procedures
+        self.assets = assets
+        self.store = assets.store
+        self.clock = clock
+        self.activations = activations
+        self.procedures = procedures
 
     def _available(self) -> bool:
-        return IM._schema_version(self.store) >= 15
+        return IM._schema_version(self.store) >= _BUNDLE_SCHEMA
+
+    def _read(self):
+        """A plain connection, closed on exit."""
+        return closing(self.store._conn())
+
+    def _write(self):
+        """One write transaction on the shared store."""
+        return self.store._Tx(self.store)
+
+    def _ready_brain(self, principal):
+        """The principal's brain, or None while the store has no bundle tables yet."""
+        brain = IM._brain(principal)
+        return brain if self._available() else None
 
     def _row(self, connection, brain, bundle_id):
-        row = connection.execute(
+        bundle = connection.execute(
             'SELECT * FROM improvement_bundle_activations WHERE id=? AND brain_id=?',
             (bundle_id, brain),
         ).fetchone()
-        if row is None:
+        if bundle is None:
             raise PermissionError('bundle_unavailable')
         members = connection.execute(
-            'SELECT * FROM improvement_bundle_members WHERE bundle_id=? AND brain_id=? '
-            'ORDER BY member_key',
+            'SELECT * FROM improvement_bundle_members'
+            ' WHERE bundle_id=? AND brain_id=? ORDER BY member_key',
             (bundle_id, brain),
         ).fetchall()
-        return row, members
+        return bundle, members
 
     def member_of(self, principal, kind: str, pointer_id: str) -> str:
-        """The applying or active bundle a member pointer belongs to, or "". Members of a finished bundle can be
-        reverted on their own, so nothing stays stuck if a bundle revert stopped half way."""
-        brain = IM._brain(principal)
-        if not self._available():
+        """Id of the applying or active bundle holding this member pointer, else "". A member of a
+        finished bundle can be reverted alone, so a bundle revert that stopped midway never leaves
+        anything stuck."""
+        brain = self._ready_brain(principal)
+        if brain is None:
             return ''
-        with closing(self.store._conn()) as connection:
-            row = connection.execute(
-                'SELECT m.bundle_id FROM improvement_bundle_members m JOIN improvement_bundle_activations b '
-                'ON b.id=m.bundle_id AND b.brain_id=m.brain_id WHERE m.brain_id=? AND m.kind=? AND '
-                "m.pointer_id=? AND b.state IN ('applying','active')",
+        with self._read() as connection:
+            found = connection.execute(
+                'SELECT m.bundle_id'
+                ' FROM improvement_bundle_members m'
+                ' JOIN improvement_bundle_activations b'
+                ' ON b.id=m.bundle_id AND b.brain_id=m.brain_id'
+                ' WHERE m.brain_id=? AND m.kind=? AND m.pointer_id=?'
+                " AND b.state IN ('applying','active')",
                 (brain, kind, pointer_id),
             ).fetchone()
-        return row['bundle_id'] if row else ''
+        return found['bundle_id'] if found else ''
 
     def list(self, principal, *, agent_key: str | None = None) -> list:
-        brain = IM._brain(principal)
-        if not self._available():
+        brain = self._ready_brain(principal)
+        if brain is None:
             return []
-        query, args = 'SELECT id FROM improvement_bundle_activations WHERE brain_id=?', [brain]
+        sql = 'SELECT id FROM improvement_bundle_activations WHERE brain_id=?'
+        params = [brain]
         if agent_key is not None:
-            query, args = query + ' AND agent_key=?', args + [agent_key]
-        with closing(self.store._conn()) as connection:
-            ids = [
-                r['id']
-                for r in connection.execute(query + ' ORDER BY created_at DESC LIMIT 50', args)
-            ]
-            return [_public(*self._row(connection, brain, i)) for i in ids]
+            sql += ' AND agent_key=?'
+            params.append(agent_key)
+        sql += ' ORDER BY created_at DESC LIMIT 50'
+        with self._read() as connection:
+            bundle_ids = [found['id'] for found in connection.execute(sql, params)]
+            return [_public(*self._row(connection, brain, bid)) for bid in bundle_ids]
+
+    def _start(
+        self, connection, principal, brain, agent_key, agent_slug, clean, manifest_hash
+    ) -> str:
+        """Check the members and the assistant inside the open transaction, then record the bundle
+        as applying. Returns its new id."""
+        if self.assets._policy(connection, brain)['mode'] == 'off':
+            raise PermissionError('improvement_disabled')
+        procedure_ids = [m['procedure_id'] for m in clean['members'] if m['kind'] == 'procedure']
+        for procedure_id in procedure_ids:
+            owner = connection.execute(
+                'SELECT agent_key FROM improvement_agent_procedures WHERE id=? AND brain_id=?',
+                (procedure_id, brain),
+            ).fetchone()
+            if owner is None or owner['agent_key'] != agent_key:
+                raise PermissionError('bundle_member_unavailable')
+        busy = connection.execute(
+            'SELECT 1 FROM improvement_bundle_activations'
+            ' WHERE brain_id=? AND agent_key=?'
+            " AND state IN ('applying','active')",
+            (brain, agent_key),
+        ).fetchone()
+        if busy:
+            raise IM.ConflictError('bundle_busy')
+        bundle_id = f'iba_{secrets.token_hex(16)}'
+        started = self.clock()
+        values = (
+            bundle_id,
+            brain,
+            agent_key,
+            agent_slug,
+            IM._json(clean),
+            manifest_hash,
+            'applying',
+            'owner_apply',
+            1,
+            principal.by,
+            started,
+            started,
+        )
+        placeholders = ','.join('?' * len(values))
+        connection.execute(
+            f'INSERT INTO improvement_bundle_activations VALUES({placeholders})', values
+        )
+        return bundle_id
 
     def apply(
         self, principal, agent_slug: str, manifest, *, owner_confirmed: bool, event_key: str
     ) -> dict:
         brain = IM._brain(principal)
-        clean = validate(manifest)
-        if type(manifest) is dict and 'agent' in manifest and manifest['agent'] != agent_slug:
+        normalised = validate(manifest)
+        named = manifest.get('agent', agent_slug) if type(manifest) is dict else agent_slug
+        if named != agent_slug:
             raise ValueError('bundle_agent_mismatch')
         if owner_confirmed is not True:
             raise PermissionError('bundle_owner_confirmation_required')
         if not self._available():
             raise PermissionError('bundle_unavailable')
-        key = self.procedures.key(principal, agent_slug)
-        if not key:
+        agent_key = self.procedures.key(principal, agent_slug)
+        if not agent_key:
             raise PermissionError('agent_unavailable')
-        payload = {'agent': agent_slug, 'manifest': clean}
-        digest = IM._hash(payload)
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'bundle_apply', payload)
-            if replay is not None:
-                return replay
-            if self.assets._policy(connection, brain)['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            for member in clean['members']:
-                if member['kind'] == 'procedure':
-                    owner = connection.execute(
-                        'SELECT agent_key FROM improvement_agent_procedures WHERE id=? AND brain_id=?',
-                        (member['procedure_id'], brain),
-                    ).fetchone()
-                    if owner is None or owner['agent_key'] != key:
-                        raise PermissionError('bundle_member_unavailable')
-            if connection.execute(
-                'SELECT 1 FROM improvement_bundle_activations WHERE brain_id=? AND agent_key=? '
-                "AND state IN ('applying','active')",
-                (brain, key),
-            ).fetchone():
-                raise IM.ConflictError('bundle_busy')
-            identifier, now = 'iba_' + secrets.token_hex(16), self.clock()
-            connection.execute(
-                'INSERT INTO improvement_bundle_activations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    identifier,
-                    brain,
-                    key,
-                    agent_slug,
-                    IM._json(clean),
-                    digest,
-                    'applying',
-                    'owner_apply',
-                    1,
-                    principal.by,
-                    now,
-                    now,
-                ),
+        payload = {'agent': agent_slug, 'manifest': normalised}
+        manifest_hash = IM._hash(payload)
+        with self._write() as connection:
+            earlier = self.assets._replay(connection, brain, event_key, 'bundle_apply', payload)
+            if earlier is not None:
+                return earlier
+            bundle_id = self._start(
+                connection, principal, brain, agent_key, agent_slug, normalised, manifest_hash
             )
         generation = 1
-        # Each member through its own service, dependencies first. The assistant stays canonical meanwhile. Before
-        # each member the bundle proves it still owns the apply (CAS heartbeat); a reconcile that took over wins.
+        # Members go in one by one through their own services, dependencies first, while the
+        # assistant keeps reading canonical. Before each one the bundle proves it still owns the
+        # apply (a CAS heartbeat), so a reconcile that took over wins.
         try:
-            for member_key in clean['order']:
-                generation = self._heartbeat(identifier, generation)
-                self._apply_member(principal, identifier, agent_slug, clean, member_key)
-            with self.store._Tx(self.store) as connection:
-                if not connection.execute(
-                    "UPDATE improvement_bundle_activations SET state='active',generation=generation+1,"
-                    "updated_at=? WHERE id=? AND state='applying' AND generation=?",
-                    (self.clock(), identifier, generation),
-                ).rowcount:
-                    raise IM.ConflictError('bundle_apply_interrupted')
-                result = _public(*self._row(connection, brain, identifier))
-                self.assets._event(
-                    connection, principal, event_key, 'bundle_apply', payload, result
-                )
-                return result
+            for member_key in normalised['order']:
+                generation = self._heartbeat(bundle_id, generation)
+                self._apply_member(principal, bundle_id, agent_slug, normalised, member_key)
+            return self._finish_apply(principal, brain, bundle_id, generation, event_key, payload)
         except Exception:
-            self._fail(principal, identifier, 'member_apply_failed', expected_generation=generation)
-            self._revert_all(principal, identifier, 'rollback')
+            self._fail(principal, bundle_id, 'member_apply_failed', expected_generation=generation)
+            self._revert_all(principal, bundle_id, 'rollback')
             raise
 
-    def _heartbeat(self, bundle_id, generation) -> int:
-        with self.store._Tx(self.store) as connection:
-            if not connection.execute(
-                'UPDATE improvement_bundle_activations SET generation=generation+1,updated_at=? '
-                "WHERE id=? AND state='applying' AND generation=?",
+    def _finish_apply(self, principal, brain, bundle_id, generation, event_key, payload) -> dict:
+        with self._write() as connection:
+            activated = connection.execute(
+                'UPDATE improvement_bundle_activations'
+                " SET state='active', generation=generation+1, updated_at=?"
+                " WHERE id=? AND state='applying' AND generation=?",
                 (self.clock(), bundle_id, generation),
-            ).rowcount:
+            ).rowcount
+            if not activated:
+                raise IM.ConflictError('bundle_apply_interrupted')
+            view = _public(*self._row(connection, brain, bundle_id))
+            self.assets._event(connection, principal, event_key, 'bundle_apply', payload, view)
+            return view
+
+    def _heartbeat(self, bundle_id, generation) -> int:
+        with self._write() as connection:
+            bumped = connection.execute(
+                'UPDATE improvement_bundle_activations'
+                ' SET generation=generation+1, updated_at=?'
+                " WHERE id=? AND state='applying' AND generation=?",
+                (self.clock(), bundle_id, generation),
+            ).rowcount
+            if not bumped:
                 raise IM.ConflictError('bundle_apply_interrupted')
         return generation + 1
 
-    @staticmethod
-    def _member_key(bundle_id, member_key) -> str:
-        return f'bundle-{bundle_id}-{member_key}'
-
     def _apply_member(self, principal, bundle_id, agent_slug, clean, member_key):
-        member = next(m for m in clean['members'] if m['key'] == member_key)
-        event = self._member_key(bundle_id, member_key)
+        member = next(item for item in clean['members'] if item['key'] == member_key)
+        event_key = _member_event_key(bundle_id, member_key)
         if member['kind'] == 'skill':
-            pointer = self.activations.apply(
-                principal, member['candidate_id'], agent_slug, event_key=event
-            )['activation_id']
+            applied = self.activations.apply(
+                principal, member['candidate_id'], agent_slug, event_key=event_key
+            )
+            pointer_id = applied['activation_id']
         else:
-            pointer = self.procedures.apply(
+            applied = self.procedures.apply(
                 principal,
                 member['procedure_id'],
                 member['surfaces'],
                 owner_confirmed=True,
-                event_key=event,
-            )['overlay_id']
-        with self.store._Tx(self.store) as connection:
+                event_key=event_key,
+            )
+            pointer_id = applied['overlay_id']
+        record = (bundle_id, IM._brain(principal), member_key, member['kind'], pointer_id)
+        with self._write() as connection:
             connection.execute(
-                'INSERT OR IGNORE INTO improvement_bundle_members VALUES(?,?,?,?,?)',
-                (bundle_id, IM._brain(principal), member_key, member['kind'], pointer),
+                'INSERT OR IGNORE INTO improvement_bundle_members VALUES(?,?,?,?,?)', record
             )
 
     def _pointer_from_event(self, connection, brain, bundle_id, member) -> str:
-        row = connection.execute(
+        logged = connection.execute(
             'SELECT result_json FROM improvement_events WHERE brain_id=? AND event_key=?',
-            (brain, self._member_key(bundle_id, member['key'])),
+            (brain, _member_event_key(bundle_id, member['key'])),
         ).fetchone()
-        if row is None:
+        if logged is None:
             return ''
-        result = json.loads(row['result_json'])
-        return str(result.get('activation_id') or result.get('overlay_id') or '')
+        outcome = json.loads(logged['result_json'])
+        return str(outcome.get('activation_id') or outcome.get('overlay_id') or '')
 
     def _revert_member(self, principal, bundle_id, kind, pointer, reason) -> bool:
-        """True when the pointer is no longer active afterwards."""
-        table = 'improvement_activations' if kind == 'skill' else 'improvement_agent_overlays'
-        with closing(self.store._conn()) as connection:
-            row = connection.execute(
+        """True once the pointer is no longer active."""
+        table = _POINTER_TABLE['skill' if kind == 'skill' else 'procedure']
+        with self._read() as connection:
+            current = connection.execute(
                 f'SELECT state,generation FROM {table} WHERE id=? AND brain_id=?',
                 (pointer, IM._brain(principal)),
             ).fetchone()
-        if row is None or row['state'] != 'active':
+        if current is None or current['state'] != 'active':
             return True
-        service = self.activations if kind == 'skill' else self.procedures
+        generation = current['generation']
+        owner = self.activations if kind == 'skill' else self.procedures
         try:
-            service.revert(
+            owner.revert(
                 principal,
                 pointer,
-                expected_generation=row['generation'],
-                event_key=f"bundle-{bundle_id}-{reason}-{pointer}-{row['generation']}",
+                expected_generation=generation,
+                event_key=f'bundle-{bundle_id}-{reason}-{pointer}-{generation}',
             )
-            return True
-        except (IM.ConflictError, PermissionError, ValueError, sqlite3.Error) as error:
-            # Left active: the sweep in reconcile retries, and the per-kind revert is open again (bundle finished).
-            print(f'[improvement bundle] member {pointer}: {error}', file=sys.stderr)
+        except (IM.ConflictError, PermissionError, ValueError, sqlite3.Error) as refusal:
+            # Still active: the reconcile sweep tries again, and the per-kind revert is open again
+            # because the bundle is finished.
+            print(f'[improvement bundle] member {pointer}: {refusal}', file=sys.stderr)
             return False
+        return True
 
     def _members(self, connection, brain, bundle_id, clean) -> list:
-        """(kind, pointer) of every member that may exist, recorded or only applied (crash before recording)."""
-        recorded = {
-            m['member_key']: (m['kind'], m['pointer_id'])
-            for m in connection.execute(
-                'SELECT * FROM improvement_bundle_members WHERE bundle_id=? AND brain_id=?',
-                (bundle_id, brain),
-            )
-        }
-        out = []
+        """(kind, pointer) for every member that may exist: recorded ones, and ones only applied
+        when a crash came before the record."""
+        recorded = {}
+        for item in connection.execute(
+            'SELECT * FROM improvement_bundle_members WHERE bundle_id=? AND brain_id=?',
+            (bundle_id, brain),
+        ):
+            recorded[item['member_key']] = item['pointer_id']
+        found = []
         for member in clean['members']:
-            pointer = recorded.get(member['key'], (None, ''))[1] or self._pointer_from_event(
+            pointer_id = recorded.get(member['key']) or self._pointer_from_event(
                 connection, brain, bundle_id, member
             )
-            if pointer:
-                out.append((member['kind'], pointer))
-        return out
+            if pointer_id:
+                found.append((member['kind'], pointer_id))
+        return found
 
     def _fail(
         self, principal, bundle_id, reason, *, expected_generation=None, older_than=None
     ) -> bool:
-        """CAS applying -> failed; only the winner reverts members, so a live apply and a reconcile never both act."""
-        query = (
-            "UPDATE improvement_bundle_activations SET state='failed',reason=?,generation=generation+1,updated_at=? "
-            "WHERE id=? AND state='applying'"
+        """CAS applying -> failed. Only the winner reverts the members, so a live apply and a
+        reconcile never both act."""
+        sql = (
+            'UPDATE improvement_bundle_activations'
+            " SET state='failed', reason=?, generation=generation+1, updated_at=?"
+            " WHERE id=? AND state='applying'"
         )
-        args = [reason, self.clock(), bundle_id]
-        if expected_generation is not None:
-            query, args = query + ' AND generation=?', args + [expected_generation]
-        if older_than is not None:
-            query, args = query + ' AND updated_at<=?', args + [older_than]
-        with self.store._Tx(self.store) as connection:
-            return bool(connection.execute(query, args).rowcount)
+        params = [reason, self.clock(), bundle_id]
+        optional = ((' AND generation=?', expected_generation), (' AND updated_at<=?', older_than))
+        for clause, value in optional:
+            if value is not None:
+                sql += clause
+                params.append(value)
+        with self._write() as connection:
+            return bool(connection.execute(sql, params).rowcount)
 
     def _revert_all(self, principal, bundle_id, reason) -> bool:
         brain = IM._brain(principal)
-        with closing(self.store._conn()) as connection:
-            row = connection.execute(
+        pointers = []
+        with self._read() as connection:
+            stored = connection.execute(
                 'SELECT manifest_json FROM improvement_bundle_activations WHERE id=? AND brain_id=?',
                 (bundle_id, brain),
             ).fetchone()
-            members = (
-                self._members(connection, brain, bundle_id, json.loads(row['manifest_json']))
-                if row
-                else []
-            )
-        return all(
-            [
-                self._revert_member(principal, bundle_id, kind, pointer, reason)
-                for kind, pointer in members
-            ]
-        )
+            if stored:
+                manifest = json.loads(stored['manifest_json'])
+                pointers = self._members(connection, brain, bundle_id, manifest)
+        # Every member is tried even after one fails.
+        outcomes = [
+            self._revert_member(principal, bundle_id, kind, pointer, reason)
+            for kind, pointer in pointers
+        ]
+        return all(outcomes)
 
     def revert(
         self, principal, bundle_id: str, *, expected_generation: int, event_key: str
     ) -> dict:
-        """The bundle leaves service first (one transaction), then each member pointer is moved back."""
+        """The bundle leaves service first (one transaction); then each member pointer goes back."""
         brain = IM._brain(principal)
-        if type(bundle_id) is not str or not re.fullmatch(r'iba_[0-9a-f]{32}', bundle_id):
-            raise ValueError('invalid_bundle')
-        if type(expected_generation) is not int or expected_generation < 1:
+        good_generation = type(expected_generation) is int and expected_generation >= 1
+        if not (_matches(_BUNDLE_ID, bundle_id) and good_generation):
             raise ValueError('invalid_bundle')
         if not self._available():
             raise PermissionError('bundle_unavailable')
         payload = {'bundle_id': bundle_id, 'expected_generation': expected_generation}
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(connection, brain, event_key, 'bundle_revert', payload)
-            if replay is not None:
-                return replay
-            row, _members = self._row(connection, brain, bundle_id)
-            if row['generation'] != expected_generation:
+        with self._write() as connection:
+            earlier = self.assets._replay(connection, brain, event_key, 'bundle_revert', payload)
+            if earlier is not None:
+                return earlier
+            bundle, _unused = self._row(connection, brain, bundle_id)
+            if bundle['generation'] != expected_generation:
                 raise IM.ConflictError('stale_bundle')
-            if row['state'] != 'active':
+            if bundle['state'] != 'active':
                 raise IM.ConflictError('bundle_not_active')
             connection.execute(
-                "UPDATE improvement_bundle_activations SET state='reverted',reason='owner_revert',"
-                'generation=generation+1,updated_at=? WHERE id=?',
+                'UPDATE improvement_bundle_activations'
+                " SET state='reverted', reason='owner_revert', generation=generation+1,"
+                ' updated_at=? WHERE id=?',
                 (self.clock(), bundle_id),
             )
-            result = _public(*self._row(connection, brain, bundle_id))
-            self.assets._event(connection, principal, event_key, 'bundle_revert', payload, result)
+            view = _public(*self._row(connection, brain, bundle_id))
+            self.assets._event(connection, principal, event_key, 'bundle_revert', payload, view)
         self._revert_all(principal, bundle_id, 'revert')
-        return result
+        return view
 
-    def reconcile(self, principal) -> list:
-        """Suspend an active bundle whose member left service (incl. drift), roll back an apply that stopped half
-        way, and sweep active member pointers left behind by a finished bundle."""
-        brain = IM._brain(principal)
-        if not self._available():
-            return []
-        # Members' own drift first (skill bytes, edit authority, owner rules), so a drifted member is recorded.
-        for service in (self.activations, self.procedures):
+    def _reconcile_members(self, principal) -> None:
+        """Let each member service record its own drift first (skill bytes, edit authority, owner
+        rules), so a drifted member shows up below."""
+        for member_service in (self.activations, self.procedures):
             try:
-                service.reconcile(principal)
-            except Exception as error:  # noqa: BLE001 - the bundle check below still reads the real files
+                member_service.reconcile(principal)
+            except Exception as error:  # noqa: BLE001 - the bundle check still reads the real files
                 print(
                     f'[improvement bundle] member reconcile: {type(error).__name__}: {error}',
                     file=sys.stderr,
                 )
-        out, now = [], self.clock()
-        with closing(self.store._conn()) as connection:
-            rows = connection.execute(
+
+    def _suspend(self, bundle, now) -> bool:
+        with self._write() as connection:
+            changed = connection.execute(
+                'UPDATE improvement_bundle_activations'
+                " SET state='suspended', reason='member_unavailable', generation=generation+1,"
+                " updated_at=? WHERE id=? AND state='active' AND generation=?",
+                (now, bundle['id'], bundle['generation']),
+            ).rowcount
+        return bool(changed)
+
+    def reconcile(self, principal) -> list:
+        """Suspend an active bundle one of whose members left service (drift included), roll back
+        an apply that stopped half way, and sweep active member pointers a finished bundle left."""
+        brain = self._ready_brain(principal)
+        if brain is None:
+            return []
+        self._reconcile_members(principal)
+        now = self.clock()
+        with self._read() as connection:
+            bundles = connection.execute(
                 'SELECT * FROM improvement_bundle_activations WHERE brain_id=?', (brain,)
             ).fetchall()
-        for row in rows:
-            if row['state'] == 'applying':
-                if now - row['updated_at'] >= RECOVER_AFTER_S and self._fail(
-                    principal,
-                    row['id'],
-                    'interrupted',
-                    expected_generation=row['generation'],
-                    older_than=now - RECOVER_AFTER_S,
-                ):
-                    self._revert_all(principal, row['id'], 'rollback')
-                    out.append({'bundle_id': row['id'], 'reason': 'interrupted'})
-                continue
-            if row['state'] == 'active':
-                with closing(self.store._conn()) as connection:
-                    if _members_active(connection, brain, row['id'], Path(brain)):
-                        continue
-                with self.store._Tx(self.store) as connection:
-                    if not connection.execute(
-                        "UPDATE improvement_bundle_activations SET state='suspended',"
-                        "reason='member_unavailable',generation=generation+1,updated_at=? "
-                        "WHERE id=? AND state='active' AND generation=?",
-                        (now, row['id'], row['generation']),
-                    ).rowcount:
-                        continue
-                out.append({'bundle_id': row['id'], 'reason': 'member_unavailable'})
-            self._revert_all(
-                principal, row['id'], 'suspend' if row['state'] == 'active' else 'sweep'
-            )
-        return out
+        changes = []
+        for bundle in bundles:
+            if bundle['state'] == 'applying':
+                change = self._roll_back_if_stale(principal, bundle, now)
+            else:
+                change = self._settle(principal, brain, bundle, now)
+            if change:
+                changes.append(change)
+        return changes
+
+    def _roll_back_if_stale(self, principal, bundle, now):
+        """An apply idle for RECOVER_AFTER_S is failed and undone; a fresher one may still be
+        running and is left alone."""
+        stale = now - bundle['updated_at'] >= RECOVER_AFTER_S
+        won = stale and self._fail(
+            principal,
+            bundle['id'],
+            'interrupted',
+            expected_generation=bundle['generation'],
+            older_than=now - RECOVER_AFTER_S,
+        )
+        if not won:
+            return None
+        self._revert_all(principal, bundle['id'], 'rollback')
+        return {'bundle_id': bundle['id'], 'reason': 'interrupted'}
+
+    def _settle(self, principal, brain, bundle, now):
+        """An active bundle with a member out of service is suspended; a finished one has its
+        leftover active members swept back."""
+        change = None
+        if bundle['state'] == 'active':
+            with self._read() as connection:
+                healthy = _members_active(connection, brain, bundle['id'], Path(brain))
+            if healthy or not self._suspend(bundle, now):
+                return None
+            change = {'bundle_id': bundle['id'], 'reason': 'member_unavailable'}
+        self._revert_all(principal, bundle['id'], 'sweep' if change is None else 'suspend')
+        return change
+
+
+_SKILL_MEMBER_SQL = (
+    'SELECT a.state, a.canonical_ref, a.base_hash, a.frontmatter_hash, t.identity, t.status'
+    ' FROM improvement_activations a'
+    ' JOIN improvement_targets t ON t.id=a.target_id AND t.brain_id=a.brain_id'
+    ' WHERE a.id=? AND a.brain_id=?'
+    ' AND EXISTS('
+    'SELECT 1 FROM improvement_candidate_authorities c'
+    ' JOIN improvement_candidate_authority_grants g'
+    ' ON g.authority_id=c.id AND g.brain_id=c.brain_id'
+    ' WHERE c.brain_id=a.brain_id AND c.candidate_id=a.candidate_id'
+    " AND c.kind='exact_diff' AND g.status='active')"
+)
+
+
+def _skill_member_live(connection, brain, pointer_id, root) -> bool:
+    found = connection.execute(_SKILL_MEMBER_SQL, (pointer_id, brain)).fetchone()
+    if found is None or found['state'] != 'active' or found['status'] != 'live':
+        return False
+    if root is None:
+        return True
+    import improvement_activation
+    import skill_router
+
+    ref = found['canonical_ref']
+    canonical = skill_router.read_skill_asset(Path(root), ref.split('/')[1])
+    return (
+        canonical is not None
+        and canonical.content_hash == found['base_hash']
+        and canonical.frontmatter_hash == found['frontmatter_hash']
+        and improvement_activation._file_identity(root, ref) == found['identity']
+    )
+
+
+def _procedure_member_live(connection, brain, pointer_id) -> bool:
+    found = connection.execute(
+        'SELECT state FROM improvement_agent_overlays WHERE id=? AND brain_id=?',
+        (pointer_id, brain),
+    ).fetchone()
+    return found is not None and found['state'] == 'active'
+
+
+def _member_live(connection, brain, member, root) -> bool:
+    if member['kind'] == 'skill':
+        return _skill_member_live(connection, brain, member['pointer_id'], root)
+    return _procedure_member_live(connection, brain, member['pointer_id'])
 
 
 def _members_active(connection, brain, bundle_id, root=None) -> bool:
-    """Every member pointer is active and, with `root`, still servable on the same grounds as its own resolver."""
+    """Every member pointer is active and, given `root`, still servable on the same grounds its
+    own resolver uses."""
     members = connection.execute(
         'SELECT kind,pointer_id FROM improvement_bundle_members WHERE bundle_id=? AND brain_id=?',
         (bundle_id, brain),
     ).fetchall()
-    if not members:
-        return False
-    for member in members:
-        if member['kind'] == 'skill':
-            row = connection.execute(
-                'SELECT a.state,a.canonical_ref,a.base_hash,a.frontmatter_hash,t.identity,t.status FROM improvement_activations a '
-                'JOIN improvement_targets t ON t.id=a.target_id AND t.brain_id=a.brain_id WHERE a.id=? AND a.brain_id=? '
-                'AND EXISTS(SELECT 1 FROM improvement_candidate_authorities c JOIN improvement_candidate_authority_grants g '
-                'ON g.authority_id=c.id AND g.brain_id=c.brain_id WHERE c.brain_id=a.brain_id '
-                "AND c.candidate_id=a.candidate_id AND c.kind='exact_diff' AND g.status='active')",
-                (member['pointer_id'], brain),
-            ).fetchone()
-            if row is None or row['state'] != 'active' or row['status'] != 'live':
-                return False
-            if root is not None:
-                import skill_router as SR
-                from improvement_activation import _file_identity
-
-                canonical = SR.read_skill_asset(Path(root), row['canonical_ref'].split('/')[1])
-                if (
-                    canonical is None
-                    or canonical.content_hash != row['base_hash']
-                    or canonical.frontmatter_hash != row['frontmatter_hash']
-                    or _file_identity(root, row['canonical_ref']) != row['identity']
-                ):
-                    return False
-        else:
-            row = connection.execute(
-                'SELECT state FROM improvement_agent_overlays WHERE id=? AND brain_id=?',
-                (member['pointer_id'], brain),
-            ).fetchone()
-            if row is None or row['state'] != 'active':
-                return False
-    return True
+    # An empty bundle is never servable; otherwise stop at the first member that is not.
+    return bool(members) and all(_member_live(connection, brain, item, root) for item in members)
 
 
 def membership(connection, brain: str, kind: str, pointer_id: str):
-    """The bundle row a pointer belongs to, or None (read-only connection)."""
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='improvement_bundle_activations'"
-    ).fetchone():
+    """The bundle row holding this pointer, or None (read-only connection)."""
+    if connection.execute(_BUNDLE_TABLE_EXISTS).fetchone() is None:
         return None
     return connection.execute(
-        'SELECT b.id,b.state FROM improvement_bundle_members m JOIN improvement_bundle_activations b '
-        'ON b.id=m.bundle_id AND b.brain_id=m.brain_id WHERE m.brain_id=? AND m.kind=? '
-        'AND m.pointer_id=?',
+        'SELECT b.id, b.state'
+        ' FROM improvement_bundle_members m'
+        ' JOIN improvement_bundle_activations b'
+        ' ON b.id=m.bundle_id AND b.brain_id=m.brain_id'
+        ' WHERE m.brain_id=? AND m.kind=? AND m.pointer_id=?',
         (brain, kind, pointer_id),
     ).fetchone()
 
@@ -581,30 +689,27 @@ def allows(
     *,
     skill_served: bool = True,
 ) -> bool:
-    """Read-time gate shared by the skill and procedure resolvers (read-only connection).
+    """The read-time gate the skill and procedure resolvers share (read-only connection).
 
-    `skill_served`: for a procedure member, whether this turn can read the bundle's skill overlay at all (the
-    assistant's dashboard chat on an in-process API engine). Elsewhere a bundled procedure would arrive without
-    its skill, so it stays canonical too."""
+    `skill_served`: for a procedure member, whether this turn can read the bundle's skill overlay
+    at all (the assistant's dashboard chat on an in-process API engine). Anywhere else a bundled
+    procedure would arrive without its skill, so it stays canonical as well."""
     try:
-        if not connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='improvement_bundle_activations'"
-        ).fetchone():
+        if connection.execute(_BUNDLE_TABLE_EXISTS).fetchone() is None:
             return True
-        if connection.execute(
-            'SELECT 1 FROM improvement_bundle_activations WHERE brain_id=? AND agent_key=? '
-            "AND state='applying'",
+        applying = connection.execute(
+            'SELECT 1 FROM improvement_bundle_activations'
+            " WHERE brain_id=? AND agent_key=? AND state='applying'",
             (brain, agent_key),
-        ).fetchone():
-            return False  # a bundle is being applied or rolled back: nothing half new
-        member = membership(connection, brain, kind, pointer_id)
-        if member is None:
-            return True
-        if kind == 'procedure' and not skill_served:
+        ).fetchone()
+        if applying:
+            # A bundle is being applied or rolled back: nothing half new is served.
             return False
-        return member['state'] == 'active' and _members_active(
-            connection, brain, member['id'], root
-        )
-    except (OSError, ValueError, sqlite3.Error) as error:
-        print(f'[improvement bundle] {type(error).__name__}: {error}', file=sys.stderr)
+        holder = membership(connection, brain, kind, pointer_id)
+        if holder is None:
+            return True
+        servable = holder['state'] == 'active' and (skill_served or kind != 'procedure')
+        return servable and _members_active(connection, brain, holder['id'], root)
+    except (OSError, ValueError, sqlite3.Error) as failure:
+        print(f'[improvement bundle] {type(failure).__name__}: {failure}', file=sys.stderr)
         return False

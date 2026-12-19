@@ -831,7 +831,7 @@ check(
 )
 check(
     'main.py: a bot turn carries the scope list to the doc tools',
-    'chatbot_grounding.add_turn_scopes(_luot, meta)' in src,
+    'chatbot_grounding.add_turn_scopes(turn, meta)' in src,
 )
 check(
     'main.py: only that exact path is public, no /chatbot-api prefix',

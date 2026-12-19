@@ -78,10 +78,10 @@ check(
     all(
         x in MAIN
         for x in (
-            '"deployment_target"',
-            '"route_domain"',
-            '"ui_can_enable_ssl"',
-            '"requires_redeploy"',
+            "'deployment_target'",
+            "'route_domain'",
+            "'ui_can_enable_ssl'",
+            "'requires_redeploy'",
         )
     ),
 )

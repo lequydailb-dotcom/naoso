@@ -1,135 +1,252 @@
 // ============================================================
-// Naota - "Try bot" panel.
+// Naota - the "Try bot" panel.
 //
-// The owner types a message as if a customer sent it (privately or in a group) and sees what the bot WOULD do:
-// reply or stay silent, why (the same gate, reply judge and Agent the real message goes through), the answer
-// text and the documents it used. Nothing is sent to Zalo or Telegram and nothing is written anywhere: see
-// chatbot_runtime.try_message on the server. Every visible string comes from the dictionary (keys `try.*`).
+// The owner writes a message the way a customer would (in a private chat or a group) and sees what the bot WOULD
+// do: answer or keep quiet, and why (through the same gate, reply judge and Agent a real message passes), plus the
+// answer text and the documents behind it. Nothing reaches Zalo or Telegram and nothing is stored: see
+// chatbot_runtime.try_message on the server. All visible text comes from the dictionary (keys `try.*`).
 //
-// Called by chatbots.js: window.NaotaTryBot.open(bot, { groups: bool }).
+// chatbots.js calls it as window.NaotaTryBot.open(bot, { groups: bool }).
 // ============================================================
 (function () {
-  "use strict";
+	'use strict';
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-  function el(html) { var d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstChild; }
-  function tt(k, v) { return window.t(k, v); }
-  function ic(name) { return window.Icons ? window.Icons.ic(name) : ""; }
-  // (i) button (info-tip.js): explanations sit behind it; without the helper (Node tests) they draw open.
-  function infoBtn() { var J = typeof window !== "undefined" && window.NaotaInfo; return J ? J.btn(tt("info.more")) : ""; }
-  function infoBody(html) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.body(html) : '<div class="info-body">' + html + "</div>";
-  }
+	var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  var NOTE_LB = {
-    readonly_tools: "try.note_readonly",
-    group_assumed_allowed: "try.note_group",
-    person_assumed_allowed: "try.note_person",
-    telegram_privacy: "try.note_tg",
-  };
+	function esc(value) {
+		return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+			return HTML_ESCAPES[ch];
+		});
+	}
+	function fromHtml(markup) {
+		var holder = document.createElement('div');
+		holder.innerHTML = markup.trim();
+		return holder.firstChild;
+	}
+	function say(key, vars) {
+		return window.t(key, vars);
+	}
+	function icon(name) {
+		return window.Icons ? window.Icons.ic(name) : '';
+	}
+	function infoHelper() {
+		return typeof window !== 'undefined' && window.NaotaInfo;
+	}
+	// The (i) button from info-tip.js hides the explanation; with no helper loaded (Node tests) it shows open.
+	function infoButton() {
+		var helper = infoHelper();
+		return helper ? helper.btn(say('info.more')) : '';
+	}
+	function infoPanel(markup) {
+		var helper = infoHelper();
+		return helper ? helper.body(markup) : '<div class="info-body">' + markup + '</div>';
+	}
 
-  function reasonOf(d) {
-    var RP = window.NaotaReplyPolicy;
-    var code = d.stage === "judge" && RP ? RP.codeLabel(d.code) : "";
-    var why = [code, d.reason].filter(Boolean).join(": ");
-    if (d.score != null) {
-      why += " (" + Number(d.score).toFixed(2) + (d.threshold != null ? " / " + Number(d.threshold).toFixed(2) : "") + ")";
-    }
-    return why;
-  }
+	// note code from the server -> dictionary key of its explanation
+	var NOTE_KEYS = {
+		readonly_tools: 'try.note_readonly',
+		group_assumed_allowed: 'try.note_group',
+		person_assumed_allowed: 'try.note_person',
+		telegram_privacy: 'try.note_tg',
+	};
 
-  function fileName(p) { return String(p || "").split(/[\\/]/).pop(); }
+	function fixed2(value) {
+		return Number(value).toFixed(2);
+	}
 
-  function renderResult(d) {
-    if (!d.ok) {
-      return '<div class="cb-err">' + ic("triangle-alert") + ' ' + esc(d.error || tt("try.err")) + '</div>';
-    }
-    var h = '<div class="cb-try-verdict ' + (d.would_reply ? "yes" : "no") + '">' +
-      ic(d.would_reply ? "message-circle" : d.escalate ? "bell" : "circle-stop") + ' <b>' +
-      esc(tt(d.would_reply ? "try.would_reply" : d.escalate ? "try.would_escalate" : "try.would_silent")) + '</b></div>';
-    var why = reasonOf(d);
-    if (why && !d.would_reply) h += '<div class="cb-try-why">' + esc(tt("try.why", { why: why })) + '</div>';
-    if (d.would_reply && d.text) {
-      h += '<div class="cb-try-ans">' + esc(d.text) + '</div>';
-      if (why && d.stage === "answered" && d.score != null) {
-        h += '<div class="cb-try-why">' + esc(tt("try.judge_said", { why: why })) + '</div>';
-      }
-    }
-    if ((d.sources || []).length) {
-      h += '<div class="cb-try-src">' + ic("file-text") + ' ' +
-        esc(tt("try.sources", { list: d.sources.map(fileName).join(", ") })) + '</div>';
-    }
-    (d.notes || []).forEach(function (n) {
-      if (NOTE_LB[n]) h += '<div class="cb-try-note' + (n === "telegram_privacy" ? " warn" : "") + '">' +
-        ic(n === "telegram_privacy" ? "triangle-alert" : "info") + '<span>' + esc(tt(NOTE_LB[n])) + '</span></div>';
-    });
-    return h;
-  }
+	function explain(result) {
+		var policy = window.NaotaReplyPolicy;
+		var label = result.stage === 'judge' && policy ? policy.codeLabel(result.code) : '';
+		var text = [label, result.reason].filter(Boolean).join(': ');
+		if (result.score == null) return text;
+		var limit = result.threshold != null ? ' / ' + fixed2(result.threshold) : '';
+		return text + ' (' + fixed2(result.score) + limit + ')';
+	}
 
-  function open(bot, opts) {
-    var groups = !!(opts && opts.groups);
-    var box = el('<div class="cb-modal"><div class="cb-form cb-try-form">' +
-      '<h3>' + esc(tt("try.title", { name: bot.name || "" })) + infoBtn() + '</h3>' +
-      infoBody(esc(tt("try.hint"))) +
-      (groups
-        ? '<div class="cb-try-where">' +
-            '<label><input type="radio" name="cbTryWhere" value="private" checked> ' + esc(tt("try.private")) + '</label>' +
-            '<label><input type="radio" name="cbTryWhere" value="group"> ' + esc(tt("try.group")) + '</label>' +
-          '</div>' +
-          '<label class="cb-try-tag" hidden><input type="checkbox" id="cbTryTag"> ' + esc(tt("try.tagged")) + '</label>'
-        : '') +
-      '<textarea id="cbTryText" rows="3" maxlength="2000" placeholder="' + esc(tt("try.ph")) + '"></textarea>' +
-      '<div class="cb-try-out" aria-live="polite"></div>' +
-      '<div class="cb-form-acts">' +
-        '<button class="s-btn-ghost" id="cbTryClose" type="button">' + esc(tt("common.close")) + '</button>' +
-        '<button class="s-btn" id="cbTryGo" type="button">' + ic("play") + ' ' + esc(tt("try.go")) + '</button>' +
-      '</div></div></div>');
-    document.body.appendChild(box);
-    var close = function () { if (box.parentNode) box.parentNode.removeChild(box); };
-    box.onmousedown = function (e) { if (e.target === box) close(); };
-    box.querySelector("#cbTryClose").onclick = close;
-    var inp = box.querySelector("#cbTryText"), out = box.querySelector(".cb-try-out"), go = box.querySelector("#cbTryGo");
-    var tagBox = box.querySelector(".cb-try-tag");
-    function where() {
-      var r = box.querySelector('input[name="cbTryWhere"]:checked');
-      return r ? r.value : "private";
-    }
-    box.querySelectorAll('input[name="cbTryWhere"]').forEach(function (r) {
-      r.onchange = function () { if (tagBox) tagBox.hidden = where() !== "group"; };
-    });
+	function baseName(filePath) {
+		return String(filePath || '')
+			.split(/[\\/]/)
+			.pop();
+	}
 
-    var busy = false;
-    async function run() {
-      var text = inp.value.trim();
-      if (!text || busy) { if (!text) inp.focus(); return; }
-      busy = true;
-      go.disabled = true;
-      out.innerHTML = '<div class="cb-try-wait">' + esc(tt("try.running")) + '</div>';
-      var f = new FormData();
-      f.append("text", text);
-      f.append("chat_type", where());
-      f.append("mentioned", tagBox && !tagBox.hidden && box.querySelector("#cbTryTag").checked ? "1" : "");
-      var d;
-      try {
-        var r = await fetch("/chatbots/" + encodeURIComponent(bot.id) + "/try", { method: "POST", body: f });
-        try { d = await r.json(); } catch (e) { d = { ok: false, error: tt("cb.loi_ma", { ma: r.status }) }; }
-      } catch (e) {
-        d = { ok: false, error: tt("app.err_net") };
-      }
-      out.innerHTML = renderResult(d || {});
-      busy = false;
-      go.disabled = false;
-    }
-    go.onclick = run;
-    inp.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
-    });
-    inp.focus();
-  }
+	function verdictHtml(result) {
+		var mood = 'circle-stop';
+		var key = 'try.would_silent';
+		if (result.would_reply) {
+			mood = 'message-circle';
+			key = 'try.would_reply';
+		} else if (result.escalate) {
+			mood = 'bell';
+			key = 'try.would_escalate';
+		}
+		var tone = result.would_reply ? 'yes' : 'no';
+		return (
+			'<div class="cb-try-verdict ' +
+			tone +
+			'">' +
+			icon(mood) +
+			' <b>' +
+			esc(say(key)) +
+			'</b></div>'
+		);
+	}
 
-  window.NaotaTryBot = { open: open };
+	function noteHtml(code) {
+		var warning = code === 'telegram_privacy';
+		return (
+			'<div class="cb-try-note' +
+			(warning ? ' warn' : '') +
+			'">' +
+			icon(warning ? 'triangle-alert' : 'info') +
+			'<span>' +
+			esc(say(NOTE_KEYS[code])) +
+			'</span></div>'
+		);
+	}
+
+	function whyHtml(key, reason) {
+		return '<div class="cb-try-why">' + esc(say(key, { why: reason })) + '</div>';
+	}
+
+	function renderResult(result) {
+		if (!result.ok) {
+			var message = esc(result.error || say('try.err'));
+			return '<div class="cb-err">' + icon('triangle-alert') + ' ' + message + '</div>';
+		}
+		var parts = [verdictHtml(result)];
+		var reason = explain(result);
+		if (reason && !result.would_reply) parts.push(whyHtml('try.why', reason));
+		if (result.would_reply && result.text) {
+			parts.push('<div class="cb-try-ans">' + esc(result.text) + '</div>');
+			if (reason && result.stage === 'answered' && result.score != null) {
+				parts.push(whyHtml('try.judge_said', reason));
+			}
+		}
+		var used = result.sources || [];
+		if (used.length) {
+			var list = used.map(baseName).join(', ');
+			parts.push(
+				'<div class="cb-try-src">' +
+					icon('file-text') +
+					' ' +
+					esc(say('try.sources', { list: list })) +
+					'</div>',
+			);
+		}
+		(result.notes || []).forEach(function (code) {
+			if (NOTE_KEYS[code]) parts.push(noteHtml(code));
+		});
+		return parts.join('');
+	}
+
+	function placeChoice(groups) {
+		if (!groups) return '';
+		return [
+			'<div class="cb-try-where">',
+			'<label><input type="radio" name="cbTryWhere" value="private" checked> ' +
+				esc(say('try.private')) +
+				'</label>',
+			'<label><input type="radio" name="cbTryWhere" value="group"> ' +
+				esc(say('try.group')) +
+				'</label>',
+			'</div>',
+			'<label class="cb-try-tag" hidden><input type="checkbox" id="cbTryTag"> ' +
+				esc(say('try.tagged')) +
+				'</label>',
+		].join('');
+	}
+
+	function panelHtml(bot, groups) {
+		return [
+			'<div class="cb-modal"><div class="cb-form cb-try-form">',
+			'<h3>' + esc(say('try.title', { name: bot.name || '' })) + infoButton() + '</h3>',
+			infoPanel(esc(say('try.hint'))),
+			placeChoice(groups),
+			'<textarea id="cbTryText" rows="3" maxlength="2000" placeholder="' +
+				esc(say('try.ph')) +
+				'"></textarea>',
+			'<div class="cb-try-out" aria-live="polite"></div>',
+			'<div class="cb-form-acts">',
+			'<button class="s-btn-ghost" id="cbTryClose" type="button">' +
+				esc(say('common.close')) +
+				'</button>',
+			'<button class="s-btn" id="cbTryGo" type="button">' +
+				icon('play') +
+				' ' +
+				esc(say('try.go')) +
+				'</button>',
+			'</div></div></div>',
+		].join('');
+	}
+
+	async function ask(bot, form) {
+		try {
+			var url = '/chatbots/' + encodeURIComponent(bot.id) + '/try';
+			var response = await fetch(url, { method: 'POST', body: form });
+			try {
+				return await response.json();
+			} catch (e) {
+				return { ok: false, error: say('cb.loi_ma', { ma: response.status }) };
+			}
+		} catch (e) {
+			return { ok: false, error: say('app.err_net') };
+		}
+	}
+
+	function open(bot, opts) {
+		var groups = !!(opts && opts.groups);
+		var panel = fromHtml(panelHtml(bot, groups));
+		document.body.appendChild(panel);
+		var close = function () {
+			if (panel.parentNode) panel.parentNode.removeChild(panel);
+		};
+		panel.onmousedown = function (e) {
+			if (e.target === panel) close();
+		};
+		panel.querySelector('#cbTryClose').onclick = close;
+		var input = panel.querySelector('#cbTryText');
+		var output = panel.querySelector('.cb-try-out');
+		var goButton = panel.querySelector('#cbTryGo');
+		var tagRow = panel.querySelector('.cb-try-tag');
+		var chatType = function () {
+			var picked = panel.querySelector('input[name="cbTryWhere"]:checked');
+			return picked ? picked.value : 'private';
+		};
+		panel.querySelectorAll('input[name="cbTryWhere"]').forEach(function (radio) {
+			radio.onchange = function () {
+				if (tagRow) tagRow.hidden = chatType() !== 'group';
+			};
+		});
+
+		var running = false;
+		async function run() {
+			var text = input.value.trim();
+			if (!text) {
+				input.focus();
+				return;
+			}
+			if (running) return;
+			running = true;
+			goButton.disabled = true;
+			output.innerHTML = '<div class="cb-try-wait">' + esc(say('try.running')) + '</div>';
+			var tagged = tagRow && !tagRow.hidden && panel.querySelector('#cbTryTag').checked;
+			var form = new FormData();
+			form.append('text', text);
+			form.append('chat_type', chatType());
+			form.append('mentioned', tagged ? '1' : '');
+			var result = await ask(bot, form);
+			output.innerHTML = renderResult(result || {});
+			running = false;
+			goButton.disabled = false;
+		}
+		goButton.onclick = run;
+		input.addEventListener('keydown', function (e) {
+			if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return;
+			e.preventDefault();
+			run();
+		});
+		input.focus();
+	}
+
+	window.NaotaTryBot = { open: open };
 })();

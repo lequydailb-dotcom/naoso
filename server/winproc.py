@@ -1,28 +1,15 @@
-"""Chạy lệnh con trên Windows mà KHÔNG bật cửa sổ console đen.
+"""Child processes on Windows without the flashing black console window, plus process-tree cleanup.
 
-Vì sao cần một module riêng cho đúng một cái cờ
------------------------------------------------
-Naota trên Windows khởi động qua `start-naota.vbs`, tức tiến trình server chạy **không có
-console**. Trong Windows, một tiến trình không console mà sinh ra chương trình dạng console
-(git, curl, node, python...) thì hệ điều hành TỰ CẤP cho đứa con một cửa sổ console mới. Người
-dùng thấy đúng một cái nháy đen giữa màn hình rồi tắt - lỗi đã gặp: "thi thoảng
-chuyển tab nó lại nháy đen màn hình terminal xong tắt luôn".
+On Windows Naota starts through `start-naota.vbs`, so the server has no console of its own. When a
+console-less process launches a console program (git, curl, node, python...), Windows gives the
+child a brand new console window: the owner sees a black flash that steals keyboard focus and looks
+like a crash ("switching tabs sometimes flashes a terminal and closes it").
 
-Nó không làm hỏng gì, nhưng nó cướp tiêu điểm bàn phím và trông như phần mềm bị lỗi. Chữa bằng
-đúng một cờ: `CREATE_NO_WINDOW`.
-
-Cờ này CHỈ có trên Windows, nên mọi nơi đều phải viết `getattr(subprocess, ...)` hoặc `if
-os.name == "nt"`. Trước khi có file này, mỗi module tự viết lại một kiểu và đã sai theo hai
-cách khác nhau:
-
-- quên hẳn (curl của Substack, git của luồng cập nhật, script của nhắc hẹn);
-- viết đúng hình thức nhưng lấy nhầm chỗ: `getattr(asyncio.subprocess, "CREATE_NO_WINDOW", 0)`
-  trong plugin `zalo-image`. Module `asyncio.subprocess` KHÔNG hề export cờ đó, nên biểu thức
-  luôn trả 0 và lời gọi trông như đã được bảo vệ trong khi không có gì cả. Đây đúng kiểu lỗi
-  chỉ lộ ra trên máy người dùng.
-
-Nên gom về một chỗ, và có canary (`tests/python/test_windows_no_console.py`) canh rằng KHÔNG
-lời gọi subprocess nào trong repo quên cờ này.
+The fix is the `CREATE_NO_WINDOW` flag, which exists only on Windows. Before this module each
+caller wrote its own guard and got it wrong in two ways: forgetting it (Substack curl, the update
+git, reminder scripts), or reading it from `asyncio.subprocess`, which never exports it, so the
+guard silently evaluated to 0. Keeping it here, with the canary
+`tests/python/test_windows_no_console.py`, makes every subprocess call use the same flag.
 """
 
 from __future__ import annotations
@@ -31,184 +18,212 @@ import os
 import subprocess
 import sys
 
-# 0 trên mọi hệ khác Windows, nên truyền vô điều kiện là an toàn.
+# Zero on every non-Windows system, so passing it unconditionally is harmless.
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
-# Cửa sổ console MỚI, tách hẳn khỏi tiến trình cha. Dùng cho việc CỐ Ý mở terminal cho người
-# dùng nhìn (đăng nhập MCP) hoặc cho tiến trình sống lâu hơn server (trình cập nhật).
+# A NEW console detached from the parent: for windows the owner is meant to see (MCP sign-in)
+# and for processes that must outlive the server (the updater).
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
 def no_window() -> int:
-    """Cờ `creationflags` để lệnh con chạy câm trên Windows, 0 ở nơi khác."""
-    return CREATE_NO_WINDOW if os.name == 'nt' else 0
+    """`creationflags` value that keeps a child silent on Windows; 0 elsewhere."""
+    if not _is_windows():
+        return 0
+    return CREATE_NO_WINDOW
 
 
 def kwargs_no_window() -> dict:
-    """Dạng `**kwargs` cho `asyncio.create_subprocess_exec` (nó chuyển tiếp xuống subprocess).
+    """Keyword form for `asyncio.create_subprocess_exec`, which forwards it to subprocess.
 
-    Trả dict RỖNG ngoài Windows: truyền `creationflags=0` vào asyncio trên POSIX là hợp lệ,
-    nhưng để rỗng thì đọc log lỗi đỡ phải hỏi "cờ này ở đâu ra".
+    Empty off Windows: `creationflags=0` would be accepted on POSIX, but leaving it out keeps
+    error logs free of a flag that means nothing there.
     """
-    return {'creationflags': CREATE_NO_WINDOW} if os.name == 'nt' else {}
+    if not _is_windows():
+        return {}
+    return {'creationflags': CREATE_NO_WINDOW}
 
 
-def kill_tree(pid: int) -> bool:
-    """Giết CẢ CÂY tiến trình mang gốc `pid`, không riêng cái launcher.
+def _is_windows() -> bool:
+    # Read os.name on each call so tests that patch it see the change.
+    return os.name == 'nt'
 
-    Vì sao là hàm dùng chung chứ không phải method: có ít nhất hai chỗ spawn tiến trình con
-    sống lâu và cả hai đều phải quét cây, nhưng chúng cầm hai LOẠI đối tượng khác nhau -
-    `mcp_client.McpStdioSession` giữ một asyncio subprocess, còn `zalo_login` giữ một
-    `subprocess.Popen`. Điểm chung duy nhất là con số pid, nên hàm nhận đúng con số đó.
 
-    Vụ đã cắn: npx trên Windows chạy qua `cmd.exe /c`, giết launcher thì tiến
-    trình node cháu vẫn sống và vẫn giữ khoá trên thư mục home cô lập. Trên POSIX cũng vậy
-    khi launcher chết trước mà nhóm vẫn còn thành viên.
+def _taskkill_tree(pid: int) -> bool:
+    try:
+        subprocess.run(
+            ['taskkill', '/F', '/T', '/PID', str(pid)],
+            capture_output=True,
+            timeout=10,
+            creationflags=no_window(),
+        )
+    except Exception:
+        return False
+    return True
 
-    Trả True khi đã quét được cả nhóm; False thì người gọi tự `kill()` cái launcher như cũ.
-    Hai chốt an toàn: không bao giờ đụng nhóm của chính server, và pid không phải leader
-    (bản cũ chưa đặt session riêng) thì nhóm mang số đó không tồn tại nên rơi về False.
-    """
-    if os.name == 'nt':
-        try:
-            subprocess.run(
-                ['taskkill', '/F', '/T', '/PID', str(pid)],
-                capture_output=True,
-                timeout=10,
-                creationflags=no_window(),
-            )
-            return True
-        except Exception:
-            return False
+
+def _kill_process_group(pid: int) -> bool:
     try:
         import signal
 
-        if pid != os.getpgid(0):
-            os.killpg(pid, signal.SIGKILL)
-            return True
-    except ProcessLookupError:
-        pass  # cả nhóm đã chết sạch, hoặc child không phải leader
+        # Never take the server's own group down with the child.
+        if pid == os.getpgid(0):
+            return False
+        os.killpg(pid, signal.SIGKILL)
     except Exception:
-        pass
-    return False
+        # ProcessLookupError: the group is already gone, or `pid` never led one.
+        return False
+    return True
 
 
-# ---- Job object: a child that dies with this process (Windows) ----
-_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
-_JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
-_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+def kill_tree(pid: int) -> bool:
+    """Kill the whole process tree rooted at `pid`, not just the launcher.
+
+    A plain function taking a pid because the callers hold different kinds of handles: an
+    asyncio subprocess in `mcp_client.McpStdioSession`, a `subprocess.Popen` in `zalo_login`.
+
+    The case that bit us: on Windows npx runs through `cmd.exe /c`, so killing the launcher left
+    the node grandchild alive and still locking its isolated home folder. POSIX shows the same when
+    the launcher dies first while its group lives on.
+
+    True when the tree or group was swept; on False the caller kills the launcher itself. A pid
+    that never became a group leader (older spawns) has no group, which also gives False.
+    """
+    if _is_windows():
+        return _taskkill_tree(pid)
+    return _kill_process_group(pid)
 
 
-def _kernel32():
+# ---- Windows Job object: tie a child's life to this process ----
+_EXTENDED_LIMIT_INFO_CLASS = 9
+_LIMIT_BREAKAWAY_OK = 0x0800
+_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
+_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+
+
+def _win32():
+    """kernel32 with typed signatures for the four calls used here."""
     import ctypes
     from ctypes import wintypes
 
-    k = ctypes.WinDLL('kernel32', use_last_error=True)
-    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    k.CreateJobObjectW.restype = wintypes.HANDLE
-    k.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    k.SetInformationJobObject.restype = wintypes.BOOL
-    k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    k.AssignProcessToJobObject.restype = wintypes.BOOL
-    k.CloseHandle.argtypes = [wintypes.HANDLE]
-    k.CloseHandle.restype = wintypes.BOOL
-    return k
+    lib = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle = wintypes.HANDLE
+    signatures = {
+        'CreateJobObjectW': ([ctypes.c_void_p, wintypes.LPCWSTR], handle),
+        'SetInformationJobObject': (
+            [handle, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD],
+            wintypes.BOOL,
+        ),
+        'AssignProcessToJobObject': ([handle, handle], wintypes.BOOL),
+        'CloseHandle': ([handle], wintypes.BOOL),
+    }
+    for name, (args, result) in signatures.items():
+        func = getattr(lib, name)
+        func.argtypes = args
+        func.restype = result
+    return lib
+
+
+def _extended_limits_struct():
+    """ctypes layout of JOBOBJECT_EXTENDED_LIMIT_INFORMATION."""
+    import ctypes
+
+    size_t = ctypes.c_size_t
+    uint32 = ctypes.c_uint32
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ('PerProcessUserTimeLimit', ctypes.c_int64),
+            ('PerJobUserTimeLimit', ctypes.c_int64),
+            ('LimitFlags', uint32),
+            ('MinimumWorkingSetSize', size_t),
+            ('MaximumWorkingSetSize', size_t),
+            ('ActiveProcessLimit', uint32),
+            ('Affinity', size_t),
+            ('PriorityClass', uint32),
+            ('SchedulingClass', uint32),
+        ]
+
+    io_counters = ('Read', 'Write', 'Other')
+    io_fields = [(f'{kind}OperationCount', ctypes.c_uint64) for kind in io_counters]
+    io_fields += [(f'{kind}TransferCount', ctypes.c_uint64) for kind in io_counters]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = io_fields
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ('BasicLimitInformation', BasicLimits),
+            ('IoInfo', IoCounters),
+            ('ProcessMemoryLimit', size_t),
+            ('JobMemoryLimit', size_t),
+            ('PeakProcessMemoryUsed', size_t),
+            ('PeakJobMemoryUsed', size_t),
+        ]
+
+    return ExtendedLimits
+
+
+def _checked(ok, call_name: str) -> None:
+    if not ok:
+        import ctypes
+
+        raise OSError(ctypes.get_last_error(), call_name)
 
 
 def job_kill_on_close(proc) -> 'object | None':
-    """Windows: put `proc` (a subprocess.Popen) in a new Job object set to kill it when the job's last handle
-    closes. That handle lives in THIS process, so the child goes when this process ends, even by a crash or a kill
-    from Task Manager, where no shutdown hook runs.
+    """Windows only: place `proc` (a subprocess.Popen) in a new Job object that kills it when the
+    job's last handle closes.
 
-    Only `proc` itself is held: whatever it starts leaves the job at once (silent breakaway). A browser puts its own
-    helpers in jobs of its own, with UI limits, and Windows refuses to nest such a job under another one, so holding
-    them here would stop its pages from opening. They need no holding: they exit when the browser they serve is gone.
+    The handle stays in THIS process, so the child also ends when Naota crashes or is killed from
+    Task Manager, cases where no shutdown hook runs. Only `proc` itself is held; anything it
+    launches leaves the job silently. Browsers put their helpers in jobs with UI limits, which
+    Windows will not nest inside another job, so holding them would stop pages from opening. They
+    exit on their own once their browser is gone.
 
-    Returns the job handle: keep it for as long as the child should live, then pass it to close_job(). None off
-    Windows, or when Windows refuses (the reason goes to stderr); the caller then works as before."""
-    if os.name != 'nt':
+    Returns the handle to keep while the child should live, then give to close_job(). Returns None
+    off Windows or when Windows refuses (reason printed to stderr); the caller carries on as before.
+    """
+    if not _is_windows():
         return None
-    job = None
+    pending = None
     try:
         import ctypes
 
-        class _Basic(ctypes.Structure):
-            _fields_ = [
-                ('PerProcessUserTimeLimit', ctypes.c_int64),
-                ('PerJobUserTimeLimit', ctypes.c_int64),
-                ('LimitFlags', ctypes.c_uint32),
-                ('MinimumWorkingSetSize', ctypes.c_size_t),
-                ('MaximumWorkingSetSize', ctypes.c_size_t),
-                ('ActiveProcessLimit', ctypes.c_uint32),
-                ('Affinity', ctypes.c_size_t),
-                ('PriorityClass', ctypes.c_uint32),
-                ('SchedulingClass', ctypes.c_uint32),
-            ]
-
-        class _Io(ctypes.Structure):
-            _fields_ = [
-                (n, ctypes.c_uint64)
-                for n in (
-                    'ReadOperationCount',
-                    'WriteOperationCount',
-                    'OtherOperationCount',
-                    'ReadTransferCount',
-                    'WriteTransferCount',
-                    'OtherTransferCount',
-                )
-            ]
-
-        class _Extended(ctypes.Structure):
-            _fields_ = [
-                ('BasicLimitInformation', _Basic),
-                ('IoInfo', _Io),
-                ('ProcessMemoryLimit', ctypes.c_size_t),
-                ('JobMemoryLimit', ctypes.c_size_t),
-                ('PeakProcessMemoryUsed', ctypes.c_size_t),
-                ('PeakJobMemoryUsed', ctypes.c_size_t),
-            ]
-
-        k = _kernel32()
-        job = k.CreateJobObjectW(None, None)
-        if not job:
-            raise OSError(ctypes.get_last_error(), 'CreateJobObjectW')
-        info = _Extended()
-        info.BasicLimitInformation.LimitFlags = (
-            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
-            | _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        api = _win32()
+        pending = api.CreateJobObjectW(None, None)
+        _checked(pending, 'CreateJobObjectW')
+        limits = _extended_limits_struct()()
+        limits.BasicLimitInformation.LimitFlags = (
+            _LIMIT_KILL_ON_JOB_CLOSE | _LIMIT_BREAKAWAY_OK | _LIMIT_SILENT_BREAKAWAY_OK
         )
-        if not k.SetInformationJobObject(
-            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            raise OSError(ctypes.get_last_error(), 'SetInformationJobObject')
-        # Popen keeps the process handle in _handle (Windows only); a pid would need OpenProcess and could be reused.
-        if not k.AssignProcessToJobObject(job, int(proc._handle)):  # noqa: SLF001
-            raise OSError(ctypes.get_last_error(), 'AssignProcessToJobObject')
-        held, job = job, None
-        return held
-    except Exception as e:  # noqa: BLE001 - a job is a safety net, never a reason for the child not to run
+        _checked(
+            api.SetInformationJobObject(
+                pending, _EXTENDED_LIMIT_INFO_CLASS, ctypes.byref(limits), ctypes.sizeof(limits)
+            ),
+            'SetInformationJobObject',
+        )
+        # Popen keeps the Windows process handle in `_handle`; a pid would need OpenProcess and can be reused.
+        process_handle = int(proc._handle)  # noqa: SLF001
+        _checked(api.AssignProcessToJobObject(pending, process_handle), 'AssignProcessToJobObject')
+        job, pending = pending, None
+        return job
+    except Exception as e:  # noqa: BLE001 - the job is a safety net; the child must still run
         print(f'[winproc] no job object: {e}', file=sys.stderr)
         return None
     finally:
-        if job:
-            close_job(job)
+        if pending:
+            close_job(pending)
 
 
 def close_job(job) -> None:
-    """Close a handle from job_kill_on_close(), once. The last handle closing kills the process still in the job.
-    Windows reuses a closed handle's number at once, so a second close could hit an unrelated handle: callers take
-    the job off whatever holds it before calling this."""
-    if not job or os.name != 'nt':
+    """Close a handle returned by job_kill_on_close(), exactly once; closing the last handle kills
+    whatever is still in the job. Windows reuses closed handle numbers right away, so callers must
+    drop their reference before calling this or a second close could hit an unrelated handle."""
+    if not job or not _is_windows():
         return
     try:
-        _kernel32().CloseHandle(job)
+        _win32().CloseHandle(job)
     except Exception:
-        pass
+        return

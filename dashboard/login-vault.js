@@ -1,384 +1,686 @@
-/* Cookies page, formerly "Kho đăng nhập" / Login vault.
- *
- * The owner signs in on their own browser, exports that site's cookies and pastes them here. The server
- * (server/login_vault.py) encrypts them; Naota then opens pages behind that sign-in (tool naota_login) and
- * page watches can use it. Since 2026-11-21 Naota can also click and fill forms with a sign-in, in the
- * Playwright browser: each card has its own switch for that, and the add form states the risk before the
- * owner saves.
- * This page adds, checks, updates, switches off and deletes sign-ins. It never
- * receives a cookie back from the server: the list carries names, domains and status only. A cookie file
- * (Cookie-Editor JSON, cookies.txt) is read in the browser and goes in as the same text a paste would.
- *
- * Render helpers are pure (tested with node); `mount` wires the API. No long dashes anywhere. */
+/* The Cookies page (once called "Kho đăng nhập", the login vault).
+
+   The owner signs in with their own browser, exports the cookies of that site and pastes them here.
+   server/login_vault.py encrypts them, after which Naota can open pages behind that sign-in (tool
+   naota_login) and page watches can rely on it. Since 2026-11-21 Naota may also click and fill in
+   forms with a sign-in, inside the Playwright browser; every card has a separate switch for that and
+   the add form spells out the risk before anything is saved.
+
+   Here the owner adds, checks, refreshes, switches off and deletes sign-ins. The server never sends a
+   cookie back: the list holds names, domains and status only. A cookie file (Cookie-Editor JSON or
+   cookies.txt) is read in the browser and submitted as the same text a paste would produce.
+
+   The HTML builders are pure so node can test them; `mount` connects them to the API.
+   No long dashes in this file. */
 (function () {
-  "use strict";
+	'use strict';
 
-  function tw(key, vars) {
-    var s = (typeof window !== "undefined" && window.t) ? window.t(key, vars) : key;
-    if (vars) {
-      s = String(s).replace(/\{(\w+)\}/g, function (m, name) {
-        return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : m;
-      });
-    }
-    return s;
-  }
-  function esc(t) {
-    return String(t == null ? "" : t).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
-  var ic = function (n) { return (typeof window !== "undefined" && window.ic) ? window.ic(n) : ""; };
-  // (i) with its own words, for a spot with no title beside it (the page header already says Cookies).
-  function infoPair(html, label) {
-    var J = typeof window !== "undefined" && window.NaotaInfo;
-    return J ? J.pair(html, label) : '<div class="info-body">' + html + "</div>";
-  }
+	var hasWindow = typeof window !== 'undefined';
 
-  var STATUS = {
-    ok: { key: "lv.st_ok", cls: "ok" },
-    signed_out: { key: "lv.st_out", cls: "bad" },
-    error: { key: "lv.st_err", cls: "warn" },
-    unknown: { key: "lv.st_unknown", cls: "idle" },
-  };
+	function translate(key, vars) {
+		var text = hasWindow && window.t ? window.t(key, vars) : key;
+		if (!vars) return text;
+		return String(text).replace(/\{(\w+)\}/g, (whole, name) =>
+			Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : whole,
+		);
+	}
 
-  function fmtDate(ts) {
-    if (!ts) return "";
-    var d = new Date(ts * 1000);
-    var p = function (n) { return String(n).padStart(2, "0"); };
-    return p(d.getDate()) + "/" + p(d.getMonth() + 1) + "/" + d.getFullYear();
-  }
-  function fmtTime(ts) {
-    if (!ts) return "";
-    var d = new Date(ts * 1000);
-    var p = function (n) { return String(n).padStart(2, "0"); };
-    return p(d.getHours()) + ":" + p(d.getMinutes()) + " " + p(d.getDate()) + "/" + p(d.getMonth() + 1);
-  }
+	var ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	function escapeHtml(value) {
+		return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
+	}
+	// Translated, then escaped: the shape almost every label here needs.
+	function label(key, vars) {
+		return escapeHtml(translate(key, vars));
+	}
 
-  /* The expiry line: past, soon (under 7 days) or a plain date. `now` in seconds, for tests. */
-  function expiryText(lg, now) {
-    now = now || Date.now() / 1000;
-    if (!lg.expires_at) return tw("lv.exp_session");
-    if (lg.expired || lg.expires_at <= now) return tw("lv.exp_past");
-    var days = Math.floor((lg.expires_at - now) / 86400);
-    if (days < 7) return tw("lv.exp_soon", { n: Math.max(days, 0) });
-    return tw("lv.exp_date", { d: fmtDate(lg.expires_at) });
-  }
+	function icon(name) {
+		return hasWindow && window.ic ? window.ic(name) : '';
+	}
 
-  /* The Browser page (browser-panel.js) reads this once on connecting: open that page there and, with fresh,
-     drop the sign-in's own cookies first so the owner signs in from scratch. sessionStorage keeps it to this tab. */
-  var OPEN_KEY = "naota.browser.open";
-  function openInBrowser(url, loginId, fresh) {
-    try { sessionStorage.setItem(OPEN_KEY, JSON.stringify({ url: url || "", login_id: loginId || "", fresh: !!fresh })); } catch (e) {}
-    if (typeof window !== "undefined" && window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("browser");
-  }
-  /* Where "Sign in again" lands: the test page when one is set, else the first site of the sign-in. */
-  function reloginUrl(lg) {
-    if (lg && lg.test_url) return lg.test_url;
-    var d = String(((lg && lg.domains) || [])[0] || "").replace(/^\./, "");
-    return d ? "https://" + d + "/" : "";
-  }
+	// An (i) button with its own caption, for places without a heading next to them (the page header
+	// already reads Cookies).
+	function infoPair(html, caption) {
+		var info = hasWindow && window.NaotaInfo;
+		if (info) return info.pair(html, caption);
+		return '<div class="info-body">' + html + '</div>';
+	}
 
-  /* One card. Returns escaped HTML. */
-  function cardHtml(lg, now) {
-    var st = STATUS[lg.status] || STATUS.unknown;
-    var stTxt = tw(st.key);
-    var soon = !lg.expired && lg.expires_at && lg.expires_at - (now || Date.now() / 1000) < 7 * 86400;
-    var meta = [
-      esc(tw("lv.count", { n: lg.count || 0 })),
-      '<span class="' + (lg.expired ? "lv-bad" : (soon ? "lv-warnt" : "")) + '">' + esc(expiryText(lg, now)) + "</span>",
-    ];
-    if (lg.uses) meta.push(esc(tw("lv.used", { n: lg.uses, t: fmtTime(lg.used_at) })));
-    if (lg.in_browser) meta.push(esc(tw("lv.in_browser")));
-    // Acting needs the sign-in itself to be on, so the second switch greys out with the first.
-    var canAct = !!lg.allow_ai;
-    return '<div class="lv-card' + (lg.allow_ai ? "" : " off") + '" data-id="' + esc(lg.id) + '">'
-      + '<div class="lv-top">'
-      + '<div class="lv-name"><span class="lv-ic">' + ic("cookie") + "</span><b>" + esc(lg.name) + "</b></div>"
-      + '<span class="lv-st ' + st.cls + '" title="' + esc(lg.status_note || stTxt) + '"><i></i>' + esc(stTxt) + "</span>"
-      + "</div>"
-      + '<div class="lv-dom">' + (lg.domains || []).slice(0, 6).map(function (d) { return "<span>" + esc(d) + "</span>"; }).join("")
-      + ((lg.domains || []).length > 6 ? "<span>+" + ((lg.domains || []).length - 6) + "</span>" : "") + "</div>"
-      + '<div class="lv-meta">' + meta.join(" · ") + "</div>"
-      + (lg.status !== "ok" && lg.status_note ? '<div class="lv-note">' + esc(lg.status_note) + "</div>" : "")
-      + '<label class="lv-allow"><input type="checkbox" data-act="toggle"' + (lg.allow_ai ? " checked" : "") + ">"
-      + '<span class="lv-sw"></span>' + esc(tw("lv.allow")) + "</label>"
-      + '<label class="lv-allow' + (canAct ? "" : " dis") + '"><input type="checkbox" data-act="toggle-act"'
-      + (lg.allow_act ? " checked" : "") + (canAct ? "" : " disabled") + ">"
-      + '<span class="lv-sw"></span>' + esc(tw("lv.allow_act")) + "</label>"
-      + '<div class="lv-actions">'
-      + '<button class="s-btn-ghost" data-act="check">' + ic("rotate-cw") + " " + esc(tw("lv.check")) + "</button>"
-      + '<button class="s-btn-ghost" data-act="replace">' + ic("clipboard-paste") + " " + esc(tw("lv.update")) + "</button>"
-      + '<button class="s-btn-ghost" data-act="relogin">' + ic("globe") + " " + esc(tw("lv.relogin")) + "</button>"
-      + '<button class="s-btn-ghost" data-act="more">' + ic("ellipsis") + "</button>"
-      + "</div>"
-      + '<div class="lv-slot"></div>'
-      + "</div>";
-  }
+	// Status code -> dictionary key and the colour class of the badge.
+	var STATUS_STYLES = {};
+	[
+		['ok', 'lv.st_ok', 'ok'],
+		['signed_out', 'lv.st_out', 'bad'],
+		['error', 'lv.st_err', 'warn'],
+		['unknown', 'lv.st_unknown', 'idle'],
+	].forEach(([code, key, cls]) => (STATUS_STYLES[code] = { key: key, cls: cls }));
+	var DAY_SECONDS = 86400;
+	var SOON_DAYS = 7;
 
-  /* The risk, said before the owner saves a new sign-in: one short line in the open (an account is at stake),
-     the detail behind (i). Keys in an array like INTRO, so every long line lands in the (i) block. */
-  var RISK = ["lv.risk_key", "lv.risk_act", "lv.risk_inject", "lv.risk_seen", "lv.risk_lock", "lv.risk_own"];
-  function riskMoreHtml() {
-    // Same shape as the guide's "Safety" and "Note" lines: a bold lead-in to scan, then the sentence.
-    return RISK.map(function (k) { return "<p><b>" + esc(tw(k + "_h")) + ":</b> " + esc(tw(k)) + "</p>"; }).join("");
-  }
-  function riskHtml() {
-    return '<div class="lv-risk" role="note">' + ic("triangle-alert") + '<div class="lv-risk-body"><span>' + esc(tw("lv.risk"))
-      + "</span>" + infoPair(riskMoreHtml(), tw("lv.risk_more")) + "</div></div>";
-  }
+	function twoDigits(number) {
+		return String(number).padStart(2, '0');
+	}
+	function shortDate(when) {
+		return twoDigits(when.getDate()) + '/' + twoDigits(when.getMonth() + 1);
+	}
+	function formatDay(seconds) {
+		if (!seconds) return '';
+		var when = new Date(seconds * 1000);
+		return shortDate(when) + '/' + when.getFullYear();
+	}
+	function formatClock(seconds) {
+		if (!seconds) return '';
+		var when = new Date(seconds * 1000);
+		return twoDigits(when.getHours()) + ':' + twoDigits(when.getMinutes()) + ' ' + shortDate(when);
+	}
+	function nowSeconds(given) {
+		return given || Date.now() / 1000;
+	}
 
-  /* The add form's first way in: sign in on the Browser page, then its Save sign-in chip fills the vault. */
-  function viaBrowserHtml() {
-    return '<div class="lv-via">' + ic("globe") + '<div class="lv-via-t"><b>' + esc(tw("lv.via_browser")) + "</b><span>"
-      + esc(tw("lv.via_browser_sub")) + "</span></div>"
-      + '<button type="button" class="s-btn" data-f="browser">' + esc(tw("lv.open_browser")) + "</button></div>"
-      + '<div class="lv-or"><span>' + esc(tw("lv.or_paste")) + "</span></div>";
-  }
+	/* The expiry line: already past, soon (under a week) or a plain date. `now` is in seconds, for tests. */
+	function expiryText(login, now) {
+		var current = nowSeconds(now);
+		var expiresAt = login.expires_at;
+		if (!expiresAt) return translate('lv.exp_session');
+		if (login.expired || expiresAt <= current) return translate('lv.exp_past');
+		var daysLeft = Math.floor((expiresAt - current) / DAY_SECONDS);
+		if (daysLeft < SOON_DAYS) return translate('lv.exp_soon', { n: Math.max(daysLeft, 0) });
+		return translate('lv.exp_date', { d: formatDay(expiresAt) });
+	}
 
-  function pasteFormHtml(withName) {
-    return '<div class="lv-form">'
-      + (withName ? viaBrowserHtml() : "")
-      + (withName ? '<div class="si-field"><label>' + esc(tw("lv.name")) + '</label><input data-f="name" maxlength="80" placeholder="'
-        + esc(tw("lv.name_ph")) + '"></div>' : "")
-      + '<div class="si-field"><div class="lv-paste-row"><label>' + esc(tw("lv.paste")) + "</label>"
-      + '<button type="button" class="s-btn-ghost lv-file" data-f="file">' + ic("file-up") + " " + esc(tw("lv.file_pick"))
-      + '</button><input type="file" data-f="filein" accept="' + FILE_ACCEPT + '" hidden></div><textarea data-f="text" rows="5" spellcheck="false" placeholder="'
-      + esc(tw("lv.paste_ph")) + '"></textarea></div>'
-      + '<div class="si-field lv-site" hidden><label>' + esc(tw("lv.site")) + '</label><input data-f="site" placeholder="'
-      + esc(tw("lv.site_ph")) + '"></div>'
-      + (withName ? '<div class="si-field"><label>' + esc(tw("lv.test_url")) + '</label><input data-f="test_url" placeholder="'
-        + esc(tw("lv.test_url_ph")) + '"></div>' : "")
-      + (withName ? riskHtml() : "")
-      + '<div class="lv-form-act"><button class="s-btn" data-f="save">' + esc(tw(withName ? "lv.save" : "lv.save_update")) + "</button>"
-      + '<button class="s-btn-ghost" data-f="cancel">' + esc(tw("lv.cancel")) + "</button>"
-      + '<span class="lv-msg" role="status"></span></div>'
-      + "</div>";
-  }
+	/* browser-panel.js reads this once when it connects: it opens the page there and, with `fresh`,
+	   first clears that sign-in's own cookies so the owner logs in from scratch. sessionStorage keeps
+	   the hand-over inside this tab. */
+	var OPEN_KEY = 'naota.browser.open';
+	function openInBrowser(url, loginId, fresh) {
+		var request = { url: url || '', login_id: loginId || '', fresh: !!fresh };
+		try {
+			sessionStorage.setItem(OPEN_KEY, JSON.stringify(request));
+		} catch (err) {}
+		var nav = hasWindow && window.NaotaNav;
+		if (nav && nav.go) nav.go('browser');
+	}
 
-  /* A bare "name=value; ..." header has no domain in it, so the site field shows only then. */
-  /* The (i) text, built here because the dictionaries hold plain text only (test_i18n). Every line of it
-     goes into the (i) block (mount passes this to infoPair), so none of it stands open on the page. */
-  var INTRO = [["p", "lv.intro_what"], ["hp", "lv.intro_browser_h", "lv.intro_browser"], ["h", "lv.intro_how"], ["li", "lv.intro_s1"], ["li", "lv.intro_s2"],
-    ["li", "lv.intro_s3"], ["p", "lv.intro_formats"], ["hp", "lv.intro_safe_h", "lv.intro_safe"],
-    ["hp", "lv.intro_note_h", "lv.intro_note"]];
-  function introHtml() {
-    var out = "", inList = false;
-    INTRO.forEach(function (row) {
-      if (row[0] === "li" && !inList) { out += "<ol>"; inList = true; }
-      if (row[0] !== "li" && inList) { out += "</ol>"; inList = false; }
-      if (row[0] === "p") out += "<p>" + esc(tw(row[1])) + "</p>";
-      else if (row[0] === "h") out += "<p><b>" + esc(tw(row[1])) + ":</b></p>";
-      else if (row[0] === "li") out += "<li>" + esc(tw(row[1])) + "</li>";
-      else out += "<p><b>" + esc(tw(row[1])) + ":</b> " + esc(tw(row[2])) + "</p>";
-    });
-    return out + (inList ? "</ol>" : "");
-  }
+	/* The page "Sign in again" opens: the test page when there is one, else the sign-in's first site. */
+	function reloginUrl(login) {
+		if (login && login.test_url) return login.test_url;
+		var domains = (login && login.domains) || [];
+		var host = String(domains[0] || '').replace(/^\./, '');
+		return host ? 'https://' + host + '/' : '';
+	}
 
-  function needsSite(text) {
-    var s = String(text || "").trim();
-    return !!s && s[0] !== "[" && s[0] !== "{" && s.indexOf("\t") < 0;
-  }
+	var DOMAINS_SHOWN = 6;
 
-  /* Cookie files are small (one site is a few KB); anything near the server's 400k-character cap is the
-     whole browser's cookie jar, which the owner should not hand over anyway. */
-  var MAX_FILE = 1024 * 1024;
-  var FILE_ACCEPT = ".json,.txt,.cookies,text/plain,application/json";
+	function domainChips(domains) {
+		var chips = domains
+			.slice(0, DOMAINS_SHOWN)
+			.map((domain) => '<span>' + escapeHtml(domain) + '</span>');
+		if (domains.length > DOMAINS_SHOWN)
+			chips.push('<span>+' + (domains.length - DOMAINS_SHOWN) + '</span>');
+		return chips.join('');
+	}
 
-  /* A name suggested by the file name: "shopee.vn.json" -> "shopee.vn". Generic export names give ""
-     so the server names the entry after the cookies' domain instead. */
-  function nameFromFile(fname) {
-    var base = String(fname || "").replace(/^.*[\\/]/, "").replace(/\.(json|txt|cookies)$/i, "")
-      .replace(/\s*\(\d+\)$/, "").trim();
-    if (/^(cookies?|export|cookie[-_ ]?editor|storage[-_ ]?state)([-_ ]?\d+)?$/i.test(base)) return "";
-    base = base.replace(/[-_ ]cookies?$/i, "");
-    return base.slice(0, 80);
-  }
+	function switchHtml(extraClass, act, checked, disabled, textKey) {
+		return (
+			'<label class="lv-allow' +
+			extraClass +
+			'"><input type="checkbox" data-act="' +
+			act +
+			'"' +
+			(checked ? ' checked' : '') +
+			(disabled ? ' disabled' : '') +
+			'>' +
+			'<span class="lv-sw"></span>' +
+			label(textKey) +
+			'</label>'
+		);
+	}
 
-  function readFile(file) {
-    return new Promise(function (resolve) {
-      if (!file) return resolve({ ok: false, error: tw("lv.file_err") });
-      if (file.size > MAX_FILE) return resolve({ ok: false, error: tw("lv.file_big") });
-      var fr = new FileReader();
-      fr.onload = function () { resolve({ ok: true, text: String(fr.result || ""), name: file.name || "" }); };
-      fr.onerror = function () { resolve({ ok: false, error: tw("lv.file_err") }); };
-      fr.readAsText(file);
-    });
-  }
+	// A ghost button: `extraClass` starts with a space when given, `data` is the data-* attribute.
+	function ghostButton(extraClass, data, iconName, textKey) {
+		var caption = textKey ? ' ' + label(textKey) : '';
+		var open = '<button class="s-btn-ghost' + extraClass + '" ' + data + '>';
+		return open + icon(iconName) + caption + '</button>';
+	}
 
-  async function api(url, body) {
-    try {
-      var r = await fetch(url, body === undefined ? undefined : {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      return await r.json();
-    } catch (e) { return { ok: false, error: tw("lv.err_net") }; }
-  }
+	/* One sign-in card, as escaped HTML. */
+	function cardHtml(login, now) {
+		var style = STATUS_STYLES[login.status] || STATUS_STYLES.unknown;
+		var statusText = translate(style.key);
+		var expiresSoon =
+			!login.expired &&
+			login.expires_at &&
+			login.expires_at - nowSeconds(now) < SOON_DAYS * DAY_SECONDS;
+		var expiryClass = login.expired ? 'lv-bad' : expiresSoon ? 'lv-warnt' : '';
+		var metaParts = [
+			label('lv.count', { n: login.count || 0 }),
+			'<span class="' + expiryClass + '">' + escapeHtml(expiryText(login, now)) + '</span>',
+		];
+		if (login.uses)
+			metaParts.push(label('lv.used', { n: login.uses, t: formatClock(login.used_at) }));
+		if (login.in_browser) metaParts.push(label('lv.in_browser'));
+		// Acting for real requires the sign-in itself to be on, so that switch dims with the first one.
+		var mayAct = !!login.allow_ai;
+		var note =
+			login.status !== 'ok' && login.status_note
+				? '<div class="lv-note">' + escapeHtml(login.status_note) + '</div>'
+				: '';
+		var parts = [
+			'<div class="lv-card' +
+				(login.allow_ai ? '' : ' off') +
+				'" data-id="' +
+				escapeHtml(login.id) +
+				'">',
+			'<div class="lv-top">',
+			'<div class="lv-name"><span class="lv-ic">' +
+				icon('cookie') +
+				'</span><b>' +
+				escapeHtml(login.name) +
+				'</b></div>',
+			'<span class="lv-st ' +
+				style.cls +
+				'" title="' +
+				escapeHtml(login.status_note || statusText) +
+				'"><i></i>' +
+				escapeHtml(statusText) +
+				'</span>',
+			'</div>',
+			'<div class="lv-dom">' + domainChips(login.domains || []) + '</div>',
+			'<div class="lv-meta">' + metaParts.join(' · ') + '</div>',
+			note,
+			switchHtml('', 'toggle', login.allow_ai, false, 'lv.allow'),
+			switchHtml(mayAct ? '' : ' dis', 'toggle-act', login.allow_act, !mayAct, 'lv.allow_act'),
+			'<div class="lv-actions">',
+			ghostButton('', 'data-act="check"', 'rotate-cw', 'lv.check'),
+			ghostButton('', 'data-act="replace"', 'clipboard-paste', 'lv.update'),
+			ghostButton('', 'data-act="relogin"', 'globe', 'lv.relogin'),
+			ghostButton('', 'data-act="more"', 'ellipsis', ''),
+			'</div>',
+			'<div class="lv-slot"></div>',
+			'</div>',
+		];
+		return parts.join('');
+	}
 
-  function wireForm(form, onSave, onCancel) {
-    var ta = form.querySelector('[data-f="text"]');
-    var site = form.querySelector(".lv-site");
-    ta.addEventListener("input", function () { site.hidden = !needsSite(ta.value); });
-    var fin = form.querySelector('[data-f="filein"]');
-    async function useFile(file) {
-      var msg = form.querySelector(".lv-msg");
-      var r = await readFile(file);
-      msg.classList.toggle("ok", !!r.ok);
-      if (!r.ok) { msg.textContent = r.error; return; }
-      ta.value = r.text;
-      ta.dispatchEvent(new Event("input"));
-      var nm = form.querySelector('[data-f="name"]');
-      if (nm && !nm.value.trim()) nm.value = nameFromFile(r.name);
-      msg.textContent = tw("lv.file_ok", { f: r.name });
-    }
-    form.querySelector('[data-f="file"]').onclick = function () { fin.click(); };
-    fin.onchange = function () { if (fin.files && fin.files[0]) useFile(fin.files[0]); fin.value = ""; };
-    ta.addEventListener("dragover", function (e) { e.preventDefault(); ta.classList.add("drop"); });
-    ta.addEventListener("dragleave", function () { ta.classList.remove("drop"); });
-    ta.addEventListener("drop", function (e) {
-      ta.classList.remove("drop");
-      var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (!f) return;
-      e.preventDefault();
-      useFile(f);
-    });
-    form.querySelector('[data-f="cancel"]').onclick = onCancel;
-    form.querySelector('[data-f="save"]').onclick = async function () {
-      var btn = this, msg = form.querySelector(".lv-msg");
-      var val = function (k) { var el = form.querySelector('[data-f="' + k + '"]'); return el ? el.value.trim() : ""; };
-      btn.disabled = true; msg.textContent = ""; msg.classList.remove("ok");
-      var r = await onSave({ name: val("name"), text: ta.value, site: val("site"), test_url: val("test_url") });
-      btn.disabled = false;
-      if (!r.ok) { msg.textContent = r.error || tw("lv.err_net"); return; }
-      ta.value = "";
-    };
-    setTimeout(function () { try { (form.querySelector('[data-f="name"]') || ta).focus(); } catch (e) {} }, 30);
-  }
+	/* The risk, stated before the owner saves a new sign-in: one short sentence in plain view (an
+	   account is at stake), the detail behind (i). The keys sit in a list, like INTRO, so each long
+	   line ends up inside the (i) block. */
+	var RISK_KEYS = [
+		'lv.risk_key',
+		'lv.risk_act',
+		'lv.risk_inject',
+		'lv.risk_seen',
+		'lv.risk_lock',
+		'lv.risk_own',
+	];
 
-  function mount(el) {
-    if (!el) return;
-    el.innerHTML = '<div class="cview-section lv-page">'
-      // no in-page title repeating the page header; the guide sits behind (i) "How to get a cookie".
-      + '<div class="lv-head"><span class="lv-title">' + infoPair(introHtml(), tw("lv.intro_how")) + "</span>"
-      + '<div class="lv-head-act"><button class="s-btn-ghost lv-upload" type="button">' + ic("file-up") + " " + esc(tw("lv.upload")) + "</button>"
-      + '<button class="s-btn lv-add" type="button">' + ic("plus") + " " + esc(tw("lv.add")) + "</button></div></div>"
-      + '<div class="lv-warn" hidden></div>'
-      + '<div class="lv-new"></div>'
-      + '<div class="lv-list"></div></div>';
-    var q = function (s) { return el.querySelector(s); };
-    var items = [];
+	// A bold heading to scan, then the sentence: the same layout as the guide's Safety and Note lines.
+	function headedParagraph(headKey, bodyKey) {
+		return '<p><b>' + label(headKey) + ':</b> ' + label(bodyKey) + '</p>';
+	}
 
-    function closeNew() { q(".lv-new").innerHTML = ""; q(".lv-add").hidden = false; }
-    // Upload = open the add form (if not open yet) and its file picker, in the same click so the browser allows it.
-    q(".lv-upload").onclick = function () {
-      if (!q(".lv-new .lv-form")) q(".lv-add").onclick();
-      q('.lv-new [data-f="filein"]').click();
-    };
-    q(".lv-add").onclick = function () {
-      q(".lv-add").hidden = true;
-      q(".lv-new").innerHTML = '<div class="lv-card lv-card-new">' + pasteFormHtml(true) + "</div>";
-      q('.lv-new [data-f="browser"]').onclick = function () {
-        var u = q('.lv-new [data-f="test_url"]');
-        openInBrowser(u ? u.value.trim() : "", "", false);
-      };
-      wireForm(q(".lv-new .lv-form"), async function (v) {
-        var r = await api("/logins", v);
-        if (r.ok) {
-          closeNew();
-          await load();
-          // First check right away, so the card says whether the paste worked.
-          act(r.login.id, "check");
-        }
-        return r;
-      }, closeNew);
-    };
+	function riskDetailHtml() {
+		return RISK_KEYS.map((key) => headedParagraph(key + '_h', key)).join('');
+	}
 
-    async function act(id, action, extra) {
-      var card = el.querySelector('.lv-card[data-id="' + id + '"]');
-      if (card) card.classList.add("busy");
-      var body = Object.assign({ id: id, action: action }, extra || {});
-      var r = await api("/logins/action", body);
-      if (card) card.classList.remove("busy");
-      if (!r.ok) { alert(r.error || tw("lv.err_net")); return r; }
-      await load();
-      // Saved, but the session could not be taken out of Naota's browser: the owner must know it is still there.
-      if (r.warning) alert(r.warning);
-      return r;
-    }
+	function riskHtml() {
+		return (
+			'<div class="lv-risk" role="note">' +
+			icon('triangle-alert') +
+			'<div class="lv-risk-body"><span>' +
+			label('lv.risk') +
+			'</span>' +
+			infoPair(riskDetailHtml(), translate('lv.risk_more')) +
+			'</div></div>'
+		);
+	}
 
-    function moreMenu(card, lg) {
-      var slot = card.querySelector(".lv-slot");
-      if (slot.dataset.open === "more") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
-      slot.dataset.open = "more";
-      slot.innerHTML = '<div class="lv-more">'
-        + '<button class="s-btn-ghost" data-m="rename">' + ic("pencil") + " " + esc(tw("lv.rename")) + "</button>"
-        + '<button class="s-btn-ghost" data-m="test">' + ic("link") + " " + esc(tw("lv.set_test")) + "</button>"
-        + '<button class="s-btn-ghost lv-del" data-m="delete">' + ic("trash-2") + " " + esc(tw("lv.delete")) + "</button>"
-        + '<div class="lv-test">' + esc(tw("lv.test_now", { u: lg.test_url || "-" })) + "</div></div>";
-      slot.querySelector('[data-m="rename"]').onclick = function () {
-        var n = prompt(tw("lv.rename_q"), lg.name);
-        if (n && n.trim() && n.trim() !== lg.name) act(lg.id, "rename", { name: n.trim() });
-      };
-      slot.querySelector('[data-m="test"]').onclick = function () {
-        var u = prompt(tw("lv.test_q"), lg.test_url || "");
-        if (u != null && u.trim()) act(lg.id, "test_url", { test_url: u.trim() });
-      };
-      slot.querySelector('[data-m="delete"]').onclick = function () {
-        if (confirm(tw("lv.delete_q", { ten: lg.name }))) act(lg.id, "delete");
-      };
-    }
+	/* The first way into the add form: sign in on the Browser page, whose Save sign-in chip fills the vault. */
+	function viaBrowserHtml() {
+		return (
+			'<div class="lv-via">' +
+			icon('globe') +
+			'<div class="lv-via-t"><b>' +
+			label('lv.via_browser') +
+			'</b><span>' +
+			label('lv.via_browser_sub') +
+			'</span></div>' +
+			'<button type="button" class="s-btn" data-f="browser">' +
+			label('lv.open_browser') +
+			'</button></div>' +
+			'<div class="lv-or"><span>' +
+			label('lv.or_paste') +
+			'</span></div>'
+		);
+	}
 
-    function render() {
-      var host = q(".lv-list");
-      if (!items.length) {
-        host.innerHTML = '<div class="lv-empty">' + ic("cookie") + "<p>" + esc(tw("lv.empty")) + "</p></div>";
-        return;
-      }
-      host.innerHTML = items.map(function (lg) { return cardHtml(lg); }).join("");
-      host.querySelectorAll(".lv-card[data-id]").forEach(function (card) {
-        var lg = items.filter(function (x) { return x.id === card.dataset.id; })[0];
-        card.querySelector('[data-act="toggle"]').onchange = function () {
-          act(lg.id, this.checked ? "allow" : "deny");
-        };
-        card.querySelector('[data-act="toggle-act"]').onchange = function () {
-          // Switching it on lets Naota act for real with this account, so the owner confirms the risk first.
-          if (this.checked && !confirm(tw("lv.act_q", { ten: lg.name }))) { this.checked = false; return; }
-          act(lg.id, this.checked ? "allow_act" : "deny_act");
-        };
-        card.querySelector('[data-act="check"]').onclick = function () { act(lg.id, "check"); };
-        card.querySelector('[data-act="more"]').onclick = function () { moreMenu(card, lg); };
-        card.querySelector('[data-act="relogin"]').onclick = function () { openInBrowser(reloginUrl(lg), lg.id, true); };
-        card.querySelector('[data-act="replace"]').onclick = function () {
-          var slot = card.querySelector(".lv-slot");
-          if (slot.dataset.open === "replace") { slot.innerHTML = ""; slot.dataset.open = ""; return; }
-          slot.dataset.open = "replace";
-          slot.innerHTML = pasteFormHtml(false);
-          wireForm(slot.querySelector(".lv-form"), async function (v) {
-            var r = await api("/logins/action", { id: lg.id, action: "replace", text: v.text, site: v.site });
-            if (r.ok) { await load(); act(lg.id, "check"); }
-            return r;
-          }, function () { slot.innerHTML = ""; slot.dataset.open = ""; });
-        };
-      });
-    }
+	function inputField(textKey, field, placeholderKey, extraAttrs) {
+		return (
+			'<div class="si-field"><label>' +
+			label(textKey) +
+			'</label><input data-f="' +
+			field +
+			'"' +
+			(extraAttrs || '') +
+			' placeholder="' +
+			label(placeholderKey) +
+			'"></div>'
+		);
+	}
 
-    async function load() {
-      var d = await api("/logins");
-      var warn = q(".lv-warn");
-      if (!d.ok) {
-        warn.hidden = false;
-        warn.textContent = d.error || tw("lv.err_net");
-        return;
-      }
-      warn.hidden = d.encryption !== false;
-      warn.textContent = d.encryption === false ? tw("lv.no_crypto") : "";
-      items = d.logins || [];
-      render();
-    }
+	function pasteFormHtml(withName) {
+		var pasteArea =
+			'<div class="si-field"><div class="lv-paste-row"><label>' +
+			label('lv.paste') +
+			'</label>' +
+			'<button type="button" class="s-btn-ghost lv-file" data-f="file">' +
+			icon('file-up') +
+			' ' +
+			label('lv.file_pick') +
+			'</button><input type="file" data-f="filein" accept="' +
+			FILE_ACCEPT +
+			'" hidden></div><textarea data-f="text" rows="5" spellcheck="false" placeholder="' +
+			label('lv.paste_ph') +
+			'"></textarea></div>';
+		var siteField =
+			'<div class="si-field lv-site" hidden><label>' +
+			label('lv.site') +
+			'</label><input data-f="site" placeholder="' +
+			label('lv.site_ph') +
+			'"></div>';
+		var buttons =
+			'<div class="lv-form-act"><button class="s-btn" data-f="save">' +
+			label(withName ? 'lv.save' : 'lv.save_update') +
+			'</button>' +
+			'<button class="s-btn-ghost" data-f="cancel">' +
+			label('lv.cancel') +
+			'</button>' +
+			'<span class="lv-msg" role="status"></span></div>';
+		var html = '<div class="lv-form">';
+		if (withName)
+			html += viaBrowserHtml() + inputField('lv.name', 'name', 'lv.name_ph', ' maxlength="80"');
+		html += pasteArea + siteField;
+		if (withName) html += inputField('lv.test_url', 'test_url', 'lv.test_url_ph') + riskHtml();
+		return html + buttons + '</div>';
+	}
 
-    load();
-  }
+	/* The guide text, assembled here because the dictionaries hold plain text only (test_i18n). All of
+	   it goes into the (i) block (mount hands it to infoPair), so none of it sits open on the page.
+	   Row kinds: p paragraph, h heading, li numbered step, hp heading plus paragraph. */
+	var INTRO = [
+		['p', 'lv.intro_what'],
+		['hp', 'lv.intro_browser_h', 'lv.intro_browser'],
+		['h', 'lv.intro_how'],
+		['li', 'lv.intro_s1'],
+		['li', 'lv.intro_s2'],
+		['li', 'lv.intro_s3'],
+		['p', 'lv.intro_formats'],
+		['hp', 'lv.intro_safe_h', 'lv.intro_safe'],
+		['hp', 'lv.intro_note_h', 'lv.intro_note'],
+	];
+	var INTRO_RENDERERS = {
+		p: (row) => '<p>' + label(row[1]) + '</p>',
+		h: (row) => '<p><b>' + label(row[1]) + ':</b></p>',
+		li: (row) => '<li>' + label(row[1]) + '</li>',
+		hp: (row) => headedParagraph(row[1], row[2]),
+	};
 
-  var api_ = { mount: mount, introHtml: introHtml, riskHtml: riskHtml, cardHtml: cardHtml, expiryText: expiryText, needsSite: needsSite, pasteFormHtml: pasteFormHtml,
-    nameFromFile: nameFromFile, reloginUrl: reloginUrl, OPEN_KEY: OPEN_KEY };
-  if (typeof window !== "undefined") window.NaotaLoginVault = api_;
-  if (typeof module !== "undefined" && module.exports) module.exports = api_;
+	function introHtml() {
+		var html = '';
+		var listOpen = false;
+		INTRO.forEach(function (row) {
+			var isStep = row[0] === 'li';
+			if (isStep !== listOpen) {
+				html += isStep ? '<ol>' : '</ol>';
+				listOpen = isStep;
+			}
+			html += (INTRO_RENDERERS[row[0]] || INTRO_RENDERERS.hp)(row);
+		});
+		if (listOpen) html += '</ol>';
+		return html;
+	}
+
+	/* A bare "name=value; ..." header carries no domain, so only then is the site field shown. */
+	function needsSite(text) {
+		var trimmed = String(text || '').trim();
+		if (!trimmed) return false;
+		var first = trimmed.charAt(0);
+		return first !== '[' && first !== '{' && trimmed.indexOf('\t') < 0;
+	}
+
+	/* A cookie file for one site is a few KB. Anything close to the server's 400k-character limit is
+	   the whole browser's cookie jar, which the owner should not hand over in any case. */
+	var MAX_FILE = 1024 * 1024;
+	var FILE_ACCEPT = '.json,.txt,.cookies,text/plain,application/json';
+	var GENERIC_EXPORT_NAME =
+		/^(cookies?|export|cookie[-_ ]?editor|storage[-_ ]?state)([-_ ]?\d+)?$/i;
+
+	/* A name taken from the file name, so "shopee.vn.json" gives "shopee.vn". Generic export names give
+	   "" and the server then names the entry after the cookies' domain. */
+	function nameFromFile(fileName) {
+		var stem = String(fileName || '')
+			.replace(/^.*[\\/]/, '')
+			.replace(/\.(json|txt|cookies)$/i, '')
+			.replace(/\s*\(\d+\)$/, '')
+			.trim();
+		if (GENERIC_EXPORT_NAME.test(stem)) return '';
+		return stem.replace(/[-_ ]cookies?$/i, '').slice(0, 80);
+	}
+
+	function readCookieFile(file) {
+		return new Promise((resolve) => {
+			var failed = (key) => resolve({ ok: false, error: translate(key) });
+			if (!file) return failed('lv.file_err');
+			if (file.size > MAX_FILE) return failed('lv.file_big');
+			var reader = new FileReader();
+			reader.onload = () =>
+				resolve({ ok: true, text: String(reader.result || ''), name: file.name || '' });
+			reader.onerror = () => failed('lv.file_err');
+			reader.readAsText(file);
+		});
+	}
+
+	var JSON_HEADERS = { 'Content-Type': 'application/json' };
+
+	async function callApi(url, body) {
+		var posting = body !== undefined;
+		var options = posting
+			? { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) }
+			: undefined;
+		try {
+			var response = await fetch(url, options);
+			return await response.json();
+		} catch (err) {
+			return { ok: false, error: translate('lv.err_net') };
+		}
+	}
+
+	function bindForm(form, onSave, onCancel) {
+		var field = (name) => form.querySelector('[data-f="' + name + '"]');
+		var textArea = field('text');
+		var siteRow = form.querySelector('.lv-site');
+		var fileInput = field('filein');
+		var message = form.querySelector('.lv-msg');
+		var syncSiteRow = () => (siteRow.hidden = !needsSite(textArea.value));
+		textArea.addEventListener('input', syncSiteRow);
+
+		async function loadFile(file) {
+			var result = await readCookieFile(file);
+			message.classList.toggle('ok', !!result.ok);
+			if (!result.ok) {
+				message.textContent = result.error;
+				return;
+			}
+			textArea.value = result.text;
+			textArea.dispatchEvent(new Event('input'));
+			var nameInput = field('name');
+			if (nameInput && !nameInput.value.trim()) nameInput.value = nameFromFile(result.name);
+			message.textContent = translate('lv.file_ok', { f: result.name });
+		}
+
+		field('file').onclick = () => fileInput.click();
+		function onFilePicked() {
+			var picked = fileInput.files && fileInput.files[0];
+			if (picked) loadFile(picked);
+			fileInput.value = '';
+		}
+		function onDragOver(event) {
+			event.preventDefault();
+			textArea.classList.add('drop');
+		}
+		function onDrop(event) {
+			textArea.classList.remove('drop');
+			var dropped = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+			if (!dropped) return;
+			event.preventDefault();
+			loadFile(dropped);
+		}
+		fileInput.onchange = onFilePicked;
+		textArea.addEventListener('dragover', onDragOver);
+		textArea.addEventListener('dragleave', () => textArea.classList.remove('drop'));
+		textArea.addEventListener('drop', onDrop);
+		field('cancel').onclick = onCancel;
+		field('save').onclick = async function () {
+			var saveButton = this;
+			var valueOf = (name) => (field(name) ? field(name).value.trim() : '');
+			saveButton.disabled = true;
+			message.textContent = '';
+			message.classList.remove('ok');
+			var result = await onSave({
+				name: valueOf('name'),
+				text: textArea.value,
+				site: valueOf('site'),
+				test_url: valueOf('test_url'),
+			});
+			saveButton.disabled = false;
+			if (!result.ok) {
+				message.textContent = result.error || translate('lv.err_net');
+				return;
+			}
+			textArea.value = '';
+		};
+		var focusFirst = () => {
+			try {
+				(field('name') || textArea).focus();
+			} catch (err) {}
+		};
+		setTimeout(focusFirst, 30);
+	}
+
+	function pageHtml() {
+		// No title inside the page repeating its header; the guide sits behind (i) "How to get a cookie".
+		return (
+			'<div class="cview-section lv-page">' +
+			'<div class="lv-head"><span class="lv-title">' +
+			infoPair(introHtml(), translate('lv.intro_how')) +
+			'</span>' +
+			'<div class="lv-head-act"><button class="s-btn-ghost lv-upload" type="button">' +
+			icon('file-up') +
+			' ' +
+			label('lv.upload') +
+			'</button>' +
+			'<button class="s-btn lv-add" type="button">' +
+			icon('plus') +
+			' ' +
+			label('lv.add') +
+			'</button></div></div>' +
+			'<div class="lv-warn" hidden></div>' +
+			'<div class="lv-new"></div>' +
+			'<div class="lv-list"></div></div>'
+		);
+	}
+
+	function moreMenuHtml(login) {
+		return (
+			'<div class="lv-more">' +
+			ghostButton('', 'data-m="rename"', 'pencil', 'lv.rename') +
+			ghostButton('', 'data-m="test"', 'link', 'lv.set_test') +
+			ghostButton(' lv-del', 'data-m="delete"', 'trash-2', 'lv.delete') +
+			'<div class="lv-test">' +
+			label('lv.test_now', { u: login.test_url || '-' }) +
+			'</div></div>'
+		);
+	}
+
+	// Opens a card's slot with the given panel, or closes it when that panel is already showing.
+	function toggleSlot(slot, panel) {
+		if (slot.dataset.open === panel) {
+			closeSlot(slot);
+			return false;
+		}
+		slot.dataset.open = panel;
+		return true;
+	}
+	function closeSlot(slot) {
+		slot.innerHTML = '';
+		slot.dataset.open = '';
+	}
+
+	function mount(container) {
+		if (!container) return;
+		container.innerHTML = pageHtml();
+		var q = (selector) => container.querySelector(selector);
+		var newFormField = (name) => q('.lv-new [data-f="' + name + '"]');
+		var logins = [];
+
+		function closeNewForm() {
+			q('.lv-new').innerHTML = '';
+			q('.lv-add').hidden = false;
+		}
+
+		async function saveNew(values) {
+			var result = await callApi('/logins', values);
+			if (result.ok) {
+				closeNewForm();
+				await refresh();
+				// Check at once, so the new card tells whether the paste worked.
+				runAction(result.login.id, 'check');
+			}
+			return result;
+		}
+
+		function openNewForm() {
+			q('.lv-add').hidden = true;
+			q('.lv-new').innerHTML = '<div class="lv-card lv-card-new">' + pasteFormHtml(true) + '</div>';
+			newFormField('browser').onclick = () => {
+				var testUrl = newFormField('test_url');
+				openInBrowser(testUrl ? testUrl.value.trim() : '', '', false);
+			};
+			bindForm(q('.lv-new .lv-form'), saveNew, closeNewForm);
+		}
+
+		// Upload opens the add form when it is not open yet, then its file picker, all inside the same
+		// click so the browser lets the picker open.
+		function uploadFile() {
+			if (!q('.lv-new .lv-form')) q('.lv-add').onclick();
+			newFormField('filein').click();
+		}
+
+		q('.lv-upload').onclick = uploadFile;
+		q('.lv-add').onclick = openNewForm;
+
+		async function runAction(id, action, extra) {
+			var cardEl = container.querySelector('.lv-card[data-id="' + id + '"]');
+			var busy = (on) => cardEl && cardEl.classList.toggle('busy', on);
+			busy(true);
+			var result = await callApi(
+				'/logins/action',
+				Object.assign({ id: id, action: action }, extra || {}),
+			);
+			busy(false);
+			if (!result.ok) {
+				alert(result.error || translate('lv.err_net'));
+				return result;
+			}
+			await refresh();
+			// Saved, yet the session could not be removed from Naota's browser: the owner must know it lingers.
+			if (result.warning) alert(result.warning);
+			return result;
+		}
+
+		function askRename(login) {
+			var answer = prompt(translate('lv.rename_q'), login.name);
+			var newName = answer ? answer.trim() : '';
+			if (newName && newName !== login.name) runAction(login.id, 'rename', { name: newName });
+		}
+
+		function askTestUrl(login) {
+			var answer = prompt(translate('lv.test_q'), login.test_url || '');
+			var testUrl = answer == null ? '' : answer.trim();
+			if (testUrl) runAction(login.id, 'test_url', { test_url: testUrl });
+		}
+
+		function askDelete(login) {
+			if (confirm(translate('lv.delete_q', { ten: login.name }))) runAction(login.id, 'delete');
+		}
+
+		function openMoreMenu(card, login) {
+			var panel = card.querySelector('.lv-slot');
+			if (!toggleSlot(panel, 'more')) return;
+			panel.innerHTML = moreMenuHtml(login);
+			var menuButton = (name) => panel.querySelector('[data-m="' + name + '"]');
+			menuButton('rename').onclick = () => askRename(login);
+			menuButton('test').onclick = () => askTestUrl(login);
+			menuButton('delete').onclick = () => askDelete(login);
+		}
+
+		function openReplaceForm(card, login) {
+			var panel = card.querySelector('.lv-slot');
+			if (!toggleSlot(panel, 'replace')) return;
+			panel.innerHTML = pasteFormHtml(false);
+			async function saveReplacement(values) {
+				var request = { id: login.id, action: 'replace', text: values.text, site: values.site };
+				var result = await callApi('/logins/action', request);
+				if (result.ok) {
+					await refresh();
+					runAction(login.id, 'check');
+				}
+				return result;
+			}
+			bindForm(panel.querySelector('.lv-form'), saveReplacement, () => closeSlot(panel));
+		}
+
+		function wireCard(card) {
+			var login = logins.find((item) => item.id === card.dataset.id);
+			var control = (act) => card.querySelector('[data-act="' + act + '"]');
+			var aiSwitch = control('toggle');
+			var actSwitch = control('toggle-act');
+			aiSwitch.onchange = () => runAction(login.id, aiSwitch.checked ? 'allow' : 'deny');
+			actSwitch.onchange = () => {
+				// Turning it on lets Naota really act with this account, so the owner confirms the risk first.
+				if (actSwitch.checked && !confirm(translate('lv.act_q', { ten: login.name }))) {
+					actSwitch.checked = false;
+					return;
+				}
+				runAction(login.id, actSwitch.checked ? 'allow_act' : 'deny_act');
+			};
+			control('check').onclick = () => runAction(login.id, 'check');
+			control('more').onclick = () => openMoreMenu(card, login);
+			control('relogin').onclick = () => openInBrowser(reloginUrl(login), login.id, true);
+			control('replace').onclick = () => openReplaceForm(card, login);
+		}
+
+		function renderList() {
+			var list = q('.lv-list');
+			if (logins.length) {
+				list.innerHTML = logins.map((login) => cardHtml(login)).join('');
+				list.querySelectorAll('.lv-card[data-id]').forEach(wireCard);
+			} else {
+				list.innerHTML =
+					'<div class="lv-empty">' + icon('cookie') + '<p>' + label('lv.empty') + '</p></div>';
+			}
+		}
+
+		async function refresh() {
+			var data = await callApi('/logins');
+			var warning = q('.lv-warn');
+			if (!data.ok) {
+				warning.hidden = false;
+				warning.textContent = data.error || translate('lv.err_net');
+				return;
+			}
+			var unencrypted = data.encryption === false;
+			warning.hidden = !unencrypted;
+			warning.textContent = unencrypted ? translate('lv.no_crypto') : '';
+			logins = data.logins || [];
+			renderList();
+		}
+
+		refresh();
+	}
+
+	var publicApi = {
+		mount: mount,
+		introHtml: introHtml,
+		riskHtml: riskHtml,
+		cardHtml: cardHtml,
+		expiryText: expiryText,
+		needsSite: needsSite,
+		pasteFormHtml: pasteFormHtml,
+		nameFromFile: nameFromFile,
+		reloginUrl: reloginUrl,
+		OPEN_KEY: OPEN_KEY,
+	};
+	if (hasWindow) window.NaotaLoginVault = publicApi;
+	if (typeof module !== 'undefined' && module.exports) module.exports = publicApi;
 })();

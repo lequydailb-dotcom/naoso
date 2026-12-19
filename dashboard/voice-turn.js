@@ -1,375 +1,398 @@
-/* voice-turn.js - ĐẠO DIỄN hội thoại bằng giọng (Voice V1, voice-call-spec phụ lục A1).
+/* voice-turn.js: the turn director of a voice conversation (Voice V1, voice-call-spec appendix A1).
 
-   Module THUẦN: không đụng DOM, không gọi recognition hay audio. voice.js và app.js bắn sự kiện
-   vào đây, nhận về một MẢNG hành động rồi tự thực hiện. Nhờ vậy toàn bộ luật "ai đang nói, đã
-   nói xong chưa, có được ngắt không, có nên gửi không" nằm gọn một chỗ và test được bằng node.
+   Pure logic. It never touches the DOM, speech recognition or audio. voice.js and app.js feed it
+   events and get back an ARRAY of actions to carry out themselves, so every rule about who is
+   talking, whether a sentence is finished, whether Naota may be cut off and whether to send lives
+   in one place and can be tested under node.
 
-   Thiết kế mượn từ livekit/agents (voice/turn.py, voice/audio_recognition.py,
-   voice/agent_activity.py):
-     - endpointing HAI ngưỡng: câu trông chưa xong thì chờ lâu (maxDelay), còn lại chờ ngắn;
-     - chen ngang phải đủ 500 ms tiếng nói, TẠM DỪNG trước rồi mới huỷ; 2 giây không có chữ
-       nào thì coi là chen ngang giả (ho, tiếng ngoài) và phát tiếp;
-     - không bao giờ chốt một lượt rỗng;
-     - tin nền chỉ được đọc khi người dùng không đang nói.
-   LiveKit không có tiếng Việt trong bảng ngưỡng dò hết lượt, nên ở đây dùng luật cụm từ và
-   liên từ, không có mô hình.
+   Behaviour in short:
+     - two endpoint delays: a sentence that looks unfinished waits long (maxDelay), the rest short;
+     - a barge-in needs 500 ms of voice; Naota PAUSES first and only cancels once real words
+       arrive; 2 seconds without words means a false barge-in (cough, outside noise), so resume;
+     - an empty turn is never committed;
+     - background messages are read aloud only while the user is not talking.
+   End-of-turn detection for Vietnamese is rule based (phrases and conjunctions), no model.
 
-   Trạng thái được SUY từ cờ (mic, userSpeaking, waiting, processing, speaking, interrupted,
-   ws, error) theo thứ tự ưu tiên trong _recompute(), thay vì viết tay từng cặp chuyển trạng
-   thái: cách đó có 9x9 ô để quên, cách này chỉ có một danh sách ưu tiên.
-
-   Ghi chú: KHÔNG dùng ký tự em dash ở bất kỳ đâu. */
+   The state is DERIVED from flags (ws, error, interrupted, userSpeaking, waiting, speaking,
+   processing, mic) by one priority list in _recompute(), instead of hand-written transitions
+   between every pair of states. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var DEFAULTS = {
-    minDelay: 800,          // ms im lặng để gửi khi câu trông đã xong
-    maxDelay: 2200,         // ms im lặng khi câu trông CHƯA xong (kết bằng liên từ, dấu phẩy)
-    bargeMinTicks: 5,       // nhịp 100 ms tiếng nói liên tiếp mới coi là chen ngang (500 ms)
-    falseInterruptMs: 2000, // sau khi tạm dừng, không có chữ trong chừng này thì phát tiếp
-    waitTimeoutMs: 90000,   // "khoan" rồi im 90 giây thì thôi chờ
-    slowMs: 2500,           // khúc TTS mất hơn chừng này mới phát = mạng chậm
-    fillerMs: 2500,         // xử lý chừng này ms chưa có chữ nào ra loa thì nói câu tiến độ (V3)
-    fillerToolMs: 1200      // đang gọi tool thì nói sớm hơn: chắc chắn còn lâu
-  };
+	const DEFAULTS = {
+		minDelay: 800, // silence (ms) before sending a sentence that looks complete
+		maxDelay: 2200, // silence (ms) when the sentence looks UNFINISHED (conjunction, comma)
+		bargeMinTicks: 5, // consecutive 100 ms voice ticks that count as a barge-in (500 ms)
+		falseInterruptMs: 2000, // after pausing, no words within this long means play on
+		waitTimeoutMs: 90000, // "hold on" followed by 90 s of silence ends the wait
+		slowMs: 2500, // a TTS chunk slower than this marks the network as slow
+		fillerMs: 2500, // no audible words after this long of processing: say a progress line (V3)
+		fillerToolMs: 1200, // while a tool runs, say it sooner: the turn is surely long
+	};
 
-  // ---- Cụm từ (đã chuẩn hoá: thường, không dấu câu) ----
-  var WAIT = [
-    "khoan", "khoan da", "khoan đã", "đợi", "đợi chút", "đợi đã", "đợi mình", "đợi anh", "đợi em",
-    "đợi tôi", "đợi tí", "đợi xíu", "từ từ", "chờ chút", "chờ tí", "chờ xíu", "chờ mình", "chờ anh",
-    "chờ em", "để mình nghĩ", "để anh nghĩ", "để em nghĩ", "để tôi nghĩ", "chưa xong", "chưa nói xong",
-    "wait", "hold on", "hang on", "one sec", "one second", "give me a second", "give me a sec",
-    "let me think", "just a moment", "just a sec", "not yet"
-  ];
-  var STOP = [
-    "thôi", "dừng", "dừng lại", "im", "im đi", "đủ rồi", "ngừng", "thôi đủ rồi", "thôi khỏi",
-    "dừng đi", "stop", "enough", "never mind", "nevermind", "cancel", "shut up", "stop it"
-  ];
-  // Tiểu từ đuôi / xưng hô không mang nghĩa lệnh: "khoan đã nhé", "đợi chút nào".
-  var PARTICLES = ["nhé", "nha", "nhá", "đã", "đi", "chút", "xíu", "tí", "nào", "ạ", "với", "please",
-                   "naota", "ơi", "nghen", "nhen", "hen", "đây", "cái"];
-  var LEAD = ["naota ơi", "ê naota", "này naota", "naota", "ơi", "ê", "này", "hey naota", "hey", "ok naota"];
+	// Phrase lists, already normalised (lower case, no punctuation). Each chunk is a run of
+	// phrases joined by "|", which keeps these data lists compact.
+	const phraseList = (...chunks) => chunks.join('|').split('|');
 
-  // Câu kết bằng một trong các từ này thì rất có thể người dùng còn nói tiếp. Nhóm cuối là
-  // tiếng ậm ừ lúc đang NGHĨ ("ừm", "ờ", "kiểu", "cái"): dừng để nghĩ, không phải dừng hẳn (V3,
-  // gợi ý endpointing thông minh). Không có "à" vì "vậy à" là câu hỏi đã xong.
-  var UNFINISHED = [
-    "và", "nhưng", "thì", "là", "với", "rồi", "để", "mà", "hoặc", "hay", "nếu", "vì", "còn", "cho",
-    "của", "về", "như", "khi", "lúc", "nên", "bằng", "từ", "đến", "tới", "tại", "bởi", "trong",
-    "ngoài", "trên", "dưới", "sau", "trước", "cùng", "hãy", "rằng", "là", "the", "and", "but",
-    "then", "so", "with", "to", "a", "an", "of", "or", "if", "because", "that", "when", "for",
-    "in", "on", "at", "is", "are", "was", "were", "which", "who", "how", "what", "where",
-    "ừm", "ờ", "ơ", "kiểu", "cái", "um", "uh", "hmm", "like"
-  ];
+	const WAIT_PHRASES = phraseList(
+		'khoan|khoan da|khoan đã|đợi|đợi chút|đợi đã|đợi mình|đợi anh|đợi em|đợi tôi|đợi tí|đợi xíu',
+		'từ từ|chờ chút|chờ tí|chờ xíu|chờ mình|chờ anh|chờ em|để mình nghĩ|để anh nghĩ|để em nghĩ',
+		'để tôi nghĩ|chưa xong|chưa nói xong',
+		'wait|hold on|hang on|one sec|one second|give me a second|give me a sec|let me think',
+		'just a moment|just a sec|not yet',
+	);
+	const STOP_PHRASES = phraseList(
+		'thôi|dừng|dừng lại|im|im đi|đủ rồi|ngừng|thôi đủ rồi|thôi khỏi|dừng đi',
+		'stop|enough|never mind|nevermind|cancel|shut up|stop it',
+	);
+	// Trailing particles and forms of address that add no meaning: "khoan đã nhé", "đợi chút nào".
+	const FILLER_TAILS = phraseList(
+		'nhé|nha|nhá|đã|đi|chút|xíu|tí|nào|ạ|với|please|naota|ơi|nghen|nhen|hen|đây|cái',
+	);
+	// Wake words that may open a sentence. Order matters: the first match is stripped.
+	const OPENERS = phraseList('naota ơi|ê naota|này naota|naota|ơi|ê|này|hey naota|hey|ok naota');
 
-  // Từ vựng của các cụm CHỜ / DỪNG, để nhận cả bản nói lắp hay lặp ("từ từ đợi đợi đợi chút"):
-  // mọi từ đều thuộc bộ này VÀ có ít nhất một cụm nguyên vẹn nằm trong câu thì vẫn là CHỜ.
-  function vocabOf(phrases) {
-    var set = {};
-    for (var i = 0; i < phrases.length; i++) {
-      var toks = phrases[i].split(" ");
-      for (var k = 0; k < toks.length; k++) set[toks[k]] = true;
-    }
-    for (var p = 0; p < PARTICLES.length; p++) set[PARTICLES[p]] = true;
-    return set;
-  }
-  var WAIT_VOCAB = vocabOf(WAIT), STOP_VOCAB = vocabOf(STOP);
+	// A sentence ending in one of these words probably continues. The last chunk is the hum of
+	// someone THINKING ("ừm", "ờ", "kiểu", "cái"): a pause to think, not the end (V3, smart
+	// endpointing). "à" is left out because "vậy à" is a finished question.
+	const OPEN_ENDINGS = phraseList(
+		'và|nhưng|thì|là|với|rồi|để|mà|hoặc|hay|nếu|vì|còn|cho|của|về|như|khi|lúc|nên|bằng|từ',
+		'đến|tới|tại|bởi|trong|ngoài|trên|dưới|sau|trước|cùng|hãy|rằng|là',
+		'the|and|but|then|so|with|to|a|an|of|or|if|because|that|when|for|in|on|at|is|are|was',
+		'were|which|who|how|what|where',
+		'ừm|ờ|ơ|kiểu|cái|um|uh|hmm|like',
+	);
 
-  function loosePhrase(core, phrases, vocab) {
-    if (!core) return false;
-    var toks = core.split(" ");
-    for (var i = 0; i < toks.length; i++) if (!vocab[toks[i]]) return false;
-    var padded = " " + core + " ";
-    for (var j = 0; j < phrases.length; j++) if (padded.indexOf(" " + phrases[j] + " ") >= 0) return true;
-    return false;
-  }
+	// Every word used by a phrase list, plus the particles. Lets a stammered or repeated command
+	// ("từ từ đợi đợi đợi chút") still count, provided at least one whole phrase is in it.
+	function wordSetOf(phrases) {
+		const words = new Set(FILLER_TAILS);
+		phrases.forEach((phrase) => phrase.split(' ').forEach((word) => words.add(word)));
+		return words;
+	}
+	const WAIT_WORDS = wordSetOf(WAIT_PHRASES);
+	const STOP_WORDS = wordSetOf(STOP_PHRASES);
 
-  function normalize(text) {
-    var s = String(text == null ? "" : text).toLowerCase();
-    // Bỏ dấu câu và ký tự lạ nhưng GIỮ chữ có dấu tiếng Việt.
-    s = s.replace(/[.,!?;:"'()\[\]{}…\-]+/g, " ");
-    return s.replace(/\s+/g, " ").trim();
-  }
+	const asText = (value) => String(value == null ? '' : value);
 
-  function stripLead(s) {
-    for (var k = 0; k < 3; k++) {
-      var hit = false;
-      for (var i = 0; i < LEAD.length; i++) {
-        var l = LEAD[i];
-        if (s === l) return "";
-        if (s.indexOf(l + " ") === 0) { s = s.slice(l.length + 1); hit = true; break; }
-      }
-      if (!hit) break;
-    }
-    return s;
-  }
+	function normalize(text) {
+		// Punctuation becomes a space; Vietnamese letters with marks stay as they are.
+		return asText(text)
+			.toLowerCase()
+			.replace(/[.,!?;:"'()\[\]{}…\-]+/g, ' ')
+			.replace(/\s+/g, ' ')
+			.trim();
+	}
 
-  function stripParticles(s) {
-    var toks = s.split(" ");
-    while (toks.length > 1 && PARTICLES.indexOf(toks[toks.length - 1]) >= 0) toks.pop();
-    return toks.join(" ");
-  }
+	function dropOpeners(sentence) {
+		let rest = sentence;
+		for (let pass = 0; pass < 3; pass++) {
+			const opener = OPENERS.find((word) => rest === word || rest.startsWith(word + ' '));
+			if (opener === undefined) break;
+			if (rest === opener) return '';
+			rest = rest.slice(opener.length + 1);
+		}
+		return rest;
+	}
 
-  function coreOf(text) {
-    var s = stripLead(normalize(text));
-    return stripParticles(s);
-  }
+	function dropTails(sentence) {
+		const words = sentence.split(' ');
+		while (words.length > 1 && FILLER_TAILS.includes(words[words.length - 1])) words.pop();
+		return words.join(' ');
+	}
 
-  function isWaitPhrase(text) {
-    var c = coreOf(text);
-    return !!c && (WAIT.indexOf(c) >= 0 || loosePhrase(c, WAIT, WAIT_VOCAB));
-  }
+	function coreOf(text) {
+		return dropTails(dropOpeners(normalize(text)));
+	}
 
-  function isStopPhrase(text) {
-    var c = coreOf(text);
-    return !!c && (STOP.indexOf(c) >= 0 || loosePhrase(c, STOP, STOP_VOCAB));
-  }
+	// The core is made only of the list's words and contains one of its phrases whole.
+	function matchesLoosely(core, phrases, words) {
+		const parts = core.split(' ');
+		if (!parts.every((word) => words.has(word))) return false;
+		const padded = ` ${core} `;
+		return phrases.some((phrase) => padded.includes(` ${phrase} `));
+	}
 
-  function looksUnfinished(text) {
-    var raw = String(text == null ? "" : text).trim();
-    if (!raw) return false;
-    if (/[,;:]$/.test(raw)) return true;
-    var toks = normalize(raw).split(" ");
-    var last = toks[toks.length - 1];
-    return !!last && UNFINISHED.indexOf(last) >= 0;
-  }
+	function isCommand(text, phrases, words) {
+		const core = coreOf(text);
+		if (!core) return false;
+		return phrases.includes(core) || matchesLoosely(core, phrases, words);
+	}
 
-  function hasWord(text) {
-    return /[\p{L}\p{N}]/u.test(String(text == null ? "" : text));
-  }
+	const isWaitPhrase = (text) => isCommand(text, WAIT_PHRASES, WAIT_WORDS);
+	const isStopPhrase = (text) => isCommand(text, STOP_PHRASES, STOP_WORDS);
 
-  // ---- Đạo diễn ----
-  function VoiceTurn(opts) {
-    this.opts = {};
-    for (var k in DEFAULTS) this.opts[k] = DEFAULTS[k];
-    for (var k2 in (opts || {})) if (opts[k2] != null) this.opts[k2] = opts[k2];
-    this.state = "idle";
-    this.ws = true;
-    this.mic = false;
-    this.userSpeaking = false;
-    this.waiting = false;
-    this.processing = false;
-    this.speaking = false;
-    this.interrupted = false;
-    this.tool = "";
-    this.error = "";
-    this.background = 0;
-    this.slow = false;
-    this.deferred = [];
-    this.interruptedAt = "";   // câu Naota đọc tới lúc bị ngắt, đi vào tin kế tiếp
-    this.history = [];
-    this.turnAt = 0;           // mốc ms lượt hiện tại bắt đầu xử lý (V3: câu tiến độ)
-    this.spoke = false;        // lượt này đã có chữ THẬT ra loa chưa
-    this.fillerDone = false;   // câu tiến độ chỉ nói MỘT lần mỗi lượt
-  }
+	function looksUnfinished(text) {
+		const trimmed = asText(text).trim();
+		if (trimmed === '') return false;
+		if (/[,;:]$/.test(trimmed)) return true;
+		const lastWord = normalize(trimmed).split(' ').pop();
+		return Boolean(lastWord) && OPEN_ENDINGS.includes(lastWord);
+	}
 
-  VoiceTurn.prototype._recompute = function () {
-    var s;
-    if (!this.ws) s = "reconnecting";
-    else if (this.error) s = "error";
-    else if (this.interrupted) s = "interrupted";
-    else if (this.userSpeaking) s = "user_speaking";
-    else if (this.waiting) s = "waiting_for_user";
-    else if (this.speaking) s = "speaking";
-    else if (this.processing) s = "processing";
-    else if (this.mic) s = "listening";
-    else s = "idle";
-    var prev = this.state;
-    this.state = s;
-    if (s !== prev) this.history.push(s);
-    var acts = [{ type: "state", state: s, prev: prev, tool: this.tool }];
-    if (this.deferred.length && this.canSpeakNow()) acts.push({ type: "flush_deferred", texts: this.takeDeferred() });
-    return acts;
-  };
+	const hasWord = (text) => /[\p{L}\p{N}]/u.test(asText(text));
 
-  VoiceTurn.prototype.canSpeakNow = function () {
-    return this.state === "idle" || this.state === "listening";
-  };
+	// Flags checked from the top: the first one that is set names the state.
+	const STATE_ORDER = [
+		['error', 'error'],
+		['interrupted', 'interrupted'],
+		['userSpeaking', 'user_speaking'],
+		['waiting', 'waiting_for_user'],
+		['speaking', 'speaking'],
+		['processing', 'processing'],
+		['mic', 'listening'],
+	];
 
-  VoiceTurn.prototype.delayFor = function (text) {
-    // Một tiếng gọi tên thường là mở đầu câu ra lệnh. Chờ thêm một nhịp để không gửi
-    // riêng "Naota" trước khi người dùng nói tiếp; vẫn đáp nếu họ chỉ gọi tên.
-    if (/^(naota|nauta)( ơi)?$/.test(normalize(text))) return this.opts.maxDelay;
-    return looksUnfinished(text) ? this.opts.maxDelay : this.opts.minDelay;
-  };
+	class VoiceTurn {
+		constructor(opts) {
+			const overrides = opts || {};
+			this.opts = Object.assign({}, DEFAULTS);
+			for (const key in overrides) {
+				if (overrides[key] != null) this.opts[key] = overrides[key];
+			}
+			Object.assign(this, {
+				state: 'idle',
+				ws: true,
+				mic: false,
+				userSpeaking: false,
+				waiting: false,
+				processing: false,
+				speaking: false,
+				interrupted: false,
+				tool: '',
+				error: '',
+				background: 0,
+				slow: false,
+				deferred: [],
+				interruptedAt: '', // what Naota had read when cut off; rides on the next message
+				history: [],
+				turnAt: 0, // ms timestamp when the current turn began processing (V3 filler)
+				spoke: false, // has real answer text reached the speaker this turn
+				fillerDone: false, // the progress line is said at most ONCE per turn
+			});
+		}
 
-  VoiceTurn.prototype.micOn = function () {
-    this.mic = true; this.error = "";
-    return this._recompute();
-  };
+		_deriveState() {
+			if (!this.ws) return 'reconnecting';
+			const hit = STATE_ORDER.find(([flag]) => this[flag]);
+			return hit ? hit[1] : 'idle';
+		}
 
-  VoiceTurn.prototype.micOff = function () {
-    this.mic = false; this.userSpeaking = false; this.waiting = false; this.interrupted = false;
-    return this._recompute();
-  };
+		_recompute() {
+			const prev = this.state;
+			const next = this._deriveState();
+			this.state = next;
+			if (next !== prev) this.history.push(next);
+			const actions = [{ type: 'state', state: next, prev, tool: this.tool }];
+			if (this.deferred.length > 0 && this.canSpeakNow()) {
+				actions.push({ type: 'flush_deferred', texts: this.takeDeferred() });
+			}
+			return actions;
+		}
 
-  // Chữ tạm từ recognition. Đang tạm dừng vì nghi chen ngang thì đây chính là bằng chứng.
-  VoiceTurn.prototype.interim = function (text) {
-    if (this.interrupted) return this.bargeText(text);
-    if (!hasWord(text)) return [];
-    this.userSpeaking = true;
-    this.waiting = false;
-    var acts = [{ type: "arm_endpoint", ms: this.delayFor(text) }];
-    return acts.concat(this._recompute());
-  };
+		// Set some flags, then report the new state after any actions that lead it.
+		_apply(patch, leading) {
+			Object.assign(this, patch);
+			return (leading || []).concat(this._recompute());
+		}
 
-  // Đồng hồ im lặng nổ (hoặc recognition kết thúc) với toàn bộ chữ đã nghe.
-  VoiceTurn.prototype.endpoint = function (text) {
-    this.userSpeaking = false;
-    var t = String(text == null ? "" : text).trim();
-    var acts = [];
-    if (!hasWord(t)) return this._recompute();           // không bao giờ chốt lượt rỗng
-    if (isWaitPhrase(t)) {
-      this.waiting = true;
-      acts.push({ type: "hold" });
-      if (this.speaking) { this.speaking = false; acts.push({ type: "stop_tts" }); }
-      return acts.concat(this._recompute());
-    }
-    if (isStopPhrase(t)) {
-      // "thôi / dừng lại" chỉ làm Naota IM: lượt đang chạy vẫn viết nốt câu trả lời vào
-      // khung chat. Quy tắc: trong cuộc gọi, lượt chỉ dừng khi bấm lại nút mic.
-      if (this.speaking) { this.speaking = false; }
-      acts.push({ type: "stop_tts" });
-      this.waiting = false;
-      return acts.concat(this._recompute());
-    }
-    this.waiting = false;
-    this.processing = true;
-    this.tool = "";
-    acts.push({ type: "commit", text: t, interruptedAt: this.interruptedAt });
-    this.interruptedAt = "";
-    return acts.concat(this._recompute());
-  };
+		canSpeakNow() {
+			return ['idle', 'listening'].includes(this.state);
+		}
 
-  VoiceTurn.prototype.turnStart = function (now) {
-    this.processing = true; this.tool = "";
-    this.turnAt = now || Date.now();
-    this.spoke = false; this.fillerDone = false;
-    return this._recompute();
-  };
+		delayFor(text) {
+			// Calling the name alone usually opens a command, so wait one long beat instead of
+			// sending a bare "Naota"; if nothing follows, Naota still answers the call.
+			const calledByName = /^(naota|nauta)( ơi)?$/.test(normalize(text));
+			if (calledByName || looksUnfinished(text)) return this.opts.maxDelay;
+			return this.opts.minDelay;
+		}
 
-  VoiceTurn.prototype.turnDone = function () {
-    this.processing = false; this.tool = "";
-    this.turnAt = 0;
-    return this._recompute();
-  };
+		micOn() {
+			return this._apply({ mic: true, error: '' });
+		}
 
-  // Chữ thật của câu trả lời vừa ra loa: từ giờ không cần câu tiến độ nữa.
-  VoiceTurn.prototype.noteSpoke = function () { this.spoke = true; };
+		micOff() {
+			return this._apply({ mic: false, userSpeaking: false, waiting: false, interrupted: false });
+		}
 
-  // Câu TIẾN ĐỘ (V3, gợi ý "vừa nói tiến độ vừa trả dần kết quả"): xử lý đã lâu mà loa còn im
-  // thì nói một câu ngắn kiểu "để mình xem nhé", đúng một lần mỗi lượt. Đang gọi tool thì nói
-  // sớm hơn vì chắc chắn còn lâu. Hàm chỉ quyết ĐẾN LÚC chưa; nói câu gì là việc của app.js.
-  VoiceTurn.prototype.fillerCheck = function (now) {
-    if (!this.processing || this.spoke || this.fillerDone || !this.turnAt) return [];
-    var wait = this.tool ? this.opts.fillerToolMs : this.opts.fillerMs;
-    if ((now || Date.now()) - this.turnAt < wait) return [];
-    this.fillerDone = true;
-    return [{ type: "speak_filler" }];
-  };
+		// Interim words from recognition. While paused on a suspected barge-in, they are the proof.
+		interim(text) {
+			if (this.interrupted) return this.bargeText(text);
+			if (!hasWord(text)) return [];
+			return this._apply({ userSpeaking: true, waiting: false }, [
+				{ type: 'arm_endpoint', ms: this.delayFor(text) },
+			]);
+		}
 
-  VoiceTurn.prototype.toolCall = function (name) {
-    this.processing = true;
-    this.tool = String(name || "");
-    return this._recompute();
-  };
+		// The silence timer fired (or recognition ended) with everything heard so far.
+		endpoint(text) {
+			const heard = asText(text).trim();
+			// Never commit an empty turn.
+			if (!hasWord(heard)) return this._apply({ userSpeaking: false });
 
-  VoiceTurn.prototype.ttsStart = function () {
-    this.speaking = true; this.interrupted = false;
-    return this._recompute();
-  };
+			if (isWaitPhrase(heard)) {
+				const lead = [{ type: 'hold' }];
+				if (this.speaking) lead.push({ type: 'stop_tts' });
+				return this._apply({ userSpeaking: false, waiting: true, speaking: false }, lead);
+			}
 
-  VoiceTurn.prototype.ttsEnd = function () {
-    this.speaking = false; this.interrupted = false;
-    return this._recompute();
-  };
+			if (isStopPhrase(heard)) {
+				// "thôi" / "dừng lại" only SILENCES Naota: the running turn still writes its answer
+				// into the chat. During a call a turn stops only when the mic button is pressed.
+				const silenced = { userSpeaking: false, speaking: false, waiting: false };
+				return this._apply(silenced, [{ type: 'stop_tts' }]);
+			}
 
-  // Bộ rình RMS đủ 500 ms tiếng nói trong lúc Naota đang đọc.
-  VoiceTurn.prototype.bargeStart = function () {
-    if (!this.speaking || this.interrupted) return [];
-    this.interrupted = true;
-    return [{ type: "pause_tts" }, { type: "listen" }].concat(this._recompute());
-  };
+			const commit = { type: 'commit', text: heard, interruptedAt: this.interruptedAt };
+			const busy = { userSpeaking: false, waiting: false, processing: true, tool: '' };
+			return this._apply(Object.assign(busy, { interruptedAt: '' }), [commit]);
+		}
 
-  // Có chữ thật trong lúc tạm dừng -> chen ngang THẬT: dừng hẳn, nhớ phần đã đọc.
-  VoiceTurn.prototype.bargeText = function (text, spokenPrefix) {
-    if (!this.interrupted) return [];
-    if (!hasWord(text)) return [];
-    this.interrupted = false;
-    this.speaking = false;
-    this.userSpeaking = true;
-    if (spokenPrefix) this.interruptedAt = String(spokenPrefix);
-    return [{ type: "stop_tts", interrupted: true }, { type: "arm_endpoint", ms: this.delayFor(text) }]
-      .concat(this._recompute());
-  };
+		turnStart(now) {
+			return this._apply({
+				processing: true,
+				tool: '',
+				turnAt: now || Date.now(),
+				spoke: false,
+				fillerDone: false,
+			});
+		}
 
-  // voice.js đã NHÁ TIẾNG và chắc là người thật (vọng tụt theo âm lượng, giọng người thì
-  // không): dừng hẳn và mở tai, KHÔNG qua cửa sổ chờ chữ 2 giây. Cửa sổ ấy vốn là cách duy
-  // nhất để phân biệt chen ngang thật với tiếng vọng, nhưng nhận dạng chỉ mở SAU khi tạm
-  // dừng nên một tiếng "thôi" ngắn không bao giờ kịp lọt vào, và câu trả lời cứ thế đọc tiếp.
-  VoiceTurn.prototype.bargeConfirmed = function (spokenPrefix) {
-    if (!this.speaking) return [];
-    this.interrupted = false;
-    this.speaking = false;
-    this.userSpeaking = true;
-    if (spokenPrefix) this.interruptedAt = String(spokenPrefix);
-    // Cắt lời chỉ làm Naota IM, KHÔNG dừng lượt đang chạy. Trước đây cắt lời là dừng
-    // luôn lượt, và lỗi đã gặp: nói chen một câu là "Đã dừng lượt này", mô hình bị cắt
-    // liên tục. Nay lượt viết nốt câu trả lời vào khung chat (stop_tts đánh dấu phần còn lại không
-    // đọc), câu người dùng vừa nói xếp hàng ở app.js và đi sau khi lượt xong.
-    var acts = [{ type: "stop_tts", interrupted: true }];
-    acts.push({ type: "listen" });
-    return acts.concat(this._recompute());
-  };
+		turnDone() {
+			return this._apply({ processing: false, tool: '', turnAt: 0 });
+		}
 
-  // 2 giây không có chữ -> chen ngang GIẢ: phát tiếp, đóng recognition.
-  VoiceTurn.prototype.bargeTimeout = function () {
-    if (!this.interrupted) return [];
-    this.interrupted = false;
-    return [{ type: "resume_tts" }, { type: "abort_listen" }].concat(this._recompute());
-  };
+		// Real answer text has just been spoken: no progress line is needed any more.
+		noteSpoke() {
+			this.spoke = true;
+		}
 
-  VoiceTurn.prototype.setInterruptedAt = function (text) { this.interruptedAt = String(text || ""); };
+		// Progress line (V3, "talk about progress while results trickle in"): the turn has been
+		// processing a while and the speaker is still silent, so say something short like "let me
+		// look", once per turn. Sooner while a tool runs. This only decides WHEN; app.js picks the
+		// words.
+		fillerCheck(now) {
+			if (!this.processing || !this.turnAt || this.spoke || this.fillerDone) return [];
+			const patience = this.tool ? this.opts.fillerToolMs : this.opts.fillerMs;
+			const elapsed = (now || Date.now()) - this.turnAt;
+			const due = elapsed >= patience;
+			this.fillerDone = due;
+			return due ? [{ type: 'speak_filler' }] : [];
+		}
 
-  VoiceTurn.prototype.wsDown = function () { this.ws = false; return this._recompute(); };
-  VoiceTurn.prototype.wsUp = function () { this.ws = true; return this._recompute(); };
+		toolCall(name) {
+			return this._apply({ processing: true, tool: String(name || '') });
+		}
 
-  VoiceTurn.prototype.waitTimeout = function () {
-    if (!this.waiting) return [];
-    this.waiting = false;
-    return this._recompute();
-  };
+		ttsStart() {
+			return this._apply({ speaking: true, interrupted: false });
+		}
 
-  VoiceTurn.prototype.errorMic = function (code) {
-    this.error = String(code || "error"); this.mic = false; this.userSpeaking = false;
-    return this._recompute();
-  };
+		ttsEnd() {
+			return this._apply({ speaking: false, interrupted: false });
+		}
 
-  VoiceTurn.prototype.clearError = function () { this.error = ""; return this._recompute(); };
+		// The RMS watcher heard 500 ms of voice while Naota was reading.
+		bargeStart() {
+			if (this.interrupted || !this.speaking) return [];
+			return this._apply({ interrupted: true }, [{ type: 'pause_tts' }, { type: 'listen' }]);
+		}
 
-  VoiceTurn.prototype.setBackground = function (n) {
-    this.background = Math.max(0, parseInt(n, 10) || 0);
-    return this._recompute();
-  };
+		// Shared by both kinds of real barge-in: silence Naota for good and mark the user as talking.
+		_takeFloor(spokenPrefix) {
+			Object.assign(this, { interrupted: false, speaking: false, userSpeaking: true });
+			if (spokenPrefix) this.interruptedAt = String(spokenPrefix);
+		}
 
-  VoiceTurn.prototype.setSlow = function (v) {
-    this.slow = !!v;
-    return this._recompute();
-  };
+		// Real words during the pause: a REAL barge-in. Stop for good and remember what was read.
+		bargeText(text, spokenPrefix) {
+			if (!this.interrupted || !hasWord(text)) return [];
+			this._takeFloor(spokenPrefix);
+			const actions = [
+				{ type: 'stop_tts', interrupted: true },
+				{ type: 'arm_endpoint', ms: this.delayFor(text) },
+			];
+			return actions.concat(this._recompute());
+		}
 
-  // Tin nền (frame push) chỉ được đọc khi người dùng không đang nói.
-  VoiceTurn.prototype.defer = function (text) {
-    if (text) this.deferred.push(String(text));
-  };
-  VoiceTurn.prototype.takeDeferred = function () {
-    var d = this.deferred; this.deferred = []; return d;
-  };
+		// voice.js already DUCKED the audio and is sure a person is talking (an echo fades with the
+		// volume, a voice does not): stop for good and listen, skipping the 2 s wait for words.
+		// That wait is the only other way to tell a person from an echo, but recognition only opens
+		// AFTER the pause, so a short "thôi" never got through and the answer kept playing.
+		bargeConfirmed(spokenPrefix) {
+			if (!this.speaking) return [];
+			this._takeFloor(spokenPrefix);
+			// Cutting in only SILENCES Naota; the running turn goes on. It used to stop the turn
+			// too, and one spoken word then read "Turn stopped" while the model kept being cut
+			// off. Now the turn finishes its answer in the chat (stop_tts marks the rest unread)
+			// and the user's new sentence waits in app.js until the turn is done.
+			const actions = [{ type: 'stop_tts', interrupted: true }, { type: 'listen' }];
+			return actions.concat(this._recompute());
+		}
 
-  var api = {
-    VoiceTurn: VoiceTurn, DEFAULTS: DEFAULTS,
-    normalize: normalize, coreOf: coreOf,
-    isWaitPhrase: isWaitPhrase, isStopPhrase: isStopPhrase, looksUnfinished: looksUnfinished
-  };
-  if (typeof window !== "undefined") window.NaotaVoiceTurn = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+		// No words within 2 s: a FALSE barge-in. Play on and close recognition.
+		bargeTimeout() {
+			if (!this.interrupted) return [];
+			return this._apply({ interrupted: false }, [
+				{ type: 'resume_tts' },
+				{ type: 'abort_listen' },
+			]);
+		}
+
+		setInterruptedAt(text) {
+			this.interruptedAt = String(text || '');
+		}
+
+		wsDown() {
+			return this._apply({ ws: false });
+		}
+
+		wsUp() {
+			return this._apply({ ws: true });
+		}
+
+		waitTimeout() {
+			if (!this.waiting) return [];
+			return this._apply({ waiting: false });
+		}
+
+		errorMic(code) {
+			return this._apply({ error: String(code || 'error'), mic: false, userSpeaking: false });
+		}
+
+		clearError() {
+			return this._apply({ error: '' });
+		}
+
+		setBackground(n) {
+			return this._apply({ background: Math.max(0, parseInt(n, 10) || 0) });
+		}
+
+		setSlow(v) {
+			return this._apply({ slow: Boolean(v) });
+		}
+
+		// Background (pushed) messages wait here until the user is not talking.
+		defer(text) {
+			if (!text) return;
+			this.deferred.push(String(text));
+		}
+
+		takeDeferred() {
+			return this.deferred.splice(0);
+		}
+	}
+
+	const api = {
+		VoiceTurn,
+		DEFAULTS,
+		normalize,
+		coreOf,
+		isWaitPhrase,
+		isStopPhrase,
+		looksUnfinished,
+	};
+	if (typeof window !== 'undefined') window.NaotaVoiceTurn = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

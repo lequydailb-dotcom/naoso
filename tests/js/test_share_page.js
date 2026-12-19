@@ -1,26 +1,74 @@
-/* Share links page: it must DRAW, and every action must reach the server with the right token.
+/* The Share links page draws its list, and each button reaches the server with the right token.
 
        node tests/js/test_share_page.js
 
-   The page: change the address after /s/, a view counter per link, icon buttons like the Tasks page, paging, summary row, filter chips, sort, view stats per row, one edit dialog for name + address, revoke asks first.
+   What the page offers: a custom address after /s/, a view counter per link, icon buttons in the
+   style of the Tasks page, paging, a summary row, filter chips, sorting, per-row view stats, one
+   dialog that edits name and address together, and a revoke that asks first.
 
-   This test RUNS renderSharePage for real: it cuts the function out of console.js by counting braces, gives it a fake
-   DOM and a fake fetch, then reads the HTML it produced and the network calls it made. No regex over the source: a
-   check of that kind once passed while the pet settings page rendered blank (see test_pet_trang_cai_dat.js). */
+   Nothing here greps the page's source to decide it works. The body of renderSharePage is lifted
+   out of console.js by brace counting and actually run against a small fake DOM and a fake
+   fetch; the checks then read the HTML it wrote and the requests it sent. A source-only check
+   once stayed green while the pet settings page drew nothing at all (test_pet_trang_cai_dat.js). */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+const REPO = path.resolve(__dirname, '..', '..');
+const readRepo = (...parts) => fs.readFileSync(path.join(REPO, ...parts), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
 
-function node() {
-  const o = {
+// Text between the `{` that opens `declaration` and the brace that closes it.
+function bodyOf(source, declaration) {
+  const at = source.indexOf(declaration);
+  if (at < 0) return null;
+  const open = source.indexOf('{', at);
+  let depth = 0;
+  let pos = open;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) break;
+    }
+    pos += 1;
+  }
+  return source.slice(open + 1, pos);
+}
+
+const consoleSrc = readRepo('dashboard', 'console.js');
+const pageBody = bodyOf(consoleSrc, 'async function renderSharePage(el) {');
+check(
+  'renderSharePage is found in console.js',
+  !!pageBody && pageBody.length > 1200,
+  pageBody ? pageBody.length + ' chars' : 'missing',
+);
+
+const vi = JSON.parse(readRepo('dashboard', 'i18n', 'vi.json'));
+const en = JSON.parse(readRepo('dashboard', 'i18n', 'en.json'));
+
+// Same contract as window.t, but a missing key shows up loudly in the HTML.
+function t(key, params) {
+  let text = typeof vi[key] === 'string' ? vi[key] : '!!MISSING:' + key + '!!';
+  for (const name in params || {}) text = text.split('{' + name + '}').join(String(params[name]));
+  return text;
+}
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const esc = (value) =>
+  String(value == null ? '' : value).replace(/[&<>"]/g, (c) => HTML_ESCAPES[c]);
+const ic = (name) => '<svg data-ic="' + name + '"></svg>';
+
+// ---------------------------------------------------------------- fake DOM
+
+// The plain element: enough surface for the page to set fields and call methods on it.
+function bareElement() {
+  const element = {
     _html: '',
     disabled: false,
     textContent: '',
@@ -34,683 +82,658 @@ function node() {
     addEventListener() {},
     appendChild() {},
     remove() {
-      o.removed = true;
+      element.removed = true;
     },
     select() {},
     focus() {},
-    querySelector: () => node(),
+    querySelector: () => bareElement(),
     querySelectorAll: () => [],
     get innerHTML() {
       return this._html;
     },
-    set innerHTML(v) {
-      this._html = String(v);
+    set innerHTML(html) {
+      this._html = String(html);
     },
   };
-  return o;
+  return element;
 }
 
-function cut(src, decl) {
-  const i = src.indexOf(decl);
-  if (i < 0) return null;
-  let d = 0,
-    j = src.indexOf('{', i);
-  const start = j;
-  for (; j < src.length; j++) {
-    if (src[j] === '{') d++;
-    else if (src[j] === '}' && !--d) break;
-  }
-  return src.slice(start + 1, j);
-}
-
-const consoleSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const body = cut(consoleSrc, 'async function renderSharePage(el) {');
-check(
-  'renderSharePage is found in console.js',
-  !!body && body.length > 1200,
-  body ? body.length + ' chars' : 'missing',
-);
-
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
-const t = (k, p) => {
-  let s = typeof vi[k] === 'string' ? vi[k] : '!!MISSING:' + k + '!!';
-  for (const x in p || {}) s = s.split('{' + x + '}').join(String(p[x]));
-  return s;
-};
-const esc = (s) =>
-  String(s == null ? '' : s).replace(
-    /[&<>"]/g,
-    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c],
-  );
-const ic = (n) => '<svg data-ic="' + n + '"></svg>';
-
-// A fake element whose children are found IN the HTML it holds, the way a browser does on querySelectorAll. Children
-// are remembered per (attribute, value) and forgotten on every innerHTML write, so the node a test clicks is the node
-// the code wired up.
-function stub(id) {
-  const o = node();
-  o.id = id || '';
-  let kept = new Map();
-  o._write = (v) => {
-    o._html = String(v);
-    kept = new Map();
+// An element that answers `[data-x]` and `[data-x="v"]` by reading its own HTML, like a browser.
+// Each matched child is cached under its attribute and value, and the cache is dropped whenever
+// the HTML is rewritten, so the child a test clicks is the very one the page wired up.
+function htmlElement(id) {
+  const element = bareElement();
+  element.id = id || '';
+  let children = new Map();
+  element._write = (html) => {
+    element._html = String(html);
+    children = new Map();
   };
-  Object.defineProperty(o, 'innerHTML', {
+  Object.defineProperty(element, 'innerHTML', {
     configurable: true,
     get() {
-      return o._html;
+      return element._html;
     },
-    set(v) {
-      o._write(v);
+    set(html) {
+      element._write(html);
     },
   });
-  o.querySelectorAll = (sel) => {
-    const m = /^\[data-([a-z-]+)(?:="([^"]*)")?\]$/.exec(sel);
-    if (!m) return [];
-    const camel = m[1].replace(/-([a-z])/g, (x, c) => c.toUpperCase());
-    const re = new RegExp('data-' + m[1] + '="([^"]*)"', 'g');
-    const out = [];
-    let g;
-    while ((g = re.exec(o._html))) {
-      if (m[2] !== undefined && g[1] !== m[2]) continue;
-      const key = m[1] + '=' + g[1];
-      if (!kept.has(key)) {
-        const b = node();
-        b.dataset[camel] = g[1];
-        kept.set(key, b);
+  element.querySelectorAll = (selector) => {
+    const parsed = /^\[data-([a-z-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    if (!parsed) return [];
+    const [, attr, wanted] = parsed;
+    const datasetKey = attr.replace(/-([a-z])/g, (whole, letter) => letter.toUpperCase());
+    const found = [];
+    for (const hit of element._html.matchAll(new RegExp('data-' + attr + '="([^"]*)"', 'g'))) {
+      const value = hit[1];
+      if (wanted !== undefined && value !== wanted) continue;
+      const cacheKey = attr + '=' + value;
+      if (!children.has(cacheKey)) {
+        const child = bareElement();
+        child.dataset[datasetKey] = value;
+        children.set(cacheKey, child);
       }
-      out.push(kept.get(key));
+      found.push(children.get(cacheKey));
     }
-    return out;
+    return found;
   };
-  o.querySelector = (sel) => o.querySelectorAll(sel)[0] || null;
-  o.insertAdjacentHTML = (where, h) => {
-    o._write(o._html + String(h));
-  }; // pager() appends its bar
-  return o;
+  element.querySelector = (selector) => element.querySelectorAll(selector)[0] || null;
+  // pager() adds its bar with insertAdjacentHTML.
+  element.insertAdjacentHTML = (where, html) => element._write(element._html + String(html));
+  return element;
 }
 
-function constant(name, dflt) {
-  const m = new RegExp('const\\s+' + name + '\\s*=\\s*(\\d+)').exec(consoleSrc);
-  return m ? Number(m[1]) : dflt;
+function numberConstant(name, fallback) {
+  const hit = new RegExp('const\\s+' + name + '\\s*=\\s*(\\d+)').exec(consoleSrc);
+  return hit ? Number(hit[1]) : fallback;
 }
-const PER_PAGE = constant('SHARE_PER_PAGE', 20);
-const SEARCH_MIN = constant('SHARE_SEARCH_MIN', 1);
+const PER_PAGE = numberConstant('SHARE_PER_PAGE', 20);
+const SEARCH_MIN = numberConstant('SHARE_SEARCH_MIN', 1);
 
-// The REAL pager of console.js: the Share page pages through the same machinery as the Skills page.
-const pagerBody = cut(
+// console.js's own pager, the one the Skills page also pages with.
+const pagerParams = ['box', 'list', 'perPage', 'renderPage', 'emptyMarkup', 'opts', 'window'];
+const pagerSrc = bodyOf(
   consoleSrc,
   'function pager(box, list, perPage, renderPage, emptyMarkup, opts) {',
 );
-const realPager = new Function(
-  'box',
-  'list',
-  'perPage',
-  'renderPage',
-  'emptyMarkup',
-  'opts',
-  'window',
-  pagerBody,
-);
+check('console.js still has its shared pager', !!pagerSrc && pagerSrc.includes('renderPage('));
+const consolePager = new Function(...pagerParams, pagerSrc);
 
-async function run(items, opts) {
-  opts = opts || {};
-  const calls = [];
-  const el = stub('');
-  const list = stub('shareList');
-  const search = stub('shareSearch');
-  const sort = stub('shareSort');
-  const dialogs = [];
-  const parse = el.querySelectorAll;
-  el.querySelector = (sel) => {
-    if (sel === '#shareList') return el._html.indexOf('id="shareList"') >= 0 ? list : null;
-    if (sel === '#shareSearch') return el._html.indexOf('id="shareSearch"') >= 0 ? search : null;
-    if (sel === '#shareSort') return el._html.indexOf('id="shareSort"') >= 0 ? sort : null;
-    if (sel === '#shareCount')
-      return el._html.indexOf('id="shareCount"') >= 0 ? (el._count = el._count || node()) : null;
-    return null;
-  };
-  el.querySelectorAll = parse;
-  // el.innerHTML as the browser sees it: the empty list box filled with its real content.
-  Object.defineProperty(el, 'innerHTML', {
-    configurable: true,
-    get() {
-      return String(this._html).replace(
-        '<div class="share-list" id="shareList"></div>',
-        '<div class="share-list" id="shareList">' + list._html + '</div>',
-      );
-    },
-    set(v) {
-      el._write(v);
-    },
-  });
-  const fakeFetch = async (url, o) => {
-    calls.push({ url, body: o && o.body });
+// ---------------------------------------------------------------- fake server
+
+function slugify(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+const jsonReply = (payload) => ({ json: async () => payload });
+
+function fakeServer(items, options, requests) {
+  return async (url, init) => {
+    requests.push({ url, body: init && init.body });
     if (url === '/share/list') {
-      if (opts.netError) throw new Error('offline');
-      return { json: async () => ({ ok: true, items }) };
+      if (options.netError) throw new Error('offline');
+      return jsonReply({ ok: true, items });
     }
     if (url === '/share/rename') {
-      const b = JSON.parse(o.body);
-      if (opts.renameError)
-        return { json: async () => ({ ok: false, error: opts.renameError, field: 'slug' }) };
-      const slug = String(b.slug || '')
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '');
-      return {
-        json: async () => ({
-          ok: true,
-          ten: b.nhan || 'Auto title',
-          slug,
-          url: '/s/' + (slug || b.token),
-        }),
-      };
+      const sent = JSON.parse(init.body);
+      if (options.renameError)
+        return jsonReply({ ok: false, error: options.renameError, field: 'slug' });
+      const slug = slugify(sent.slug);
+      return jsonReply({
+        ok: true,
+        ten: sent.nhan || 'Auto title',
+        slug,
+        url: '/s/' + (slug || sent.token),
+      });
     }
-    return { json: async () => ({ ok: true }) };
+    return jsonReply({ ok: true });
   };
-  const store = opts.store || {};
-  const win = {
-    confirm: opts.confirm || (() => true),
+}
+
+// ---------------------------------------------------------------- mounting the page
+
+// Names the page body reads as free variables; the order matches the values passed below.
+const PAGE_GLOBALS = [
+  'el',
+  '_renderGen',
+  'ic',
+  't',
+  'esc',
+  'fetch',
+  'location',
+  'navigator',
+  'window',
+  'document',
+  'localStorage',
+  'SHARE_PER_PAGE',
+  'SHARE_SEARCH_MIN',
+];
+
+async function mountPage(items, options) {
+  options = options || {};
+  const requests = [];
+  const dialogs = [];
+  const root = htmlElement('');
+  const list = htmlElement('shareList');
+  const search = htmlElement('shareSearch');
+  const sort = htmlElement('shareSort');
+
+  // An id lookup only succeeds once the page has written that id into the root.
+  const byId = {
+    '#shareList': () => list,
+    '#shareSearch': () => search,
+    '#shareSort': () => sort,
+    '#shareCount': () => (root._count = root._count || bareElement()),
+  };
+  root.querySelector = (selector) => {
+    const make = byId[selector];
+    if (!make) return null;
+    return root._html.indexOf('id="' + selector.slice(1) + '"') >= 0 ? make() : null;
+  };
+  // Reading the root's HTML gives what a browser would show: the list box with its rows inside.
+  const EMPTY_LIST = '<div class="share-list" id="shareList"></div>';
+  Object.defineProperty(root, 'innerHTML', {
+    configurable: true,
+    get() {
+      const filled = '<div class="share-list" id="shareList">' + list._html + '</div>';
+      return String(this._html).replace(EMPTY_LIST, filled);
+    },
+    set(html) {
+      root._write(html);
+    },
+  });
+
+  const store = options.store || {};
+  const fakeWindow = {
+    confirm: options.confirm || (() => true),
     isSecureContext: false,
-    NaotaPager: (box, arr, per, draw, empty, o) => realPager(box, arr, per, draw, empty, o, win),
-    t: t,
+    NaotaPager: (box, arr, per, draw, empty, opts) =>
+      consolePager(box, arr, per, draw, empty, opts, fakeWindow),
+    t,
   };
-  const doc = {
+  const fakeDocument = {
     createElement: () => {
-      const d = stub('dlg');
-      dialogs.push(d);
-      return d;
+      const dialog = htmlElement('dlg');
+      dialogs.push(dialog);
+      return dialog;
     },
     body: { appendChild() {} },
     addEventListener() {},
     removeEventListener() {},
   };
-  const ls = {
-    getItem: (k) => (k in store ? store[k] : null),
-    setItem: (k, v) => {
-      store[k] = String(v);
+  const fakeStorage = {
+    getItem: (key) => (key in store ? store[key] : null),
+    setItem: (key, value) => {
+      store[key] = String(value);
     },
   };
-  await new Function(
-    'el',
-    '_renderGen',
-    'ic',
-    't',
-    'esc',
-    'fetch',
-    'location',
-    'navigator',
-    'window',
-    'document',
-    'localStorage',
-    'SHARE_PER_PAGE',
-    'SHARE_SEARCH_MIN',
-    'return (async () => {' + body + '})();',
-  )(
-    el,
+  const runPage = new Function(...PAGE_GLOBALS, 'return (async () => {' + pageBody + '})();');
+  await runPage(
+    root,
     1,
     ic,
     t,
     esc,
-    fakeFetch,
+    fakeServer(items, options, requests),
     { origin: 'https://nas.example' },
     { clipboard: null },
-    win,
-    doc,
-    ls,
+    fakeWindow,
+    fakeDocument,
+    fakeStorage,
     PER_PAGE,
     SEARCH_MIN,
   );
-  return { el, list, search, sort, calls, dialogs, store };
+  return { el: root, list, search, sort, calls: requests, dialogs, store };
 }
 
-const st = (views, extra) =>
-  Object.assign(
-    {
-      views,
-      visitors: views,
-      last: views ? Date.now() / 1000 - 7200 : 0,
-      week: views,
-      days: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, views],
-    },
-    extra || {},
+// ---------------------------------------------------------------- reading the result
+
+function viewStats(views, overrides) {
+  const days = new Array(14).fill(0);
+  days[13] = views;
+  const base = {
+    views,
+    visitors: views,
+    last: views ? Date.now() / 1000 - 7200 : 0,
+    week: views,
+    days,
+  };
+  return Object.assign(base, overrides || {});
+}
+
+// Click a row button the way the browser does: the event bubbles up to the list's handler.
+function clickRow(page, selector) {
+  const button = page.list.querySelectorAll(selector)[0];
+  if (!button) return Promise.resolve('no button ' + selector);
+  if (typeof page.list.onclick !== 'function') return Promise.resolve('unwired');
+  return Promise.resolve(page.list.onclick({ target: { closest: () => button } }));
+}
+const countRows = (html) => (html.match(/class="share-row"/g) || []).length;
+const TOKEN_ATTR = 'data-token="';
+const rowTokens = (html) =>
+  (html.match(/data-token="([^"]*)"/g) || []).map((attr) => attr.slice(TOKEN_ATTR.length, -1));
+const lastDialog = (page) => page.dialogs[page.dialogs.length - 1];
+const countOf = (html, re) => (html.match(re) || []).length;
+
+const SAMPLE = [
+  {
+    token: 'tok1',
+    brain: 'brain',
+    path: 'apps/app.html',
+    ten: 'App',
+    slug: 'my-app',
+    tao_luc: 1789000000,
+    url: '/s/my-app',
+    token_url: '/s/tok1',
+    stats: viewStats(128, { visitors: 34, week: 12 }),
+  },
+  {
+    token: 'tok2',
+    brain: 'brain',
+    path: 'ghi-chu.md',
+    ten: 'Ghi chú',
+    tao_luc: 1789000100,
+    url: '/s/tok2',
+    token_url: '/s/tok2',
+    stats: viewStats(0),
+  },
+];
+const freshSample = () => SAMPLE.map((item) => ({ ...item }));
+
+// `count` plain note links; `customize(i)` overrides fields of link i.
+function noteLinks(count, customize) {
+  const links = [];
+  for (let i = 0; i < count; i++) {
+    const link = {
+      token: 't' + i,
+      brain: 'brain',
+      path: 'thu-muc/note-' + i + '.md',
+      tao_luc: 1789000000 + i,
+      url: '/s/t' + i,
+      stats: viewStats(0),
+    };
+    links.push(Object.assign(link, customize ? customize(i) : {}));
+  }
+  return links;
+}
+
+// ---------------------------------------------------------------- the cases
+
+async function drawsEveryPart() {
+  let thrown = null;
+  let page = null;
+  try {
+    page = await mountPage(freshSample());
+  } catch (err) {
+    thrown = err;
+  }
+  check(
+    'draws without throwing',
+    thrown === null,
+    thrown && thrown.constructor.name + ': ' + thrown.message,
   );
-// A click as the browser delivers it: on the button, bubbling to the list box that handles it.
-function press(r, sel) {
-  const b = r.list.querySelectorAll(sel)[0];
-  if (!b) return Promise.resolve('no button ' + sel);
-  return Promise.resolve(
-    typeof r.list.onclick === 'function'
-      ? r.list.onclick({ target: { closest: () => b } })
-      : 'unwired',
+  const html = page.el.innerHTML;
+  check(
+    'calls /share/list',
+    page.calls.some((req) => req.url === '/share/list'),
+  );
+  check('one row per live link', countRows(html) === SAMPLE.length, countRows(html));
+  check(
+    'full URL from the origin, with the custom address when set',
+    html.includes('https://nas.example/s/my-app') && html.includes('https://nas.example/s/tok2'),
+  );
+  check(
+    'shows the full path, to tell two files of the same name apart',
+    html.includes('apps/app.html'),
+  );
+  check(
+    'summary: link count, total views, last 7 days',
+    html.includes('<b class="share-total">2</b>') &&
+      html.includes('<b>128</b> ' + vi['share.views']) &&
+      html.includes('<b>12</b> ' + vi['share.in_7_days']),
+  );
+  check(
+    'the public-link warning and the counting rules sit in the (i) block',
+    html.includes(vi['share.warn']) && html.includes(vi['share.stats_info']),
+  );
+  const lastSeen = t('share.last_seen', { t: t('share.ago_hour', { n: 2 }) });
+  check(
+    'a viewed link shows views, people, 7 days and last view',
+    html.includes('<b>128</b>') &&
+      html.includes(t('share.visitors', { n: 34 })) &&
+      html.includes(t('share.week', { n: 12 })) &&
+      html.includes(lastSeen),
+  );
+  check('a viewed link has its 14-day chart', countOf(html, /class="share-spark"/g) === 1);
+  check('a never-viewed link says so', html.includes(vi['share.never']));
+  const ROW_BUTTONS = {
+    'data-share-copy': 'copy',
+    'data-share-qr': 'qr-code',
+    'data-share-edit': 'pencil',
+    'data-share-revoke': 'trash-2',
+  };
+  for (const [attr, icon] of Object.entries(ROW_BUTTONS)) {
+    const buttonRe = new RegExp(attr + '="[^"]*"[^>]*><svg data-ic="' + icon + '"', 'g');
+    check(
+      'every row has an icon button ' + attr + ' (' + icon + ')',
+      countOf(html, buttonRe) === SAMPLE.length,
+    );
+  }
+  const openLinkRe =
+    /class="share-ib" href="[^"]+" target="_blank"[^>]*><svg data-ic="external-link"/g;
+  check(
+    'every row has an Open icon link in a new tab',
+    countOf(html, openLinkRe) === SAMPLE.length,
+  );
+  check(
+    'icon buttons carry a readable label and tooltip',
+    html.includes('title="' + vi['share.a_revoke'] + '"') &&
+      html.includes('aria-label="' + esc(vi['share.a_edit'] + ': App') + '"'),
+  );
+  check(
+    'no text buttons left in rows (owner: icons like the Tasks page)',
+    !/class="gcard-btn/.test(page.list._html),
+  );
+  check(
+    'no missing translation',
+    !html.includes('!!MISSING:'),
+    (html.match(/!!MISSING:[^!]+!!/g) || []).slice(0, 4).join(', '),
   );
 }
-const rowsOf = (h) => (h.match(/class="share-row"/g) || []).length;
-const tokensOf = (h) => (h.match(/data-token="([^"]*)"/g) || []).map((x) => x.slice(12, -1));
 
-(async () => {
-  const SAMPLE = [
-    {
-      token: 'tok1',
-      brain: 'brain',
-      path: 'apps/app.html',
-      ten: 'App',
-      slug: 'my-app',
-      tao_luc: 1789000000,
-      url: '/s/my-app',
-      token_url: '/s/tok1',
-      stats: st(128, { visitors: 34, week: 12 }),
+async function emptyAndOffline() {
+  const empty = await mountPage([]);
+  check('no links: explains how to create one', empty.el.innerHTML.includes(vi['share.empty']));
+  const offline = await mountPage([], { netError: true });
+  check(
+    'offline: says so instead of spinning forever',
+    offline.el.innerHTML.includes(vi['app.err_net']) && !offline.el.innerHTML.includes('ic-spin'),
+  );
+}
+
+async function revokeAsksFirst() {
+  const questions = [];
+  const declined = await mountPage(freshSample(), {
+    confirm: (question) => {
+      questions.push(question);
+      return false;
     },
-    {
-      token: 'tok2',
-      brain: 'brain',
-      path: 'ghi-chu.md',
-      ten: 'Ghi chú',
-      tao_luc: 1789000100,
-      url: '/s/tok2',
-      token_url: '/s/tok2',
-      stats: st(0),
-    },
-  ];
+  });
+  await clickRow(declined, '[data-share-revoke="tok1"]');
+  check(
+    'revoke asks before killing the link, naming it',
+    questions.length === 1 && questions[0] === t('share.revoke_ask', { ten: 'App' }),
+    questions[0],
+  );
+  check(
+    'answering No changes nothing',
+    !declined.calls.some((req) => req.url === '/share/revoke') &&
+      countRows(declined.el.innerHTML) === 2,
+  );
 
-  // ---- 1. draws everything ----
-  {
-    let err = null,
-      r = null;
-    try {
-      r = await run(SAMPLE.map((x) => Object.assign({}, x)));
-    } catch (e) {
-      err = e;
-    }
-    check('draws without throwing', err === null, err && err.constructor.name + ': ' + err.message);
-    const html = r.el.innerHTML;
-    check(
-      'calls /share/list',
-      r.calls.some((g) => g.url === '/share/list'),
-    );
-    check('one row per live link', rowsOf(html) === SAMPLE.length, rowsOf(html));
-    check(
-      'full URL from the origin, with the custom address when set',
-      html.includes('https://nas.example/s/my-app') && html.includes('https://nas.example/s/tok2'),
-    );
-    check(
-      'shows the full path, to tell two files of the same name apart',
-      html.includes('apps/app.html'),
-    );
-    check(
-      'summary: link count, total views, last 7 days',
-      html.includes('<b class="share-total">2</b>') &&
-        html.includes('<b>128</b> ' + vi['share.views']) &&
-        html.includes('<b>12</b> ' + vi['share.in_7_days']),
-    );
-    check(
-      'the public-link warning and the counting rules sit in the (i) block',
-      html.includes(vi['share.warn']) && html.includes(vi['share.stats_info']),
-    );
-    check(
-      'a viewed link shows views, people, 7 days and last view',
-      html.includes('<b>128</b>') &&
-        html.includes(t('share.visitors', { n: 34 })) &&
-        html.includes(t('share.week', { n: 12 })) &&
-        html.includes(t('share.last_seen', { t: t('share.ago_hour', { n: 2 }) })),
-    );
-    check(
-      'a viewed link has its 14-day chart',
-      (html.match(/class="share-spark"/g) || []).length === 1,
-    );
-    check('a never-viewed link says so', html.includes(vi['share.never']));
-    for (const [attr, icon] of [
-      ['data-share-copy', 'copy'],
-      ['data-share-qr', 'qr-code'],
-      ['data-share-edit', 'pencil'],
-      ['data-share-revoke', 'trash-2'],
-    ]) {
-      check(
-        'every row has an icon button ' + attr + ' (' + icon + ')',
-        (html.match(new RegExp(attr + '="[^"]*"[^>]*><svg data-ic="' + icon + '"', 'g')) || [])
-          .length === SAMPLE.length,
-      );
-    }
-    check(
-      'every row has an Open icon link in a new tab',
-      (
-        html.match(
-          /class="share-ib" href="[^"]+" target="_blank"[^>]*><svg data-ic="external-link"/g,
-        ) || []
-      ).length === SAMPLE.length,
-    );
-    check(
-      'icon buttons carry a readable label and tooltip',
-      html.includes('title="' + vi['share.a_revoke'] + '"') &&
-        html.includes('aria-label="' + esc(vi['share.a_edit'] + ': App') + '"'),
-    );
-    check(
-      'no text buttons left in rows (owner: icons like the Tasks page)',
-      !/class="gcard-btn/.test(r.list._html),
-    );
-    check(
-      'no missing translation',
-      !html.includes('!!MISSING:'),
-      (html.match(/!!MISSING:[^!]+!!/g) || []).slice(0, 4).join(', '),
-    );
-  }
+  const page = await mountPage(freshSample());
+  check('the list handles clicks on its buttons', typeof page.list.onclick === 'function');
+  await clickRow(page, '[data-share-revoke="tok1"]');
+  const revoke = page.calls.find((req) => req.url === '/share/revoke');
+  check(
+    "Yes calls /share/revoke with that row's token",
+    !!revoke && JSON.parse(revoke.body).token === 'tok1',
+    revoke && revoke.body,
+  );
+  check(
+    'the revoked link leaves the list at once, totals drop',
+    !rowTokens(page.el.innerHTML).includes('tok1') &&
+      page.el.innerHTML.includes('<b class="share-total">1</b>'),
+  );
+}
 
-  // ---- 2. empty and offline ----
-  {
-    const r = await run([]);
-    check('no links: explains how to create one', r.el.innerHTML.includes(vi['share.empty']));
-    const o = await run([], { netError: true });
-    check(
-      'offline: says so instead of spinning forever',
-      o.el.innerHTML.includes(vi['app.err_net']) && !o.el.innerHTML.includes('ic-spin'),
-    );
-  }
+async function editDialog() {
+  const page = await mountPage(freshSample());
+  await clickRow(page, '[data-share-edit="tok2"]');
+  const dialog = lastDialog(page);
+  check('Edit opens a dialog', !!dialog && dialog._html.includes('role="dialog"'));
+  check(
+    'the dialog shows the current name, the /s/ prefix and the token link',
+    dialog._html.includes('value="Ghi chú"') &&
+      dialog._html.includes('class="share-slug-pre">/s/<') &&
+      dialog._html.includes('https://nas.example/s/tok2') &&
+      dialog._html.includes(vi['share.slug_note']),
+  );
+  dialog.querySelector('[data-dlg-name]').value = 'Kế hoạch';
+  dialog.querySelector('[data-dlg-slug]').value = 'Ke Hoach Q4';
+  await dialog.querySelector('[data-dlg="save"]').onclick();
+  const rename = page.calls.find((req) => req.url === '/share/rename');
+  const sent = rename ? JSON.parse(rename.body) : {};
+  check(
+    'Save sends token, name and address together',
+    !!rename && sent.token === 'tok2' && sent.nhan === 'Kế hoạch' && sent.slug === 'Ke Hoach Q4',
+    rename && rename.body,
+  );
+  check('the dialog closes after saving', dialog.removed === true);
+  check(
+    'the row shows the new name and the new address without reloading',
+    page.list._html.includes('>Kế hoạch<') &&
+      page.list._html.includes('https://nas.example/s/ke-hoach-q4'),
+  );
 
-  // ---- 3. revoke asks first, then calls the server with the row's token ----
-  {
-    const asked = [];
-    const no = await run(
-      SAMPLE.map((x) => Object.assign({}, x)),
-      {
-        confirm: (q) => {
-          asked.push(q);
-          return false;
-        },
-      },
-    );
-    await press(no, '[data-share-revoke="tok1"]');
-    check(
-      'revoke asks before killing the link, naming it',
-      asked.length === 1 && asked[0] === t('share.revoke_ask', { ten: 'App' }),
-      asked[0],
-    );
-    check(
-      'answering No changes nothing',
-      !no.calls.some((g) => g.url === '/share/revoke') && rowsOf(no.el.innerHTML) === 2,
-    );
+  const REFUSAL = 'Another link already uses this address';
+  const refused = await mountPage(freshSample(), { renameError: REFUSAL });
+  await clickRow(refused, '[data-share-edit="tok1"]');
+  const refusedDialog = lastDialog(refused);
+  await refusedDialog.querySelector('[data-dlg="save"]').onclick();
+  check(
+    "a refused address shows the server's reason and keeps the dialog open",
+    refusedDialog.querySelector('[data-dlg-err]').textContent === REFUSAL && !refusedDialog.removed,
+  );
+  check(
+    'and the row keeps its old address',
+    refused.list._html.includes('https://nas.example/s/my-app'),
+  );
+  refusedDialog.querySelector('[data-dlg="close"]').onclick();
+  check('Cancel closes the dialog', refusedDialog.removed === true);
+}
 
-    const r = await run(SAMPLE.map((x) => Object.assign({}, x)));
-    check('the list handles clicks on its buttons', typeof r.list.onclick === 'function');
-    await press(r, '[data-share-revoke="tok1"]');
-    const rv = r.calls.find((g) => g.url === '/share/revoke');
-    check(
-      "Yes calls /share/revoke with that row's token",
-      !!rv && JSON.parse(rv.body).token === 'tok1',
-      rv && rv.body,
-    );
-    check(
-      'the revoked link leaves the list at once, totals drop',
-      !tokensOf(r.el.innerHTML).includes('tok1') &&
-        r.el.innerHTML.includes('<b class="share-total">1</b>'),
-    );
-  }
+async function qrDialog() {
+  const page = await mountPage(freshSample());
+  await clickRow(page, '[data-share-qr="tok1"]');
+  const dialog = lastDialog(page);
+  check('the QR button opens a dialog', !!dialog && dialog._html.includes('role="dialog"'));
+  const imgMatch = /<img class="share-qr-img" src="([^"]+)"/.exec(dialog ? dialog._html : '');
+  const src = (imgMatch || [])[1] || '';
+  check(
+    "the QR image asks the server for this link's token and the dashboard's origin",
+    src.includes('/share/qr?token=tok1') &&
+      src.includes('origin=' + encodeURIComponent('https://nas.example')) &&
+      src.includes('fmt=svg'),
+    src,
+  );
+  check(
+    'the dialog shows the address the code points to',
+    dialog._html.includes('https://nas.example/s/my-app'),
+  );
+  check(
+    'there is a PNG download',
+    /data-dlg="png" href="[^"]*fmt=png&amp;dl=1"[^>]*download/.test(dialog._html),
+  );
+  dialog.querySelector('[data-dlg="close"]').onclick();
+  check('Close removes the QR dialog', dialog.removed === true);
+  check(
+    'opening a QR calls nothing but the image',
+    !page.calls.some((req) => req.url !== '/share/list'),
+  );
+}
 
-  // ---- 4. edit dialog: name and address in one go ----
-  {
-    const r = await run(SAMPLE.map((x) => Object.assign({}, x)));
-    await press(r, '[data-share-edit="tok2"]');
-    const d = r.dialogs[r.dialogs.length - 1];
-    check('Edit opens a dialog', !!d && d._html.includes('role="dialog"'));
-    check(
-      'the dialog shows the current name, the /s/ prefix and the token link',
-      d._html.includes('value="Ghi chú"') &&
-        d._html.includes('class="share-slug-pre">/s/<') &&
-        d._html.includes('https://nas.example/s/tok2') &&
-        d._html.includes(vi['share.slug_note']),
-    );
-    d.querySelector('[data-dlg-name]').value = 'Kế hoạch';
-    d.querySelector('[data-dlg-slug]').value = 'Ke Hoach Q4';
-    await d.querySelector('[data-dlg="save"]').onclick();
-    const g = r.calls.find((x) => x.url === '/share/rename');
-    check(
-      'Save sends token, name and address together',
-      !!g &&
-        JSON.parse(g.body).token === 'tok2' &&
-        JSON.parse(g.body).nhan === 'Kế hoạch' &&
-        JSON.parse(g.body).slug === 'Ke Hoach Q4',
-      g && g.body,
-    );
-    check('the dialog closes after saving', d.removed === true);
-    check(
-      'the row shows the new name and the new address without reloading',
-      r.list._html.includes('>Kế hoạch<') &&
-        r.list._html.includes('https://nas.example/s/ke-hoach-q4'),
-    );
+async function searchFilterSort() {
+  const short = await mountPage(noteLinks(SEARCH_MIN));
+  check(
+    'a short list has no search box',
+    short.el.innerHTML.indexOf('id="shareSearch"') < 0,
+    'threshold ' + SEARCH_MIN,
+  );
+  check('the search box shows from the second link', SEARCH_MIN === 1);
 
-    const bad = await run(
-      SAMPLE.map((x) => Object.assign({}, x)),
-      { renameError: 'Another link already uses this address' },
-    );
-    await press(bad, '[data-share-edit="tok1"]');
-    const d2 = bad.dialogs[bad.dialogs.length - 1];
-    await d2.querySelector('[data-dlg="save"]').onclick();
-    check(
-      "a refused address shows the server's reason and keeps the dialog open",
-      d2.querySelector('[data-dlg-err]').textContent === 'Another link already uses this address' &&
-        !d2.removed,
-    );
-    check(
-      'and the row keeps its old address',
-      bad.list._html.includes('https://nas.example/s/my-app'),
-    );
-    d2.querySelector('[data-dlg="close"]').onclick();
-    check('Cancel closes the dialog', d2.removed === true);
-  }
+  const page = await mountPage(
+    noteLinks(5, (i) => (i === 0 ? { path: 'ke-hoach/Báo cáo quý.md', slug: 'bao-cao-sep' } : {})),
+  );
+  check('a longer list has the search box', typeof page.search.oninput === 'function');
+  const typeSearch = (text) => {
+    page.search.value = text;
+    page.search.oninput();
+  };
+  typeSearch('bao cao');
+  check(
+    'typing without marks finds a name with marks',
+    countRows(page.list._html) === 1 && page.list._html.includes('Báo cáo quý.md'),
+  );
+  typeSearch('bao-cao-sep');
+  check('search also matches the custom address', countRows(page.list._html) === 1);
+  typeSearch('ke-hoach note');
+  check(
+    'several words must ALL match, and an empty result says so',
+    countRows(page.list._html) === 0 && page.list._html.includes(vi['share.no_match']),
+  );
+  const cardBefore = page.el._html;
+  typeSearch('note-1');
+  check('typing does not redraw the card (the box keeps focus)', page.el._html === cardBefore);
+  typeSearch('');
+  check('clearing the search brings the list back', countRows(page.list._html) === 5);
 
-  // ---- 4b. QR code per link ----
-  {
-    const r = await run(SAMPLE.map((x) => Object.assign({}, x)));
-    await press(r, '[data-share-qr="tok1"]');
-    const d = r.dialogs[r.dialogs.length - 1];
-    check('the QR button opens a dialog', !!d && d._html.includes('role="dialog"'));
-    const img = (/<img class="share-qr-img" src="([^"]+)"/.exec(d ? d._html : '') || [])[1] || '';
-    check(
-      "the QR image asks the server for this link's token and the dashboard's origin",
-      img.includes('/share/qr?token=tok1') &&
-        img.includes('origin=' + encodeURIComponent('https://nas.example')) &&
-        img.includes('fmt=svg'),
-      img,
-    );
-    check(
-      'the dialog shows the address the code points to',
-      d._html.includes('https://nas.example/s/my-app'),
-    );
-    check(
-      'there is a PNG download',
-      /data-dlg="png" href="[^"]*fmt=png&amp;dl=1"[^>]*download/.test(d._html),
-    );
-    d.querySelector('[data-dlg="close"]').onclick();
-    check('Close removes the QR dialog', d.removed === true);
-    check(
-      'opening a QR calls nothing but the image',
-      !r.calls.some((g) => g.url !== '/share/list'),
-    );
-  }
+  // t0..t2 are files, t3 a conversation; views 5/0/40/0, last view 100/0/50/0.
+  const mixed = noteLinks(4, (i) => ({
+    loai: i === 3 ? 'hoi_thoai' : 'file',
+    path: i === 3 ? '' : 'f' + i + '.md',
+    stats: viewStats([5, 0, 40, 0][i], { last: [100, 0, 50, 0][i] }),
+  }));
+  const copyMixed = () => mixed.map((item) => ({ ...item }));
+  const sorted = await mountPage(copyMixed());
+  const chip = (value) => sorted.el.querySelectorAll('[data-share-filter="' + value + '"]')[0];
+  const shownTokens = () => rowTokens(sorted.list._html);
+  const pickSort = (value) => {
+    sorted.sort.value = value;
+    sorted.sort.onchange();
+  };
+  check(
+    'four filter chips are drawn',
+    ['all', 'file', 'chat', 'unseen'].every((value) => !!chip(value)),
+  );
+  chip('chat').onclick();
+  check(
+    'Conversations shows only conversation links',
+    shownTokens().join() === 't3',
+    shownTokens().join(),
+  );
+  chip('unseen').onclick();
+  check('Never viewed shows only links with zero views', shownTokens().sort().join() === 't1,t3');
+  check(
+    'a filter shows the match count',
+    sorted.el._count && sorted.el._count.textContent === t('share.count', { so: 2, tong: 4 }),
+  );
+  check(
+    'the chosen filter is remembered for next time',
+    JSON.parse(sorted.store['naota.share.view']).filter === 'unseen',
+  );
+  chip('all').onclick();
+  pickSort('views');
+  check(
+    'Most viewed puts the busiest link first',
+    shownTokens()[0] === 't2' && shownTokens()[1] === 't0',
+  );
+  pickSort('recent');
+  check('Recently viewed orders by last view', shownTokens().slice(0, 2).join() === 't0,t2');
+  pickSort('new');
+  check('Newest orders by creation', shownTokens()[0] === 't3');
 
-  // ---- 5. search, filters, sort ----
-  function many(n, fn) {
-    const out = [];
-    for (let i = 0; i < n; i++) {
-      out.push(
-        Object.assign(
-          {
-            token: 't' + i,
-            brain: 'brain',
-            path: 'thu-muc/note-' + i + '.md',
-            tao_luc: 1789000000 + i,
-            url: '/s/t' + i,
-            stats: st(0),
-          },
-          fn ? fn(i) : {},
-        ),
-      );
-    }
-    return out;
-  }
-  {
-    const one = await run(many(SEARCH_MIN));
-    check(
-      'a short list has no search box',
-      one.el.innerHTML.indexOf('id="shareSearch"') < 0,
-      'threshold ' + SEARCH_MIN,
-    );
-    check('the search box shows from the second link', SEARCH_MIN === 1);
+  const remembered = JSON.stringify({ filter: 'chat', sort: 'views' });
+  const reopened = await mountPage(copyMixed(), { store: { 'naota.share.view': remembered } });
+  check(
+    'a remembered filter and sort are applied on open',
+    rowTokens(reopened.list._html).join() === 't3' &&
+      reopened.el._html.includes('<option value="views" selected>'),
+  );
+}
 
-    const r = await run(
-      many(5, (i) => (i === 0 ? { path: 'ke-hoach/Báo cáo quý.md', slug: 'bao-cao-sep' } : {})),
-    );
-    check('a longer list has the search box', typeof r.search.oninput === 'function');
-    r.search.value = 'bao cao';
-    r.search.oninput();
-    check(
-      'typing without marks finds a name with marks',
-      rowsOf(r.list._html) === 1 && r.list._html.includes('Báo cáo quý.md'),
-    );
-    r.search.value = 'bao-cao-sep';
-    r.search.oninput();
-    check('search also matches the custom address', rowsOf(r.list._html) === 1);
-    r.search.value = 'ke-hoach note';
-    r.search.oninput();
-    check(
-      'several words must ALL match, and an empty result says so',
-      rowsOf(r.list._html) === 0 && r.list._html.includes(vi['share.no_match']),
-    );
-    const shell = r.el._html;
-    r.search.value = 'note-1';
-    r.search.oninput();
-    check('typing does not redraw the card (the box keeps focus)', r.el._html === shell);
-    r.search.value = '';
-    r.search.oninput();
-    check('clearing the search brings the list back', rowsOf(r.list._html) === 5);
+async function paging() {
+  const total = PER_PAGE * 2 + 3;
+  const lastPageRows = total - PER_PAGE * 2;
+  const page = await mountPage(noteLinks(total));
+  check(
+    'one page draws at most ' + PER_PAGE + ' links',
+    countRows(page.list._html) === PER_PAGE,
+    countRows(page.list._html),
+  );
+  check('there is a pager', page.list._html.includes('nt-pager'));
+  check(
+    'the summary counts every link, not one page',
+    page.el.innerHTML.includes('<b class="share-total">' + total + '</b>'),
+  );
+  for (let step = 0; step < 2; step++) page.list.querySelector('[data-pg="next"]').onclick();
+  check(
+    'the last page holds the rest',
+    countRows(page.list._html) === lastPageRows,
+    countRows(page.list._html),
+  );
+  await clickRow(page, '[data-share-edit]');
+  const dialog = lastDialog(page);
+  check(
+    'buttons on page 3 work (they were dead past page 1 before)',
+    !!dialog && dialog._html.includes('role="dialog"'),
+  );
+  await dialog.querySelector('[data-dlg="save"]').onclick();
+  check(
+    'editing a link on page 3 stays on page 3',
+    countRows(page.list._html) === lastPageRows &&
+      /data-pg="next"[^>]*disabled/.test(page.list._html),
+  );
+  page.search.value = 'note-1';
+  page.search.oninput();
+  const html = page.list._html;
+  check(
+    'searching goes back to page 1 of the results',
+    !/data-pg="prev"[^>]*>/.test(html) || /data-pg="prev"[^>]*disabled/.test(html),
+  );
+}
 
-    const mix = many(4, (i) => ({
-      loai: i === 3 ? 'hoi_thoai' : 'file',
-      path: i === 3 ? '' : 'f' + i + '.md',
-      stats: st([5, 0, 40, 0][i], { last: [100, 0, 50, 0][i] }),
-    }));
-    const f = await run(mix.map((x) => Object.assign({}, x)));
-    const chip = (v) => f.el.querySelectorAll('[data-share-filter="' + v + '"]')[0];
-    check(
-      'four filter chips are drawn',
-      ['all', 'file', 'chat', 'unseen'].every((v) => !!chip(v)),
-    );
-    chip('chat').onclick();
-    check(
-      'Conversations shows only conversation links',
-      tokensOf(f.list._html).join() === 't3',
-      tokensOf(f.list._html).join(),
-    );
-    f.el.querySelectorAll('[data-share-filter="unseen"]')[0].onclick();
-    check(
-      'Never viewed shows only links with zero views',
-      tokensOf(f.list._html).sort().join() === 't1,t3',
-    );
-    check(
-      'a filter shows the match count',
-      f.el._count && f.el._count.textContent === t('share.count', { so: 2, tong: 4 }),
-    );
-    check(
-      'the chosen filter is remembered for next time',
-      JSON.parse(f.store['naota.share.view']).filter === 'unseen',
-    );
-    f.el.querySelectorAll('[data-share-filter="all"]')[0].onclick();
-    f.sort.value = 'views';
-    f.sort.onchange();
-    check(
-      'Most viewed puts the busiest link first',
-      tokensOf(f.list._html)[0] === 't2' && tokensOf(f.list._html)[1] === 't0',
-    );
-    f.sort.value = 'recent';
-    f.sort.onchange();
-    check(
-      'Recently viewed orders by last view',
-      tokensOf(f.list._html).slice(0, 2).join() === 't0,t2',
-    );
-    f.sort.value = 'new';
-    f.sort.onchange();
-    check('Newest orders by creation', tokensOf(f.list._html)[0] === 't3');
-    const again = await run(
-      mix.map((x) => Object.assign({}, x)),
-      { store: { 'naota.share.view': JSON.stringify({ filter: 'chat', sort: 'views' }) } },
-    );
-    check(
-      'a remembered filter and sort are applied on open',
-      tokensOf(again.list._html).join() === 't3' &&
-        again.el._html.includes('<option value="views" selected>'),
-    );
-  }
+function registeredEverywhere() {
+  const uiActions = readRepo('dashboard', 'ui-actions.js');
+  const uiTargets = readRepo('server', 'ui_targets.py');
+  check('console.js has an icon for the page', /\n\s*share: ['"][^'"]+['"],/.test(consoleSrc));
+  check(
+    'the router knows the share page',
+    /if \((\w+) === ['"]share['"]\) return renderSharePage\((\w+)\);/.test(consoleSrc),
+  );
+  check('ui-actions.js lists the share page', /['"]pet['"],\s*['"]share['"],?\s*\]/.test(uiActions));
+  check(
+    'ui_targets.py lists the share page and its spoken name',
+    /"pet", "share",/.test(uiTargets) && /"chia se": "share"/.test(uiTargets),
+  );
+  const keys = new Set(
+    (pageBody.match(/\bt\(['"](share\.[a-z0-9_.]+)['"]/g) || []).map((call) => call.slice(3, -1)),
+  );
+  ['page.share.label', 'page.share.title', 'page.share.sub', 'share.heading'].forEach((key) =>
+    keys.add(key),
+  );
+  const untranslated = [...keys].filter(
+    (key) => typeof vi[key] !== 'string' || typeof en[key] !== 'string',
+  );
+  check(
+    'every label the page uses exists in BOTH languages (' + keys.size + ' keys)',
+    untranslated.length === 0,
+    untranslated.join(', '),
+  );
+}
 
-  // ---- 6. paging ----
-  {
-    const total = PER_PAGE * 2 + 3;
-    const r = await run(many(total));
-    check(
-      'one page draws at most ' + PER_PAGE + ' links',
-      rowsOf(r.list._html) === PER_PAGE,
-      rowsOf(r.list._html),
-    );
-    check('there is a pager', r.list._html.includes('nt-pager'));
-    check(
-      'the summary counts every link, not one page',
-      r.el.innerHTML.includes('<b class="share-total">' + total + '</b>'),
-    );
-    r.list.querySelector('[data-pg="next"]').onclick();
-    r.list.querySelector('[data-pg="next"]').onclick();
-    check(
-      'the last page holds the rest',
-      rowsOf(r.list._html) === total - PER_PAGE * 2,
-      rowsOf(r.list._html),
-    );
-    await press(r, '[data-share-edit]');
-    const d = r.dialogs[r.dialogs.length - 1];
-    check(
-      'buttons on page 3 work (they were dead past page 1 before)',
-      !!d && d._html.includes('role="dialog"'),
-    );
-    await d.querySelector('[data-dlg="save"]').onclick();
-    check(
-      'editing a link on page 3 stays on page 3',
-      rowsOf(r.list._html) === total - PER_PAGE * 2 &&
-        /data-pg="next"[^>]*disabled/.test(r.list._html),
-    );
-    r.search.value = 'note-1';
-    r.search.oninput();
-    check(
-      'searching goes back to page 1 of the results',
-      !/data-pg="prev"[^>]*>/.test(r.list._html) ||
-        /data-pg="prev"[^>]*disabled/.test(r.list._html),
-    );
-  }
-
-  // ---- 7. registered everywhere, labels in both languages ----
-  {
-    const ui = fs.readFileSync(path.join(ROOT, 'dashboard', 'ui-actions.js'), 'utf8');
-    const py = fs.readFileSync(path.join(ROOT, 'server', 'ui_targets.py'), 'utf8');
-    check('console.js has an icon for the page', /\n\s*share: ['"][^'"]+['"],/.test(consoleSrc));
-    check(
-      'the router knows the share page',
-      /if \(key === ['"]share['"]\) return renderSharePage\(node\);/.test(consoleSrc),
-    );
-    check('ui-actions.js lists the share page', /"pet", "share"\]/.test(ui));
-    check(
-      'ui_targets.py lists the share page and its spoken name',
-      /"pet", "share",/.test(py) && /"chia se": "share"/.test(py),
-    );
-    const used = new Set(
-      (body.match(/t\(['"](share\.[a-z0-9_.]+)['"]/g) || []).map((x) => x.slice(3, -1)),
-    );
-    for (const k of ['page.share.label', 'page.share.title', 'page.share.sub', 'share.heading'])
-      used.add(k);
-    const missing = [...used].filter((k) => typeof vi[k] !== 'string' || typeof en[k] !== 'string');
-    check(
-      'every label the page uses exists in BOTH languages (' + used.size + ' keys)',
-      missing.length === 0,
-      missing.join(', '),
-    );
-  }
-
-  console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nAll OK');
-  process.exit(fails.length ? 1 : 0);
-})();
+async function main() {
+  await drawsEveryPart();
+  await emptyAndOffline();
+  await revokeAsksFirst();
+  await editDialog();
+  await qrDialog();
+  await searchFilterSort();
+  await paging();
+  registeredEverywhere();
+  console.log(failed.length ? '\nFAIL: ' + failed.join(', ') : '\nAll OK');
+  process.exit(failed.length ? 1 : 0);
+}
+main();

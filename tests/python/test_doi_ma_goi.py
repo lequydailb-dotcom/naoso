@@ -239,7 +239,7 @@ check(
 src = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
     'route danh mục: ẩn thẻ mã cũ và đánh dấu thẻ mới đã cài',
-    'bi_thay' in src and 'replaces_installed' in src,
+    'replaced_ids' in src and 'replaces_installed' in src,
 )
 man = packs.ma_thay_the({'replaces': ['naota.a', 'naota.a', '../x', 'naota.self', 3]}, 'naota.self')
 check('ma_thay_the: bỏ trùng, bỏ mã sai, bỏ chính nó', man == ['naota.a', '3'], man)

@@ -1,56 +1,67 @@
-/* The repo chip and the repo list, run against the REAL github-connect.js with a small fake page.
+/* Repo chip and repo picker, exercised on the real dashboard/github-connect.js inside a tiny fake DOM.
 
-       node tests/js/test_github_repo_picker.js
+   Run: node tests/js/test_github_repo_picker.js
 
-From a user's report: a clear X on the chat chip and in the picker, and harder to pick the wrong repo.
-
-What went wrong before: every tick sent the chat's WHOLE repo list. A repo holding unsaved work could not come off, the
-server refused the request as a whole, and the picker put every tick back, the repo just added included. Nothing on
-screen let the person remove that repo anyway. Covered here:
-  1. A tap adds ONE repo (`add=`), an X removes ONE (`/detach`); the whole list is never sent again.
-  2. A refused removal keeps the repo that was just added, and asks on that row: keep it, or remove it anyway (force).
-  3. A chosen row does nothing when tapped: only its X removes it.
-  4. The chip under the composer has an X; on a repo with unsaved work it opens the list on that question.
-  5. An empty chat holds its picks until the first message.
+A user asked for a plain X on the chat chip and in the picker, and for a picker that is harder to
+misuse. The old picker posted the chat's FULL repo list on every tick. When one repo still had
+unsaved work the server rejected that whole list, the picker reverted every tick (the new repo
+too), and there was no way on screen to drop the risky repo regardless. This file pins down:
+  1. one tap attaches a single repo (`add=`) and one X detaches a single repo (`/detach`), never the full list;
+  2. a rejected detach leaves the freshly added repo alone and asks on that row whether to keep or force it;
+  3. tapping an already chosen row is a no-op, only its X detaches;
+  4. the composer chip carries an X, and on a risky repo that X opens the picker on the question;
+  5. a chat without a session keeps its picks locally until the first message is sent.
 */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const ROOT = path.join(__dirname, '../..');
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard/github-connect.js'), 'utf8');
-const gh = require(path.join(ROOT, 'dashboard/github-connect.js'));
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/vi.json'), 'utf8'));
-const en = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra ? '  ' + extra : ''));
-  if (!cond) fails.push(name);
-}
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const settle = async () => {
-  for (let i = 0; i < 12; i++) await tick();
-};
 
-// ---- pure helpers ----
+const ROOT = path.join(__dirname, '../..');
+const readText = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const SRC = readText('dashboard/github-connect.js');
+const gh = require(path.join(ROOT, 'dashboard/github-connect.js'));
+const vi = JSON.parse(readText('dashboard/i18n/vi.json'));
+const en = JSON.parse(readText('dashboard/i18n/en.json'));
+
+const failed = [];
+function check(label, passed, detail) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + (!passed && detail ? '  ' + detail : ''));
+  if (!passed) failed.push(label);
+}
+
+/* Let queued promise chains (fake fetch -> json -> render) run to the end. */
+async function settle() {
+  for (let round = 0; round < 12; round += 1) {
+    await new Promise((done) => setTimeout(done, 0));
+  }
+}
+
+const countMatches = (html, re) => (html.match(re) || []).length;
+
+// Pure helpers first: no page needed.
+const dirtyAsk = gh.askSpec({ risk: 'dirty' });
 check(
   'unsaved edits: the question says they are deleted, the button says so too',
-  gh.askSpec({ risk: 'dirty' }).text === 'gh.ask_dirty' &&
-    gh.askSpec({ risk: 'dirty' }).go === 'gh.ask_drop',
+  dirtyAsk.text === 'gh.ask_dirty' && dirtyAsk.go === 'gh.ask_drop',
 );
+const unpushedAsk = gh.askSpec({ risk: 'unpushed', count: 3 });
 check(
   'unpushed commits: another question, with their count',
-  gh.askSpec({ risk: 'unpushed', count: 3 }).text === 'gh.ask_unpushed' &&
-    gh.askSpec({ risk: 'unpushed', count: 3 }).n === 3 &&
+  unpushedAsk.text === 'gh.ask_unpushed' &&
+    unpushedAsk.n === 3 &&
     gh.askSpec({ risk: 'unpushed' }).go === 'gh.ask_go',
 );
+const singleLabel = gh.removeLabel(['a/x']);
+const multiLabel = gh.removeLabel(['a/x', 'a/y']);
 check(
   "the chip's X names one repo, or counts several",
-  gh.removeLabel(['a/x']).key === 'gh.remove_chat' &&
-    gh.removeLabel(['a/x']).vars.name === 'a/x' &&
-    gh.removeLabel(['a/x', 'a/y']).key === 'gh.remove_all' &&
-    gh.removeLabel(['a/x', 'a/y']).vars.n === 2,
+  singleLabel.key === 'gh.remove_chat' &&
+    singleLabel.vars.name === 'a/x' &&
+    multiLabel.key === 'gh.remove_all' &&
+    multiLabel.vars.n === 2,
 );
-[
+
+const PICKER_TEXT_KEYS = [
   'gh.remove_one',
   'gh.remove_chat',
   'gh.remove_all',
@@ -62,19 +73,34 @@ check(
   'gh.ask_keep',
   'gh.ask_drop',
   'gh.ask_go',
-].forEach((k) => {
+];
+const fitsOutsideInfo = (text) => !!text && text.length <= 100;
+for (const key of PICKER_TEXT_KEYS) {
   check(
-    'text ' + k + ' in vi and en, short enough to stand outside an (i)',
-    !!vi[k] && !!en[k] && vi[k].length <= 100 && en[k].length <= 100,
+    'text ' + key + ' in vi and en, short enough to stand outside an (i)',
+    fitsOutsideInfo(vi[key]) && fitsOutsideInfo(en[key]),
   );
-});
+}
 
-// ---- a fake page around the real script ----
-function makeEnv(o) {
-  o = o || {};
-  const elems = {};
-  function el(id) {
-    const e = {
+/* A class list good enough for toggle/contains. */
+function fakeClassList() {
+  const names = new Set();
+  return {
+    set: names,
+    add: (name) => names.add(name),
+    remove: (name) => names.delete(name),
+    toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+    contains: (name) => names.has(name),
+  };
+}
+
+/* Builds the fake server and fake page, loads the script, and returns a handle to drive it. */
+function buildPage(options) {
+  const opts = options || {};
+  const registry = {};
+
+  function makeNode(id) {
+    const node = {
       id: id || '',
       children: [],
       attrs: {},
@@ -83,419 +109,433 @@ function makeEnv(o) {
       className: '',
       parentElement: null,
       handlers: {},
-      classList: {
-        set: new Set(),
-        add(c) {
-          this.set.add(c);
-        },
-        remove(c) {
-          this.set.delete(c);
-        },
-        toggle(c, on) {
-          on ? this.set.add(c) : this.set.delete(c);
-        },
-        contains(c) {
-          return this.set.has(c);
-        },
+      classList: fakeClassList(),
+      setAttribute(name, value) {
+        node.attrs[name] = value;
       },
-      setAttribute(k, v) {
-        this.attrs[k] = v;
-      },
-      getAttribute(k) {
-        return this.attrs[k];
-      },
-      addEventListener(t, fn) {
-        this.handlers[t] = fn;
+      getAttribute: (name) => node.attrs[name],
+      addEventListener(type, handler) {
+        node.handlers[type] = handler;
       },
       remove() {
-        if (this.parentElement) {
-          const a = this.parentElement.children;
-          a.splice(a.indexOf(this), 1);
-          this.parentElement = null;
+        const parent = node.parentElement;
+        if (parent) {
+          parent.children.splice(parent.children.indexOf(node), 1);
+          node.parentElement = null;
         }
-        delete elems[this.id];
+        delete registry[node.id];
       },
-      appendChild(node) {
-        if (node.parentElement) node.remove();
-        this.children.push(node);
-        node.parentElement = this;
-        elems[node.id] = node;
+      appendChild(child) {
+        if (child.parentElement) child.remove();
+        node.children.push(child);
+        child.parentElement = node;
+        registry[child.id] = child;
       },
       get nextElementSibling() {
-        const a = this.parentElement ? this.parentElement.children : [];
-        return a[a.indexOf(this) + 1] || null;
+        const siblings = node.parentElement ? node.parentElement.children : [];
+        return siblings[siblings.indexOf(node) + 1] || null;
       },
     };
-    if (id) elems[id] = e;
-    return e;
+    if (id) registry[id] = node;
+    return node;
   }
-  const host = el('cpCtx');
-  host.hidden = true;
-  // The fake server: which repos the chat has, and which of them hold unsaved work.
-  const env = {
-    sid: o.sid || '',
-    attached: (o.attached || []).slice(),
-    dirty: o.dirty || {},
+
+  const contextHost = makeNode('cpCtx');
+  contextHost.hidden = true;
+
+  // Server state: the repos attached to the chat, and which of them would lose work on detach.
+  const page = {
+    sid: opts.sid || '',
+    attached: (opts.attached || []).slice(),
+    dirty: opts.dirty || {},
     calls: [],
     opened: [],
     notes: [],
-    host,
+    host: contextHost,
   };
-  const view = () => ({
+
+  const sessionView = () => ({
     ok: true,
-    repos: env.attached.map((n) => ({ full_name: n, default_branch: 'main', base_branch: 'main' })),
+    repos: page.attached.map((name) => ({
+      full_name: name,
+      default_branch: 'main',
+      base_branch: 'main',
+    })),
     icon: null,
   });
-  const win = {
-    t: (k, v) => k + (v ? JSON.stringify(v) : ''),
-    NaotaSessions: { brain: () => 'brain', current: () => env.sid },
+
+  function detach(form) {
+    const risk = page.dirty[form.full_name];
+    if (risk && form.force !== '1') {
+      return {
+        ok: false,
+        error: 'refused',
+        code: 'work_at_risk',
+        full_name: form.full_name,
+        risk,
+        count: 2,
+      };
+    }
+    page.attached = page.attached.filter((name) => name !== form.full_name);
+    return { ok: true, detached: true };
+  }
+
+  function saveRepos(form) {
+    if (!form.add) {
+      page.attached = String(form.repos || '')
+        .split(',')
+        .filter(Boolean);
+    } else if (!page.attached.includes(form.add)) {
+      page.attached.push(form.add);
+    }
+    return sessionView();
+  }
+
+  function answer(url, form) {
+    if (/\/github\/status/.test(url)) return { ok: true, connected: true, source: 'token' };
+    if (/\/github\/repos\?/.test(url)) {
+      const items = (opts.remote || []).map((name) => ({ full_name: name, cloned: true }));
+      return { ok: true, items };
+    }
+    if (/\/detach$/.test(url)) return detach(form);
+    if (/\/repos$/.test(url)) return saveRepos(form);
+    if (/\/github\/session\//.test(url)) return sessionView();
+    return { ok: true };
+  }
+
+  const fakeWindow = {
+    t: (key, vars) => key + (vars ? JSON.stringify(vars) : ''),
+    NaotaSessions: { brain: () => 'brain', current: () => page.sid },
     NaotaComposerMenu: {
-      register(it) {
-        env.item = it;
+      register(item) {
+        page.item = item;
       },
       openItem(id) {
-        env.opened.push(id);
+        page.opened.push(id);
       },
     },
     NaotaAttach: {
-      note(s) {
-        env.notes.push(s);
+      note(text) {
+        page.notes.push(text);
       },
     },
     matchMedia: () => ({ matches: false }),
     addEventListener() {},
     dispatchEvent() {},
   };
-  const ctx = {
-    window: win,
+
+  function FakeFormData() {
+    this.data = {};
+    this.append = (name, value) => {
+      this.data[name] = value;
+    };
+  }
+  function FakeCustomEvent(type, init) {
+    this.type = type;
+    this.detail = init && init.detail;
+  }
+
+  const sandbox = {
+    window: fakeWindow,
     document: {
       readyState: 'complete',
       hidden: false,
-      getElementById: (id) => elems[id] || null,
-      createElement: () => el(''),
+      getElementById: (id) => registry[id] || null,
+      createElement: () => makeNode(''),
       addEventListener() {},
       removeEventListener() {},
     },
-    CustomEvent: function (type, d) {
-      this.type = type;
-      this.detail = d && d.detail;
-    },
-    FormData: function () {
-      this.data = {};
-      this.append = (k, v) => {
-        this.data[k] = v;
-      };
-    },
-    fetch: (url, opt) => {
-      const body = (opt && opt.body && opt.body.data) || null;
-      env.calls.push({ url, body });
-      let out = { ok: true };
-      if (/\/github\/status/.test(url)) out = { ok: true, connected: true, source: 'token' };
-      else if (/\/github\/repos\?/.test(url))
-        out = { ok: true, items: (o.remote || []).map((n) => ({ full_name: n, cloned: true })) };
-      else if (/\/detach$/.test(url)) {
-        if (env.dirty[body.full_name] && body.force !== '1') {
-          out = {
-            ok: false,
-            error: 'refused',
-            code: 'work_at_risk',
-            full_name: body.full_name,
-            risk: env.dirty[body.full_name],
-            count: 2,
-          };
-        } else {
-          env.attached = env.attached.filter((x) => x !== body.full_name);
-          out = { ok: true, detached: true };
-        }
-      } else if (/\/repos$/.test(url)) {
-        if (body.add) {
-          if (env.attached.indexOf(body.add) < 0) env.attached.push(body.add);
-        } else
-          env.attached = String(body.repos || '')
-            .split(',')
-            .filter(Boolean);
-        out = view();
-      } else if (/\/github\/session\//.test(url)) out = view();
-      return Promise.resolve({ json: () => Promise.resolve(out) });
+    CustomEvent: FakeCustomEvent,
+    FormData: FakeFormData,
+    fetch(url, init) {
+      const form = (init && init.body && init.body.data) || null;
+      page.calls.push({ url, body: form });
+      const reply = answer(url, form);
+      return Promise.resolve({ json: () => Promise.resolve(reply) });
     },
     setTimeout,
     clearTimeout,
     setInterval() {},
     console,
   };
-  vm.createContext(ctx);
-  vm.runInContext(SRC, ctx);
-  env.api = win.NaotaGithubRepos;
-  env.chip = () => elems.ghChip || null;
-  env.chipHtml = () => (elems.ghChip ? elems.ghChip.innerHTML.replace(/&quot;/g, '"') : '');
-  // A box as the + menu hands one to the panel; `click(attr, i)` is a tap on the element carrying that attribute.
-  env.openPanel = () => {
-    const parts = {
-      '.cp-search': {
-        value: '',
-        focused: false,
-        focus() {
-          this.focused = true;
-        },
-        addEventListener() {},
+  vm.createContext(sandbox);
+  vm.runInContext(SRC, sandbox);
+
+  page.api = fakeWindow.NaotaGithubRepos;
+  page.chip = () => registry.ghChip || null;
+  page.chipHtml = () => (registry.ghChip ? registry.ghChip.innerHTML.replace(/&quot;/g, '"') : '');
+  page.posts = () => page.calls.filter((call) => call.body);
+  page.clickChip = (selector) =>
+    page.chip().handlers.click({
+      stopPropagation() {},
+      target: { closest: (asked) => (asked === selector ? {} : null) },
+    });
+
+  // Opens the panel the way the + menu does. `tap(attr, i)` clicks the element that carries `attr`.
+  page.openPanel = () => {
+    const search = {
+      value: '',
+      focused: false,
+      focus() {
+        search.focused = true;
       },
-      '.cp-results': {
-        innerHTML: '',
-        handlers: {},
-        addEventListener(t, fn) {
-          this.handlers[t] = fn;
-        },
-      },
-      '.cp-pin-err': { textContent: '' },
+      addEventListener() {},
     };
+    const results = {
+      innerHTML: '',
+      handlers: {},
+      addEventListener(type, handler) {
+        results.handlers[type] = handler;
+      },
+    };
+    const errorLine = { textContent: '' };
+    const known = { '.cp-search': search, '.cp-results': results, '.cp-pin-err': errorLine };
     const stubs = {};
     const box = {
       innerHTML: '',
       isConnected: true,
       parentElement: null,
       addEventListener() {},
-      querySelector(sel) {
-        return parts[sel] || (stubs[sel] = stubs[sel] || { focus() {} });
+      querySelector(selector) {
+        if (known[selector]) return known[selector];
+        if (!stubs[selector]) stubs[selector] = { focus() {} };
+        return stubs[selector];
       },
     };
-    env.item.panel(box, {
+    page.item.panel(box, {
       close() {},
       back() {
-        env.wentBack = true;
+        page.wentBack = true;
       },
       brain: () => 'brain',
     });
-    return {
-      box,
-      out: parts['.cp-results'],
-      err: parts['.cp-pin-err'],
-      search: parts['.cp-search'],
-      stubs,
-      click(attr, i) {
-        parts['.cp-results'].handlers.click({
-          target: {
-            closest: (sel) => (sel === '[' + attr + ']' ? { getAttribute: () => String(i) } : null),
-          },
-        });
-      },
-    };
-  };
-  env.clickChip = (cls) =>
-    env
-      .chip()
-      .handlers.click({
-        stopPropagation() {},
-        target: { closest: (sel) => (sel === cls ? {} : null) },
+    const tap = (attr, index) =>
+      results.handlers.click({
+        target: {
+          closest: (selector) =>
+            selector === '[' + attr + ']' ? { getAttribute: () => String(index) } : null,
+        },
       });
-  env.posts = () => env.calls.filter((c) => c.body);
-  return env;
+    return { box, out: results, err: errorLine, search, stubs, click: tap };
+  };
+
+  return page;
 }
 
-(async () => {
-  // ---- 1 and 2. The swap that "jumped back": add the brain repo, then take acme/app off while it holds unsaved work.
-  let e = makeEnv({
+/* Tap inside a panel, then wait for the request and the redraw. */
+async function tapAndSettle(panel, attr, index) {
+  panel.click(attr, index);
+  await settle();
+}
+
+const lastPost = (page) => page.posts().slice(-1)[0];
+
+async function swapWhileDirty() {
+  // Sections 1 to 3: add the brain repo, then try to drop acme/app while it still has unsaved edits.
+  const page = buildPage({
     sid: 's1',
     attached: ['acme/app'],
     dirty: { 'acme/app': 'dirty' },
     remote: ['acme/app', 'loc/brain'],
   });
   await settle();
+  const chip = page.chip();
   check(
     'an open chat with a repo shows the chip with an X',
-    e.chip() &&
-      /class="cp-pin-open"/.test(e.chip().innerHTML) &&
-      /class="cp-pin-x"/.test(e.chip().innerHTML),
-    e.chip() && e.chip().innerHTML.slice(0, 200),
+    chip && /class="cp-pin-open"/.test(chip.innerHTML) && /class="cp-pin-x"/.test(chip.innerHTML),
+    chip && chip.innerHTML.slice(0, 200),
   );
+  check('the chip is a group, not a button holding buttons', !!chip && chip.type === undefined);
   check(
-    'the chip is a group, not a button holding buttons',
-    !!e.chip() && e.chip().type === undefined,
+    'the X says what it removes',
+    /gh\.remove_chat\{"name":"acme\/app"\}/.test(page.chipHtml()),
   );
-  check('the X says what it removes', /gh\.remove_chat\{"name":"acme\/app"\}/.test(e.chipHtml()));
 
-  let p = e.openPanel();
+  const panel = page.openPanel();
   await settle();
-  // Repos are attached, so the panel opens on the short menu; "Change repo" leads to the list.
+  // With something attached the panel starts on its short menu; the repo list sits behind "Change repo".
   check(
     'with repos attached the panel opens on the short menu',
-    /data-gh-go="repos"/.test(p.box.innerHTML),
+    /data-gh-go="repos"/.test(panel.box.innerHTML),
   );
-  p.stubs['[data-gh-go="repos"]'].onclick();
+  panel.stubs['[data-gh-go="repos"]'].onclick();
   await settle();
+  const listHtml = () => panel.out.innerHTML;
   check(
     'a chosen repo is a plain row with an X, not a button that toggles',
-    /<div class="gh-sel"><div class="cp-mi gh-repo gh-on">/.test(p.out.innerHTML) &&
-      /class="gh-row-x" data-gh-x="0"/.test(p.out.innerHTML),
-    p.out.innerHTML.slice(0, 300),
+    /<div class="gh-sel"><div class="cp-mi gh-repo gh-on">/.test(listHtml()) &&
+      /class="gh-row-x" data-gh-x="0"/.test(listHtml()),
+    listHtml().slice(0, 300),
   );
   check(
     'any other repo is one tap to add, marked with a +',
-    /<button type="button" class="cp-mi gh-repo" data-gh-i="1"/.test(p.out.innerHTML) &&
-      /class="gh-add"/.test(p.out.innerHTML),
+    /<button type="button" class="cp-mi gh-repo" data-gh-i="1"/.test(listHtml()) &&
+      /class="gh-add"/.test(listHtml()),
   );
   check(
     'the old tick is gone from the repo list',
-    !/gh-tick/.test(p.out.innerHTML) && !/aria-selected/.test(p.out.innerHTML),
+    !/gh-tick/.test(listHtml()) && !/aria-selected/.test(listHtml()),
   );
 
-  // 3. A tap on the chosen row itself (not on its X) changes nothing.
-  const before = e.posts().length;
-  p.click('data-nothing', 0);
-  await settle();
+  // Section 3: tapping the chosen row's body (anything but its X) must not send anything.
+  const postsBefore = page.posts().length;
+  await tapAndSettle(panel, 'data-nothing', 0);
   check(
     'a tap on a chosen row does nothing: only its X removes it',
-    e.posts().length === before && e.attached.join() === 'acme/app',
+    page.posts().length === postsBefore && page.attached.join() === 'acme/app',
   );
 
-  p.click('data-gh-i', 1);
-  await settle();
-  const addCall = e.posts().slice(-1)[0];
+  await tapAndSettle(panel, 'data-gh-i', 1);
+  const addPost = lastPost(page);
   check(
     'a tap adds ONE repo: the request names it and leaves the rest alone',
-    /\/github\/session\/s1\/repos$/.test(addCall.url) &&
-      addCall.body.add === 'loc/brain' &&
-      addCall.body.repos === undefined,
-    JSON.stringify(addCall),
+    /\/github\/session\/s1\/repos$/.test(addPost.url) &&
+      addPost.body.add === 'loc/brain' &&
+      addPost.body.repos === undefined,
+    JSON.stringify(addPost),
   );
   check(
     'both repos are on the chat now',
-    e.attached.join() === 'acme/app,loc/brain' &&
-      (p.out.innerHTML.match(/class="gh-row-x"/g) || []).length === 2,
+    page.attached.join() === 'acme/app,loc/brain' &&
+      countMatches(listHtml(), /class="gh-row-x"/g) === 2,
   );
 
-  p.click('data-gh-x', 0);
-  await settle();
-  const rm = e.posts().slice(-1)[0];
+  await tapAndSettle(panel, 'data-gh-x', 0);
+  const detachPost = lastPost(page);
   check(
     'the X removes ONE repo through /detach, without force',
-    /\/github\/session\/s1\/detach$/.test(rm.url) &&
-      rm.body.full_name === 'acme/app' &&
-      rm.body.force === '',
-    JSON.stringify(rm),
+    /\/github\/session\/s1\/detach$/.test(detachPost.url) &&
+      detachPost.body.full_name === 'acme/app' &&
+      detachPost.body.force === '',
+    JSON.stringify(detachPost),
   );
   check(
     'a refused removal keeps the repo that was just added (no more jumping back)',
-    e.attached.join() === 'acme/app,loc/brain' &&
-      /loc<\/span>|loc ·/.test(p.out.innerHTML) &&
-      (p.out.innerHTML.match(/class="gh-row-x"/g) || []).length === 2,
+    page.attached.join() === 'acme/app,loc/brain' &&
+      /loc<\/span>|loc ·/.test(listHtml()) &&
+      countMatches(listHtml(), /class="gh-row-x"/g) === 2,
   );
   check(
     'the row asks: keep it, or remove it and delete the changes',
-    /class="gh-sel is-asking"/.test(p.out.innerHTML) &&
-      /gh\.ask_dirty/.test(p.out.innerHTML) &&
-      /data-gh-keep="1"/.test(p.out.innerHTML) &&
-      /data-gh-force="0"[^>]*>gh\.ask_drop/.test(p.out.innerHTML),
-    p.out.innerHTML.slice(0, 600),
+    /class="gh-sel is-asking"/.test(listHtml()) &&
+      /gh\.ask_dirty/.test(listHtml()) &&
+      /data-gh-keep="1"/.test(listHtml()) &&
+      /data-gh-force="0"[^>]*>gh\.ask_drop/.test(listHtml()),
+    listHtml().slice(0, 600),
   );
-  check('no raw server sentence or path under the list', p.err.textContent === '');
-  check('the whole list is never sent', !e.posts().some((c) => c.body.repos !== undefined));
+  check('no raw server sentence or path under the list', panel.err.textContent === '');
+  check(
+    'the whole list is never sent',
+    !page.posts().some((call) => call.body.repos !== undefined),
+  );
 
-  p.click('data-gh-keep', 1);
-  await settle();
+  await tapAndSettle(panel, 'data-gh-keep', 1);
   check(
     'Keep it closes the question and changes nothing',
-    !/gh-ask/.test(p.out.innerHTML) && e.attached.length === 2,
+    !/gh-ask/.test(listHtml()) && page.attached.length === 2,
   );
 
-  p.click('data-gh-x', 0);
-  await settle();
-  p.click('data-gh-force', 0);
-  await settle();
-  const forced = e.posts().slice(-1)[0];
+  await tapAndSettle(panel, 'data-gh-x', 0);
+  await tapAndSettle(panel, 'data-gh-force', 0);
+  const forcedPost = lastPost(page);
   check(
     'Remove anyway sends force',
-    /\/detach$/.test(forced.url) &&
-      forced.body.force === '1' &&
-      forced.body.full_name === 'acme/app',
+    /\/detach$/.test(forcedPost.url) &&
+      forcedPost.body.force === '1' &&
+      forcedPost.body.full_name === 'acme/app',
   );
   check(
     'the chat ends on the brain repo alone',
-    e.attached.join() === 'loc/brain' &&
-      /gh\.remove_chat\{"name":"loc\/brain"\}/.test(e.chipHtml()),
+    page.attached.join() === 'loc/brain' &&
+      /gh\.remove_chat\{"name":"loc\/brain"\}/.test(page.chipHtml()),
   );
+}
 
-  // ---- 4. The chip's own X.
-  e = makeEnv({ sid: 's2', attached: ['a/clean'], remote: ['a/clean'] });
+async function chipCloseButton() {
+  // Section 4: the X on the composer chip itself.
+  let page = buildPage({ sid: 's2', attached: ['a/clean'], remote: ['a/clean'] });
   await settle();
-  e.clickChip('.cp-pin-x');
+  page.clickChip('.cp-pin-x');
   await settle();
   check(
     "the chip's X takes a clean repo off in one tap, and the chip goes",
-    e.attached.length === 0 && !e.chip() && e.host.hidden === true,
+    page.attached.length === 0 && !page.chip() && page.host.hidden === true,
   );
-  check('it does not open the panel for that', e.opened.length === 0);
+  check('it does not open the panel for that', page.opened.length === 0);
 
-  e = makeEnv({
+  page = buildPage({
     sid: 's3',
     attached: ['a/clean', 'acme/app'],
     dirty: { 'acme/app': 'unpushed' },
     remote: ['a/clean', 'acme/app'],
   });
   await settle();
-  check('several repos: the X counts them', /gh\.remove_all\{"n":2\}/.test(e.chipHtml()));
-  e.clickChip('.cp-pin-x');
+  check('several repos: the X counts them', /gh\.remove_all\{"n":2\}/.test(page.chipHtml()));
+  page.clickChip('.cp-pin-x');
   await settle();
   check(
     "the chip's X on a repo with unsaved work keeps it and opens the picker",
-    e.attached.join() === 'acme/app' && e.opened.join() === 'github',
+    page.attached.join() === 'acme/app' && page.opened.join() === 'github',
   );
-  p = e.openPanel();
+  const firstOpen = page.openPanel();
   await settle();
+  const html = firstOpen.out.innerHTML;
   check(
     "the picker opens straight on the list, on that repo's question, without raising the keyboard",
-    /class="gh-sel is-asking"/.test(p.out.innerHTML) &&
-      /gh\.ask_unpushed\{&quot;n&quot;:2\}/.test(p.out.innerHTML) &&
-      /gh\.ask_go/.test(p.out.innerHTML) &&
-      p.search.focused === false,
-    p.out.innerHTML.slice(0, 400),
+    /class="gh-sel is-asking"/.test(html) &&
+      /gh\.ask_unpushed\{&quot;n&quot;:2\}/.test(html) &&
+      /gh\.ask_go/.test(html) &&
+      firstOpen.search.focused === false,
+    html.slice(0, 400),
   );
-  const p2 = e.openPanel();
+  const secondOpen = page.openPanel();
   await settle();
   check(
     'the question is asked once: the next opening is the short menu again',
-    /data-gh-go="repos"/.test(p2.box.innerHTML),
+    /data-gh-go="repos"/.test(secondOpen.box.innerHTML),
   );
 
-  e.clickChip('.cp-pin-open');
-  check('the name of the chip opens the panel', e.opened.slice(-1)[0] === 'github');
+  page.clickChip('.cp-pin-open');
+  check('the name of the chip opens the panel', page.opened.slice(-1)[0] === 'github');
+}
 
-  // ---- 5. An empty chat: picks are held, nothing is sent.
-  e = makeEnv({ sid: '', remote: ['a/x', 'a/y'] });
+async function chatWithoutSession() {
+  // Section 5: no session yet, so picks stay on the page and nothing reaches the server.
+  const page = buildPage({ sid: '', remote: ['a/x', 'a/y'] });
   await settle();
-  p = e.openPanel();
+  const panel = page.openPanel();
   await settle();
   check(
     'no repo yet: the panel opens on the list',
-    /data-gh-i="0"/.test(p.out.innerHTML) && p.search.focused === true,
+    /data-gh-i="0"/.test(panel.out.innerHTML) && panel.search.focused === true,
   );
-  p.click('data-gh-i', 0);
-  await settle();
-  p.click('data-gh-i', 1);
-  await settle();
+  await tapAndSettle(panel, 'data-gh-i', 0);
+  await tapAndSettle(panel, 'data-gh-i', 1);
   check(
     'picks on an empty chat are held: chip shows, no request sent',
-    e.posts().length === 0 && /x \+1/.test(e.chip().innerHTML),
-    e.chip() && e.chip().innerHTML.slice(0, 200),
+    page.posts().length === 0 && /x \+1/.test(page.chip().innerHTML),
+    page.chip() && page.chip().innerHTML.slice(0, 200),
   );
-  p.click('data-gh-x', 0);
-  await settle();
+  await tapAndSettle(panel, 'data-gh-x', 0);
   check(
     'an X on an empty chat drops the held pick',
-    e.posts().length === 0 && /<span>y<\/span>/.test(e.chip().innerHTML),
+    page.posts().length === 0 && /<span>y<\/span>/.test(page.chip().innerHTML),
   );
-  e.sid = 'new1';
-  await e.api.claimPending('new1');
+  page.sid = 'new1';
+  await page.api.claimPending('new1');
   await settle();
-  const claim = e.posts()[0];
+  const claimPost = page.posts()[0];
   check(
     'the first message attaches what was held',
-    /\/github\/session\/new1\/repos$/.test(claim.url) &&
-      claim.body.repos === 'a/y' &&
-      e.attached.join() === 'a/y',
+    /\/github\/session\/new1\/repos$/.test(claimPost.url) &&
+      claimPost.body.repos === 'a/y' &&
+      page.attached.join() === 'a/y',
   );
+}
 
-  // ---- source canaries for what a fake page cannot show ----
-  const css = fs.readFileSync(path.join(ROOT, 'dashboard/style.css'), 'utf8');
+function sourceCanaries() {
+  // Things the fake DOM cannot render (CSS sizes, the sibling folder chip) are read from source.
+  const css = readText('dashboard/style.css');
   check(
     'the row X is a bordered round button, 44px on a touch screen',
     /\.gh-row-x \{[^}]*border: 1px solid var\(--border\)/.test(css) &&
@@ -507,6 +547,7 @@ function makeEnv(o) {
     "the question's buttons are 44px tall",
     /\.gh-ask-keep, \.gh-ask-go \{[^}]*min-height: 44px/.test(css),
   );
+  const folderChip = readText('dashboard/composer-folder.js');
   check(
     'the folder chip next to it has the same X',
     (() => {
@@ -514,19 +555,28 @@ function makeEnv(o) {
       return (
         /class="cp-pin-open"/.test(cf) &&
         /class="cp-pin-x"/.test(cf) &&
-        /closest\("\.cp-pin-x"\)\) \{\s*pin\(""\)/.test(cf)
+        /closest\('\.cp-pin-x'\)\) \{\s*unpinFromChip\(\)/.test(cf) &&
+        /const unpinFromChip = \(\) => \{\s*pin\(''\)/.test(cf)
       );
     })(),
   );
   check('no em dash in the script', SRC.indexOf(String.fromCharCode(0x2014)) < 0);
+}
 
-  if (fails.length) {
-    console.log('\nFAIL - test_github_repo_picker: ' + fails.length + ': ' + fails.join(', '));
+async function main() {
+  await swapWhileDirty();
+  await chipCloseButton();
+  await chatWithoutSession();
+  sourceCanaries();
+  if (failed.length) {
+    console.log('\nFAIL - test_github_repo_picker: ' + failed.length + ': ' + failed.join(', '));
     process.exit(1);
   }
   console.log('\nOK - test_github_repo_picker: all pass');
   process.exit(0);
-})().catch((err) => {
+}
+
+main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

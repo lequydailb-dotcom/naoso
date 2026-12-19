@@ -133,7 +133,7 @@ for (const lang of ['vi', 'en']) {
 const js = fs.readFileSync(path.join(__dirname, '../../dashboard/webhooks.js'), 'utf8');
 check(
   'retry asks first (it may repeat an outside effect)',
-  /confirm\(tw\("wh\.retry_confirm"\)\)/.test(js),
+  /confirm\(tw\('wh\.retry_confirm'\)\)/.test(js),
 );
 check(
   'older runs come from the paged event API with the cursor',

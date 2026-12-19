@@ -92,26 +92,26 @@ check('nhat ky run cua agent co dong', runs and 'viết giúp' in runs[0].read_t
 
 # Canh mã: _do_turn rẽ theo persona ở các chỗ chọn prompt
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
-than = src[src.index('async def _do_turn(') : src.index('async def run_turn(')]
-check('_do_turn doc persona tu phien', '_persona = workflow_chat.persona_cua_phien(_row0)' in than)
+than = src[src.index('class _TurnFrames:') : src.index('async def run_turn(')]
+check('_do_turn doc persona tu phien', 't.persona = workflow_chat.persona_cua_phien(t.row)' in than)
 check(
     '_legacy_system_prompt dung prompt tro ly',
-    '_agent_chat_prompt(brain, _persona[1], conv_sid=conv_sid, skill_served=skill_served)' in than,
+    '_agent_chat_prompt(self.brain, slug, conv_sid=self.sid, skill_served=skill_served)' in than,
 )
 check(
     '_subscription_system_prompt bo qua nen ngu canh khi co persona',
     re.search(
-        r'def _subscription_system_prompt\(.*?\):\s*\"\"\".*?\"\"\"\s*if _persona:\s*return _legacy_system_prompt\(\), None',
+        r'def subscription_prompt\(.*?\):\s*\"\"\".*?\"\"\"\s*if self\.persona:\s*return self\.legacy_prompt\(\), None',
         than,
         re.S,
     )
     is not None,
 )
-check('nhanh phase8 API khong dung plan khi co persona', 'action == "use" and not _persona' in than)
+check('nhanh phase8 API khong dung plan khi co persona', 'action == "use" and not t.persona' in than)
 # The call also passes `react_out` (the emoji the assistant puts on the owner's message).
 check(
     'cuoi luot goi _ket_luot_agent',
-    '_ket_luot_agent(brain, _persona[1], user_message, final_text, conv_sid=conv_sid,' in than,
+    '_ket_luot_agent(t.brain, t.persona[1], t.message, t.answer, conv_sid=t.sid,' in than,
 )
 
 # Fix round 1 - mục 1: bong bóng chat KHÔNG được để lộ dòng NAOTA_LESSON. Mọi nhánh engine
@@ -119,7 +119,7 @@ check(
 # lại một khung "response" nữa để ép trình duyệt vẽ lại đúng chữ (xem app.js: data.type ===
 # "response" thay hẳn nội dung bong bóng bằng data.content).
 _m_resend = re.search(
-    r'_ket_luot_agent\(brain, _persona\[1\], user_message, final_text, conv_sid=conv_sid,[^)]*\)(.{0,1600}?)\"type\": \"response\"(.{0,200}?)\}\)\)',
+    r'_ket_luot_agent\(t\.brain, t\.persona\[1\], t\.message, t\.answer, conv_sid=t\.sid,[^)]*\)(.{0,1600}?)\"type\": \"response\"(.{0,200}?)\}\)',
     than,
     re.S,
 )
@@ -140,13 +140,15 @@ check(
 # prompt riêng, bỏ mất hẳn prompt trợ lý cho lượt đó. Cả cụm phải rơi thẳng xuống nhánh Phase 8
 # API/OAuth cuối (đã persona-aware) khi có persona.
 _m_cascade = re.search(
-    r'elif \(kind == "api" and api_key\) or kind == "oauth":(.*?)# ===== API/OAuth: Phase 8',
+    r'async def _turn_lane_api\(t\):(.*?)await _api_full_turn\(t\)',
     than,
     re.S,
 )
 check(
     'cascade api-key ton tai va bi gate boi not _persona',
-    _m_cascade is not None and 'and not _persona' in _m_cascade.group(1),
+    _m_cascade is not None and 'and not t.persona' in _m_cascade.group(1)
+    and 'canaries and await _api_write_gate(t)' in _m_cascade.group(1)
+    and 'canaries and await _api_read_gate(' in _m_cascade.group(1),
 )
 
 print('\nFAIL:' if fails else '\nOK - agent_chat_prompt', fails or '')

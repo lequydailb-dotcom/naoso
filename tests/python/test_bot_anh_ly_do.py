@@ -104,11 +104,12 @@ check(
 # cả hai ca giờ mượn mắt bộ não khác trước (test_bot_mat_muon.py), cảnh báo vẫn ghi khi không ai xem hộ được.
 check(
     'bộ não không nhận ảnh: cả hai đường trả lời mượn mắt, ghi cảnh báo khi không ai xem hộ',
-    MAIN.count('_anh_khong_gui_duoc(prov))') == 2,
+    '_anh_khong_gui_duoc(prov), clock=clock)' in MAIN and MAIN.count('await _bot_prepare_photos(') == 2,
 )
 check(
     'model từ chối ảnh: cả hai đường trả lời ghi LỖI GỐC vào cảnh báo',
-    MAIN.count('không nhận ảnh (lỗi gốc: {goc}).') == 2,
+    'không nhận ảnh (lỗi gốc: {root_error}).' in MAIN
+    and MAIN.count('await _bot_describe_refused_photos(') == 2,
 )
 
 import main  # noqa: E402

@@ -751,9 +751,9 @@ def test_acp_args_carry_the_permission_flags_and_no_model(monkeypatch):
 
 def test_main_relays_the_thinking():
     src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-    start = src.index('elif prov == "antigravity-cli":')
-    branch = src[start : src.index('elif prov == "openai-oauth":', start)]
-    assert 'elif et == "thinking":' in branch
+    start = src.index('async def _turn_lane_antigravity(t):')
+    branch = src[start : src.index('async def _codex_heal_model(', start)]
+    assert 'elif kind == "thinking":' in branch
     assert '{"type": "thinking", "content": ev["content"]}' in branch
 
 

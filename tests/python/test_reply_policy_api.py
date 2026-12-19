@@ -382,16 +382,20 @@ py = (SERVER / 'chatbot_reply_policy.py').read_text(encoding='utf-8')
 js = (ROOT / 'dashboard' / 'chatbots-reply-policy.js').read_text(encoding='utf-8')
 codes = set()
 for m in re.finditer(
-    r'(?:silence_code|code) = "([a-z_]+)"|return \(?(?:True|False), "([a-z_]+)"\)?|finish\("silent", "([a-z_]+)"|\("(?:silent)", "([a-z_]+)"',
+    r'(?:silence_code|code) = [\'"]([a-z_]+)[\'"]|return \(?(?:True|False), [\'"]([a-z_]+)[\'"]\)?'
+    r'|conclude\([\'"]silent[\'"], [\'"]([a-z_]+)[\'"]|\([\'"]silent[\'"], [\'"]([a-z_]+)[\'"]',
     py,
 ):
     codes.update(x for x in m.groups() if x)
 codes |= set(
-    re.findall(r'"([a-z_]+)"', re.search(r'_UNTRACKED = frozenset\(\{(.*?)\}\)', py, re.S).group(1))
+    re.findall(
+        r'[\'"]([a-z_]+)[\'"]',
+        re.search(r'_HARD_RULE_CODES = frozenset\(\s*\{(.*?)\}\s*\)', py, re.S).group(1),
+    )
 )
 codes |= {'judge_silent', 'below_threshold'}
 codes -= {'silent', 'reply', 'called'}
-labels = set(re.findall(r'(\w+):\s*\"rp\.code_', js))
+labels = set(re.findall(r'(\w+):\s*["\']rp\.code_', js))
 check('mọi mã im bộ máy phát ra đều có nhãn ở giao diện', codes <= labels, sorted(codes - labels))
 runtime_codes = set(main.chatbot_runtime._RP_RETRACT_CODES)
 check(

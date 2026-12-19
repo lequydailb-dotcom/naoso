@@ -102,34 +102,34 @@ finally:
 routes = (ROOT / 'server' / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
     'the uninstall plan names every brain and whether one is not the open brain',
-    'plan["vault"]["brain_name"] = ", ".join(w.get("names") or []) or w["name"]' in routes
-    and 'plan["vault"]["other_brain"]' in routes,
+    "vault['brain_name'] = ', '.join(names) or where['name']" in routes
+    and "vault['other_brain']" in routes,
 )
 check(
     'the Store list marks a pack whose items are in another brain, and offers to add it here',
-    'g["items_brain"] = w["name"]' in routes and 'g["add_to_brain"] = True' in routes,
+    "card['items_brain'] = where['name']" in routes and "card['add_to_brain'] = True" in routes,
 )
 check(
     'a pack whose items the user deleted keeps its own state (Install again), not this one',
-    routes.index('g["removed_from_brain"] = True') < routes.index('g["items_brain"] = w["name"]')
-    and '            elif hang:' in routes,
+    routes.index("card['removed_from_brain'] = True") < routes.index("card['items_brain'] = where['name']")
+    and '    elif entry:' in routes,
 )
 
 js = (ROOT / 'dashboard' / 'packs.js').read_text(encoding='utf-8')
 check(
     'the dashboard sends the open brain to both routes',
     js.count('brainQuery(') >= 5
-    and '"/packs/uninstall-plan?id=" + encodeURIComponent(pid) + brainQuery("&")' in js,
+    and "`/packs/uninstall-plan?id=${encodeURIComponent(packId)}${brainQuery('&')}`" in js,
 )
 check(
     'the uninstall confirmation names the brain and warns when it is another one',
-    'tw("store.rm.vault_in", { count: xoa.length, brain: esc(vaultBrain) })' in js
-    and 'tw("store.rm.vault_other")' in js
+    "tw('store.rm.vault_in', { count, brain: escapeHtml(brainName) })" in js
+    and "tw('store.rm.vault_other')" in js
     and 'other_brain' in js,
 )
 check(
     'the card says where the items are',
-    'tw("store.items_other_brain", { brain: esc(g.items_brain) })' in js,
+    "tw('store.items_other_brain', { brain: escapeHtml(pack.items_brain) })" in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

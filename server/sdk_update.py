@@ -1,321 +1,398 @@
-"""Keep the Claude Agent SDK (the Python package Naota drives Claude Code through) current on its own (2026-11-10).
+"""Daily self-update of the Claude Agent SDK, the Python package Naota uses to drive Claude Code.
 
-Claude Code updates itself daily (claude_update.py), but the `claude-agent-sdk` package that talks to it only moved when
-a Naota release changed `requirements.txt`. The two drift apart, and fixes in the SDK (CVE-2026-96620, fixed in 0.2.121,
-is the one that prompted this) waited for somebody to bump a number by hand.
+Added 2026-11-10. Claude Code updates itself every day (claude_update.py), but the
+`claude-agent-sdk` package that speaks to it only changed when a Naota release edited
+`requirements.txt`. The two drifted apart, and SDK fixes (CVE-2026-96620, fixed in 0.2.121, is
+what prompted this) sat waiting for someone to bump a number by hand.
 
-Once a day, on the same switch as the Claude Code update (Models page, or NAOTA_CLAUDE_AUTO_UPDATE=0), this module asks
-PyPI for a newer release and installs it. It is a package from the Internet going into the server's own environment, so
-every step is fenced:
+Once a day, behind the same switch as the Claude Code update (Models page, or
+NAOTA_CLAUDE_AUTO_UPDATE=0), this module asks PyPI for a newer release and installs it. That puts
+a package from the Internet into the server's own environment, so each step has a fence:
 
-- Same series only. The installed `X.Y.*` moves to a newer `X.Y.*`, never to the next minor: that is where the SDK changes
-  its interface. `requirements.txt` carries the same ceiling.
-- Cooled down. A release is taken only COOLDOWN_S after it was uploaded, and never a yanked one or a pre-release, so a
-  bad upload has time to be pulled before any Naota installs it.
-- Nothing else moves. pip runs under a constraints file built from every exact pin of `requirements.txt`; a release that
-  needs a different fastapi or starlette fails to install instead of dragging them along.
-- Proven before it is kept. A fresh Python process imports the new package and builds real engine options through Naota's
-  own `claude_sdk_engine`. If that fails the previous version is installed back and the bad version is remembered, so it
-  is not tried again tomorrow.
+- Same series only. An installed `X.Y.*` may move to a newer `X.Y.*`, never to the next minor,
+  since that is where the SDK changes its interface. `requirements.txt` has the same ceiling.
+- Cooled down. A release qualifies only COOLDOWN_S after its upload, and never when yanked or a
+  pre-release, so a bad upload can be withdrawn before any Naota picks it up.
+- Nothing else moves. pip runs with a constraints file made of every exact pin in
+  `requirements.txt`; a release that wants another fastapi or starlette fails to install
+  instead of pulling them along.
+- Proven before it stays. A fresh Python process imports the new package and builds real engine
+  options through Naota's own `claude_sdk_engine`. On failure the previous version is put back
+  and the bad one is remembered, so it is not retried tomorrow.
 
-The running server keeps the version it imported at start: the new one is used from the next restart, and `status()` says
-so. The Docker image is not updated here (its packages belong to root and arrive with each image), exactly like Claude
-Code itself.
-"""
+The running server keeps the version it imported at start; the new one takes effect at the next
+restart, and `status()` reports that. The Docker image is not touched here (its packages belong
+to root and come with every image), just like Claude Code itself."""
+
 from __future__ import annotations
 
-import importlib.metadata
+import datetime
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
 import time
-import urllib.request
+from contextlib import suppress
+from importlib import invalidate_caches, metadata
 from pathlib import Path
-from typing import Optional
+from subprocess import DEVNULL, TimeoutExpired
+from subprocess import run as run_process
+from tempfile import mkstemp
+from urllib.request import Request, urlopen
 
 import claude_update
-import config as cfgmod
+import config
 import deploy_info
 import localefmt
 import winproc
 
-PACKAGE = "claude-agent-sdk"
-PYPI_URL = "https://pypi.org/pypi/claude-agent-sdk/json"
-PERIOD_S = 24 * 3600
-COOLDOWN_S = 3 * 24 * 3600
-_STATE_FILE = "sdk-update.json"
-_VERSION_RE = re.compile(r"^\d+(\.\d+){1,3}$")       # plain release numbers only: no rc, dev, post or local part
-_REQ_PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?\s*==\s*([A-Za-z0-9_.\-]+)\s*(?:#.*)?$")
-_MAX_BAD = 20
+PACKAGE = 'claude-agent-sdk'
+PYPI_URL = 'https://pypi.org/pypi/claude-agent-sdk/json'
+PERIOD_S = 86400  # one day between two checks
+COOLDOWN_S = 3 * PERIOD_S  # a release must be this old before it is taken
+_STATE_FILE = 'sdk-update.json'
+# Plain release numbers only: no rc, dev, post or local segment.
+_VERSION_RE = re.compile(r'^\d+(\.\d+){1,3}$')
+_PIN_NAME = r'[A-Za-z0-9_.\-]+'
+_REQ_PIN_RE = re.compile(rf'^\s*({_PIN_NAME})(\[[^\]]*\])?\s*==\s*({_PIN_NAME})\s*(?:#.*)?$')
+_MAX_BAD = 20  # failed releases remembered, newest kept
+_LIVE_KEYS = ('installed', 'loaded', 'restart_needed')  # computed on read, never stored
+_PIP_TIMEOUT_S = 900
+_SMOKE_TIMEOUT_S = 180
+_TAIL_CHARS = 300
+_SMOKE_PREFIX = 'SMOKE-OK '
+_SERVER_DIR = Path(__file__).resolve().parent
 
-# What a fresh interpreter must manage with the new package before Naota keeps it: import every name the server uses, then
-# build engine options through Naota's own engine module, the code that will really run on it.
-_SMOKE = r"""
-import sys
-sys.path.insert(0, sys.argv[1])
-import claude_agent_sdk
-from claude_agent_sdk import (ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, tool, create_sdk_mcp_server,
-                              PermissionResultAllow, PermissionResultDeny, AssistantMessage, UserMessage,
-                              SystemMessage, ResultMessage, StreamEvent, TextBlock, ToolUseBlock, ToolResultBlock)
-fields = set(getattr(ClaudeAgentOptions, "__dataclass_fields__", {}))
-missing = sorted({"system_prompt", "cwd", "allowed_tools", "disallowed_tools", "mcp_servers", "permission_mode",
-                  "can_use_tool", "resume", "hooks"} - fields)
-if missing:
-    raise SystemExit("ClaudeAgentOptions lost fields: " + ", ".join(missing))
-import claude_sdk_engine as eng
-if not getattr(eng, "_SDK_OK", False):
-    raise SystemExit("claude_sdk_engine does not accept this SDK")
-opts = eng.ClaudeSDK(system_prompt="smoke", cwd=sys.argv[1], tag="sdk-smoke", allowed_tools=["Read"])._options()
-if opts is None:
-    raise SystemExit("engine built no options")
-print("SMOKE-OK " + claude_agent_sdk.__version__)
-"""
+# What a fresh interpreter has to manage with the new package before Naota keeps it: import
+# every SDK name the server uses, then build engine options through Naota's own engine module,
+# the code that will really run on top of it.
+_SMOKE = """
+from sys import argv, exit, path
+
+server_dir = argv[1]
+path.insert(0, server_dir)
+import claude_agent_sdk as sdk_package
+from claude_agent_sdk import (
+    AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultAllow,
+    PermissionResultDeny, ResultMessage, StreamEvent, SystemMessage, TextBlock, ToolResultBlock,
+    ToolUseBlock, UserMessage, create_sdk_mcp_server, tool,
+)
+
+required = {
+    "allowed_tools", "can_use_tool", "cwd", "disallowed_tools", "hooks", "mcp_servers",
+    "permission_mode", "resume", "system_prompt",
+}
+lost = sorted(required - set(getattr(ClaudeAgentOptions, "__dataclass_fields__", {})))
+if lost:
+    exit("ClaudeAgentOptions lost fields: " + ", ".join(lost))
+
+import claude_sdk_engine
+
+if not getattr(claude_sdk_engine, "_SDK_OK", False):
+    exit("claude_sdk_engine does not accept this SDK")
+engine = claude_sdk_engine.ClaudeSDK(
+    system_prompt="smoke", cwd=server_dir, tag="sdk-smoke", allowed_tools=["Read"]
+)
+if engine._options() is None:
+    exit("engine built no options")
+print(f"SMOKE-OK {sdk_package.__version__}")"""
 
 
-def _state_path() -> Path:
-    return Path(cfgmod.STATE_DIR) / _STATE_FILE
+def _state_file() -> Path:
+    return Path(config.STATE_DIR) / _STATE_FILE
+
+
+def _stored() -> dict:
+    """The saved state file; {} when it is missing, unreadable or empty. May return a non-dict
+    when the file holds some other JSON value."""
+    with suppress(Exception):
+        return json.loads(_state_file().read_text(encoding='utf-8')) or {}
+    return {}
 
 
 def status() -> dict:
-    """The last attempt as stored, plus what is installed and loaded now. Never raises."""
-    try:
-        d = json.loads(_state_path().read_text(encoding="utf-8")) or {}
-    except Exception:  # noqa: BLE001
-        d = {}
-    if not isinstance(d, dict):
-        d = {}
-    d["installed"] = installed()
-    d["loaded"] = loaded()
-    d["restart_needed"] = bool(d["installed"] and d["loaded"] and d["installed"] != d["loaded"])
-    return d
+    """The last stored attempt, plus what is installed on disk and loaded in memory. Never raises."""
+    record = _stored()
+    if not isinstance(record, dict):
+        record = {}
+    on_disk, in_memory = installed(), loaded()
+    record['installed'] = on_disk
+    record['loaded'] = in_memory
+    record['restart_needed'] = bool(on_disk and in_memory and on_disk != in_memory)
+    return record
 
 
-def _save(d: dict) -> None:
-    try:
-        p = _state_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        keep = {k: v for k, v in d.items() if k not in ("installed", "loaded", "restart_needed")}
-        p.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
-    except Exception:  # noqa: BLE001
-        pass
+def _save(record: dict) -> None:
+    durable = {name: value for name, value in record.items() if name not in _LIVE_KEYS}
+    with suppress(Exception):
+        target = _state_file()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        body = json.dumps(durable, ensure_ascii=False, indent=2)
+        target.write_text(body, encoding='utf-8', newline='\n')
 
 
 def installed() -> str:
-    """Version on disk (what the next start will import)."""
-    try:
-        importlib.invalidate_caches()
-        return importlib.metadata.version(PACKAGE)
-    except Exception:  # noqa: BLE001
-        return ""
+    """The version on disk, i.e. what the next start will import."""
+    version = ''
+    with suppress(Exception):
+        invalidate_caches()
+        version = metadata.version(PACKAGE)
+    return version
 
 
 def loaded() -> str:
-    """Version this process imported, "" when the SDK has not been imported yet."""
-    mod = sys.modules.get("claude_agent_sdk")
-    return str(getattr(mod, "__version__", "") or "") if mod else ""
+    """The version this process imported, or "" while the SDK has not been imported."""
+    module = sys.modules.get('claude_agent_sdk')
+    if not module:
+        return ''
+    return str(getattr(module, '__version__', '') or '')
 
 
-def enabled(cfg: Optional[dict] = None) -> bool:
-    """Same switch as the daily Claude Code update: one decision for the owner, one env var for the admin."""
+def enabled(cfg: dict | None = None) -> bool:
+    """Shares the daily Claude Code update switch: one choice for the owner, one env var for ops."""
     return claude_update.bat(cfg)
 
 
-def due(now: Optional[float] = None) -> bool:
-    now = time.time() if now is None else now
-    try:
-        last = float((json.loads(_state_path().read_text(encoding="utf-8")) or {}).get("ts") or 0)
-    except Exception:  # noqa: BLE001
-        last = 0.0
-    return (now - last) >= PERIOD_S
+def due(now: float | None = None) -> bool:
+    moment = time.time() if now is None else now
+    last_run = 0.0
+    with suppress(Exception):
+        last_run = float(_stored().get('ts') or 0)
+    return moment - last_run >= PERIOD_S
 
 
-def _key(v: str) -> tuple:
-    return tuple(int(x) for x in v.split("."))
+def _release_key(version: str) -> tuple[int, ...]:
+    return tuple(map(int, version.split('.')))
 
 
-def pick(current: str, releases: dict, now: Optional[float] = None, bad=(), python=None) -> str:
-    """The version to move to, or "" to stay. Pure: `releases` is the `releases` object of PyPI's JSON."""
-    if not _VERSION_RE.match(current or ""):
-        return ""
-    now = time.time() if now is None else now
-    cur = _key(current)
-    best = ""
-    for v, files in (releases or {}).items():
-        if not _VERSION_RE.match(str(v)) or v in bad or not isinstance(files, list) or not files:
-            continue
-        k = _key(v)
-        if k[:2] != cur[:2] or k <= cur:
-            continue
-        if any(f.get("yanked") for f in files if isinstance(f, dict)):
-            continue
-        newest_upload = max((_upload_ts(f) for f in files if isinstance(f, dict)), default=0.0)
-        if not newest_upload or now - newest_upload < COOLDOWN_S:
-            continue
-        if not _python_ok(files, python):
-            continue
-        if not best or k > _key(best):
-            best = v
-    return best
+def _uploaded_at(file_info: dict) -> float:
+    """Upload time of one release file as a Unix timestamp; 0.0 when absent or unparsable."""
+    stamp = str(file_info.get('upload_time_iso_8601') or file_info.get('upload_time') or '')
+    seconds = 0.0
+    with suppress(ValueError):
+        when = datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')) if stamp else None
+        if when is not None:
+            aware = when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+            seconds = aware.timestamp()
+    return seconds
 
 
-def _upload_ts(f: dict) -> float:
-    raw = str(f.get("upload_time_iso_8601") or f.get("upload_time") or "")
-    if not raw:
-        return 0.0
-    try:
-        from datetime import datetime, timezone
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except ValueError:
-        return 0.0
-
-
-def _python_ok(files: list, python=None) -> bool:
-    py = python or "%d.%d.%d" % sys.version_info[:3]
-    specs = {str(f.get("requires_python") or "") for f in files if isinstance(f, dict)}
-    specs.discard("")
-    if not specs:
-        return True
-    try:
+def _python_fits(files: list, python=None) -> bool:
+    """Whether every `requires_python` the release declares admits the target interpreter."""
+    target = python or '.'.join(str(part) for part in sys.version_info[:3])
+    declared = {str(f.get('requires_python') or '') for f in files if isinstance(f, dict)} - {''}
+    fits = not declared
+    with suppress(Exception):
         from packaging.specifiers import SpecifierSet
-        return all(SpecifierSet(s).contains(py, prereleases=True) for s in specs)
-    except Exception:  # noqa: BLE001
+
+        fits = fits or all(
+            SpecifierSet(spec).contains(target, prereleases=True) for spec in declared
+        )
+    return fits
+
+
+def _eligible(version, files, current: tuple, now: float, bad, python) -> bool:
+    """One release passes every fence: plain number, not marked bad, same series and newer, no
+    yanked file, cooled down, and installable on this Python."""
+    plain = bool(_VERSION_RE.match(str(version)))
+    if not plain or version in bad or not (isinstance(files, list) and files):
         return False
+    candidate = _release_key(version)
+    if candidate[:2] != current[:2] or candidate <= current:
+        return False
+    entries = [f for f in files if isinstance(f, dict)]
+    if any(f.get('yanked') for f in entries):
+        return False
+    uploaded = max(map(_uploaded_at, entries), default=0.0)
+    cooled = bool(uploaded) and now - uploaded >= COOLDOWN_S
+    return cooled and _python_fits(files, python)
 
 
-def _fetch_releases() -> dict:
-    req = urllib.request.Request(PYPI_URL, headers={"Accept": "application/json", "User-Agent": "naota"})
-    with urllib.request.urlopen(req, timeout=30) as r:   # noqa: S310 - fixed https URL, no caller input
-        if r.status != 200:
-            raise OSError(f"PyPI answered {r.status}")
-        data = json.loads(r.read(20_000_000).decode("utf-8"))
-    rel = data.get("releases") if isinstance(data, dict) else None
-    if not isinstance(rel, dict):
-        raise ValueError("PyPI answer has no releases")
-    return rel
+def pick(current: str, releases: dict, now: float | None = None, bad=(), python=None) -> str:
+    """The version to move to, or "" to stay put. Pure: `releases` is the `releases` object of
+    PyPI's JSON answer."""
+    if not _VERSION_RE.match(current or ''):
+        return ''
+    moment = time.time() if now is None else now
+    base = _release_key(current)
+    winners = [
+        version
+        for version, files in (releases or {}).items()
+        if _eligible(version, files, base, moment, bad, python)
+    ]
+    # max() keeps the first of equal keys, like a strict "greater than" scan would.
+    return max(winners, key=_release_key, default='')
+
+
+def _pypi_releases() -> dict:
+    request = Request(PYPI_URL, headers={'Accept': 'application/json', 'User-Agent': 'naota'})
+    with urlopen(request, timeout=30) as reply:  # noqa: S310 - fixed https URL
+        if reply.status != 200:
+            raise OSError(f'PyPI answered {reply.status}')
+        payload = json.loads(reply.read(20_000_000).decode('utf-8'))
+    releases = payload.get('releases') if isinstance(payload, dict) else None
+    if isinstance(releases, dict):
+        return releases
+    raise ValueError('PyPI answer has no releases')
 
 
 def requirements_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "requirements.txt"
+    return _SERVER_DIR.parent / 'requirements.txt'
 
 
 def constraints_text(req_text: str) -> str:
-    """Every exact pin of requirements.txt except the SDK itself, one `name==version` per line."""
-    out = []
-    for line in (req_text or "").splitlines():
-        m = _REQ_PIN_RE.match(line)
-        if m and m.group(1).lower().replace("_", "-") != PACKAGE:
-            out.append(f"{m.group(1)}=={m.group(3)}")
-    return "\n".join(out) + ("\n" if out else "")
+    """Each exact pin of requirements.txt except the SDK itself, as `name==version` lines."""
+    pins = []
+    for found in map(_REQ_PIN_RE.match, (req_text or '').splitlines()):
+        name, version = (found.group(1), found.group(3)) if found else ('', '')
+        if name and name.lower().replace('_', '-') != PACKAGE:
+            pins.append(f'{name}=={version}')
+    return ''.join(f'{pin}\n' for pin in pins)
 
 
-def _run(cmd: list, timeout: int):
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    env["PIP_NO_INPUT"] = "1"
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout, env=env, stdin=subprocess.DEVNULL, creationflags=winproc.no_window())
+def _run_quiet(command: list, timeout: int):
+    quiet = {
+        'PYTHONDONTWRITEBYTECODE': '1',
+        'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+        'PIP_NO_INPUT': '1',
+    }
+    return run_process(
+        command,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=timeout,
+        env={**os.environ, **quiet},
+        stdin=DEVNULL,
+        creationflags=winproc.no_window(),
+    )
 
 
-def _pip_install(version: str, constraints: str) -> tuple:
-    """(ok, last line of pip's output)."""
-    fd, cpath = tempfile.mkstemp(prefix="naota-sdk-constraints-", suffix=".txt")
+def _last_line(text: str, fallback: str = '') -> str:
+    """The last non-blank line of `text` (or `fallback`), capped for storage."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return (lines[-1] if lines else fallback)[:_TAIL_CHARS]
+
+
+def _pip_install(version: str, constraints: str) -> tuple[bool, str]:
+    """Install `version` under `constraints`; returns success and pip's final output line."""
+    handle, pin_file = mkstemp(prefix='naota-sdk-constraints-', suffix='.txt')
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(constraints)
-        cmd = [sys.executable, "-m", "pip", "install", "--quiet", f"{PACKAGE}=={version}"]
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            out.write(constraints)
+        command = [sys.executable, '-m', 'pip', 'install', '--quiet', f'{PACKAGE}=={version}']
         if constraints.strip():
-            cmd += ["-c", cpath]
-        r = _run(cmd, 900)
-        lines = [x for x in ((r.stdout or "") + (r.stderr or "")).splitlines() if x.strip()]
-        return r.returncode == 0, (lines[-1] if lines else "")[:300]
-    except subprocess.TimeoutExpired:
-        return False, "pip did not finish in 15 minutes"
-    except Exception as e:  # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
+            command.extend(['-c', pin_file])
+        done = _run_quiet(command, _PIP_TIMEOUT_S)
+        return done.returncode == 0, _last_line((done.stdout or '') + (done.stderr or ''))
+    except TimeoutExpired:
+        return False, 'pip did not finish in 15 minutes'
+    except Exception as exc:  # noqa: BLE001
+        return False, f'{type(exc).__name__}: {exc}'
     finally:
-        try:
-            os.unlink(cpath)
-        except OSError:
-            pass
+        with suppress(OSError):
+            os.unlink(pin_file)
 
 
-def _smoke(version: str) -> tuple:
-    """(ok, why not). A fresh interpreter, so it imports what is on disk now, not what this server loaded at start."""
-    server_dir = str(Path(__file__).resolve().parent)
+def _smoke(version: str) -> tuple[bool, str]:
+    """(ok, reason when not). A fresh interpreter imports what is on disk now, not what this
+    server loaded at start."""
     try:
-        r = _run([sys.executable, "-c", _SMOKE, server_dir], 180)
-    except subprocess.TimeoutExpired:
-        return False, "the check did not finish in 3 minutes"
-    except Exception as e:  # noqa: BLE001
-        return False, f"{type(e).__name__}: {e}"
-    out = (r.stdout or "").strip().splitlines()
-    if r.returncode == 0 and out and out[-1] == f"SMOKE-OK {version}":
-        return True, ""
-    lines = [x for x in ((r.stderr or "") + "\n" + (r.stdout or "")).splitlines() if x.strip()]
-    return False, (lines[-1] if lines else f"exit code {r.returncode}")[:300]
+        done = _run_quiet([sys.executable, '-c', _SMOKE, str(_SERVER_DIR)], _SMOKE_TIMEOUT_S)
+    except TimeoutExpired:
+        return False, 'the check did not finish in 3 minutes'
+    except Exception as exc:  # noqa: BLE001
+        return False, f'{type(exc).__name__}: {exc}'
+    printed = (done.stdout or '').strip().splitlines()
+    if done.returncode == 0 and printed and printed[-1] == _SMOKE_PREFIX + version:
+        return True, ''
+    combined = f'{done.stderr or ""}\n{done.stdout or ""}'
+    return False, _last_line(combined, f'exit code {done.returncode}')
 
 
-def update(reason: str = "manual", *, fetch=None, pip_install=None, smoke=None, now: Optional[float] = None) -> dict:
-    """Look for a newer SDK and install it. Never raises: every failure comes back in `error`.
+def _finish(result: dict) -> dict:
+    _save(result)
+    return result
 
-    `fetch`, `pip_install` and `smoke` are the three outside steps, replaceable in tests."""
-    now = time.time() if now is None else now
-    fetch, pip_install, smoke = fetch or _fetch_releases, pip_install or _pip_install, smoke or _smoke
-    prev = {}
+
+def _install_checked(target: str, constraints: str, pip_install, smoke) -> tuple:
+    """(ok, why not): pip first, then the smoke check on what pip installed."""
+    installed_ok, reason = pip_install(target, constraints)
+    if not installed_ok:
+        return False, reason
+    passed, reason = smoke(target)
+    if passed:
+        return True, reason
+    lead = localefmt.chu('Bản mới không qua bước chạy thử: ', 'The new version failed its check: ')
+    return False, lead + reason
+
+
+def update(
+    reason: str = 'manual', *, fetch=None, pip_install=None, smoke=None, now: float | None = None
+) -> dict:
+    """Look for a newer SDK and install it. Never raises: any failure comes back in `error`.
+
+    `fetch`, `pip_install` and `smoke` are the three outside steps, swappable in tests."""
+    moment = time.time() if now is None else now
+    fetch = fetch or _pypi_releases
+    pip_install = pip_install or _pip_install
+    smoke = smoke or _smoke
+    previous = _stored()
+    bad = [str(item) for item in (previous.get('bad') or []) if isinstance(item, str)]
+    bad = bad[-_MAX_BAD:]
+    result = {'ok': False, 'ts': moment, 'reason': reason, 'bad': bad, 'changed': False}
+    if deploy_info.deploy_mode() == 'docker':
+        result['docker'] = True
+        result['error'] = localefmt.chu(
+            'Bản Docker nhận Claude Agent SDK mới theo mỗi bản cập nhật Naota, không cập nhật riêng được.',
+            'The Docker build gets a new Claude Agent SDK with each Naota update; it cannot be updated on its own.',
+        )
+        # Not stored: nothing was tried, and the image is read-only for this user.
+        return result
+
+    current = installed()
+    result['from'] = result['to'] = current
+    if not current:
+        result['error'] = localefmt.chu(
+            'Chưa cài Claude Agent SDK.', 'The Claude Agent SDK is not installed.'
+        )
+        return _finish(result)
     try:
-        prev = json.loads(_state_path().read_text(encoding="utf-8")) or {}
-    except Exception:  # noqa: BLE001
-        prev = {}
-    bad = [str(x) for x in (prev.get("bad") or []) if isinstance(x, str)][-_MAX_BAD:]
-    res = {"ok": False, "ts": now, "reason": reason, "bad": bad, "changed": False}
-    if deploy_info.deploy_mode() == "docker":
-        res.update(docker=True, error=localefmt.chu(
-            "Bản Docker nhận Claude Agent SDK mới theo mỗi bản cập nhật Naota, không cập nhật riêng được.",
-            "The Docker build gets a new Claude Agent SDK with each Naota update; it cannot be updated on its own."))
-        return res                      # not stored: nothing was tried, and the image is read-only for this user
-    cur = installed()
-    res["from"] = res["to"] = cur
-    if not cur:
-        res["error"] = localefmt.chu("Chưa cài Claude Agent SDK.", "The Claude Agent SDK is not installed.")
-        _save(res)
-        return res
-    try:
-        target = pick(cur, fetch(), now, bad)
-    except Exception as e:  # noqa: BLE001
-        res["error"] = localefmt.chu("Không hỏi được PyPI: ", "Could not ask PyPI: ") + f"{type(e).__name__}: {e}"[:200]
-        _save(res)
-        return res
-    if not target:
-        res["ok"] = True
-        _save(res)
-        return res
-    try:
-        constraints = constraints_text(requirements_path().read_text(encoding="utf-8"))
-    except OSError:
-        constraints = ""
-    ok, why = pip_install(target, constraints)
-    if ok:
-        ok, why = smoke(target)
-        if not ok:
-            why = localefmt.chu("Bản mới không qua bước chạy thử: ", "The new version failed its check: ") + why
-    if not ok:
-        # Put the previous version back whether pip stopped half way or the check failed, and do not try this one again.
-        back_ok, back_why = pip_install(cur, constraints)
-        res["bad"] = (bad + [target])[-_MAX_BAD:]
-        res["error"] = (why or localefmt.chu("pip không cài được", "pip could not install it"))[:400]
-        res["rolled_back"] = bool(back_ok)
-        if not back_ok:
-            res["error"] += localefmt.chu(" Cài lại bản cũ cũng lỗi: ", " Putting the old version back failed too: ") + back_why
-        res["to"] = installed() or cur
-        _save(res)
-        return res
-    res.update(ok=True, to=target, changed=True)
-    _save(res)
-    return res
+        target = pick(current, fetch(), moment, bad)
+    except Exception as exc:  # noqa: BLE001
+        detail = f'{type(exc).__name__}: {exc}'[:200]
+        result['error'] = localefmt.chu('Không hỏi được PyPI: ', 'Could not ask PyPI: ') + detail
+        return _finish(result)
+    if target:
+        return _finish(_move_to(target, current, bad, result, pip_install, smoke))
+    result['ok'] = True
+    return _finish(result)
+
+
+def _move_to(target: str, current: str, bad: list, result: dict, pip_install, smoke) -> dict:
+    """Install `target`, or put `current` back and mark `target` bad when that fails."""
+    constraints = ''
+    with suppress(OSError):
+        constraints = constraints_text(requirements_path().read_text(encoding='utf-8'))
+    moved, why = _install_checked(target, constraints, pip_install, smoke)
+    if moved:
+        result.update(ok=True, to=target, changed=True)
+        return result
+
+    # Restore the previous version whether pip stopped half way or the check failed, and never
+    # try this release again.
+    restored, restore_why = pip_install(current, constraints)
+    result['bad'] = [*bad, target][-_MAX_BAD:]
+    message = (why or localefmt.chu('pip không cài được', 'pip could not install it'))[:400]
+    if not restored:
+        message += (
+            localefmt.chu(
+                ' Cài lại bản cũ cũng lỗi: ', ' Putting the old version back failed too: '
+            )
+            + restore_why
+        )
+    result['error'] = message
+    result['rolled_back'] = bool(restored)
+    result['to'] = installed() or current
+    return result

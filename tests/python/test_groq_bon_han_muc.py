@@ -183,27 +183,27 @@ check('KHÔNG dùng em dash', '—' not in _m)
 # 5. Không thử lại khi thử lại chắc chắn vô ích
 # ============================================================
 _src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-_i = _src.find('if not _limit_hit or _attempt >= 2:')
+_i = _src.find('if not hit or attempt >= 2:')
 # Cắt tới HẾT vòng thử lại (dòng gọi _shrink_messages), không đếm ký tự bừa: đếm ký tự
 # thì thêm vài dòng là cửa sổ trượt khỏi chỗ cần soi và assertion đỏ vì lý do vô can.
-_khoi = _src[_i : _src.find('or_messages = _shrink_messages(or_messages, _target)', _i) + 60]
+_khoi = _src[_i : _src.find('messages = _shrink_messages(messages, target)', _i) + 60]
 check('cắt được đúng vòng thử lại', 0 < len(_khoi) < 4000)
 check(
     'CANARY: chỉ thử lại khi việc cần làm là co nhỏ hoặc chờ',
-    'if str(_limit_hit.get("remedy") or "") not in ("shrink", "wait"):' in _khoi
+    'if str(hit.get("remedy") or "") not in ("shrink", "wait"):' in _khoi
     and _khoi.count('break') >= 3,
 )
 # Đọc không ra hạn mức lần này thì lấy con số đã HỌC từ lần trước. Đây chính là chỗ trước
 # đây bỏ trống: target 0 làm _shrink_messages chỉ bỏ lịch sử, không đụng system prompt.
 check(
     'CANARY: không đọc ra số thì dùng hạn mức đã học',
-    'limit_learner.learned_token_limit(prov, actual_model)' in _khoi,
+    'limit_learner.learned_token_limit(t.prov, model)' in _khoi,
 )
 check(
     'và không có số nào thì THÔI, không gửi lại y nguyên',
-    'if _target <= 0:\n                                break' in _khoi,
+    'if target <= 0:\n            break' in _khoi,
 )
-check('thông báo nói rõ co xuống bao nhiêu', 'rồi thử lại' in _khoi and '{_target:,}' in _khoi)
+check('thông báo nói rõ co xuống bao nhiêu', 'rồi thử lại' in _khoi and '{target:,}' in _khoi)
 
 # ============================================================
 # 6. Bộ định tuyến tự dùng hạn mức đã học, khỏi chờ ai khai
@@ -276,7 +276,8 @@ for _hong in (
 _src_acr = (ROOT / 'server' / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
 check(
     'CANARY: _prepare THẬT SỰ gọi tới ngân sách học được',
-    'quota = self._learned_quota(settings, provider, model)' in _src_acr,
+    'budget = self._learned_quota(settings, provider, model)' in _src_acr
+    and 'budget = self._pick_budget(conf, provider, model, on_plan)' in _src_acr,
 )
 
 # Và sự kiện lỗi phải MANG THEO việc-cần-làm + nguyên văn qua tới tầng trên. Thiếu hai trường
@@ -294,7 +295,7 @@ check(
 )
 
 # Khai tay phải THẮNG hạn mức học được: đó là chủ đích rõ ràng của người vận hành.
-_i = _src_acr.find('quota = self._quota(settings, provider, model)')
+_i = _src_acr.find('budget = self._quota(settings, provider, model)')
 _thu_tu = _src_acr[_i : _i + 400]
 check(
     'CANARY: khai tay xét TRƯỚC hạn mức học được',

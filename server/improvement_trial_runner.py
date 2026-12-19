@@ -1,4 +1,9 @@
-"""One owned trial attempt, with durable start/evidence boundaries and no query retries."""
+"""Runs one trial attempt that this host owns.
+
+The attempt is claimed with a lease, renewed by a heartbeat, and every durable step (start,
+evidence, evaluation, abort) is written under the same lock. A query is never retried: a failure
+closes the attempt with a reason instead.
+"""
 
 from __future__ import annotations
 
@@ -20,52 +25,90 @@ from improvement_sandbox import WorkspaceCleanupError
 HEARTBEAT_SECONDS = 20
 LEASE_SECONDS = 60
 
+_ENVELOPE_VERSION = 2
+_RECORDER_METHODS = ('observe', 'finish')
+
 
 class _RunFailure(Exception):
+    """A run stopped for a known reason; `reason` becomes the abort reason of the attempt."""
+
     def __init__(self, reason):
         self.reason = reason
 
 
 def _synchronous(callback):
-    return (
-        callable(callback)
-        and not inspect.iscoroutinefunction(callback)
-        and not inspect.iscoroutinefunction(getattr(callback, '__call__', None))
-    )
+    """True for a plain callable, False for anything async (or a callable whose __call__ is async)."""
+    if not callable(callback):
+        return False
+    if inspect.iscoroutinefunction(callback):
+        return False
+    return not inspect.iscoroutinefunction(getattr(callback, '__call__', None))
 
 
 async def _drain(future):
-    """Retain ownership through any number of caller cancellation requests."""
-    cancelled = None
+    """Wait for `future` to finish even while our own caller keeps being cancelled.
+
+    Returns (its result, the last cancellation we swallowed or None). Only a cancellation of the
+    future itself is raised straight away."""
+    swallowed = None
     while True:
         try:
-            return await asyncio.shield(future), cancelled
-        except asyncio.CancelledError as error:
+            outcome = await asyncio.shield(future)
+        except asyncio.CancelledError as cancel:
             if future.cancelled():
                 raise
-            cancelled = error
+            swallowed = cancel
+        else:
+            return outcome, swallowed
+
+
+async def _held(task):
+    """Run one task to its end under _drain. Returns (value or raised exception, cancellation)."""
+    outcomes, swallowed = await _drain(asyncio.gather(task, return_exceptions=True))
+    return outcomes[0], swallowed
 
 
 async def _settled_call(callback, *args, **kwargs):
-    """Cancellation cannot abandon an owned SQLite/telemetry transition thread."""
-    task = asyncio.create_task(asyncio.to_thread(callback, *args, **kwargs))
-    values, cancelled = await _drain(asyncio.gather(task, return_exceptions=True))
-    if cancelled is not None:
-        raise cancelled
-    if isinstance(values[0], BaseException):
-        raise values[0]
-    return values[0]
+    """Call `callback` in a worker thread and never walk away from it.
+
+    A SQLite or telemetry transition already running in a thread must settle before we leave,
+    even when the caller is cancelled; the cancellation is re-raised afterwards."""
+    outcome, swallowed = await _held(
+        asyncio.create_task(asyncio.to_thread(callback, *args, **kwargs))
+    )
+    if swallowed is not None:
+        raise swallowed
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
 
 
 def _runner_body(packet):
-    """Project for interpretation only; evidence always receives the envelope."""
-    if type(packet) is dict and type(packet.get('version')) is int and packet['version'] == 2:
+    """The body to interpret from a versioned envelope; the evidence store always gets the envelope."""
+    versioned = type(packet) is dict and type(packet.get('version')) is int
+    if versioned and packet['version'] == _ENVELOPE_VERSION:
         return packet['body']
     return packet
 
 
+def _is_envelope(snapshot) -> bool:
+    if type(snapshot) is not dict:
+        return False
+    version = snapshot.get('version')
+    if type(version) is not int or version != _ENVELOPE_VERSION:
+        return False
+    return type(snapshot.get('body')) is dict and type(snapshot.get('sequence')) is int
+
+
+def _worse(kept, new):
+    """Which error to report: the first one, unless a cancellation comes along later."""
+    if kept is None or isinstance(new, asyncio.CancelledError):
+        return new
+    return kept
+
+
 class _NativeRunnerEvidence:
-    """One original writer's pending evidence, never an execution capability."""
+    """Evidence still waiting to be stored for one writer. It records; it never grants execution."""
 
     def __init__(
         self,
@@ -81,150 +124,645 @@ class _NativeRunnerEvidence:
         observe,
         transient_check=None,
     ):
-        self.append, self.get, self.principal, self.identifier = append, get, principal, identifier
-        self.attempt, self.token, self.lock = attempt, token, lock
-        self.authority, self.observe, self.transient_check = authority, observe, transient_check
-        self.pending, self.observed = {}, set()
-        self.failed, self.terminal, self.transient = False, None, False
+        self._append = append
+        self._read_row = get
+        self._principal = principal
+        self._identifier = identifier
+        self._attempt = attempt
+        self._token = token
+        self._lock = lock
+        self._authority = authority
+        self._observe = observe
+        self._is_transient = transient_check
+        # digest -> {'packet': frozen envelope, 'stored': bool}
+        self._waiting = {}
+        self._consumed = set()
+        self.failed = False
+        self.terminal = None
+        self.transient = False
 
-    def _retain(self, packet):
-        snapshot = IC._frozen(packet)
-        if (
-            type(snapshot) is not dict
-            or type(snapshot.get('version')) is not int
-            or snapshot['version'] != 2
-            or type(snapshot.get('body')) is not dict
-            or type(snapshot.get('sequence')) is not int
-        ):
+    def _track(self, packet):
+        frozen = IC._frozen(packet)
+        if not _is_envelope(frozen):
             raise _RunFailure('evidence_failed')
-        key = IM._hash(snapshot)
-        entry = self.pending.setdefault(key, {'packet': snapshot, 'stored': False})
-        return key, entry
+        digest = IM._hash(frozen)
+        slot = self._waiting.setdefault(digest, {'packet': frozen, 'stored': False})
+        return digest, slot
 
-    async def _observe_owned(self, key, packet):
-        if key in self.observed:
+    def _forget_if_done(self, digest, slot):
+        if slot['stored'] and digest in self._consumed:
+            self._waiting.pop(digest, None)
+
+    async def _feed_observer(self, digest, packet):
+        if digest in self._consumed:
             return
-        values, cancelled = await _drain(
-            asyncio.gather(
-                # Recorder implementations may consume/mutate their input. They
-                # cannot change the original failed envelope awaiting late storage.
-                asyncio.create_task(self.observe(IC._frozen(packet))),
-                return_exceptions=True,
-            )
-        )
-        if not isinstance(values[0], BaseException):
-            # Retain only a digest after successful consumption, never a parsed
-            # successful task/result or its raw plaintext across the stream.
-            self.observed.add(key)
+        # The observer may consume or mutate what it gets, so it receives its own frozen copy:
+        # a failed envelope still waiting for late storage stays intact.
+        outcome, swallowed = await _held(asyncio.create_task(self._observe(IC._frozen(packet))))
+        if not isinstance(outcome, BaseException):
+            # Only the digest is kept once consumed, never a parsed result or raw text.
+            self._consumed.add(digest)
             body = _runner_body(packet)
             if body.get('type') == 'engine_event':
                 event = body['event']
                 if event.get('type') == 'terminal':
                     self.terminal = IC._frozen(event)
-                if self.transient_check is not None and self.transient_check(event):
+                if self._is_transient is not None and self._is_transient(event):
                     self.transient = True
-        if cancelled is not None:
-            raise cancelled
-        if isinstance(values[0], BaseException):
-            raise values[0]
+        if swallowed is not None:
+            raise swallowed
+        if isinstance(outcome, BaseException):
+            raise outcome
 
-    async def _accept_locked(self, key, entry, *, active=True):
-        packet, error = entry['packet'], None
+    async def _store_then_observe(self, digest, slot, *, active=True):
+        """Caller holds the lock. Store the packet against the live attempt, then observe it."""
+        problem = None
         try:
             if not active:
                 raise _RunFailure('evidence_failed')
-            latest = await _settled_call(self.get, self.principal, self.identifier)
-            if latest['attempt'] != self.attempt or latest['status'] not in ('prepared', 'running'):
+            row = await _settled_call(self._read_row, self._principal, self._identifier)
+            if row['attempt'] != self._attempt or row['status'] not in ('prepared', 'running'):
                 raise _RunFailure('evidence_failed')
             await _settled_call(
-                self.append,
-                self.principal,
-                self.identifier,
-                packet,
-                expected_generation=latest['generation'],
-                lease_token=self.token,
-                attempt=self.attempt,
+                self._append,
+                self._principal,
+                self._identifier,
+                slot['packet'],
+                expected_generation=row['generation'],
+                lease_token=self._token,
+                attempt=self._attempt,
             )
-            entry['stored'] = True
-        except BaseException as failure:
-            self.failed, error = True, failure
-        try:
-            await self._observe_owned(key, packet)
-        except BaseException as failure:
+            slot['stored'] = True
+        except BaseException as exc:
             self.failed = True
-            if error is None or isinstance(failure, asyncio.CancelledError):
-                error = failure
-        if entry['stored'] and key in self.observed:
-            self.pending.pop(key, None)
-        if error is not None:
-            if isinstance(error, asyncio.CancelledError):
-                raise error
-            if isinstance(error, _RunFailure):
-                raise error
-            raise _RunFailure('evidence_failed') from error
+            problem = exc
+        try:
+            await self._feed_observer(digest, slot['packet'])
+        except BaseException as exc:
+            self.failed = True
+            problem = _worse(problem, exc)
+        self._forget_if_done(digest, slot)
+        if problem is None:
+            return
+        if isinstance(problem, (asyncio.CancelledError, _RunFailure)):
+            raise problem
+        raise _RunFailure('evidence_failed') from problem
 
     async def accept(self, packet):
-        key, entry = self._retain(packet)
-        async with self.lock:
-            await self._accept_locked(key, entry)
+        digest, slot = self._track(packet)
+        async with self._lock:
+            await self._store_then_observe(digest, slot)
 
-    async def _closing_owned(self, packets):
-        error, active = None, True
-        async with self.lock:
+    async def _close_batch(self, packets):
+        problem = None
+        live = True
+        async with self._lock:
             try:
-                await self.authority()
-            except BaseException as failure:
-                self.failed, error, active = True, failure, False
+                await self._authority()
+            except BaseException as exc:
+                self.failed = True
+                problem = exc
+                live = False
             for packet in packets:
                 try:
-                    key, entry = self._retain(packet)
-                    await self._accept_locked(key, entry, active=active)
-                except BaseException as failure:
+                    digest, slot = self._track(packet)
+                    await self._store_then_observe(digest, slot, active=live)
+                except BaseException as exc:
                     self.failed = True
-                    if error is None or isinstance(failure, asyncio.CancelledError):
-                        error = failure
-        if error is not None:
-            raise error
+                    problem = _worse(problem, exc)
+        if problem is not None:
+            raise problem
 
     async def closing(self, packets):
-        # The adapter can be closing because its caller is being cancelled.
-        # Own the whole batch, not merely its first SQLite or telemetry thread.
-        values, cancelled = await _drain(
-            asyncio.gather(
-                asyncio.create_task(self._closing_owned(tuple(packets))), return_exceptions=True
-            )
-        )
-        if cancelled is not None:
+        # The adapter may be closing precisely because its caller is being cancelled, so the
+        # whole batch is owned here, not just its first thread.
+        outcome, swallowed = await _held(asyncio.create_task(self._close_batch(tuple(packets))))
+        if swallowed is not None:
             self.failed = True
-            raise cancelled
-        if isinstance(values[0], BaseException):
-            raise values[0]
+            raise swallowed
+        if isinstance(outcome, BaseException):
+            raise outcome
 
     async def flush_late_locked(self):
-        """Called after abort with the generation lock already held."""
-        for key, entry in sorted(
-            tuple(self.pending.items()), key=lambda item: item[1]['packet']['sequence']
-        ):
+        """After an abort, with the generation lock already held: store what is left, in order."""
+        in_order = sorted(self._waiting.items(), key=lambda pair: pair[1]['packet']['sequence'])
+        for digest, slot in in_order:
             try:
-                if not entry['stored']:
+                if not slot['stored']:
                     await _settled_call(
-                        self.append,
-                        self.principal,
-                        self.identifier,
-                        entry['packet'],
-                        lease_token=self.token,
-                        attempt=self.attempt,
+                        self._append,
+                        self._principal,
+                        self._identifier,
+                        slot['packet'],
+                        lease_token=self._token,
+                        attempt=self._attempt,
                         late=True,
                     )
-                    entry['stored'] = True
+                    slot['stored'] = True
             except Exception:
-                self.failed = True  # Missing anchor/foreign writer never mints an allow.
+                # A missing anchor or a foreign writer must never turn into an allow.
+                self.failed = True
             try:
-                await self._observe_owned(key, entry['packet'])
+                await self._feed_observer(digest, slot['packet'])
             except Exception:
                 self.failed = True
-            if entry['stored'] and key in self.observed:
-                self.pending.pop(key, None)
+            self._forget_if_done(digest, slot)
+
+
+def _recorder_usable(recorder) -> bool:
+    for name in _RECORDER_METHODS:
+        method = getattr(recorder, name, None)
+        if not callable(method) or inspect.iscoroutinefunction(method):
+            return False
+    return True
+
+
+class _ClaimedAttempt:
+    """Everything one claimed attempt carries while it runs: the trial row as last seen, the
+    usage recorder, the current failure phase and the evidence buffer."""
+
+    def __init__(self, runner, principal, trial_id, claimed):
+        self.runner = runner
+        self.principal = principal
+        self.trial_id = trial_id
+        self.claimed = claimed
+        self.request = IC._frozen(claimed['request'])
+        self.token = claimed['lease_token']
+        self.lock = asyncio.Lock()
+        self.row = claimed
+        self.recorder = None
+        self.phase = 'runner_failed'
+        self.evaluation = None
+        self.native_evidence = None
+        self.workspace_receipt = None
+        self.manifest = None
+        self.query_binding = None
+
+    @property
+    def trials(self):
+        return self.runner.trials
+
+    @property
+    def session(self):
+        """The qualification session driving this run, or None for a product trial."""
+        return self.runner._qualification
+
+    def _lease(self):
+        return {'expected_generation': self.row['generation'], 'lease_token': self.token}
+
+    # Authority -------------------------------------------------------------
+
+    def live_guard(self):
+        if self.session is not None:
+            self.session._require_preflight()
+        return self.runner.live_guard(self.principal, IC._frozen(self.request))
+
+    async def authority(self):
+        try:
+            await asyncio.to_thread(_guard, self.live_guard, self.request)
+        except Exception as exc:
+            raise _RunFailure('authority_changed') from exc
+
+    def _still_current(self, connection):
+        self.trials._current(
+            connection,
+            self.row['brain_id'],
+            self.request,
+            trial_id=self.trial_id,
+            principal=self.principal,
+        )
+        _guard(self.live_guard, self.request)
+
+    def _leased_row(self, connection):
+        return self.trials._leased(
+            connection,
+            self.principal,
+            self.trial_id,
+            self.row['generation'],
+            self.token,
+            time.time(),
+        )
+
+    def native_current(self, connection, joined):
+        """Checked by the native adapter inside its own transaction before it lets anything run."""
+        row, attempt_row = self._leased_row(connection)
+        same_owner = row['attempt'] == self.claimed['attempt']
+        if not same_owner or row['request_hash'] != IM._hash(self.request):
+            raise IM.ConflictError('trial_native_owner_changed')
+        self._still_current(connection)
+        if self.workspace_receipt is not None:
+            saved = attempt_row['workspace_json']
+            if not saved or json.loads(saved) != self.workspace_receipt:
+                raise IM.ConflictError('trial_native_workspace_changed')
+            self.trials.workspace.validate(self.workspace_receipt)
+        self._still_current(connection)
+        self._leased_row(connection)
+        return 'allow'
+
+    async def closing_authority(self):
+        def verify():
+            with closing(self.trials.store._conn()) as connection:
+                self.native_current(connection, None)
+
+        await _settled_call(verify)
+
+    # Callbacks handed to the adapter ------------------------------------------
+
+    async def before_start(self):
+        async with self.lock:
+            await self.authority()
+            if self.recorder is not None:
+                raise _RunFailure('worker_failed')
+            self.row = await _settled_call(
+                self.trials.start_engine, self.principal, self.trial_id, **self._lease()
+            )
+            request = self.request
+            execution = {
+                'experiment_id': request['pins']['experiment_id'],
+                'trial_id': self.trial_id,
+                'case_id': request['case_id'],
+                'variant': request['variant'],
+                'repeat': request['repeat'],
+                'attempt': self.row['attempt'],
+                'execution_id': f'improvement_trial:{self.trial_id}',
+                'role': 'solver',
+                'purpose': 'improve_probe',
+                'learning_origin': self.manifest['learning_origin'],
+            }
+            try:
+                made = await _settled_call(
+                    self.runner.recorder_factory,
+                    self.trials.ledger,
+                    self.row['attempts'][-1]['call_id'],
+                    execution,
+                    brain_id=self.row['brain_id'],
+                    provider=request['engine_config']['provider'],
+                    model=request['engine_config']['model'],
+                )
+                if not _recorder_usable(made):
+                    if inspect.iscoroutine(made):
+                        made.close()
+                    raise ValueError('trial_usage_recorder_unavailable')
+                self.recorder = made
+                if self.session is not None:
+                    self.session._query_context(self.query_binding)['recorder'] = made
+            except Exception as exc:
+                raise _RunFailure('telemetry_failed') from exc
+            # The adapter only lets its worker go on once this returns.
+
+    async def observe(self, packet):
+        body = _runner_body(packet)
+        if body.get('type') != 'engine_event':
+            return
+        if self.recorder is None:
+            raise _RunFailure('worker_failed')
+        try:
+            await _settled_call(self.recorder.observe, body['event'], sequence=packet['sequence'])
+        except Exception as exc:
+            raise _RunFailure('telemetry_failed') from exc
+
+    async def heartbeat(self):
+        while True:
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+            async with self.lock:
+                latest = await asyncio.to_thread(self.trials.get, self.principal, self.trial_id)
+                if latest['status'] in TERMINAL:
+                    return latest
+                await self.authority()
+                try:
+                    await _settled_call(
+                        self.trials.heartbeat,
+                        self.principal,
+                        self.trial_id,
+                        lease_seconds=LEASE_SECONDS,
+                        **self._lease(),
+                    )
+                except Exception as exc:
+                    raise _RunFailure('authority_changed') from exc
+
+    # The work itself -----------------------------------------------------------
+
+    def _reserve_capacity(self, lifetime):
+        lifetime[0] = self.trials.workspace.acquire_execution(
+            self.row['brain_id'], self.trial_id, self.row['attempt']
+        )
+        if lifetime[0] is None:
+            raise _RunFailure('capacity_unavailable')
+
+    def _native_scope(self):
+        return IM._hash(
+            {
+                'version': 1,
+                'kind': 'trial',
+                'brain_id': self.row['brain_id'],
+                'subject_id': self.trial_id,
+                'attempt': self.claimed['attempt'],
+                'request_hash': IM._hash(self.request),
+                'engine_config_hash': self.request['pins']['engine_config_hash'],
+            }
+        )
+
+    async def _checked_adapter(self):
+        """(adapter, verify answer). A qualification run gets its adapter later, from the session."""
+        config = self.request['engine_config']
+        if self.session is not None:
+            self.session._require_preflight()
+            if config != self.session._pin:
+                raise _RunFailure('unsupported_configuration')
+            return None, None
+        adapter = self.runner.adapter_factory(
+            config,
+            workspace_root=self.trials.workspace.root,
+            before_engine_start=self.before_start,
+        )
+        if type(adapter) is ClaudeTrialAdapter:
+            adapter.bind_native_authority(
+                self.trials.assets,
+                self.principal,
+                scope_hash=self._native_scope(),
+                current=self.native_current,
+                lock=self.lock,
+            )
+            answer = await adapter.verify_async()
+        else:
+            answer = await _settled_call(adapter.verify)
+        usable = (
+            isinstance(answer, dict)
+            and answer.get('supported') is True
+            and answer.get('account_ready') is not False
+            and answer.get('domain') != 'qualification'
+        )
+        if not usable:
+            raise _RunFailure('unsupported_configuration')
+        IC._digest(answer.get('capability_hash'))
+        return adapter, answer
+
+    async def _prepare(self, adapter):
+        """Materialize the manifest, build the workspace and mark the attempt prepared."""
+        baseline = await asyncio.to_thread(
+            self.runner.context_loader, self.principal, IC._frozen(self.request)
+        )
+        async with self.lock:
+            await self.authority()
+            self.manifest = await _settled_call(
+                self.trials.materialize,
+                self.principal,
+                self.trial_id,
+                baseline_context=baseline,
+                **self._lease(),
+            )
+            await self.authority()
+        # Building the workspace on disk does not move the SQL generation, so the heartbeat may keep
+        # renewing meanwhile; the execution lifetime and the settled call still keep it contained.
+        workspace = await _settled_call(
+            self.trials.workspace.prepare, self.trial_id, self.row['attempt'], self.manifest
+        )
+        async with self.lock:
+            await self.authority()
+            self.row = await _settled_call(
+                self.trials.prepared,
+                self.principal,
+                self.trial_id,
+                receipt=workspace,
+                **self._lease(),
+            )
+            self.workspace_receipt = IC._frozen(workspace)
+            if self.session is not None:
+                self.query_binding = await _settled_call(
+                    self.session._query_binding,
+                    self.trials,
+                    self.principal,
+                    self.trial_id,
+                    **self._lease(),
+                )
+                from improvement_native_parent import NativeParentBoundary
+
+                adapter = NativeParentBoundary.for_qualification_query(
+                    self.session, self.query_binding
+                )
+        return workspace, adapter
+
+    def _native_request(self, verified):
+        if self.query_binding is not None:
+            capability = self.query_binding.authority_hash
+        else:
+            capability = verified['capability_hash']
+        return {
+            'version': 1,
+            'trial_id': self.trial_id,
+            'attempt': self.row['attempt'],
+            'deadline_at': self.request['deadline_at'],
+            'engine_config_hash': self.request['pins']['engine_config_hash'],
+            'capability_hash': capability,
+        }
+
+    async def _store_packet(self, packet):
+        """Older manifests: append each packet ourselves. Returns the terminal event, if this is it."""
+        async with self.lock:
+            try:
+                await _settled_call(
+                    self.trials.append_observation,
+                    self.principal,
+                    self.trial_id,
+                    packet,
+                    **self._lease(),
+                )
+            except asyncio.CancelledError:
+                # The append thread has settled; real usage is still recorded before closing.
+                await self.observe(packet)
+                raise
+            except Exception as exc:
+                # Real usage must be recorded even when the raw evidence store is lost.
+                await self.observe(packet)
+                raise _RunFailure('evidence_failed') from exc
+            await self.observe(packet)
+            if packet.get('type') == 'engine_event' and packet['event'].get('type') == 'terminal':
+                return packet['event']
+        return None
+
+    async def _execute(self, adapter, workspace, native_request):
+        if self.manifest['version'] in (4, 5):
+            self.native_evidence = _NativeRunnerEvidence(
+                append=self.trials.append_observation,
+                get=self.trials.get,
+                principal=self.principal,
+                identifier=self.trial_id,
+                attempt=self.claimed['attempt'],
+                token=self.token,
+                lock=self.lock,
+                authority=self.closing_authority,
+                observe=self.observe,
+            )
+        evidence = self.native_evidence
+        if self.session is None:
+            extra = {} if evidence is None else {'on_closing_observations': evidence.closing}
+            stream = adapter.execute(native_request, workspace, **extra)
+        else:
+            stream = adapter.execute_qualification(
+                self.query_binding,
+                owner=self.trials,
+                principal=self.principal,
+                identifier=self.trial_id,
+                before_engine_start=self.before_start,
+                on_closing_observations=evidence.closing,
+                **self._lease(),
+            )
+        terminal = None
+        async with aclosing(stream) as packets:
+            async for packet in packets:
+                if evidence is not None:
+                    await evidence.accept(packet)
+                    continue
+                found = await self._store_packet(packet)
+                if found is not None:
+                    terminal = found
+        # aclosing has already cleaned up the process group before any product or evaluator call.
+        if evidence is not None:
+            if evidence.failed:
+                raise _RunFailure('evidence_failed')
+            terminal = evidence.terminal
+        if self.recorder is None or terminal is None:
+            raise _RunFailure('worker_failed')
+        return terminal
+
+    async def _stage_qualification(self):
+        from improvement_qualification_results import QualificationQueryResults
+
+        async with self.lock:
+            await self.authority()
+            context = self.session._query_context(self.query_binding)
+            self.evaluation = asyncio.create_task(
+                asyncio.to_thread(
+                    QualificationQueryResults(self.session).stage,
+                    self.trials,
+                    self.principal,
+                    self.trial_id,
+                    binding=self.query_binding,
+                    native_completion=context['completion'],
+                    **self._lease(),
+                )
+            )
+            await asyncio.shield(self.evaluation)
+            self.row = await _settled_call(self.trials.get, self.principal, self.trial_id)
+
+    async def _evaluate(self, verified):
+        async with self.lock:
+            await self.authority()
+            self.row = await _settled_call(
+                self.trials.stage_evaluation, self.principal, self.trial_id, **self._lease()
+            )
+        await self.authority()
+        self.evaluation = asyncio.create_task(
+            asyncio.to_thread(
+                self.trials.finish,
+                self.principal,
+                self.trial_id,
+                capability_hash=verified['capability_hash'],
+                live_guard=self.live_guard,
+                checker_registry=self.runner.checker_registry,
+                **self._lease(),
+            )
+        )
+        finished = await asyncio.shield(self.evaluation)
+        async with self.lock:
+            self.row = finished
+
+    async def process(self, lifetime):
+        await _settled_call(self._reserve_capacity, lifetime)
+        await self.authority()
+        self.phase = 'unsupported_configuration'
+        adapter, verified = await self._checked_adapter()
+        self.phase = 'runner_failed'
+        workspace, adapter = await self._prepare(adapter)
+        native_request = self._native_request(verified)
+        self.phase = 'worker_failed'
+        terminal = await self._execute(adapter, workspace, native_request)
+        self.phase = 'telemetry_failed'
+        await _settled_call(self.recorder.finish, 'failed' if terminal['is_error'] else 'completed')
+        if self.session is not None:
+            await self._stage_qualification()
+            return
+        self.phase = 'evaluation_failed'
+        await self._evaluate(verified)
+
+    # Ending ---------------------------------------------------------------------
+
+    def _reason_for(self, error):
+        if isinstance(error, asyncio.CancelledError):
+            return 'cancelled'
+        if isinstance(error, TimeoutError):
+            return 'timeout'
+        if isinstance(error, _RunFailure):
+            return error.reason
+        return self.phase
+
+    async def _close(self, reason):
+        try:
+            async with self.lock:
+                latest = await asyncio.to_thread(self.trials.get, self.principal, self.trial_id)
+                try:
+                    await _settled_call(
+                        self.trials.abort,
+                        self.principal,
+                        self.trial_id,
+                        expected_generation=latest['generation'],
+                        lease_token=self.token,
+                        reason=reason,
+                    )
+                except IM.ConflictError:
+                    pass  # The lease now belongs to another attempt of this host; leave it open.
+                if self.native_evidence is not None:
+                    await self.native_evidence.flush_late_locked()
+                latest = await asyncio.to_thread(self.trials.get, self.principal, self.trial_id)
+                if self.recorder is not None:
+                    status = latest['status']
+                    if status not in {'completed', 'failed', 'cancelled'}:
+                        status = 'unknown'
+                    try:
+                        await _settled_call(self.recorder.finish, status)
+                    except Exception:
+                        pass  # The marked call in the ledger still shows the usage as missing.
+        finally:
+            # The checker is owned through every closing failure (lock, reads, abort, telemetry):
+            # the workspace and brain locks must not be released before it ends.
+            if self.evaluation is not None:
+                await asyncio.gather(self.evaluation, return_exceptions=True)
+
+    async def drive(self, lifetime):
+        worker = asyncio.create_task(self.process(lifetime))
+        pulse = asyncio.create_task(self.heartbeat())
+        error = None
+        try:
+            budget = max(0.0, self.request['deadline_at'] - time.time())
+            async with asyncio.timeout(budget):
+                done, _ = await asyncio.wait((worker, pulse), return_when=asyncio.FIRST_COMPLETED)
+                if pulse in done:
+                    seen = await pulse
+                    if seen['status'] not in {'completed', 'failed'}:
+                        raise _RunFailure('cancelled')
+                await worker
+        except BaseException as exc:
+            error = exc
+        finally:
+            for task in (worker, pulse):
+                if not task.cancelling():
+                    task.cancel()
+            _, swallowed = await _drain(asyncio.gather(worker, pulse, return_exceptions=True))
+            if swallowed is not None:
+                error = swallowed
+        reason = None
+        if error is not None:
+            reason = self._reason_for(error)
+            _, swallowed = await _drain(asyncio.create_task(self._close(reason)))
+            if swallowed is not None:
+                error = swallowed
+            if isinstance(error, asyncio.CancelledError):
+                raise error
+        if self.session is not None:
+            if error is not None:
+                raise _RunFailure(reason) from error
+            return self.evaluation.result()
+        return await self.runner._response(self.principal, self.trial_id)
 
 
 class TrialRunner:
@@ -238,16 +776,16 @@ class TrialRunner:
         recorder_factory=NativeUsageRecorder,
         checker_registry=None,
     ):
-        if not all(
-            _synchronous(value)
-            for value in (context_loader, live_guard, adapter_factory, recorder_factory)
-        ):
+        hooks = (context_loader, live_guard, adapter_factory, recorder_factory)
+        if any(not _synchronous(hook) for hook in hooks):
             raise ValueError('trial_host_dependencies_required')
         if checker_registry is not None and not isinstance(checker_registry, Mapping):
             raise ValueError('invalid_checker_registry')
         self.trials = trials
-        self.context_loader, self.live_guard = context_loader, live_guard
-        self.adapter_factory, self.recorder_factory = adapter_factory, recorder_factory
+        self.context_loader = context_loader
+        self.live_guard = live_guard
+        self.adapter_factory = adapter_factory
+        self.recorder_factory = recorder_factory
         self.checker_registry = dict(checker_registry or {})
         self._qualification = None
 
@@ -259,147 +797,148 @@ class TrialRunner:
             raise TypeError('concrete_qualification_session_required')
         session._assert_trial_owner(admission, session.principal)
         session._require_preflight()
-        self = cls(
-            admission.trials,
-            context_loader=admission.host.context_loader,
-            live_guard=admission.host.live_guard,
+        host = admission.host
+        runner = cls(
+            admission.trials, context_loader=host.context_loader, live_guard=host.live_guard
         )
-        self._qualification = session
-        return self
+        runner._qualification = session
+        return runner
 
     async def run_qualification(self, principal, trial_id):
-        if self._qualification is None or principal is not self._qualification.principal:
+        session = self._qualification
+        if session is None or principal is not session.principal:
             raise PermissionError('qualification_runner_required')
-        self._qualification._require_preflight()
-        task = asyncio.current_task()
-        own = task not in self._qualification._host_operations
-        if own:
-            self._qualification._host_operations[task] = (trial_id, 0)
+        session._require_preflight()
+        me = asyncio.current_task()
+        registered_here = me not in session._host_operations
+        if registered_here:
+            session._host_operations[me] = (trial_id, 0)
         try:
-            result = await self._run(principal, trial_id)
-            self._qualification._assert_native_current()
-            return result
+            outcome = await self._run(principal, trial_id)
+            session._assert_native_current()
+            return outcome
         finally:
-            if own:
-                self._qualification._host_operations.pop(task, None)
+            if registered_here:
+                session._host_operations.pop(me, None)
 
     async def _cleanup_qualification_attempt(self, key):
         session = self._qualification
-        resource = session._attempt_resources.get(key)
-        if resource is None:
+        held = session._attempt_resources.get(key)
+        if held is None:
             return
-        if resource['runner'] is not self or resource['owner'] is not self.trials:
+        if held['runner'] is not self or held['owner'] is not self.trials:
             raise PermissionError('qualification_resource_owner_foreign')
-        task = asyncio.current_task()
-        if resource['finalizer'] is not task:
-            previous = resource['finalizer']
-            # Session registration lasts through preparation/process drainage;
-            # a caller may reuse the same host task after an operation ends.
-            if (previous is not None and not previous.done()) or any(
-                operation is not task and not operation.done() and scope in (key, (key[0], 0))
-                for operation, scope in session._host_operations.items()
-            ):
-                raise PermissionError('qualification_attempt_active')
-            # A relinquished resource gets one actual cleanup task. Reserve it
-            # synchronously; rivals cannot start a second finalizer at an await.
-            finalizer = asyncio.create_task(self._cleanup_qualification_attempt(key))
-            resource['finalizer'] = finalizer
-            values, cancelled = await _drain(asyncio.gather(finalizer, return_exceptions=True))
-            if isinstance(values[0], BaseException):
-                raise values[0]
-            if cancelled is not None:
-                raise cancelled
+        me = asyncio.current_task()
+        if held['finalizer'] is not me:
+            await self._hand_cleanup_to_finalizer(session, key, held, me)
             return
-        context = session._queries.get(key)
-        boundary = None if context is None else context['boundary']
-        # Preserve the original workspace and kernel-held lifetime whenever
-        # native close or evidence settlement is still unresolved.
+        query = session._queries.get(key)
+        boundary = None if query is None else query['boundary']
+        # While native close or evidence settlement is still open, the workspace and the
+        # kernel-held lifetime are kept exactly as they are.
         if boundary is not None and boundary._owner_state != 'DETACHED':
             raise RuntimeError('qualification_native_owners_unsettled')
-        handles = resource['lifetime'][0]
+        handles = held['lifetime'][0]
         if handles is None:
             await _settled_call(self.trials.cleanup_terminal, session.principal, key[0])
             session._attempt_resources.pop(key, None)
             return
+        await self._release_workspace(key, handles)
+        if boundary is not None:
+            from improvement_qualification_results import _CleanupReceipt
+
+            query['cleanup'] = await _settled_call(
+                _CleanupReceipt._from_runner, self, query, handles
+            )
+        else:
+            receipt = None if query is None else query['receipt']
+            proven = await _settled_call(self.trials.workspace.cleanup_proven, *key, receipt)
+            if not proven:
+                raise RuntimeError('qualification_workspace_unsettled')
+        if any(not handle.closed for handle in handles):
+            raise RuntimeError('qualification_lifetime_unsettled')
+        session._attempt_resources.pop(key, None)
+
+    async def _hand_cleanup_to_finalizer(self, session, key, held, me):
+        earlier = held['finalizer']
+        # The session keeps a registration through preparation and process drain; a caller may
+        # reuse its host task once an operation has ended.
+        earlier_running = earlier is not None and not earlier.done()
+        rival_running = any(
+            operation is not me and not operation.done() and scope in (key, (key[0], 0))
+            for operation, scope in session._host_operations.items()
+        )
+        if earlier_running or rival_running:
+            raise PermissionError('qualification_attempt_active')
+        # A released resource gets exactly one cleanup task. It is reserved before any await, so
+        # a rival cannot start a second one in between.
+        finalizer = asyncio.create_task(self._cleanup_qualification_attempt(key))
+        held['finalizer'] = finalizer
+        outcome, swallowed = await _held(finalizer)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if swallowed is not None:
+            raise swallowed
+
+    async def _release_workspace(self, key, handles):
         try:
             await _settled_call(self.trials.workspace.cleanup, *key)
         except Exception:
             raise WorkspaceCleanupError() from None
         finally:
             await _settled_call(self.trials.workspace.release_execution, handles)
-        if boundary is not None:
-            from improvement_qualification_results import _CleanupReceipt
-
-            context['cleanup'] = await _settled_call(
-                _CleanupReceipt._from_runner, self, context, handles
-            )
-        elif not await _settled_call(
-            self.trials.workspace.cleanup_proven,
-            *key,
-            None if context is None else context['receipt'],
-        ):
-            raise RuntimeError('qualification_workspace_unsettled')
-        if any(not handle.closed for handle in handles):
-            raise RuntimeError('qualification_lifetime_unsettled')
-        session._attempt_resources.pop(key, None)
 
     async def _response(self, principal, identifier):
-        current = await asyncio.to_thread(self.trials.get, principal, identifier)
-        if self._qualification is not None:
-            from improvement_qualification_results import QualificationQueryResults
+        row = await asyncio.to_thread(self.trials.get, principal, identifier)
+        session = self._qualification
+        if session is None:
+            result = None
+            if row['status'] in TERMINAL:
+                try:
+                    result = await asyncio.to_thread(
+                        self.trials.read_result, principal, identifier, row['attempt']
+                    )
+                except PermissionError:
+                    pass  # An interrupted or never-run attempt may have no evaluation result.
+            return {**row, 'result': result}
+        from improvement_qualification_results import QualificationQueryResults
 
-            resource = self._qualification._attempt_resources.get((identifier, current['attempt']))
-            if resource is not None:
-                await resource['runner']._cleanup_qualification_attempt(
-                    (identifier, current['attempt'])
-                )
-            context = self._qualification._pending_proofs.get((identifier, current['attempt']))
-            if context is not None:
-                context['publisher'] = asyncio.current_task()
-                return await _settled_call(
-                    QualificationQueryResults(self._qualification).publish,
-                    self.trials,
-                    principal,
-                    identifier,
-                    attempt=current['attempt'],
-                    evidence_hash=context['stage'].digest,
-                    cleanup_receipt=context['cleanup'],
-                )
+        key = (identifier, row['attempt'])
+        held = session._attempt_resources.get(key)
+        if held is not None:
+            await held['runner']._cleanup_qualification_attempt(key)
+        proof = session._pending_proofs.get(key)
+        if proof is not None:
+            proof['publisher'] = asyncio.current_task()
             return await _settled_call(
-                QualificationQueryResults.read_stored,
-                self.trials.assets,
+                QualificationQueryResults(session).publish,
+                self.trials,
                 principal,
-                kind='trial',
-                subject_id=identifier,
-                attempt=current['attempt'],
-                expected_run_hash=self._qualification.run_hash,
+                identifier,
+                attempt=row['attempt'],
+                evidence_hash=proof['stage'].digest,
+                cleanup_receipt=proof['cleanup'],
             )
-        result = None
-        if current['status'] in TERMINAL:
-            try:
-                result = await asyncio.to_thread(
-                    self.trials.read_result, principal, identifier, current['attempt']
-                )
-            except PermissionError:
-                pass  # Interrupted/not-run attempts need not have an evaluation result.
-        return {**current, 'result': result}
+        return await _settled_call(
+            QualificationQueryResults.read_stored,
+            self.trials.assets,
+            principal,
+            kind='trial',
+            subject_id=identifier,
+            attempt=row['attempt'],
+            expected_run_hash=session.run_hash,
+        )
 
     async def run(self, principal, trial_id, *, on_claimed=None):
         if self._qualification is not None:
             raise PermissionError('qualification_product_forbidden')
         return await self._run(principal, trial_id, on_claimed=on_claimed)
 
-    async def _run(self, principal, trial_id, *, on_claimed=None):
-        IM._brain(principal)
-        if on_claimed is not None and not _synchronous(on_claimed):
-            raise ValueError('synchronous_trial_claim_observer_required')
-        initial = await asyncio.to_thread(self.trials.get, principal, trial_id)
-        if initial['status'] != 'reserved':
-            if initial['status'] in TERMINAL and self._qualification is None:
-                await _settled_call(self.trials.cleanup_terminal, principal, trial_id)
-            return await self._response(principal, trial_id)
+    async def _claim(self, principal, trial_id, initial):
+        """Take the lease on a reserved trial. Returns the claimed row, or None when the trial was
+        refused (and closed as unclaimed)."""
 
-        async def reject_unclaimed(reason):
+        async def refuse(reason):
             try:
                 await _settled_call(
                     self.trials.reject_unclaimed,
@@ -409,107 +948,114 @@ class TrialRunner:
                     reason=reason,
                 )
             except IM.ConflictError:
-                pass  # A concurrent claimant owns its lease; never close it here.
+                pass  # Someone else claimed it concurrently and owns that lease now.
 
         try:
-            claim = asyncio.create_task(
-                asyncio.to_thread(
-                    self.trials.claim,
-                    principal,
-                    trial_id,
-                    expected_generation=initial['generation'],
-                    lease_seconds=LEASE_SECONDS,
+            outcome, swallowed = await _held(
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        self.trials.claim,
+                        principal,
+                        trial_id,
+                        expected_generation=initial['generation'],
+                        lease_seconds=LEASE_SECONDS,
+                    )
                 )
             )
-            values, cancelled = await _drain(asyncio.gather(claim, return_exceptions=True))
-            if cancelled is not None:
-                # No query exists yet, but a committed claim still needs its refund.
-                if isinstance(values[0], dict):
-                    claimed = values[0]
+            if swallowed is not None:
+                # No query exists yet, but a claim that did commit still has to be refunded.
+                if isinstance(outcome, dict):
                     await _settled_call(
                         self.trials.abort,
                         principal,
                         trial_id,
-                        expected_generation=claimed['generation'],
-                        lease_token=claimed['lease_token'],
+                        expected_generation=outcome['generation'],
+                        lease_token=outcome['lease_token'],
                         reason='cancelled',
                     )
                 else:
-                    await reject_unclaimed('cancelled')
-                raise cancelled
-            if isinstance(values[0], BaseException):
-                raise values[0]
-            claimed = values[0]
+                    await refuse('cancelled')
+                raise swallowed
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
         except (PermissionError, IM.ConflictError):
-            await reject_unclaimed(
-                'timeout'
-                if initial['request']['deadline_at'] <= time.time()
-                else 'authority_changed'
-            )
+            expired = initial['request']['deadline_at'] <= time.time()
+            await refuse('timeout' if expired else 'authority_changed')
+            return None
+
+    async def _finalize(self, principal, trial_id, claimed, key, lifetime):
+        async def cleanup():
+            if self._qualification is not None:
+                await self._cleanup_qualification_attempt(key)
+            elif lifetime[0] is None:
+                await _settled_call(self.trials.cleanup_terminal, principal, trial_id)
+            else:
+                await self._release_workspace((trial_id, claimed['attempt']), lifetime[0])
+
+        held = None
+        if self._qualification is not None:
+            held = self._qualification._attempt_resources[key]
+            if held['host_task'] is not asyncio.current_task():
+                raise RuntimeError('qualification_resource_owner_foreign')
+        finalizer = asyncio.create_task(cleanup())
+        if held is not None:
+            held['finalizer'] = finalizer
+        outcome, swallowed = await _held(finalizer)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if swallowed is not None:
+            raise swallowed
+
+    async def _run(self, principal, trial_id, *, on_claimed=None):
+        IM._brain(principal)
+        if on_claimed is not None and not _synchronous(on_claimed):
+            raise ValueError('synchronous_trial_claim_observer_required')
+        initial = await asyncio.to_thread(self.trials.get, principal, trial_id)
+        if initial['status'] != 'reserved':
+            if self._qualification is None and initial['status'] in TERMINAL:
+                await _settled_call(self.trials.cleanup_terminal, principal, trial_id)
+            return await self._response(principal, trial_id)
+        claimed = await self._claim(principal, trial_id, initial)
+        if claimed is None:
             return await self._response(principal, trial_id)
         lifetime = [None]
-        resource_key = (trial_id, claimed['attempt'])
-        if self._qualification is not None:
-            self._qualification._host_operations[asyncio.current_task()] = resource_key
-            if resource_key in self._qualification._attempt_resources:
+        key = (trial_id, claimed['attempt'])
+        session = self._qualification
+        if session is not None:
+            session._host_operations[asyncio.current_task()] = key
+            if key in session._attempt_resources:
                 raise PermissionError('qualification_lifetime_already_owned')
-            self._qualification._attempt_resources[resource_key] = dict(
-                owner=self.trials,
-                runner=self,
-                lifetime=lifetime,
-                host_task=asyncio.current_task(),
-                finalizer=None,
-            )
-        result = None
+            session._attempt_resources[key] = {
+                'owner': self.trials,
+                'runner': self,
+                'lifetime': lifetime,
+                'host_task': asyncio.current_task(),
+                'finalizer': None,
+            }
+        outcome = None
         try:
-            result = await self._run_claimed(principal, trial_id, claimed, on_claimed, lifetime)
+            outcome = await self._run_claimed(principal, trial_id, claimed, on_claimed, lifetime)
         finally:
+            await self._finalize(principal, trial_id, claimed, key, lifetime)
+        if session is None:
+            return outcome
+        from improvement_qualification_results import QualificationQueryResults
 
-            async def cleanup():
-                if self._qualification is not None:
-                    await self._cleanup_qualification_attempt(resource_key)
-                    return
-                if lifetime[0] is None:
-                    await _settled_call(self.trials.cleanup_terminal, principal, trial_id)
-                    return
-                try:
-                    await _settled_call(self.trials.workspace.cleanup, trial_id, claimed['attempt'])
-                except Exception:
-                    raise WorkspaceCleanupError() from None
-                finally:
-                    await _settled_call(self.trials.workspace.release_execution, lifetime[0])
-
-            resource = None
-            if self._qualification is not None:
-                resource = self._qualification._attempt_resources[resource_key]
-                if resource['host_task'] is not asyncio.current_task():
-                    raise RuntimeError('qualification_resource_owner_foreign')
-            finalizer = asyncio.create_task(cleanup())
-            if resource is not None:
-                resource['finalizer'] = finalizer
-            values, cancelled = await _drain(asyncio.gather(finalizer, return_exceptions=True))
-            if isinstance(values[0], BaseException):
-                raise values[0]
-            if cancelled is not None:
-                raise cancelled
-        if self._qualification is not None:
-            from improvement_qualification_results import QualificationQueryResults, _CleanupReceipt
-
-            context = self._qualification._queries.get((trial_id, claimed['attempt']))
-            if context is None or context['stage'] is None:
-                raise PermissionError('qualification_execution_incomplete')
-            cleanup = context['cleanup']
-            context['publisher'] = asyncio.current_task()
-            return await _settled_call(
-                QualificationQueryResults(self._qualification).publish,
-                self.trials,
-                principal,
-                trial_id,
-                attempt=claimed['attempt'],
-                evidence_hash=result,
-                cleanup_receipt=cleanup,
-            )
-        return result
+        query = session._queries.get(key)
+        if query is None or query['stage'] is None:
+            raise PermissionError('qualification_execution_incomplete')
+        receipt = query['cleanup']
+        query['publisher'] = asyncio.current_task()
+        return await _settled_call(
+            QualificationQueryResults(session).publish,
+            self.trials,
+            principal,
+            trial_id,
+            attempt=claimed['attempt'],
+            evidence_hash=outcome,
+            cleanup_receipt=receipt,
+        )
 
     async def _run_claimed(self, principal, trial_id, claimed, on_claimed, lifetime):
         if on_claimed is not None:
@@ -525,455 +1071,5 @@ class TrialRunner:
                     reason='runner_failed',
                 )
                 raise
-        request = IC._frozen(claimed['request'])
-        token = claimed['lease_token']
-        lock = asyncio.Lock()
-        current, recorder = claimed, None
-        phase = 'runner_failed'
-        evaluation = None
-        native_evidence, workspace_receipt = None, None
-
-        def live_guard():
-            if self._qualification is not None:
-                self._qualification._require_preflight()
-            return self.live_guard(principal, IC._frozen(request))
-
-        async def authority():
-            try:
-                await asyncio.to_thread(_guard, live_guard, request)
-            except Exception as error:
-                raise _RunFailure('authority_changed') from error
-
-        async def before_start():
-            nonlocal current, recorder
-            async with lock:
-                await authority()
-                if recorder is not None:
-                    raise _RunFailure('worker_failed')
-                current = await _settled_call(
-                    self.trials.start_engine,
-                    principal,
-                    trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                )
-                execution = {
-                    'experiment_id': request['pins']['experiment_id'],
-                    'trial_id': trial_id,
-                    'case_id': request['case_id'],
-                    'variant': request['variant'],
-                    'repeat': request['repeat'],
-                    'attempt': current['attempt'],
-                    'execution_id': f'improvement_trial:{trial_id}',
-                    'role': 'solver',
-                    'purpose': 'improve_probe',
-                    'learning_origin': manifest['learning_origin'],
-                }
-                try:
-                    candidate = await _settled_call(
-                        self.recorder_factory,
-                        self.trials.ledger,
-                        current['attempts'][-1]['call_id'],
-                        execution,
-                        brain_id=current['brain_id'],
-                        provider=request['engine_config']['provider'],
-                        model=request['engine_config']['model'],
-                    )
-                    if any(
-                        not callable(getattr(candidate, name, None))
-                        or inspect.iscoroutinefunction(getattr(candidate, name))
-                        for name in ('observe', 'finish')
-                    ):
-                        if inspect.iscoroutine(candidate):
-                            candidate.close()
-                        raise ValueError('trial_usage_recorder_unavailable')
-                    recorder = candidate
-                    if self._qualification is not None:
-                        self._qualification._query_context(query_binding)['recorder'] = recorder
-                except Exception as error:
-                    raise _RunFailure('telemetry_failed') from error
-                # The adapter releases its worker ACK only after this callback returns.
-
-        async def observe(packet):
-            body = _runner_body(packet)
-            if body.get('type') == 'engine_event':
-                if recorder is None:
-                    raise _RunFailure('worker_failed')
-                try:
-                    await _settled_call(
-                        recorder.observe, body['event'], sequence=packet['sequence']
-                    )
-                except Exception as error:
-                    raise _RunFailure('telemetry_failed') from error
-
-        async def heartbeat():
-            while True:
-                await asyncio.sleep(HEARTBEAT_SECONDS)
-                async with lock:
-                    latest = await asyncio.to_thread(self.trials.get, principal, trial_id)
-                    if latest['status'] in TERMINAL:
-                        return latest
-                    await authority()
-                    try:
-                        await _settled_call(
-                            self.trials.heartbeat,
-                            principal,
-                            trial_id,
-                            expected_generation=current['generation'],
-                            lease_token=token,
-                            lease_seconds=LEASE_SECONDS,
-                        )
-                    except Exception as error:
-                        raise _RunFailure('authority_changed') from error
-
-        manifest = None
-        query_binding = None
-
-        def native_current(connection, joined):
-            row, attempt = self.trials._leased(
-                connection, principal, trial_id, current['generation'], token, time.time()
-            )
-            if row['attempt'] != claimed['attempt'] or row['request_hash'] != IM._hash(request):
-                raise IM.ConflictError('trial_native_owner_changed')
-            self.trials._current(
-                connection, current['brain_id'], request, trial_id=trial_id, principal=principal
-            )
-            _guard(live_guard, request)
-            if workspace_receipt is not None:
-                if (
-                    not attempt['workspace_json']
-                    or json.loads(attempt['workspace_json']) != workspace_receipt
-                ):
-                    raise IM.ConflictError('trial_native_workspace_changed')
-                self.trials.workspace.validate(workspace_receipt)
-            self.trials._current(
-                connection, current['brain_id'], request, trial_id=trial_id, principal=principal
-            )
-            _guard(live_guard, request)
-            self.trials._leased(
-                connection, principal, trial_id, current['generation'], token, time.time()
-            )
-            return 'allow'
-
-        async def closing_authority():
-            def check():
-                with closing(self.trials.store._conn()) as connection:
-                    native_current(connection, None)
-
-            await _settled_call(check)
-
-        async def process():
-            nonlocal \
-                current, \
-                manifest, \
-                phase, \
-                evaluation, \
-                native_evidence, \
-                workspace_receipt, \
-                query_binding
-
-            def acquire():
-                lifetime[0] = self.trials.workspace.acquire_execution(
-                    current['brain_id'], trial_id, current['attempt']
-                )
-                if lifetime[0] is None:
-                    raise _RunFailure('capacity_unavailable')
-
-            await _settled_call(acquire)
-            await authority()
-            phase = 'unsupported_configuration'
-            adapter = None
-            if self._qualification is not None:
-                self._qualification._require_preflight()
-                if request['engine_config'] != self._qualification._pin:
-                    raise _RunFailure('unsupported_configuration')
-                verified = None
-            else:
-                adapter = self.adapter_factory(
-                    request['engine_config'],
-                    workspace_root=self.trials.workspace.root,
-                    before_engine_start=before_start,
-                )
-            if self._qualification is not None:
-                pass
-            elif type(adapter) is ClaudeTrialAdapter:
-                scope = IM._hash(
-                    {
-                        'version': 1,
-                        'kind': 'trial',
-                        'brain_id': current['brain_id'],
-                        'subject_id': trial_id,
-                        'attempt': claimed['attempt'],
-                        'request_hash': IM._hash(request),
-                        'engine_config_hash': request['pins']['engine_config_hash'],
-                    }
-                )
-                adapter.bind_native_authority(
-                    self.trials.assets,
-                    principal,
-                    scope_hash=scope,
-                    current=native_current,
-                    lock=lock,
-                )
-                verified = await adapter.verify_async()
-            else:
-                verified = await _settled_call(adapter.verify)
-            if self._qualification is None and (
-                not isinstance(verified, dict)
-                or verified.get('supported') is not True
-                or verified.get('account_ready') is False
-                or verified.get('domain') == 'qualification'
-            ):
-                raise _RunFailure('unsupported_configuration')
-            if self._qualification is None:
-                IC._digest(verified.get('capability_hash'))
-            phase = 'runner_failed'
-            context = await asyncio.to_thread(self.context_loader, principal, IC._frozen(request))
-            async with lock:
-                await authority()
-                manifest = await _settled_call(
-                    self.trials.materialize,
-                    principal,
-                    trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    baseline_context=context,
-                )
-                await authority()
-            # Filesystem preparation does not advance the SQL generation. Let
-            # the validating heartbeat renew while its owned thread is running;
-            # the execution lifetime and settled-call drain still prevent escape.
-            workspace = await _settled_call(
-                self.trials.workspace.prepare, trial_id, current['attempt'], manifest
-            )
-            async with lock:
-                await authority()
-                current = await _settled_call(
-                    self.trials.prepared,
-                    principal,
-                    trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    receipt=workspace,
-                )
-                workspace_receipt = IC._frozen(workspace)
-                if self._qualification is not None:
-                    query_binding = await _settled_call(
-                        self._qualification._query_binding,
-                        self.trials,
-                        principal,
-                        trial_id,
-                        expected_generation=current['generation'],
-                        lease_token=token,
-                    )
-                    from improvement_native_parent import NativeParentBoundary
-
-                    adapter = NativeParentBoundary.for_qualification_query(
-                        self._qualification, query_binding
-                    )
-            native_request = {
-                'version': 1,
-                'trial_id': trial_id,
-                'attempt': current['attempt'],
-                'deadline_at': request['deadline_at'],
-                'engine_config_hash': request['pins']['engine_config_hash'],
-                'capability_hash': query_binding.authority_hash
-                if query_binding is not None
-                else verified['capability_hash'],
-            }
-            phase = 'worker_failed'
-            terminal = None
-            if manifest['version'] in (4, 5):
-                native_evidence = _NativeRunnerEvidence(
-                    append=self.trials.append_observation,
-                    get=self.trials.get,
-                    principal=principal,
-                    identifier=trial_id,
-                    attempt=claimed['attempt'],
-                    token=token,
-                    lock=lock,
-                    authority=closing_authority,
-                    observe=observe,
-                )
-            options = (
-                {}
-                if native_evidence is None
-                else {'on_closing_observations': native_evidence.closing}
-            )
-            stream = (
-                adapter.execute(native_request, workspace, **options)
-                if self._qualification is None
-                else adapter.execute_qualification(
-                    query_binding,
-                    owner=self.trials,
-                    principal=principal,
-                    identifier=trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    before_engine_start=before_start,
-                    on_closing_observations=native_evidence.closing,
-                )
-            )
-            async with aclosing(stream) as packets:
-                async for packet in packets:
-                    if native_evidence is not None:
-                        await native_evidence.accept(packet)
-                        continue
-                    async with lock:
-                        try:
-                            await _settled_call(
-                                self.trials.append_observation,
-                                principal,
-                                trial_id,
-                                packet,
-                                expected_generation=current['generation'],
-                                lease_token=token,
-                            )
-                        except asyncio.CancelledError:
-                            # The append thread has settled; retain actual usage before closing.
-                            await observe(packet)
-                            raise
-                        except Exception as error:
-                            # An actual usage observation must survive loss of the raw evidence store.
-                            await observe(packet)
-                            raise _RunFailure('evidence_failed') from error
-                        await observe(packet)
-                        if (
-                            packet.get('type') == 'engine_event'
-                            and packet['event'].get('type') == 'terminal'
-                        ):
-                            terminal = packet['event']
-            # aclosing has finished process-group cleanup before any product/evaluator call.
-            if native_evidence is not None:
-                if native_evidence.failed:
-                    raise _RunFailure('evidence_failed')
-                terminal = native_evidence.terminal
-            if recorder is None or terminal is None:
-                raise _RunFailure('worker_failed')
-            phase = 'telemetry_failed'
-            await _settled_call(recorder.finish, 'failed' if terminal['is_error'] else 'completed')
-            if self._qualification is not None:
-                from improvement_qualification_results import QualificationQueryResults
-
-                async with lock:
-                    await authority()
-                    context = self._qualification._query_context(query_binding)
-                    evaluation = asyncio.create_task(
-                        asyncio.to_thread(
-                            QualificationQueryResults(self._qualification).stage,
-                            self.trials,
-                            principal,
-                            trial_id,
-                            expected_generation=current['generation'],
-                            lease_token=token,
-                            binding=query_binding,
-                            native_completion=context['completion'],
-                        )
-                    )
-                    await asyncio.shield(evaluation)
-                    current = await _settled_call(self.trials.get, principal, trial_id)
-                return
-            phase = 'evaluation_failed'
-            async with lock:
-                await authority()
-                current = await _settled_call(
-                    self.trials.stage_evaluation,
-                    principal,
-                    trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                )
-            await authority()
-            evaluation = asyncio.create_task(
-                asyncio.to_thread(
-                    self.trials.finish,
-                    principal,
-                    trial_id,
-                    expected_generation=current['generation'],
-                    lease_token=token,
-                    capability_hash=verified['capability_hash'],
-                    live_guard=live_guard,
-                    checker_registry=self.checker_registry,
-                )
-            )
-            finished = await asyncio.shield(evaluation)
-            async with lock:
-                current = finished
-
-        worker = asyncio.create_task(process())
-        pulse = asyncio.create_task(heartbeat())
-        error = None
-        try:
-            async with asyncio.timeout(max(0.0, request['deadline_at'] - time.time())):
-                done, _ = await asyncio.wait((worker, pulse), return_when=asyncio.FIRST_COMPLETED)
-                if pulse in done:
-                    observed = await pulse
-                    if observed['status'] not in {'completed', 'failed'}:
-                        raise _RunFailure('cancelled')
-                await worker
-        except BaseException as failure:
-            error = failure
-        finally:
-            if not worker.cancelling():
-                worker.cancel()
-            if not pulse.cancelling():
-                pulse.cancel()
-            _, cancelled = await _drain(asyncio.gather(worker, pulse, return_exceptions=True))
-            if cancelled is not None:
-                error = cancelled
-        if error is not None:
-            reason = (
-                'cancelled'
-                if isinstance(error, asyncio.CancelledError)
-                else 'timeout'
-                if isinstance(error, TimeoutError)
-                else error.reason
-                if isinstance(error, _RunFailure)
-                else phase
-            )
-
-            async def close_attempt():
-                try:
-                    async with lock:
-                        latest = await asyncio.to_thread(self.trials.get, principal, trial_id)
-                        try:
-                            await _settled_call(
-                                self.trials.abort,
-                                principal,
-                                trial_id,
-                                expected_generation=latest['generation'],
-                                lease_token=token,
-                                reason=reason,
-                            )
-                        except IM.ConflictError:
-                            pass  # Never close a lease now owned by another host attempt.
-                        if native_evidence is not None:
-                            await native_evidence.flush_late_locked()
-                        latest = await asyncio.to_thread(self.trials.get, principal, trial_id)
-                        if recorder is not None:
-                            status = (
-                                latest['status']
-                                if latest['status'] in {'completed', 'failed', 'cancelled'}
-                                else 'unknown'
-                            )
-                            try:
-                                await _settled_call(recorder.finish, status)
-                            except Exception:
-                                pass  # The durable marked call keeps missing usage observable.
-                finally:
-                    # Own the checker through *all* closing failures, including
-                    # lock acquisition, row reads, abort and telemetry settlement.
-                    # Workspace and brain locks cannot be released before it ends.
-                    if evaluation is not None:
-                        await asyncio.gather(evaluation, return_exceptions=True)
-
-            _, cancelled = await _drain(asyncio.create_task(close_attempt()))
-            if cancelled is not None:
-                error = cancelled
-            if isinstance(error, asyncio.CancelledError):
-                raise error
-        if self._qualification is not None:
-            if error is not None:
-                raise _RunFailure(reason) from error
-            return evaluation.result()
-        return await self._response(principal, trial_id)
+        attempt = _ClaimedAttempt(self, principal, trial_id, claimed)
+        return await attempt.drive(lifetime)

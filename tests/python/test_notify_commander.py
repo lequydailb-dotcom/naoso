@@ -209,7 +209,8 @@ check(
     'channel=channel, level="urgent")'
     in src.split('def _chatbot_bell(text, channel=""):')[1][:500]
     and 'notify=_chatbot_bell,' in src
-    and 'group="question" if asks else "team"' in src,
+    and 'bucket, weight = ("question", "urgent") if waits_on_owner else ("team", "important")' in src
+    and 'group=bucket, level=weight' in src,
 )
 check(
     'a team asking the owner is recognised',
@@ -529,7 +530,7 @@ check(
     'bell: only Useful / Not needed on a notice (its ... menu), sent to /inbox/react; no emoji there (they go on it in Naota Core)',
     'b("needed", "bell"' in js
     and 'b("not_needed", "bell-off"' in js
-    and '"/inbox/react"' in js
+    and "postJson('/inbox/react', body)" in js
     and 'NaotaReactions' not in js
     and 'data-react-v' not in js
     and 'noti-emo' not in js,
@@ -545,7 +546,7 @@ check(
 keys = set()
 import re  # noqa: E402
 
-for m in re.finditer(r'"(noti\.[a-z_]*[a-z])"', js):
+for m in re.finditer(r'["\'](noti\.[a-z_]*[a-z])["\']', js):
     keys.add(m.group(1))
 keys |= {f'noti.grp_{g}' for g in NP.GROUPS} | {f'noti.mode_{m}' for m in NP.MODES}
 miss = sorted(k for k in keys if k not in vi or k not in en)

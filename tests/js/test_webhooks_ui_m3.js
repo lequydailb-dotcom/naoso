@@ -109,11 +109,11 @@ for (const lang of ['vi', 'en']) {
 const js = fs.readFileSync(path.join(__dirname, '../../dashboard/webhooks.js'), 'utf8');
 check(
   'Save sends rules and actions together',
-  js.includes('{ id: h.id, rules: rr.rules, actions: ra.actions, verify: rv.rules }'),
+  js.includes('{ id: hook.id, rules: rules.rules, actions: actions.actions, verify: verify.rules }'),
 );
 check(
   'Details reads the event detail route',
-  js.includes('api("/webhooks/events/" + encodeURIComponent(b.dataset.ev))'),
+  js.includes("api('/webhooks/events/' + encodeURIComponent(row.dataset.ev))"),
 );
 
 if (fails) {

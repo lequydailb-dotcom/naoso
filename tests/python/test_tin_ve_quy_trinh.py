@@ -258,13 +258,13 @@ check(
 check('cờ wf_run của nút Chạy được đọc từ payload', 'ep_chay=bool(payload.get("wf_run"))' in src)
 check(
     'nhánh trả lời đi run_turn kèm khối QUY TRÌNH ĐANG MỞ',
-    '_ten_wf, _khoi_wf = _khoi_quy_trinh_mo(brain, _pers[1])' in src
-    and 'conv_sid, _khoi_wf +' in src,
+    'wf_name, wf_block = _khoi_quy_trinh_mo(brain, persona[1])' in src
+    and 'conv_sid, wf_block +' in src,
 )
 check('nhánh trả lời nói ra là không chạy (khung system)', 'workflow_chat.tin_khong_chay(' in src)
 check(
     'nhánh chạy dùng tin ĐÃ BÓC tiền tố, không phải tin thô',
-    re.search(r'run_workflow_turn\(\n\s+conv_sid, _msg_wf,', src) is not None,
+    re.search(r'run_workflow_turn\(\n\s+conv_sid, wf_message,', src) is not None,
 )
 
 app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')

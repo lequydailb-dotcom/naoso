@@ -286,11 +286,12 @@ def server_source(*parts):
 routes = server_source('routes', 'github.py')
 expect(
     'GET /github/git reports git_setup.state',
-    '@r.get("/github/git")' in routes and 'git_setup.state' in routes,
+    "@api.get('/github/git')" in routes and "_late('git_setup').state" in routes,
 )
 expect(
     'POST /github/git/install runs git_setup.start off the event loop',
-    '@r.post("/github/git/install")' in routes and 'run_in_threadpool(git_setup.start)' in routes,
+    "@api.post('/github/git/install')" in routes
+    and "run_in_threadpool(_late('git_setup').start)" in routes,
 )
 expect(
     'GitHub status asks git_setup, which also sees a git installed after start-up',

@@ -24,11 +24,11 @@ function check(name, cond, extra) {
 
 // ── quyết định của chủ: tin báo goal chỉ còn sáu cảm xúc chung ──
 {
-  const guarded = 'if (A3_REACT_ROW) veReact(msgEl, card);';
+  const guarded = 'if (A3_REACT_ROW) drawReactRow(message, marker);';
   const bare = SRC.split(guarded)
     .join('')
     .split('\n')
-    .some((l) => l.trim() === 'veReact(msgEl, card);');
+    .some((l) => l.trim() === 'drawReactRow(message, marker);');
   check(
     'tin báo goal không vẽ hàng Hữu ích / Chưa ổn nữa (cờ A3_REACT_ROW tắt, ve() chỉ gọi khi cờ bật)',
     RS.A3_REACT_ROW === false && SRC.includes(guarded) && !bare,
@@ -146,7 +146,7 @@ check(
 );
 check(
   'UI4 hàng phản hồi không đoán phiên đang mở: gửi phiên trống, server tra biên nhận theo khoá báo cáo',
-  /row\._ctx = \{ session_id: "", report: card\.report, goal_id: card\.goal_id \}/.test(RSSRC) &&
+  /\b\w+\._ctx = \{ session_id: (''|""), report: (\w+)\.report, goal_id: \2\.goal_id \}/.test(RSSRC) &&
     !/NaotaSessions/.test(RSSRC),
 );
 check(
@@ -156,10 +156,10 @@ check(
 
 // ── khoá từ điển ──
 const used = new Set();
-const re = /tw\(\s*"([^"]+)"/g;
+const re = /tw\(\s*["']([^"']+)["']/g;
 let m;
 while ((m = re.exec(SRC))) used.add(m[1]);
-const mapRe = /"(resonance\.[a-z0-9_.]+)"/g;
+const mapRe = /["'](resonance\.[a-z0-9_.]+)["']/g;
 while ((m = mapRe.exec(SRC))) used.add(m[1]);
 const a3 = [...used].filter(
   (k) =>

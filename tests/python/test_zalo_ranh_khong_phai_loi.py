@@ -96,7 +96,7 @@ check(
 
 # The helper above is only right on paper unless `_api` really adds the tag.
 bot_source = (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8')
-check('CANARY: _api tags the exception branch with loi_mang', '"loi_mang": True' in bot_source)
+check('CANARY: _api tags the exception branch with loi_mang', "'loi_mang': True}" in bot_source)
 
 
 # ------------------------------------------------------------

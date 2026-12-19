@@ -99,7 +99,7 @@ check(
 );
 check(
   'CANARY: xem mọi brain thì liệt kê MỌI tài khoản, kể cả kênh đang do bot của brain KHÁC trực (không lọc theo bot_id)',
-  /function accs\(\) \{ return C\.accounts\(\)\.filter\(function \(a\) \{ return a && a\.account_key; \}\); \}/.test(
+  /function accounts\(\) \{\s*return ctx\.accounts\(\)\.filter\(\(entry\) => entry && entry\.account_key\);\s*\}/.test(
     KN,
   ) && /\(_allBrains \? '&tat_ca=1' : ''\)/.test(CV),
 );

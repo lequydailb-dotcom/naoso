@@ -80,7 +80,7 @@ check(
 const RA = fs.readFileSync(path.join(root, 'dashboard', 'resonance-agent.js'), 'utf8');
 check(
   'a locked switch cannot be clicked',
-  /\(o\.saving \|\| o\.locked \? " disabled" : ""\)/.test(RA),
+  /options\.saving \|\| options\.locked \? ' disabled' : ''/.test(RA),
 );
 check(
   'right column: the same agent editor as every assistant, without Export and Delete',

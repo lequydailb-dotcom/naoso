@@ -74,10 +74,10 @@ check(
 // ---- dictation ----
 check(
   'dictating: Enter sends the recording only where Enter sends a message',
-  /var sends = window\.NaotaActs \? window\.NaotaActs\.enterSends\(e, false\)/.test(DICT) &&
+  /var sends = acts \? acts\.enterSends\(event, false\)/.test(DICT) &&
     // not only from the box, also from the page (the focus falls there once the mic hides), see
     // test_dictate_enter_sends.js.
-    /if \(sends && enterSendsFrom\(e\.target, /.test(DICT),
+    /if \(sends && enterSendsFrom\(event\.target, /.test(DICT),
 );
 
 const dashes = [String.fromCharCode(0x2014), String.fromCharCode(0x2013)];

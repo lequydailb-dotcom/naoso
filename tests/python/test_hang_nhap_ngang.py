@@ -1,128 +1,135 @@
-"""Regression: hàng "ô nhập + nút" trong Cài đặt nhanh không được bóp chết ô
-nhập.
+"""Regression: in Quick settings an "input + button" row must not squeeze the input to nothing.
 
-Lỗi thật: ô nhập tên miền teo còn một sợi, người dùng không thấy chỗ để gõ.
+The real bug: the domain input shrank to a thin line and the user had nowhere to type.
 
-Cơ chế (đáng nhớ vì còn tái diễn ở mọi hàng ngang khác trong quick-set):
-style.css từng cho MỌI nút trong `.quick-set-body` `width:100%` - đúng khi
-nút xếp chồng dọc. Nhưng trong một flex row, item mang `width:100%` có
-`flex-basis:auto` nên "cỡ mong muốn" của nó bằng TRỌN hàng. Ô nhập bên cạnh
-lại khai `flex:1` (tức basis 0) nên cỡ mong muốn của nó bằng 0. Tổng vượt
-chỗ chứa -> trình duyệt co lại, mà phần co chia theo basis nên dồn hết vào
-nút; ô nhập ở lại 0 và chỉ còn thấy viền.
+How it happened (worth remembering, it can return in any horizontal row of quick-set):
+  style.css used to give EVERY button inside `.quick-set-body` `width:100%`, which is right when
+  buttons stack vertically. In a flex row, though, an item with `width:100%` keeps
+  `flex-basis:auto`, so it asks for the WHOLE row. The input next to it declared `flex:1`
+  (basis 0), so it asked for nothing. The total overflowed, the browser shrank items in
+  proportion to their basis, all of the shrink landed on the button, and the input stayed at
+  0 with only its border visible.
 
-Về sau: luật `width:100%` đó đã BỎ HẲN cùng lúc với việc gom nút của khối
-này về một họ duy nhất (.gcard-btn, họ nút của trang Cài đặt - trước đây mỗi
-thẻ một kiểu nút nên nút Lưu mỗi chỗ một cỡ). Gốc sinh lỗi không còn, nhưng
-test này thì GIỮ: hàng ngang vẫn phải tự khai cỡ cho cả ô nhập lẫn nút, để
-một luật full-width nào đó thêm vào sau này cũng không giết lại ô nhập. Và
-nó canh luôn chiều ngược lại: luật cũ không được lén quay về.
+Later the `width:100%` rule was removed outright, at the same time as this block's buttons were
+unified into a single family (.gcard-btn, the Settings page buttons; before that each card had
+its own button style and every Save button had a different size). The root cause is gone but
+the test STAYS: a horizontal row must size both its input and its button itself, so any future
+full-width rule cannot kill the input again. It also watches the other way: the old rule must
+not sneak back.
 
-Chạy:
+Run with:
     .venv/Scripts/python.exe tests/python/test_hang_nhap_ngang.py
 """
 
 import re
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path)
 
-STYLE = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
-BRANDING = (ROOT / 'dashboard' / 'branding.js').read_text(encoding='utf-8')
-INDEX = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
+DASHBOARD = ROOT / 'dashboard'
+STYLE = (DASHBOARD / 'style.css').read_text(encoding='utf-8')
+BRANDING = (DASHBOARD / 'branding.js').read_text(encoding='utf-8')
+INDEX = (DASHBOARD / 'index.html').read_text(encoding='utf-8')
 
 failures = []
 
 
-def expect(name: str, condition: bool) -> None:
-    print(('PASS: ' if condition else 'FAIL: ') + name)
-    if not condition:
-        failures.append(name)
+def check(label: str, passed: bool) -> None:
+    print(('PASS: ' if passed else 'FAIL: ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# Khối CSS do branding.js tiêm lúc chạy: nối chuỗi + có chú thích xen giữa,
-# nên gom lại thành một chuỗi phẳng rồi mới soi.
-_inj = BRANDING.split('function _injectDomCss()', 1)[1].split('document.head.appendChild(s);', 1)[0]
-DOM_CSS = ''.join(re.findall(r'"((?:[^"\\]|\\.)*)"', _inj))
-expect('đọc được khối CSS tên miền do branding.js tiêm', '.dom-field{' in DOM_CSS)
+def between(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
 
 
-# == Ô nhập phải giữ được chỗ ==
-expect(
-    'ô nhập KHÔNG dùng flex:1 (basis 0 = cỡ mong muốn 0, co là mất sạch)',
-    re.search(r'\.dom-field input\{[^}]*flex:1[^ ]', DOM_CSS) is None,
+def injected_css():
+    """The CSS branding.js injects at runtime, flattened into one string.
+
+    The source builds it from an array of single-quoted string literals (DOMAIN_CSS) joined at
+    runtime, so only the quoted pieces are kept and joined.
+    """
+    body = between(BRANDING, 'var DOMAIN_CSS = [', '];')
+    return ''.join(re.findall(r"'((?:[^'\\]|\\.)*)'", body))
+
+
+def css_has(pattern):
+    return re.search(pattern, DOM_CSS) is not None
+
+
+DOM_CSS = injected_css()
+check('the domain CSS injected by branding.js can be read', '.dom-field{' in DOM_CSS)
+
+# The input keeps its room.
+check(
+    'the input does NOT use flex:1 (basis 0 means it asks for 0 and loses everything on shrink)',
+    not css_has(r'\.dom-field input\{[^}]*flex:1[^ ]'),
 )
-expect(
-    'ô nhập grow từ basis auto',
-    re.search(r'\.dom-field input\{[^}]*flex:1 1 auto', DOM_CSS) is not None,
+check('the input grows from basis auto', css_has(r'\.dom-field input\{[^}]*flex:1 1 auto'))
+check(
+    'the input can still shrink on narrow screens (min-width:0)',
+    css_has(r'\.dom-field input\{[^}]*min-width:0'),
 )
-expect(
-    'ô nhập vẫn co được ở màn hẹp (min-width:0)',
-    re.search(r'\.dom-field input\{[^}]*min-width:0', DOM_CSS) is not None,
-)
-expect(
-    'ô nhập tự khai kiểu (popover không có kiểu input chung nên nếu quên thì trơ mặc định trình duyệt)',
-    re.search(r'\.dom-field input\{[^}]*background:var\(--field-bg\)', DOM_CSS) is not None
-    and re.search(r'\.dom-field input\{[^}]*border:1px solid var\(--border\)', DOM_CSS) is not None,
-)
-
-# align-items:center biến "giãn hết hàng" thành "co về bề ngang nội dung".
-# Vô hại ở hàng ngang, nhưng màn hẹp xoay thành CỘT thì lại đúng cái lỗi ban
-# đầu.
-expect(
-    'KHÔNG đặt align-items:center cho .dom-field (màn hẹp xoay cột là ô nhập bé lại)',
-    re.search(r'\.dom-field\{[^}]*align-items:center', DOM_CSS) is None,
-)
-
-
-# == Nút không được đòi trọn hàng ==
-expect(
-    'nút Lưu để width:auto ngay tại khối tên miền',
-    re.search(r'\.dom-field \.gcard-btn\{[^}]*width:auto', DOM_CSS) is not None,
-)
-expect(
-    'hàng SSL khai flex cho nút (một selector phủ cả nút đặc lẫn nút ghost)',
-    re.search(r'\.dom-ssl \.gcard-btn\{[^}]*flex:1 1 0', DOM_CSS) is not None,
+check(
+    'the input styles itself (the popover has no shared input style, so it would fall back to '
+    'the browser default)',
+    css_has(r'\.dom-field input\{[^}]*background:var\(--field-bg\)')
+    and css_has(r'\.dom-field input\{[^}]*border:1px solid var\(--border\)'),
 )
 
-# Luật sinh ra lỗi cũ KHÔNG được quay lại: không nút nào trong quick-set bị
-# ép full-width một cách mù quáng nữa. (.gcard-btn tự nó đã width:auto - xem
-# console.css.)
-expect(
-    'style.css không còn luật ép mọi nút trong quick-set full-width',
+# align-items:center turns "stretch across" into "shrink to content". Harmless in a row, but once
+# a narrow screen turns the row into a COLUMN it reproduces the original bug.
+check(
+    'NO align-items:center on .dom-field (a narrow screen in column mode would shrink the input)',
+    not css_has(r'\.dom-field\{[^}]*align-items:center'),
+)
+
+# The button does not claim the whole row.
+check(
+    'the Save button is width:auto inside the domain block',
+    css_has(r'\.dom-field \.gcard-btn\{[^}]*width:auto'),
+)
+check(
+    'the SSL row gives its buttons a flex size (one selector for solid and ghost buttons)',
+    css_has(r'\.dom-ssl \.gcard-btn\{[^}]*flex:1 1 0'),
+)
+
+# The rule behind the old bug must not return: no quick-set button is forced full width blindly.
+# (.gcard-btn is already width:auto by itself, see console.css.)
+check(
+    'style.css no longer forces every quick-set button to full width',
     re.search(r'\.quick-set-body \.s-btn[^{]*\{[^}]*width: 100%', STYLE) is None,
 )
 
-# Màn hẹp vẫn phải xếp dọc.
-expect(
-    'màn hẹp xếp hai hàng thành cột',
+# Narrow screens still stack vertically.
+check(
+    'narrow screens turn both rows into columns',
     '@media(max-width:600px){.dom-field,.dom-ssl{flex-direction:column}' in DOM_CSS,
 )
 
-# Markup phải khớp: nếu ai đổi class nút thì test trên thành vô nghĩa.
-_field = INDEX.split('<div class="dom-field">', 1)[1].split('</div>', 1)[0]
-expect(
-    'markup: hàng tên miền vẫn là input + nút .gcard-btn',
-    'id="setDomain"' in _field and 'class="gcard-btn" id="saveDomain"' in _field,
+# The markup has to match, or the checks above would test nothing.
+domain_row = between(INDEX, '<div class="dom-field">', '</div>')
+check(
+    'markup: the domain row is still an input plus a .gcard-btn button',
+    'id="setDomain"' in domain_row and 'class="gcard-btn" id="saveDomain"' in domain_row,
 )
 
-# Một họ nút cho CẢ khối. Lỗi đã gặp: nút lưu mỗi chỗ một kiểu - trước đó
-# cùng một trang có nút tím tràn ngang (.s-btn), nút viền tràn ngang
-# (.s-btn-ghost), nút viền accent (.test-btn) và nút thường (.gcard-btn),
-# mỗi thẻ một kiểu.
-_qs = INDEX.split('<div class="quick-set-body">', 1)[1].split('</details>', 1)[0]
-expect(
-    'trong quick-set không còn nút .s-btn/.test-btn lẫn vào',
-    not re.search(r'class="[^"]*\b(s-btn|s-btn-ghost|test-btn)\b', _qs),
+# One button family for the WHOLE block. Seen before: one page mixed a full-width purple button
+# (.s-btn), a full-width outline button (.s-btn-ghost), an accent outline button (.test-btn) and
+# a plain one (.gcard-btn), a different style on every card.
+first_card = between(INDEX, '<div class="quick-set-body">', '</details>')
+check(
+    'no stray .s-btn/.test-btn buttons inside quick-set',
+    not re.search(r'class="[^"]*\b(s-btn|s-btn-ghost|test-btn)\b', first_card),
 )
-# thẻ Giọng nói tự lưu từng ô nên không còn nút Lưu; thẻ có <details> Nâng
-# cao, nên phải cắt tới hết quick-set chứ không dừng ở </details> đầu tiên.
-_qs_all = INDEX.split('<div class="quick-set-body">', 1)[1].split('\n        </details>', 1)[0]
-expect(
-    'nút Lưu của mỗi thẻ nằm trong hàng hành động canh phải',
-    _qs_all.count('class="js-actions qs-foot"') >= 1
+# The Voice card saves each field on its own, so it has no Save button; it also holds an
+# Advanced <details>, so the slice must reach the end of quick-set, not the first </details>.
+whole_quick_set = between(INDEX, '<div class="quick-set-body">', '\n        </details>')
+check(
+    "each card's Save button sits in a right-aligned action row",
+    whole_quick_set.count('class="js-actions qs-foot"') >= 1
     and '.quick-set-body .js-actions.qs-foot { justify-content: flex-end;' in STYLE,
 )
-
 
 if failures:
     raise SystemExit(f'\nFAIL - test_hang_nhap_ngang: {len(failures)} lỗi')

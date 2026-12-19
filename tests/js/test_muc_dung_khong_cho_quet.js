@@ -29,30 +29,34 @@ const check = (name, cond) => {
 };
 
 // Thân hàm render() - mọi phép thử dưới đây soi đúng trong đó, không lẫn sang chỗ khác.
-const render = (SRC.split('function render(el) {')[1] || '').split('\n  }')[0];
+const render = (SRC.split('function render(el) {')[1] || '').split('\n\t}')[0];
 check('tìm thấy hàm render()', render.length > 0);
 
 // ============================================================
 // 1. Vẽ ngay, không chờ quét
 // ============================================================
-check('CANARY: render() vẽ bằng chỉ số đang có (load(false))', /\bload\(false\)/.test(render));
 check(
-  'CANARY: render() KHÔNG còn chờ quét xong mới vẽ (load(true))',
-  !/\bload\(true\)/.test(render),
+  'CANARY: render() vẽ bằng chỉ số đang có (fetchAndPaint(false))',
+  /\bfetchAndPaint\(false\)/.test(render),
 );
-check('CANARY: và có đi quét ở nền', /quetNen\(/.test(render));
+check(
+  'CANARY: render() KHÔNG còn chờ quét xong mới vẽ (fetchAndPaint(true))',
+  !/\bfetchAndPaint\(true\)/.test(render),
+);
+check('CANARY: và có đi quét ở nền', /scanInBackground\(/.test(render));
 
 // ============================================================
 // 2. Quét nền phải lành
 // ============================================================
-const quet = (SRC.split('function quetNen(el) {')[1] || '').split('\n  }')[0];
+const quet = (SRC.split('function scanInBackground(el) {')[1] || '').split('\n\t}')[0];
 check('có hàm quét nền riêng', quet.length > 0);
-check('CANARY: quét nền đi đường /usage/refresh', /fetch\("\/usage\/refresh"/.test(quet));
+check('CANARY: quét nền đi đường /usage/refresh', /fetch\('\/usage\/refresh'/.test(quet));
 check(
   'CANARY: rời trang giữa chừng thì không vẽ đè',
-  /el\.isConnected/.test(quet) && /state\.el !== el/.test(quet),
+  /const stillHere = el\.isConnected && view\.root === el;/.test(quet) &&
+    /if \(stillHere && /.test(quet),
 );
-check('CANARY: không động tới gì thì không vẽ lại', /_co_thay_doi\(/.test(quet));
+check('CANARY: không động tới gì thì không vẽ lại', /scanChangedAnything\(/.test(quet));
 check(
   'cờ báo có thay đổi nhìn đủ cả ba nguồn + lượt quét lại',
   /claude_files/.test(SRC) &&
@@ -64,11 +68,11 @@ check(
 // ============================================================
 // 3. Đường gọi số liệu vẫn phải nói rõ refresh=0
 // ============================================================
-// load() ghép `&refresh=` từ tham số, nên nếu ai đó lỡ bỏ tham số đi thì server lấy mặc định
+// fetchAndPaint() ghép `&refresh=` từ tham số, nên nếu ai đó lỡ bỏ tham số đi thì server lấy mặc định
 // refresh=1 và trang lại đứng chờ y như cũ - lỗi quay lại mà không ai thấy.
 check(
-  'CANARY: load() vẫn gửi refresh tường minh lên server',
-  /&refresh=" \+ \(doRefresh \? 1 : 0\)/.test(SRC),
+  'CANARY: fetchAndPaint() vẫn gửi refresh tường minh lên server',
+  /'&refresh=' \+\s*\(rescan \? 1 : 0\)/.test(SRC),
 );
 
 console.log('');

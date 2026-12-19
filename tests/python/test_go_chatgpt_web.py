@@ -91,7 +91,7 @@ expect('có hằng số liệt kê model đã gỡ, kèm lý do', 'chatgpt-web' 
 _src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
 expect(
     'nhánh Codex vẫn tự chữa model đã lưu (dashboard + Telegram)',
-    _src_main.count('_set_main_model(_fix, "openai-oauth", actual_model)') >= 2,
+    _src_main.count('_set_main_model(settings, "openai-oauth", model)') >= 2,
 )
 
 

@@ -68,7 +68,7 @@ check(
 up = (ROOT / 'server' / 'updater.py').read_text(encoding='utf-8')
 check(
     'nút Cập nhật vẫn gọi vbs KHÔNG /open (cập nhật không được bật thêm cửa sổ)',
-    'str(ROOT / "start-naota.vbs")]' in up and '/open' not in up,
+    "str(ROOT / 'start-naota.vbs')]" in up and '/open' not in up,
 )
 
 # ---- 2. Windows: một chuỗi lệnh, cài là bật ----

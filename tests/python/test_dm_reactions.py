@@ -294,7 +294,9 @@ _seg = _body[
 _persists = [i for i in range(len(_seg)) if _seg.startswith('await _persist_turn(', i)]
 check(
     'mọi chỗ lưu lượt trong _do_turn có gói turn_done ĐI SAU (turn_saved trước turn_done)',
-    _persists and all(_seg.find('"turn_done"', i) != -1 for i in _persists),
+    # The voice turn sends its turn_done through close_turn(), which wraps the frame.
+    _persists
+    and all(_seg.find('"turn_done"', i) != -1 or _seg.find('await close_turn(', i) != -1 for i in _persists),
     len(_persists),
 )
 check(
@@ -329,13 +331,13 @@ check(
 src = inspect.getsource(main)
 check(
     'lượt chat trợ lý ghép khối phản hồi giống hệt _agent_turn_system_prompt',
-    '_agent_chat_prompt(brain, _persona[1], conv_sid=conv_sid, skill_served=skill_served)\n' in src
-    and '+ _session_block(conv_sid)\n' in src
-    and '+ _dm_feedback_prompt(brain, _persona[1], conv_sid)\n' in src
+    '_agent_chat_prompt(self.brain, slug, conv_sid=self.sid, skill_served=skill_served)\n' in src
+    and '+ _session_block(self.sid)\n' in src
+    and '+ _dm_feedback_prompt(self.brain, slug, self.sid)\n' in src
     # T3 phần L: cả hai chỗ còn ghép bài học phạm vi chat riêng + chung.
-    and '+ _dm_lessons_prompt(brain, _persona[1], conv_sid))' in src
+    and '+ _dm_lessons_prompt(self.brain, slug, self.sid))' in src
     # Both also carry the project of the chat (an assistant's chat can sit in a project).
-    and '+ _agent_project_block(_persona[1], conv_sid)\n' in src
+    and '+ _agent_project_block(slug, self.sid)\n' in src
     and 'parts = (\n        _agent_chat_prompt(brain, slug, channel, conv_sid),'
     '\n        _agent_project_block(slug, conv_sid),'
     '\n        _session_block(conv_sid),'

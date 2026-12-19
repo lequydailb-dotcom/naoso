@@ -1,267 +1,341 @@
-/* chat-viec.js - the viec nen (viec ngam) trong khung chat Naota.
+/* chat-viec.js
+   Background-work cards inside the Naota chat.
 
-   Van de ("man hinh hien thi cua tao viec ngam trong luc chat trong
-   rat chan va tho ket"): ket qua viec nen quay ve khung chat chi la mot bong bong chu tron,
-   dau dong la emoji server dan cung, cuoi dong la cau "Xem chi tiet o trang Viec." khong bam
-   duoc. Luc giao viec bang giong thi chi co mot dong chu nghieng mo, F5 la mat.
+   Before this file, a background result came back as a flat text bubble: a hard-coded emoji in
+   front, an unclickable "see the Tasks page" sentence at the end, and a voice hand-off was a single
+   faint italic line that a reload erased. The owner found it ugly.
 
-   Server nay gan kem mot khoi an o dau noi dung:
+   The server now prefixes such messages with a hidden block, shaped like NAOTA_ASK:
        <!-- NAOTA_VIEC: {"kind":"task","status":"done","title":"...","id":"..."} -->
-   (cung khuon voi NAOTA_ASK). File nay boc khoi do ra va ve:
-     - the KET QUA: dong dau co icon trang thai, nhan ("Viec nen xong", "bi chan"...), ten viec
-       va nut mo trang Viec; than la markdown nhu moi cau tra loi.
-     - dong DA GIAO (status "giao"): mot dong gon duoi cau xac nhan cua giong noi.
-   Khoi nam ngay trong noi dung da luu nen F5, mo lai hoi thoai, localStorage deu ve lai dung.
+   This file pulls the block out and renders:
+     - a RESULT card: a head line with a status icon, a label ("finished", "blocked"...), the job
+       name and a button to its page, followed by the usual markdown body;
+     - a HANDED-OFF line (status "giao"): one compact row under the voice confirmation.
+   The block is part of the saved text, so reloads, reopened chats and localStorage all redraw it.
 
-   Ham `tach` THUAN de test bang node. Ghi chu: KHONG dung ky tu em dash o bat ky dau.
+   Reminders and loops that ran cleanly fold into a single strip (icon, name, run time, toggle),
+   since a few schedules a day made the chat grow fast. Failed, blocked, asking and unverified
+   cards stay open because those need the owner's eyes.
 
-   with 3-4 schedules a day, each result card 5-10 lines long, the conversation kept growing.
-   A reminder or loop that ran fine now folds to one line (icon, name, run time, Show button); Show opens the result.
-   Failed, blocked, asking or unverified cards stay open: those are what the owner has to read. */
+   `tach` is pure and covered by Node tests. No em dash anywhere in this file. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var RE = /<!--\s*NAOTA_VIEC:\s*([\s\S]*?)\s*-->\s*/;
+	const BLOCK_PATTERN = /<!--\s*NAOTA_VIEC:\s*([\s\S]*?)\s*-->\s*/;
 
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var s = require("./i18n/vi.json")[khoa] || khoa;
-      return String(s).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	const translate = (key, vars) => {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		try {
+			const template = String(require('./i18n/vi.json')[key] || key);
+			return template.replace(/\{(\w+)\}/g, (whole, name) =>
+				vars && vars[name] != null ? String(vars[name]) : whole,
+			);
+		} catch (err) {
+			return key;
+		}
+	};
 
-  function esc(t) {
-    return String(t == null ? "" : t)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
+	const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  var TRANG_THAI = {
-    done: { ic: "circle-check", nhan: "viec.st_done" },
-    review: { ic: "clipboard-check", nhan: "viec.st_review" },
-    // an hourglass, not a warning sign: a paused job is Naota's to handle, not the owner's to fix.
-    blocked: { ic: "hourglass", nhan: "viec.st_blocked" },
-    hoi: { ic: "circle-help", nhan: "viec.st_hoi" },
-    // the acceptance check failed a finished job; the owner picks a button on the Tasks page.
-    kiem: { ic: "circle-alert", nhan: "viec.st_kiem" },
-    failed: { ic: "circle-x", nhan: "viec.st_failed" },
-    timeout: { ic: "hourglass", nhan: "viec.st_timeout" },
-    cancelled: { ic: "circle-stop", nhan: "viec.st_cancelled" },
-    giao: { ic: "loader", nhan: "viec.st_giao" }
-  };
+	const escapeHtml = (value) => {
+		const text = value == null ? '' : String(value);
+		return text.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
+	};
 
-  /* Boc khoi NAOTA_VIEC. LUON tra `clean` da bo khoi, ke ca khi JSON hong: mot khoi hong
-     khong duoc phep lot ra man hinh hay bi doc thanh tieng. */
-  function tach(text) {
-    var s = String(text == null ? "" : text);
-    var m = s.match(RE);
-    if (!m) return { clean: s, viec: null };
-    var clean = (s.slice(0, m.index) + s.slice(m.index + m[0].length)).replace(/^\s+|\s+$/g, "");
-    var v = null;
-    try { v = JSON.parse(m[1]); } catch (e) { v = null; }
-    if (!v || typeof v !== "object") return { clean: clean, viec: null };
-    var st = String(v.status || "done");
-    var acc = v && v.acceptance_check ? String(v.acceptance_check).slice(0, 40) : "";
-    var card = {
-      kind: String(v.kind || "task"),
-      status: TRANG_THAI[st] ? st : "done",
-      title: String(v.title || "").slice(0, 200),
-      id: String(v.id || "")
-    };
-    if (acc) card.acceptance_check = acc;
-    var at = Number(v.at);
-    if (at > 0) card.at = at;
-    return {
-      clean: clean,
-      viec: card
-    };
-  }
+	// Icon and label key per status. Exported as TRANG_THAI, so the {ic, nhan} shape stays.
+	const STATUS_INFO = {
+		done: { ic: 'circle-check', nhan: 'viec.st_done' },
+		review: { ic: 'clipboard-check', nhan: 'viec.st_review' },
+		// Hourglass rather than a warning: a paused job is for Naota to resume, not for the owner.
+		blocked: { ic: 'hourglass', nhan: 'viec.st_blocked' },
+		hoi: { ic: 'circle-help', nhan: 'viec.st_hoi' },
+		// The acceptance check rejected a finished job; the owner decides on the Tasks page.
+		kiem: { ic: 'circle-alert', nhan: 'viec.st_kiem' },
+		failed: { ic: 'circle-x', nhan: 'viec.st_failed' },
+		timeout: { ic: 'hourglass', nhan: 'viec.st_timeout' },
+		cancelled: { ic: 'circle-stop', nhan: 'viec.st_cancelled' },
+		giao: { ic: 'loader', nhan: 'viec.st_giao' },
+	};
 
-  function icon(ten, cls) {
-    return (typeof ic === "function") ? ic(ten, cls ? { cls: cls } : undefined) : "";
-  }
+	const statusOf = (card) => STATUS_INFO[card.status] || STATUS_INFO.done;
 
-  // Loop va nhac hen song o trang Viec dinh ky, khong phai bang Kanban.
-  // Việc chạy nền không có trang nào liệt kê: thẻ không có nút mở trang.
-  function trangCua(kind) {
-    if (kind === "job") return "";
-    // webhooks and incidents live on the Recurring work page too (its Webhooks and Health sections).
-    if (kind === "webhook") return "webhooks";   // its own page
-    if (kind === "watch") return "selfimprove";   // tab Theo doi trang cua trang Viec dinh ky
-    return (kind === "loop" || kind === "reminder" || kind === "incident") ? "selfimprove" : "kanban";
-  }
+	/* Split the NAOTA_VIEC block off a message. `clean` never contains the block, even when its
+	   JSON is broken: a broken block must not appear on screen or be read aloud. */
+	const tach = (text) => {
+		const source = text == null ? '' : String(text);
+		const found = source.match(BLOCK_PATTERN);
+		if (!found) return { clean: source, viec: null };
 
-  function moTrang(trang) {
-    try { window.Alpine.store("nav").go(trang); } catch (err) { location.hash = "#p=" + trang; }
-  }
+		const before = source.slice(0, found.index);
+		const after = source.slice(found.index + found[0].length);
+		const clean = (before + after).trim();
+		let data = null;
+		try {
+			data = JSON.parse(found[1]);
+		} catch (err) {
+			data = null;
+		}
+		if (!data || typeof data !== 'object') return { clean, viec: null };
 
-  function isUnverified(card) {
-    return !!(card && (card.status === "done" || card.status === "review") && card.acceptance_check === "unverified");
-  }
+		const status = String(data.status || 'done');
+		const card = {
+			kind: String(data.kind || 'task'),
+			status: STATUS_INFO[status] ? status : 'done',
+			title: String(data.title || '').slice(0, 200),
+			id: String(data.id || ''),
+		};
+		if (data.acceptance_check) {
+			const check = String(data.acceptance_check).slice(0, 40);
+			if (check) card.acceptance_check = check;
+		}
+		const ranAt = Number(data.at);
+		if (ranAt > 0) card.at = ranAt;
+		return { clean, viec: card };
+	};
 
-  // Nhan theo LOAI truoc ("viec.loop_done": "Vong lap vua chay"), khong co thi nhan chung.
-  function nhanCua(viec) {
-    if (isUnverified(viec)) return tw("viec.st_unverified");
-    var rieng = "viec." + viec.kind + "_" + viec.status;
-    var chu = tw(rieng);
-    if (chu && chu !== rieng) return chu;
-    return tw((TRANG_THAI[viec.status] || TRANG_THAI.done).nhan);
-  }
+	const iconHtml = (name, cls) => {
+		if (typeof ic !== 'function') return '';
+		return ic(name, cls ? { cls } : undefined);
+	};
 
-  function iconCua(viec) {
-    if (isUnverified(viec)) return "triangle-alert";
-    if (viec.kind === "reminder" && viec.status === "done") return "alarm-clock";
-    return (TRANG_THAI[viec.status] || TRANG_THAI.done).ic;
-  }
+	// Which page a card links to. Loops, reminders, incidents and page watches live on the
+	// Recurring work page; webhooks have their own page; tracked shell jobs have no page at all.
+	const pageFor = (kind) => {
+		if (kind === 'job') return '';
+		if (kind === 'webhook') return 'webhooks';
+		const recurring = ['loop', 'reminder', 'incident', 'watch'];
+		return recurring.includes(kind) ? 'selfimprove' : 'kanban';
+	};
 
-  // A reminder or loop that finished fine (not failed, not unverified) folds to its head line.
-  function folds(viec) {
-    return !!viec && (viec.kind === "reminder" || viec.kind === "loop") && viec.status === "done" && !isUnverified(viec);
-  }
+	const openPage = (page) => {
+		try {
+			window.Alpine.store('nav').go(page);
+		} catch (err) {
+			location.hash = '#p=' + page;
+		}
+	};
 
-  // When the result came: "15:00" today, "15:00 01/12" on another day.
-  function runTime(at, nowMs) {
-    if (!at) return "";
-    var d = new Date(Number(at) * 1000), now = new Date(nowMs != null ? nowMs : Date.now());
-    if (isNaN(d.getTime())) return "";
-    var two = function (n) { return (n < 10 ? "0" : "") + n; };
-    var hm = two(d.getHours()) + ":" + two(d.getMinutes());
-    var today = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    return today ? hm : hm + " " + two(d.getDate()) + "/" + two(d.getMonth() + 1);
-  }
+	const isUnverified = (card) => {
+		if (!card || card.acceptance_check !== 'unverified') return false;
+		return card.status === 'done' || card.status === 'review';
+	};
 
-  // The page a card leads to, as one icon button (icons, less text); its name is the tooltip.
-  function pageButton(trang) {
-    if (!trang) return "";
-    var name = tw(trang === "kanban" ? "viec.mo_trang" : "viec.mo_dinh_ky");
-    return '<button type="button" class="viec-mo" data-trang="' + trang + '" title="' + esc(name) + '" aria-label="' +
-      esc(name) + '">' + icon(trang === "kanban" ? "square-kanban" : "calendar") + "</button>";
-  }
+	// A kind-specific label ("viec.loop_done") wins over the generic one for the status.
+	const labelFor = (card) => {
+		if (isUnverified(card)) return translate('viec.st_unverified');
+		const specificKey = `viec.${card.kind}_${card.status}`;
+		const specific = translate(specificKey);
+		if (specific && specific !== specificKey) return specific;
+		return translate(statusOf(card).nhan);
+	};
 
-  /* The head of a folding card: a one-line strip like the background-job strip of the top bar:
-     a dot, the kind and the schedule's name, the run time, a caret. The strip is a button that opens and closes the
-     result; the page link sits under it and shows only while the card is open. */
-  function stripHead(viec, nowMs) {
-    var when = runTime(viec.at, nowMs);
-    var label = viec.kind === "loop" ? tw("viec.loop_short") : nhanCua(viec);
-    var name = viec.title || label;
-    return '<div class="viec-head viec-strip">' +
-      '<button type="button" class="viec-pill" aria-expanded="false" title="' + esc(label + ": " + name) + '" aria-label="' +
-      esc(label + ": " + name + (when ? ", " + when : "")) + '">' +
-      '<span class="viec-kico" aria-hidden="true">' + icon(viec.kind === "loop" ? "repeat" : "alarm-clock") + "</span>" +
-      '<span class="viec-pill-txt">' + esc(name) + "</span>" +
-      (when ? '<span class="viec-pill-meta">' + esc(when) + "</span>" : "") +
-      '<span class="viec-caret" aria-hidden="true"></span></button>' + pageButton(trangCua(viec.kind)) + "</div>";
-  }
+	const iconNameFor = (card) => {
+		if (isUnverified(card)) return 'triangle-alert';
+		if (card.kind === 'reminder' && card.status === 'done') return 'alarm-clock';
+		return statusOf(card).ic;
+	};
 
-  /* Dong dau cua the ket qua. Tra chuoi HTML (da escape). */
-  function dauThe(viec, nowMs) {
-    if (folds(viec)) return stripHead(viec, nowMs);
-    var trang = trangCua(viec.kind);
-    return '<div class="viec-head">' +
-      '<span class="viec-ico">' + icon(iconCua(viec)) + "</span>" +
-      '<span class="viec-nhan">' + esc(nhanCua(viec)) + "</span>" +
-      (viec.title ? '<span class="viec-ten" title="' + esc(viec.title) + '">' + esc(viec.title) + "</span>" : "") +
-      pageButton(trang) + "</div>";
-  }
+	// Reminders and loops that finished cleanly collapse to their head strip.
+	const folds = (viec) => {
+		if (!viec || viec.status !== 'done') return false;
+		if (viec.kind !== 'reminder' && viec.kind !== 'loop') return false;
+		return !isUnverified(viec);
+	};
 
-  /* Dong "da giao lam nen" gon, nam duoi cau xac nhan cua giong noi. */
-  function dongGiao(viec) {
-    return '<div class="viec-giao">' + icon("list-todo") +
-      "<span>" + esc(tw("viec.da_giao")) + "</span>" +
-      (viec.title ? '<span class="viec-ten">' + esc(viec.title) + "</span>" : "") + "</div>";
-  }
+	const pad2 = (num) => (num < 10 ? '0' : '') + num;
 
-  /* O tra loi duoi the "viec nen hoi": go cau tra loi la viec chay tiep, khoi roi khung chat. */
-  function oTraLoi(viec) {
-    return '<div class="viec-tl" data-id="' + esc(viec.id) + '">' +
-      '<textarea class="viec-tl-o" rows="2" placeholder="' + esc(tw("viec.hoi_ph")) + '"></textarea>' +
-      '<button type="button" class="viec-tl-gui">' + icon("send") + "<span>" + esc(tw("viec.hoi_gui")) + "</span></button>" +
-      '<div class="viec-tl-bao" hidden></div></div>';
-  }
+	// "15:00" for a run today, "15:00 01/12" for another day.
+	const runTime = (at, nowMs) => {
+		if (!at) return '';
+		const ran = new Date(Number(at) * 1000);
+		if (isNaN(ran.getTime())) return '';
+		const now = new Date(nowMs != null ? nowMs : Date.now());
+		const clock = pad2(ran.getHours()) + ':' + pad2(ran.getMinutes());
+		const sameDay =
+			ran.getFullYear() === now.getFullYear() &&
+			ran.getMonth() === now.getMonth() &&
+			ran.getDate() === now.getDate();
+		if (sameDay) return clock;
+		return `${clock} ${pad2(ran.getDate())}/${pad2(ran.getMonth() + 1)}`;
+	};
 
-  function ganTraLoi(msgEl) {
-    var box = msgEl.querySelector && msgEl.querySelector(".viec-tl");
-    if (!box || !box.addEventListener) return;
-    var o = box.querySelector(".viec-tl-o"), nut = box.querySelector(".viec-tl-gui"),
-      bao = box.querySelector(".viec-tl-bao");
-    nut.addEventListener("click", function () {
-      var chu = String(o.value || "").replace(/^\s+|\s+$/g, "");
-      if (!chu) { o.focus(); return; }
-      nut.disabled = true;
-      var f = new FormData();
-      f.append("id", box.getAttribute("data-id"));
-      f.append("answer", chu);
-      fetch("/kanban/task/answer", { method: "POST", body: f })
-        .then(function (r) { return r.json(); })
-        .then(function (r) {
-          if (r && r.ok) {
-            box.innerHTML = '<div class="viec-tl-xong">' + icon("circle-check") + "<span>" +
-              esc(tw("viec.hoi_da_gui")) + "</span></div>";
-            return;
-          }
-          nut.disabled = false;
-          bao.hidden = false;
-          bao.textContent = (r && r.error) || tw("viec.hoi_loi");
-        })
-        .catch(function () { nut.disabled = false; bao.hidden = false; bao.textContent = tw("viec.hoi_loi"); });
-    });
-  }
+	// Icon-only button to the card's page; the page name goes in the tooltip and aria-label.
+	const pageButton = (page) => {
+		if (!page) return '';
+		const isKanban = page === 'kanban';
+		const title = escapeHtml(translate(isKanban ? 'viec.mo_trang' : 'viec.mo_dinh_ky'));
+		const glyph = iconHtml(isKanban ? 'square-kanban' : 'calendar');
+		return `<button type="button" class="viec-mo" data-trang="${page}" title="${title}" aria-label="${title}">${glyph}</button>`;
+	};
 
-  /* Trang tri mot bong bong .msg-naota da ve xong theo khoi viec. */
-  function ve(msgEl, viec) {
-    if (!msgEl || !viec) return msgEl;
-    if (viec.status === "giao") {
-      var cu = msgEl.querySelector && msgEl.querySelector(".viec-giao");
-      if (cu && cu.parentNode) cu.parentNode.removeChild(cu);
-      var bubble0 = msgEl.querySelector(".bubble");
-      if (bubble0 && bubble0.insertAdjacentHTML) bubble0.insertAdjacentHTML("afterend", dongGiao(viec));
-      return msgEl;
-    }
-    msgEl.classList.add("msg-viec");
-    msgEl.classList.add("viec-" + viec.status);
-    msgEl.classList.add("viec-k-" + viec.kind);
-    if (isUnverified(viec)) msgEl.classList.add("viec-unverified");
-    var bubble = msgEl.querySelector(".bubble");
-    if (bubble && bubble.insertAdjacentHTML) bubble.insertAdjacentHTML("afterbegin", dauThe(viec));
-    if (viec.status === "hoi" && viec.id && bubble && bubble.insertAdjacentHTML) {
-      bubble.insertAdjacentHTML("beforeend", oTraLoi(viec));
-      ganTraLoi(msgEl);
-    }
-    var nut = msgEl.querySelector(".viec-mo");
-    if (nut && nut.addEventListener) {
-      var trang = trangCua(viec.kind);
-      nut.addEventListener("click", function () { moTrang(trang); });
-    }
-    if (folds(viec)) {
-      // Everything after the head goes into one .viec-than block, so bare text folds away too.
-      try {
-        var head = bubble && bubble.querySelector && bubble.querySelector(".viec-head");
-        if (head && head.nextSibling && typeof document !== "undefined" && document.createElement) {
-          var body = document.createElement("div");
-          body.className = "viec-than";
-          while (head.nextSibling) body.appendChild(head.nextSibling);
-          bubble.appendChild(body);
-        }
-      } catch (e) { /* the stand-in DOM of the Node tests */ }
-      msgEl.classList.add("viec-gon");
-      var pill = msgEl.querySelector(".viec-pill");
-      if (pill && pill.addEventListener) {
-        pill.addEventListener("click", function () {
-          var open = msgEl.classList.contains("viec-gon");   // folded now: this opens it
-          if (open) msgEl.classList.remove("viec-gon"); else msgEl.classList.add("viec-gon");
-          pill.setAttribute("aria-expanded", open ? "true" : "false");
-        });
-      }
-    }
-    return msgEl;
-  }
+	/* Head of a folding card, styled like the background strip in the top bar: kind icon, schedule
+	   name, run time and a caret. The strip toggles the result open; the page button beside it is
+	   only visible while the card is open. */
+	const stripHead = (card, nowMs) => {
+		const when = runTime(card.at, nowMs);
+		const isLoop = card.kind === 'loop';
+		const label = isLoop ? translate('viec.loop_short') : labelFor(card);
+		const name = card.title || label;
+		const spoken = label + ': ' + name + (when ? ', ' + when : '');
+		const meta = when ? `<span class="viec-pill-meta">${escapeHtml(when)}</span>` : '';
+		const pill = [
+			`<button type="button" class="viec-pill" aria-expanded="false" title="${escapeHtml(label + ': ' + name)}" aria-label="${escapeHtml(spoken)}">`,
+			`<span class="viec-kico" aria-hidden="true">${iconHtml(isLoop ? 'repeat' : 'alarm-clock')}</span>`,
+			`<span class="viec-pill-txt">${escapeHtml(name)}</span>`,
+			meta,
+			'<span class="viec-caret" aria-hidden="true"></span></button>',
+		].join('');
+		return `<div class="viec-head viec-strip">${pill}${pageButton(pageFor(card.kind))}</div>`;
+	};
 
-  var API = { tach: tach, ve: ve, dauThe: dauThe, dongGiao: dongGiao, oTraLoi: oTraLoi, TRANG_THAI: TRANG_THAI,
-    folds: folds, runTime: runTime };
-  if (typeof window !== "undefined") window.NaotaViec = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	/* Head line of a result card, as escaped HTML. */
+	const dauThe = (viec, nowMs) => {
+		if (folds(viec)) {
+			return stripHead(viec, nowMs);
+		}
+		const title = viec.title;
+		const titleHtml = title
+			? `<span class="viec-ten" title="${escapeHtml(title)}">${escapeHtml(title)}</span>`
+			: '';
+		return (
+			'<div class="viec-head">' +
+			`<span class="viec-ico">${iconHtml(iconNameFor(viec))}</span>` +
+			`<span class="viec-nhan">${escapeHtml(labelFor(viec))}</span>` +
+			titleHtml +
+			pageButton(pageFor(viec.kind)) +
+			'</div>'
+		);
+	};
+
+	/* Compact "handed off to the background" row under the voice confirmation. */
+	const dongGiao = (viec) => {
+		const titleHtml = viec.title ? `<span class="viec-ten">${escapeHtml(viec.title)}</span>` : '';
+		const label = escapeHtml(translate('viec.da_giao'));
+		return `<div class="viec-giao">${iconHtml('list-todo')}<span>${label}</span>${titleHtml}</div>`;
+	};
+
+	/* Answer box under an "asking" card: the reply lets the job continue without leaving the chat. */
+	const oTraLoi = (viec) => {
+		const placeholder = escapeHtml(translate('viec.hoi_ph'));
+		const sendLabel = escapeHtml(translate('viec.hoi_gui'));
+		return (
+			`<div class="viec-tl" data-id="${escapeHtml(viec.id)}">` +
+			`<textarea class="viec-tl-o" rows="2" placeholder="${placeholder}"></textarea>` +
+			`<button type="button" class="viec-tl-gui">${iconHtml('send')}<span>${sendLabel}</span></button>` +
+			'<div class="viec-tl-bao" hidden></div></div>'
+		);
+	};
+
+	const wireAnswerBox = (msgEl) => {
+		const box = msgEl.querySelector && msgEl.querySelector('.viec-tl');
+		if (!(box && box.addEventListener)) return;
+		const input = box.querySelector('.viec-tl-o');
+		const sendBtn = box.querySelector('.viec-tl-gui');
+		const errorLine = box.querySelector('.viec-tl-bao');
+
+		const showError = (message) => {
+			sendBtn.disabled = false;
+			errorLine.hidden = false;
+			errorLine.textContent = message;
+		};
+
+		sendBtn.addEventListener('click', () => {
+			const answer = String(input.value || '').trim();
+			if (!answer) {
+				input.focus();
+				return;
+			}
+			sendBtn.disabled = true;
+			const form = new FormData();
+			form.append('id', box.getAttribute('data-id'));
+			form.append('answer', answer);
+			fetch('/kanban/task/answer', { method: 'POST', body: form })
+				.then((res) => res.json())
+				.then((reply) => {
+					if (!reply || !reply.ok) {
+						showError((reply && reply.error) || translate('viec.hoi_loi'));
+						return;
+					}
+					const done = escapeHtml(translate('viec.hoi_da_gui'));
+					box.innerHTML = `<div class="viec-tl-xong">${iconHtml('circle-check')}<span>${done}</span></div>`;
+				})
+				.catch(() => showError(translate('viec.hoi_loi')));
+		});
+	};
+
+	const renderHandoff = (msgEl, card) => {
+		const previous = msgEl.querySelector && msgEl.querySelector('.viec-giao');
+		if (previous && previous.parentNode) previous.parentNode.removeChild(previous);
+		const bubble = msgEl.querySelector('.bubble');
+		if (bubble && bubble.insertAdjacentHTML) bubble.insertAdjacentHTML('afterend', dongGiao(card));
+		return msgEl;
+	};
+
+	// Move everything after the head into one .viec-than block so even bare text folds away.
+	const wrapBody = (bubble) => {
+		try {
+			const head = bubble && bubble.querySelector && bubble.querySelector('.viec-head');
+			const canBuild = typeof document !== 'undefined' && document.createElement;
+			if (!head || !head.nextSibling || !canBuild) return;
+			const body = document.createElement('div');
+			body.className = 'viec-than';
+			for (let next = head.nextSibling; next; next = head.nextSibling) body.appendChild(next);
+			bubble.appendChild(body);
+		} catch (err) {
+			// the simplified DOM used by the Node tests
+		}
+	};
+
+	const makeFoldable = (msgEl, bubble) => {
+		wrapBody(bubble);
+		msgEl.classList.add('viec-gon');
+		const pill = msgEl.querySelector('.viec-pill');
+		if (!pill || !pill.addEventListener) return;
+		pill.addEventListener('click', () => {
+			// Folded right now means this click opens it.
+			const opening = msgEl.classList.contains('viec-gon');
+			if (opening) msgEl.classList.remove('viec-gon');
+			else msgEl.classList.add('viec-gon');
+			pill.setAttribute('aria-expanded', opening ? 'true' : 'false');
+		});
+	};
+
+	/* Decorate an already rendered .msg-naota bubble according to its card. */
+	const ve = (msgEl, viec) => {
+		if (!viec || !msgEl) return msgEl;
+		if (viec.status === 'giao') return renderHandoff(msgEl, viec);
+
+		const classes = msgEl.classList;
+		['msg-viec', 'viec-' + viec.status, 'viec-k-' + viec.kind].forEach((cls) => classes.add(cls));
+		if (isUnverified(viec)) classes.add('viec-unverified');
+
+		const bubble = msgEl.querySelector('.bubble');
+		const canInsert = Boolean(bubble && bubble.insertAdjacentHTML);
+		if (canInsert) bubble.insertAdjacentHTML('afterbegin', dauThe(viec));
+		if (canInsert && viec.status === 'hoi' && viec.id) {
+			bubble.insertAdjacentHTML('beforeend', oTraLoi(viec));
+			wireAnswerBox(msgEl);
+		}
+
+		const pageBtn = msgEl.querySelector('.viec-mo');
+		if (pageBtn && pageBtn.addEventListener) {
+			const page = pageFor(viec.kind);
+			pageBtn.addEventListener('click', () => openPage(page));
+		}
+		if (folds(viec)) makeFoldable(msgEl, bubble);
+		return msgEl;
+	};
+
+	const api = {
+		tach,
+		ve,
+		dauThe,
+		dongGiao,
+		oTraLoi,
+		TRANG_THAI: STATUS_INFO,
+		folds,
+		runTime,
+	};
+	if (typeof window !== 'undefined') window.NaotaViec = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

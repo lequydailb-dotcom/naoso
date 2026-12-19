@@ -93,11 +93,11 @@ check(
 // Held pin, claim, failed claim and brain switch are exercised for real in test_pinned_folder_flow.js.
 check(
   'claiming without a session id keeps the held pin (found in the sandbox check)',
-  /function claimPending\(newSid\) \{\s*if \(!newSid\) return null;/.test(src),
+  /const claimPending = \(newSid\) => \{\s*(\/\/[^\n]*\s*)?if \(!newSid\) return null;/.test(src),
 );
 check(
   'nothing held: claimPending returns null so the first message is not delayed',
-  /if \(!p\) return null;/.test(src),
+  /if \(!path\) return null;/.test(src),
 );
 // Review: the first turn could start before the /pin POST landed and run in the brain.
 check(
@@ -115,10 +115,12 @@ check(
 );
 check(
   'a failed claim clears the chip and says why in the composer',
-  /apply\(null\);\s*if \(window\.NaotaAttach\) window\.NaotaAttach\.note\(/.test(src),
+  /apply\(null\);\s*const reason = \(reply && reply\.error\) \|\| tr\('cp\.pin_failed'\);\s*if \(window\.NaotaAttach\) window\.NaotaAttach\.note\(reason\)/.test(
+    src,
+  ),
 );
-check('pin uses the one-call endpoint', src.indexOf('"/pin"') !== -1);
-check('pin fires naota:pinned-folder-changed', src.indexOf('"naota:pinned-folder-changed"') !== -1);
+check('pin uses the one-call endpoint', src.indexOf("'/pin'") !== -1);
+check('pin fires naota:pinned-folder-changed', src.indexOf("'naota:pinned-folder-changed'") !== -1);
 check('browse row opens the shared folder picker', src.indexOf('NaotaFolderPicker.open(') !== -1);
 check(
   'composer-plus supports panel items and opening one item',

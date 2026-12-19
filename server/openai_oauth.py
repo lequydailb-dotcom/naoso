@@ -1,773 +1,1013 @@
+"""Sign in to ChatGPT with OAuth so a Plus/Pro plan can stand in for an API key.
+
+Both flows below use Codex CLI's public client id and its token endpoint, so the
+tokens they produce are the same kind Codex itself holds.
+
+Device code (the default, works on a VPS with no browser)
+    1. Ask /api/accounts/deviceauth/usercode for a short user code and show it.
+       The user types it at https://auth.openai.com/codex/device.
+    2. Poll /api/accounts/deviceauth/token. 403 or 404 means "not yet"; a 200
+       carries an authorization code plus the PKCE verifier.
+    3. Trade that code at /oauth/token with the deviceauth/callback redirect.
+
+Browser (for workspaces that disable device codes)
+    The same authorize URL `codex login` opens. OpenAI then redirects to
+    localhost:1455, which on a VPS nobody is listening on. The user copies the
+    address bar (the page itself fails to load, which is fine) and pastes it
+    back; we pull the code out and trade it. No port is ever bound.
+
+The ChatGPT account id lives in the id_token claim
+"https://api.openai.com/auth" -> "chatgpt_account_id".
+
+This is not an official integration for apps other than Codex and may break
+when OpenAI changes things. Tokens are kept in settings.json, which is not
+committed.
+
+Sharing ~/.codex/auth.json with Codex CLI
+    Codex rotates its refresh token on its own, and OpenAI revokes a refresh
+    token the moment it is used. If Naota and Codex both keep a copy, whoever
+    rotates second is holding a dead token. An earlier version overwrote the
+    file on every chat turn and refreshed from its own copy, so the two sides
+    drifted apart until a failed refresh handed back an expired pair and that
+    pair was written over Codex's good one: both sides were signed out with
+    "your refresh token was already used" (see test_connect_health).
+
+    The rules now: read the file before writing it. A newer pair on disk is
+    pulled into settings instead of overwritten. A pair for a different
+    account (someone ran `codex login` by hand) is never touched. A failed
+    refresh writes nothing. Naota still refreshes on its own when it is the
+    only holder, because image generation and voice use this token without
+    going through Codex.
 """
-Đăng nhập ChatGPT (OpenAI) bằng OAuth - dùng gói ChatGPT Plus/Pro thay cho API key.
-Hỗ trợ HAI cách, cùng client_id + cùng endpoint đổi token của openai/codex:
 
-A) Device-code (mặc định, hợp VPS headless): spec pin từ source chính thức openai/codex
-   (device_code_auth.rs, token_data.rs, server.rs) + plugin tumf/opencode-openai-device-auth.
-   1. POST /api/accounts/deviceauth/usercode {client_id} -> {device_auth_id, user_code, interval}
-      User mở https://auth.openai.com/codex/device, nhập user_code.
-   2. Poll POST /api/accounts/deviceauth/token {device_auth_id, user_code}
-        403/404 = đang chờ; 200 -> {authorization_code, code_verifier}
-   3. Đổi: POST /oauth/token grant_type=authorization_code + redirect_uri deviceauth/callback.
-
-B) Browser OAuth (Authorization Code + PKCE) - CHO WORKSPACE CHẶN device-code. Đúng luồng
-   `codex login` mặc định: mở /oauth/authorize trên trình duyệt, đăng nhập, OpenAI redirect
-   kèm ?code=...&state=... về http://localhost:1455/auth/callback. Vì Naota có thể chạy trên
-   VPS (trình duyệt ở máy user, không tới được server), ta dùng kiểu "dán lại URL callback":
-   user copy URL redirect (dù trang localhost không tải được) rồi dán vào, server tách code +
-   đổi token. Không cần server tự bind cổng localhost nên chạy được cả local lẫn headless.
-
-  account_id = claim id_token["https://api.openai.com/auth"]["chatgpt_account_id"]
-
-⚠️ Không chính thức cho app ngoài Codex - token chạy backend Codex (model gpt-5-codex),
-có thể vỡ khi OpenAI đổi. Token lưu trong settings.json (gitignored).
-
-LUẬT MỘT NGUỒN SỰ THẬT. `~/.codex/auth.json` do CHÍNH Codex CLI giữ, và Codex tự
-xoay refresh_token khi cần. OpenAI HUỶ refresh_token cũ ngay khi nó được dùng, nên hai bên
-cùng ôm một mã là bên xoay sau cầm mã đã chết. Bản trước để Naota ghi đè file đó vô điều
-kiện ở MỖI lượt chat và tự refresh bằng bản sao trong settings.json, nên phân kỳ là chuyện
-sớm muộn: Naota refresh hỏng, `valid_creds` trả lại token hết hạn, rồi cặp token chết đó
-được ghi đè lên bộ đang tốt của Codex - cả hai bên cùng phải đăng nhập lại. Đúng câu lỗi
-"your refresh token was already used" của vụ từng gặp (xem test_connect_health).
-
-Nay: ĐỌC đĩa trước khi ghi. Mã trên đĩa mới hơn thì KÉO VỀ chứ không đè; đĩa là tài khoản
-khác (máy tự `codex login`) thì KHÔNG đụng vào; refresh hỏng thì KHÔNG ghi gì cả. Naota vẫn
-tự refresh khi nó là bên duy nhất giữ mã, vì tạo ảnh và giọng nói cũng ăn token này và
-không đi qua Codex CLI.
-"""
-import os
-import time
-import json
 import base64
 import hashlib
+import json
+import os
 import secrets
 import threading
-import httpx
+import time
 from pathlib import Path
-from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.parse import parse_qs, urlencode, urlparse
 
+import httpx
+
+import codex_models
 import config as cfgmod
 import localefmt
-import codex_models
 
-PROVIDER = "openai-oauth"   # this card's id in the Models list and in plan_accounts
-CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-AUTH_BASE = "https://auth.openai.com"
-DEVICE_USERCODE_URL = AUTH_BASE + "/api/accounts/deviceauth/usercode"
-DEVICE_TOKEN_URL = AUTH_BASE + "/api/accounts/deviceauth/token"
-OAUTH_TOKEN_URL = AUTH_BASE + "/oauth/token"
-OAUTH_AUTHORIZE_URL = AUTH_BASE + "/oauth/authorize"
-REDIRECT_URI = AUTH_BASE + "/deviceauth/callback"
-# Redirect của luồng browser: PHẢI khớp đúng cái codex CLI đăng ký (loopback cổng 1455) thì
-# OpenAI mới chấp nhận. Ta không thật sự bind cổng này - chỉ để user dán lại URL redirect.
-BROWSER_REDIRECT_URI = "http://localhost:1455/auth/callback"
-# The same scopes Codex CLI asks for itself (0.172.0 binary: "openid profile email offline_access
-# api.connectors.read api.connectors.invoke"). Without the two `api.connectors.*` the ChatGPT apps and connectors added
-# on chatgpt.com are missing from Codex turns for whoever signed in through this browser flow.
-BROWSER_SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke"
-VERIFY_URL = AUTH_BASE + "/codex/device"
-UA = "naota/0.3 (+device-auth)"
+PROVIDER = 'openai-oauth'  # id of this card in the Models list and in plan_accounts
+CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
+AUTH_BASE = 'https://auth.openai.com'
+DEVICE_USERCODE_URL = f'{AUTH_BASE}/api/accounts/deviceauth/usercode'
+DEVICE_TOKEN_URL = f'{AUTH_BASE}/api/accounts/deviceauth/token'
+OAUTH_TOKEN_URL = f'{AUTH_BASE}/oauth/token'
+OAUTH_AUTHORIZE_URL = f'{AUTH_BASE}/oauth/authorize'
+REDIRECT_URI = f'{AUTH_BASE}/deviceauth/callback'
+VERIFY_URL = f'{AUTH_BASE}/codex/device'
 
-# Phiên device đang chờ (1 admin nên giữ in-memory là đủ).
-_pending = {}
-# Phiên browser-OAuth đang chờ (giữ code_verifier + state giữa lúc start và lúc dán URL về).
-_browser_pending = {}
+# OpenAI only accepts the loopback redirect Codex CLI registered (port 1455).
+# Nothing listens there; it only shapes the URL the user pastes back.
+BROWSER_REDIRECT_URI = 'http://localhost:1455/auth/callback'
+
+# Exactly the scopes Codex CLI 0.172.0 requests. Dropping the two
+# api.connectors.* entries hides the user's chatgpt.com apps and connectors
+# from Codex turns for anyone who signed in through the browser flow.
+BROWSER_SCOPE = 'openid profile email offline_access api.connectors.read api.connectors.invoke'
+
+UA = 'naota/0.3 (+device-auth)'
+
+# The claim inside id_token that names the ChatGPT account and plan.
+_AUTH_CLAIM = 'https://api.openai.com/auth'
+
+# A pending sign-in (device code or browser) is abandoned after this long.
+_SIGN_IN_WINDOW = 15 * 60
+
+# How many times we ask for a device code before giving up.
+_USERCODE_TRIES = 3
+
+# Only one admin signs in at a time, so the pending flows can live in memory.
+_pending = {}  # device code flow for account 1
+_browser_pending = {}  # browser flow: verifier and state between start and paste
+_pending_acc: dict = {}  # device code flow per extra account key
+
+# Serialises refreshes of account 1. Two threads spending the same refresh
+# token means the second is told "already used"; the waiter instead re-reads
+# what the first one saved.
+_MAIN_REFRESH_LOCK = threading.Lock()
+
+# Same idea for extra accounts. Their tokens live in the account's own Codex
+# login folder, never in model settings, and the bot Responses API reads them
+# directly (it does not pick a CODEX_HOME or refresh on its own).
+_EXTRA_CREDS_LOCK = threading.Lock()
+
+
+# ---- small helpers ----
+
+
+_TEXT_FIELDS = ('access_token', 'refresh_token', 'id_token', 'account_id', 'plan')
 
 
 def _empty():
-    return {"access_token": "", "refresh_token": "", "id_token": "", "account_id": "", "plan": "", "expires_at": 0}
+    """A signed-out token block, with every field present."""
+    blank = dict.fromkeys(_TEXT_FIELDS, '')
+    blank['expires_at'] = 0
+    return blank
+
+
+def _rewrite_block(build):
+    """Replace account 1's token block in settings.json with build(previous block)."""
+    settings = cfgmod.read_settings()
+    previous = settings['model'].get('openai_oauth') or {}
+    settings['model']['openai_oauth'] = build(previous)
+    cfgmod.write_settings(settings)
+    return settings['model']['openai_oauth']
+
+
+def _json_headers():
+    return {'Content-Type': 'application/json', 'Accept': 'application/json', 'User-Agent': UA}
+
+
+def _form_headers():
+    return {'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': UA}
+
+
+def _utc_stamp():
+    """The `last_refresh` timestamp format Codex writes."""
+    return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
 
 
 def _decode_jwt_claims(token):
     try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload.encode("utf-8")))
+        body = token.split('.')[1]
+        padded = body + '=' * (-len(body) % 4)
+        return json.loads(base64.urlsafe_b64decode(padded.encode('utf-8')))
     except Exception:
         return {}
+
+
+def _auth_claim(id_token):
+    return _decode_jwt_claims(id_token).get(_AUTH_CLAIM) or {}
+
+
+def _stored():
+    """Account 1's token block from settings.json (an empty dict when absent)."""
+    return cfgmod.read_settings()['model'].get('openai_oauth') or {}
+
+
+def _stripped(block, key):
+    return (block.get(key) or '').strip()
+
+
+def _creds_if_fresh(block):
+    """Credentials from a settings block whose access token has not expired yet."""
+    if block.get('access_token') and time.time() < (block.get('expires_at') or 0):
+        return {'access_token': block['access_token'], 'account_id': block.get('account_id', '')}
+    return None
+
+
+def _auth_file_payload(id_token, access_token, refresh_token, account_id):
+    """The auth.json document in the exact shape Codex CLI reads."""
+    tokens = {
+        'id_token': id_token,
+        'access_token': access_token,
+        'refresh_token': refresh_token,
+        'account_id': account_id,
+    }
+    return {'OPENAI_API_KEY': None, 'tokens': tokens, 'last_refresh': _utc_stamp()}
+
+
+def _post_token_form(form):
+    """POST a form to /oauth/token and return the decoded reply (raises on HTTP errors)."""
+    reply = httpx.post(OAUTH_TOKEN_URL, data=form, headers=_form_headers(), timeout=30)
+    reply.raise_for_status()
+    return reply.json()
+
+
+def _refresh_grant(refresh_token):
+    """Spend a refresh token and return the new token reply."""
+    return _post_token_form(
+        dict(grant_type='refresh_token', client_id=CLIENT_ID, refresh_token=refresh_token)
+    )
+
+
+# ---- the Codex CLI auth file ----
 
 
 def _codex_auth_path():
-    """Nơi Codex CLI thật sự giữ phiên. Tôn trọng CODEX_HOME vì chính Codex đọc biến đó."""
-    home = os.getenv("CODEX_HOME")
-    return (Path(home) if home else Path.home() / ".codex") / "auth.json"
+    """Where Codex CLI keeps its session; honours CODEX_HOME like Codex does."""
+    custom = os.getenv('CODEX_HOME')
+    base = Path(custom) if custom else Path.home() / '.codex'
+    return base / 'auth.json'
 
 
 def doc_codex_auth():
-    """Bộ token Codex CLI đang giữ trên đĩa. {} nếu chưa có, đọc không được, hoặc file hỏng."""
+    """The token block Codex CLI holds on disk, or {} if missing, unreadable or malformed."""
     try:
-        d = json.loads(_codex_auth_path().read_text(encoding="utf-8"))
+        document = json.loads(_codex_auth_path().read_text(encoding='utf-8'))
     except Exception:
         return {}
-    if not isinstance(d, dict):
-        return {}
-    t = d.get("tokens")
-    return t if isinstance(t, dict) else {}
+    tokens = document.get('tokens') if isinstance(document, dict) else None
+    return tokens if isinstance(tokens, dict) else {}
 
 
-def _han_cua(access_token):
-    """Mốc hết hạn của một access token nhặt từ đĩa: đọc claim `exp` của chính JWT đó.
+def _expiry_from_jwt(access_token):
+    """When an access token picked up from disk stops working, from its own `exp`.
 
-    Không đọc được thì tin DÈ DẶT (5 phút). Đoán dài quá là lượt sau Naota gọi API bằng token
-    đã chết rồi tưởng mình bị mất phiên; đoán ngắn chỉ tốn thêm một lần refresh.
+    If the claim cannot be read we assume five minutes. Guessing long would
+    have Naota call the API with a dead token and think it was signed out;
+    guessing short costs at most one extra refresh.
     """
     try:
-        exp = _decode_jwt_claims(access_token or "").get("exp")
-        if exp:
-            return float(exp) - 60
+        claimed = _decode_jwt_claims(access_token or '').get('exp')
+        deadline = float(claimed) - 60 if claimed else None
     except Exception:
-        pass
-    return time.time() + 300
+        deadline = None
+    return time.time() + 300 if deadline is None else deadline
 
 
-def _cung_tai_khoan(dtok, o):
-    """Bộ token trên đĩa có cùng tài khoản với bộ Naota đang giữ không?
+def _same_account(disk, ours):
+    """Whether the disk pair and Naota's pair belong to the same ChatGPT account.
 
-    Máy có thể đã tự `codex login` bằng tài khoản KHÁC. Bộ đó không phải của Naota: không kéo
-    về, và tuyệt đối không ghi đè lên. Bên nào không khai tài khoản thì coi như khớp, giữ
-    nguyên hành vi cũ cho đường thường (file do chính Naota ghi luôn có account_id).
+    The machine may have run `codex login` with another account; that session
+    is not ours to pull in or overwrite. If either side has no account id we
+    treat it as a match, since files Naota writes always carry one.
     """
-    a = (dtok.get("account_id") or "").strip()
-    b = (o.get("account_id") or "").strip()
-    return not a or not b or a == b
+    disk_account = _stripped(disk, 'account_id')
+    our_account = _stripped(ours, 'account_id')
+    if disk_account and our_account:
+        return disk_account == our_account
+    return True
 
 
-def _la_token_cua_naota(dtok, o):
-    """File trên đĩa có đúng là bộ token Naota đã bắc cầu sang không?
+def _is_naota_pair(disk, ours):
+    """Whether the disk file is the pair Naota bridged there.
 
-    Phải khớp DƯƠNG ít nhất một trường. Chưa từng kết nối (o rỗng) thì không trường nào khớp
-    nên trả False - đó là điều ta muốn, vì lúc ấy file kia là phiên người dùng tự tạo.
+    At least one non-empty field has to match. When Naota was never connected
+    nothing matches, which is right: the file then belongs to the user.
     """
-    for k in ("refresh_token", "access_token", "account_id"):
-        a = (dtok.get(k) or "").strip()
-        b = (o.get(k) or "").strip()
-        if a and b and a == b:
+    for field in ('refresh_token', 'access_token', 'account_id'):
+        value = _stripped(disk, field)
+        if value and value == _stripped(ours, field):
             return True
     return False
 
 
 def _disk_is_newer(dtok, o):
-    """Whether the pair in ~/.codex/auth.json was issued AFTER the pair Naota holds.
+    """Whether the pair in ~/.codex/auth.json was issued after the one Naota holds.
 
-    Different refresh tokens used to mean "Codex CLI rotated it, take the disk pair". They also mean the opposite:
-    Naota refreshed (bots, image, voice, the model list all call `valid_creds`) and saved the new pair to settings
-    only, so the disk still held the refresh token Naota had just spent. The next Codex turn then copied that dead
-    token over the live one, the live one was lost, and both Naota and Codex were told "refresh token was already
-    used" (ChatGPT signed out for no reason). The access tokens decide: the one that expires later
-    was issued later. When either cannot be read, the disk wins, as before."""
-    d_exp = _decode_jwt_claims((dtok or {}).get("access_token") or "").get("exp")
-    if not d_exp:
+    A different refresh token on disk once meant "Codex rotated, take it". It
+    can just as well mean Naota refreshed (bots, images, voice and the model
+    list all go through valid_creds) and saved only to settings, leaving on
+    disk the refresh token it had just spent. Copying that dead token back
+    over the live one signed both Naota and Codex out ("refresh token was
+    already used"). The access tokens settle it: the one expiring later was
+    issued later. If the disk token cannot be read, the disk wins as before.
+    """
+    disk_exp = _decode_jwt_claims((dtok or {}).get('access_token') or '').get('exp')
+    if not disk_exp:
         return True
-    j_exp = _decode_jwt_claims((o or {}).get("access_token") or "").get("exp")
+    ours = o or {}
+    our_exp = _decode_jwt_claims(ours.get('access_token') or '').get('exp')
     try:
-        if j_exp:
-            return float(d_exp) >= float(j_exp)
-        return float(d_exp) - 60 >= float((o or {}).get("expires_at") or 0)
+        if our_exp:
+            return float(disk_exp) >= float(our_exp)
+        return float(disk_exp) - 60 >= float(ours.get('expires_at') or 0)
     except (TypeError, ValueError):
         return True
 
 
 def _write_codex_file(o, access_token, account_id):
-    """Write Naota's pair to ~/.codex/auth.json in one step (a temporary file, then a rename), so a Codex process
-    reading it never sees half a file."""
-    path = _codex_auth_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".naota-tmp")
-    tmp.write_text(json.dumps({
-        "OPENAI_API_KEY": None,
-        "tokens": {
-            "id_token": o.get("id_token", ""),
-            "access_token": access_token,
-            "refresh_token": o.get("refresh_token", ""),
-            "account_id": account_id,
-        },
-        "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-    }), encoding="utf-8")
-    os.replace(tmp, path)
+    """Put Naota's pair into ~/.codex/auth.json atomically (temp file, then rename),
+    so a Codex process reading it never sees a half-written file."""
+    target = _codex_auth_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = _auth_file_payload(
+        o.get('id_token', ''), access_token, o.get('refresh_token', ''), account_id
+    )
+    staging = target.with_name(target.name + '.naota-tmp')
+    staging.write_text(json.dumps(payload), encoding='utf-8')
+    os.replace(staging, target)
+
+
+def _merged_block(previous, access, refresh, id_token, account, expires_at):
+    """A settings block for a new pair. Missing refresh token, id_token, account
+    or plan are carried over from the previous block."""
+    id_token = id_token or previous.get('id_token', '')
+    claim = _auth_claim(id_token)
+    return {
+        'access_token': access,
+        'refresh_token': refresh or previous.get('refresh_token', ''),
+        'id_token': id_token,
+        'account_id': (
+            account or claim.get('chatgpt_account_id', '') or previous.get('account_id', '')
+        ),
+        'plan': claim.get('chatgpt_plan_type', '') or previous.get('plan', ''),
+        'expires_at': expires_at,
+    }
 
 
 def _nhan_token_tu_codex(dtok):
-    """Codex CLI vừa tự xoay refresh_token: kéo bộ MỚI của nó về settings.json.
+    """Codex CLI rotated its refresh token: adopt its newer pair into settings.json.
 
-    Đây là nửa còn lại của luật một nguồn sự thật. Không kéo về thì bản sao trong settings
-    vĩnh viễn là mã đã chết, và mọi lượt sau đều đi lại đúng vòng hỏng của vụ 30/07.
+    Without this the copy in settings stays dead forever and every later turn
+    repeats the same failure.
     """
-    cfg = cfgmod.read_settings()
-    cur = cfg["model"].get("openai_oauth") or {}
-    at = (dtok.get("access_token") or "").strip()
-    id_token = (dtok.get("id_token") or "").strip() or cur.get("id_token", "")
-    auth = _decode_jwt_claims(id_token).get("https://api.openai.com/auth") or {}
-    cfg["model"]["openai_oauth"] = {
-        "access_token": at,
-        "refresh_token": (dtok.get("refresh_token") or "").strip() or cur.get("refresh_token", ""),
-        "id_token": id_token,
-        "account_id": ((dtok.get("account_id") or "").strip()
-                       or auth.get("chatgpt_account_id", "") or cur.get("account_id", "")),
-        "plan": auth.get("chatgpt_plan_type", "") or cur.get("plan", ""),
-        "expires_at": _han_cua(at),
-    }
-    cfgmod.write_settings(cfg)
-    return cfg["model"]["openai_oauth"]
+    access = _stripped(dtok, 'access_token')
+    return _rewrite_block(
+        lambda previous: _merged_block(
+            previous,
+            access,
+            _stripped(dtok, 'refresh_token'),
+            _stripped(dtok, 'id_token'),
+            _stripped(dtok, 'account_id'),
+            _expiry_from_jwt(access),
+        )
+    )
 
 
 def _save_tokens(tok):
-    """Ghi token vào settings.json (giữ refresh_token cũ nếu lần refresh không trả cái mới)."""
-    cfg = cfgmod.read_settings()
-    cur = cfg["model"].get("openai_oauth") or {}
-    id_token = tok.get("id_token", "") or cur.get("id_token", "")
-    claims = _decode_jwt_claims(id_token)
-    auth = claims.get("https://api.openai.com/auth") or {}
-    expires_in = int(tok.get("expires_in") or 3600)
-    cfg["model"]["openai_oauth"] = {
-        "access_token": tok.get("access_token", ""),
-        "refresh_token": tok.get("refresh_token", "") or cur.get("refresh_token", ""),
-        "id_token": id_token,
-        "account_id": auth.get("chatgpt_account_id", "") or cur.get("account_id", ""),
-        "plan": auth.get("chatgpt_plan_type", "") or cur.get("plan", ""),
-        "expires_at": time.time() + expires_in - 60,
-    }
-    cfgmod.write_settings(cfg)
+    """Store a token reply in settings.json, keeping the old refresh token when
+    a refresh did not hand out a new one."""
+
+    def build(previous):
+        lifetime = int(tok.get('expires_in') or 3600)
+        return _merged_block(
+            previous,
+            tok.get('access_token', ''),
+            tok.get('refresh_token', ''),
+            tok.get('id_token', ''),
+            '',
+            time.time() + lifetime - 60,
+        )
+
+    _rewrite_block(build)
 
 
 def _exchange(code, code_verifier, redirect_uri=REDIRECT_URI):
-    r = httpx.post(OAUTH_TOKEN_URL, data={
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": redirect_uri,
-        "client_id": CLIENT_ID,
-        "code_verifier": code_verifier,
-    }, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, timeout=30)
-    r.raise_for_status()
-    return r.json()
+    grant = dict(
+        grant_type='authorization_code',
+        code=code,
+        redirect_uri=redirect_uri,
+        client_id=CLIENT_ID,
+        code_verifier=code_verifier,
+    )
+    return _post_token_form(grant)
+
+
+# ---- user-facing failures shared by the flows ----
+
+
+def _fail(message):
+    return {'status': 'error', 'error': message}
+
+
+def _not_started():
+    return _fail(localefmt.chu('Chưa bắt đầu đăng nhập.', 'Sign-in has not started.'))
+
+
+def _code_expired():
+    return _fail(
+        localefmt.chu('Mã hết hạn (15 phút), thử lại.', 'The code expired (15 minutes), try again.')
+    )
+
+
+def _exchange_failed(exc):
+    kind = type(exc).__name__
+    return _fail(
+        localefmt.chu(f'Đổi token lỗi: {kind}: {exc}', f'Token exchange failed: {kind}: {exc}')
+    )
+
+
+def _connected_main():
+    block = _stored()
+    return {
+        'status': 'connected',
+        'account_id': block.get('account_id', ''),
+        'plan': block.get('plan', ''),
+    }
+
+
+# ---- flow A: device code ----
+
+
+def _request_user_code():
+    """POST for a device code, retrying slow or failing answers.
+
+    OpenAI's endpoint here is often slow and now and then silent. A single
+    20-second try left users watching a spinner and then reading a technical
+    error ("quay vòng vòng đợi rất lâu, hên xui lắm mới hiện ra code").
+    Retrying is harmless: each call only asks for a fresh code that is tied to
+    no account yet, and an abandoned code simply expires.
+
+    The final error names the real cause, because "no answer in time" and
+    "OpenAI said no" call for different next steps.
+    """
+    failure = None
+    for attempt in range(_USERCODE_TRIES):
+        try:
+            reply = httpx.post(
+                DEVICE_USERCODE_URL,
+                json={'client_id': CLIENT_ID},
+                headers=_json_headers(),
+                timeout=30,
+            )
+            if reply.status_code < 500:
+                reply.raise_for_status()
+                return reply
+            failure = RuntimeError(
+                localefmt.chu(
+                    f'OpenAI đang lỗi phía họ ({reply.status_code}). Thử lại sau ít phút.',
+                    f'OpenAI is having an error on their side ({reply.status_code}). '
+                    'Try again in a few minutes.',
+                )
+            )
+        except httpx.TimeoutException:
+            failure = TimeoutError(
+                localefmt.chu(
+                    'OpenAI không trả lời kịp. Mạng chậm hoặc phía họ đang quá tải, '
+                    'bấm Đăng nhập lần nữa.',
+                    'OpenAI did not answer in time. The network is slow or they are overloaded, '
+                    'press Sign in again.',
+                )
+            )
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            prefix = localefmt.chu(
+                f'OpenAI từ chối yêu cầu ({status_code}): ',
+                f'OpenAI refused the request ({status_code}): ',
+            )
+            raise RuntimeError(prefix + f'{exc.response.text[:200]}') from exc
+        if attempt < _USERCODE_TRIES - 1:
+            # back off 1.5 s then 3 s: at most 4.5 s of extra waiting in total
+            time.sleep(1.5 * (attempt + 1))
+    raise failure or RuntimeError(
+        localefmt.chu(
+            'Không xin được mã đăng nhập từ OpenAI.', 'Could not get a sign-in code from OpenAI.'
+        )
+    )
 
 
 def start_device():
-    """Bước 1: lấy user_code + verification_uri. Trả cho frontend hiển thị.
-
-    THỬ LẠI vài lần, vì đầu này của OpenAI hay chậm và thỉnh thoảng không trả lời. Bản cũ gọi
-    đúng một lần với hạn 20 giây: trượt một nhịp là người dùng nhìn vòng xoay rồi nhận một câu
-    lỗi kỹ thuật, đúng cảnh người dùng tả - "quay vòng vòng đợi rất lâu, hên xui lắm
-    mới hiện ra code".
-
-    Thử lại ở đây an toàn: mỗi lần chỉ XIN một mã thiết bị mới, chưa gắn với tài khoản nào và
-    chưa có tác dụng phụ gì. Mã cũ bị bỏ rơi thì tự hết hạn.
-
-    Lỗi cuối cùng nói ĐÚNG nguyên nhân. "Đợi quá lâu" và "OpenAI trả lỗi" là hai chuyện khác
-    nhau, và gộp cả hai vào một tên ngoại lệ thì người dùng không biết nên thử lại hay đi kiểm
-    tra mạng."""
-    cuoi = None
-    for lan in range(3):
-        try:
-            r = httpx.post(DEVICE_USERCODE_URL, json={"client_id": CLIENT_ID},
-                           headers={"Content-Type": "application/json",
-                                    "Accept": "application/json", "User-Agent": UA},
-                           timeout=30)
-            if r.status_code >= 500:
-                cuoi = RuntimeError(localefmt.chu(
-                    f"OpenAI đang lỗi phía họ ({r.status_code}). Thử lại sau ít phút.",
-                    f"OpenAI is having an error on their side ({r.status_code}). Try again in a few minutes."))
-            else:
-                r.raise_for_status()
-                break
-        except httpx.TimeoutException:
-            cuoi = TimeoutError(localefmt.chu(
-                "OpenAI không trả lời kịp. Mạng chậm hoặc phía họ đang quá tải, "
-                "bấm Đăng nhập lần nữa.",
-                "OpenAI did not answer in time. The network is slow or they are overloaded, "
-                "press Sign in again."))
-        except httpx.HTTPStatusError as e:
-            raise RuntimeError(localefmt.chu(f"OpenAI từ chối yêu cầu ({e.response.status_code}): ",
-                                             f"OpenAI refused the request ({e.response.status_code}): ")
-                               + f"{e.response.text[:200]}") from e
-        if lan < 2:
-            time.sleep(1.5 * (lan + 1))   # lùi dần, tổng cộng chờ thêm tối đa 4.5 giây
-    else:
-        raise cuoi or RuntimeError(localefmt.chu("Không xin được mã đăng nhập từ OpenAI.",
-                                                  "Could not get a sign-in code from OpenAI."))
-    d = r.json()
-    dev = d.get("device_auth_id") or d.get("deviceAuthId")
-    uc = d.get("user_code") or d.get("usercode") or d.get("userCode")
-    interval = int(d.get("interval") or 5)
+    """Step 1: get a user code and where to type it, for the frontend to show."""
+    body = _request_user_code().json()
+    device_id = body.get('device_auth_id') or body.get('deviceAuthId')
+    user_code = body.get('user_code') or body.get('usercode') or body.get('userCode')
+    interval = int(body.get('interval') or 5)
     _pending.clear()
-    _pending.update({"device_auth_id": dev, "user_code": uc, "interval": interval, "ts": time.time()})
-    return {"user_code": uc, "verification_uri": VERIFY_URL, "interval": interval, "expires_in": 900}
+    _pending.update(
+        {
+            'device_auth_id': device_id,
+            'user_code': user_code,
+            'interval': interval,
+            'ts': time.time(),
+        }
+    )
+    return {
+        'user_code': user_code,
+        'verification_uri': VERIFY_URL,
+        'interval': interval,
+        'expires_in': 900,
+    }
+
+
+def _check_device(session):
+    """Ask once whether the user finished typing the code.
+
+    Returns (outcome, None) when this poll ends here (still waiting, or an
+    error), or (None, reply_body) once OpenAI hands out the authorization code.
+    """
+    try:
+        reply = httpx.post(
+            DEVICE_TOKEN_URL,
+            json={'device_auth_id': session['device_auth_id'], 'user_code': session['user_code']},
+            headers=_json_headers(),
+            timeout=20,
+        )
+    except Exception as exc:
+        return {'status': 'pending', 'note': f'{type(exc).__name__}'}, None
+    if reply.status_code in (403, 404):
+        return {'status': 'pending'}, None
+    if reply.status_code != 200:
+        return _fail(f'{reply.status_code}: {reply.text[:200]}'), None
+    body = reply.json()
+    if not body.get('authorization_code') or not body.get('code_verifier'):
+        return {'status': 'pending'}, None
+    return None, body
 
 
 def poll():
-    """Bước 2-3: poll 1 lần. Trả pending | connected | error."""
+    """Steps 2 and 3, one poll: pending, connected or error."""
     if not _pending:
-        return {"status": "error", "error": localefmt.chu("Chưa bắt đầu đăng nhập.", "Sign-in has not started.")}
-    if time.time() - _pending["ts"] > 15 * 60:
+        return _not_started()
+    if time.time() - _pending['ts'] > _SIGN_IN_WINDOW:
         _pending.clear()
-        return {"status": "error", "error": localefmt.chu("Mã hết hạn (15 phút), thử lại.", "The code expired (15 minutes), try again.")}
+        return _code_expired()
+    outcome, body = _check_device(_pending)
+    if outcome is not None:
+        return outcome
     try:
-        r = httpx.post(DEVICE_TOKEN_URL, json={"device_auth_id": _pending["device_auth_id"], "user_code": _pending["user_code"]},
-                       headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA}, timeout=20)
-    except Exception as e:
-        return {"status": "pending", "note": f"{type(e).__name__}"}
-    if r.status_code in (403, 404):
-        return {"status": "pending"}
-    if r.status_code != 200:
-        return {"status": "error", "error": f"{r.status_code}: {r.text[:200]}"}
-    d = r.json()
-    code = d.get("authorization_code")
-    verifier = d.get("code_verifier")
-    if not code or not verifier:
-        return {"status": "pending"}
-    try:
-        _save_tokens(_exchange(code, verifier))
-    except Exception as e:
-        return {"status": "error", "error": localefmt.chu(f"Đổi token lỗi: {type(e).__name__}: {e}",
-                                                         f"Token exchange failed: {type(e).__name__}: {e}")}
+        _save_tokens(_exchange(body['authorization_code'], body['code_verifier']))
+    except Exception as exc:
+        return _exchange_failed(exc)
     _pending.clear()
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-    return {"status": "connected", "account_id": o.get("account_id", ""), "plan": o.get("plan", "")}
+    return _connected_main()
 
 
-# ---- An extra ChatGPT account (plan_accounts) ----
-# Same device-code flow, but the tokens go straight into that account's own `auth.json` (its CODEX_HOME), never
-# into settings: Codex refreshes them there itself, and account 1's slot in settings stays untouched.
-_pending_acc: dict = {}
+# ---- extra ChatGPT accounts (plan_accounts) ----
+# The same device code flow, except the tokens land in that account's own
+# auth.json (its CODEX_HOME) and never in settings. Codex refreshes them there,
+# and account 1's slot in settings is left alone.
 
 
 def start_device_for(key: str) -> dict:
-    """Ask OpenAI for a device code for an extra account. Keeps account 1's pending sign-in, if any, intact."""
-    keep = dict(_pending)
+    """Get a device code for an extra account without disturbing a pending
+    sign-in of account 1."""
+    saved = dict(_pending)
     try:
-        out = start_device()
+        shown = start_device()
         _pending_acc[key] = dict(_pending)
     finally:
         _pending.clear()
-        _pending.update(keep)
-    return out
+        _pending.update(saved)
+    return shown
 
 
 def poll_for(key: str, folder) -> dict:
-    """Poll once for an extra account; on success write `<folder>/auth.json` in the format Codex reads."""
-    p = _pending_acc.get(key)
-    if not p:
-        return {"status": "error", "error": localefmt.chu("Chưa bắt đầu đăng nhập.", "Sign-in has not started.")}
-    if time.time() - p["ts"] > 15 * 60:
+    """One poll for an extra account; on success write `<folder>/auth.json` for Codex."""
+    session = _pending_acc.get(key)
+    if not session:
+        return _not_started()
+    if time.time() - session['ts'] > _SIGN_IN_WINDOW:
         _pending_acc.pop(key, None)
-        return {"status": "error", "error": localefmt.chu("Mã hết hạn (15 phút), thử lại.", "The code expired (15 minutes), try again.")}
+        return _code_expired()
+    outcome, body = _check_device(session)
+    if outcome is not None:
+        return outcome
     try:
-        r = httpx.post(DEVICE_TOKEN_URL, json={"device_auth_id": p["device_auth_id"], "user_code": p["user_code"]},
-                       headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA}, timeout=20)
-    except Exception as e:
-        return {"status": "pending", "note": f"{type(e).__name__}"}
-    if r.status_code in (403, 404):
-        return {"status": "pending"}
-    if r.status_code != 200:
-        return {"status": "error", "error": f"{r.status_code}: {r.text[:200]}"}
-    d = r.json()
-    if not d.get("authorization_code") or not d.get("code_verifier"):
-        return {"status": "pending"}
-    try:
-        tok = _exchange(d["authorization_code"], d["code_verifier"])
-        claims = _decode_jwt_claims(tok.get("id_token", ""))
-        auth = claims.get("https://api.openai.com/auth") or {}
-        path = Path(folder) / "auth.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "OPENAI_API_KEY": None,
-            "tokens": {"id_token": tok.get("id_token", ""), "access_token": tok.get("access_token", ""),
-                       "refresh_token": tok.get("refresh_token", ""),
-                       "account_id": auth.get("chatgpt_account_id", "")},
-            "last_refresh": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
-        }), encoding="utf-8")
+        tok = _exchange(body['authorization_code'], body['code_verifier'])
+        id_token = tok.get('id_token', '')
+        claims = _decode_jwt_claims(id_token)
+        claim = claims.get(_AUTH_CLAIM) or {}
+        target = Path(folder) / 'auth.json'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = _auth_file_payload(
+            id_token,
+            tok.get('access_token', ''),
+            tok.get('refresh_token', ''),
+            claim.get('chatgpt_account_id', ''),
+        )
+        target.write_text(json.dumps(payload), encoding='utf-8')
         try:
-            os.chmod(path, 0o600)
+            os.chmod(target, 0o600)
         except OSError:
             pass
-    except Exception as e:
-        return {"status": "error", "error": localefmt.chu(f"Đổi token lỗi: {type(e).__name__}: {e}",
-                                                         f"Token exchange failed: {type(e).__name__}: {e}")}
+    except Exception as exc:
+        return _exchange_failed(exc)
     _pending_acc.pop(key, None)
-    return {"status": "connected", "plan": auth.get("chatgpt_plan_type", ""),
-            "email": (claims.get("email") or "")}
+    return {
+        'status': 'connected',
+        'plan': claim.get('chatgpt_plan_type', ''),
+        'email': (claims.get('email') or ''),
+    }
 
 
-# ---- Luồng B: Browser OAuth (Authorization Code + PKCE) ----
+# ---- flow B: browser, authorization code with PKCE ----
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode('ascii')
+
 
 def _gen_pkce():
-    """(code_verifier, code_challenge) theo RFC 7636 - challenge = base64url(sha256(verifier))."""
-    verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode("ascii")
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    return verifier, challenge
+    """A fresh (code_verifier, code_challenge) pair per RFC 7636 (S256)."""
+    verifier = _b64url(secrets.token_bytes(64))
+    return verifier, _b64url(hashlib.sha256(verifier.encode('ascii')).digest())
 
 
 def start_browser():
-    """Bước 1 luồng browser: dựng URL /oauth/authorize (khớp đúng codex CLI) + giữ verifier/state.
-    Trả {authorize_url, redirect_uri} cho frontend mở trình duyệt."""
+    """Build the /oauth/authorize URL exactly as Codex CLI does and remember the
+    verifier and state. Returns {authorize_url, redirect_uri} for the frontend."""
     verifier, challenge = _gen_pkce()
     state = secrets.token_urlsafe(24)
-    params = {
-        "response_type": "code",
-        "client_id": CLIENT_ID,
-        "redirect_uri": BROWSER_REDIRECT_URI,
-        "scope": BROWSER_SCOPE,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-        "id_token_add_organizations": "true",
-        "codex_cli_simplified_flow": "true",
-        "state": state,
-        "originator": "codex_cli_rs",
-    }
+    query = [
+        ('response_type', 'code'),
+        ('client_id', CLIENT_ID),
+        ('redirect_uri', BROWSER_REDIRECT_URI),
+        ('scope', BROWSER_SCOPE),
+        ('code_challenge', challenge),
+        ('code_challenge_method', 'S256'),
+        ('id_token_add_organizations', 'true'),
+        ('codex_cli_simplified_flow', 'true'),
+        ('state', state),
+        ('originator', 'codex_cli_rs'),
+    ]
     _browser_pending.clear()
-    _browser_pending.update({"verifier": verifier, "state": state, "ts": time.time()})
-    return {"authorize_url": OAUTH_AUTHORIZE_URL + "?" + urlencode(params), "redirect_uri": BROWSER_REDIRECT_URI}
+    _browser_pending.update({'verifier': verifier, 'state': state, 'ts': time.time()})
+    return {
+        'authorize_url': f'{OAUTH_AUTHORIZE_URL}?{urlencode(query)}',
+        'redirect_uri': BROWSER_REDIRECT_URI,
+    }
 
 
 def finish_browser(callback):
-    """Bước 2-3 luồng browser: nhận URL callback user dán về (hoặc chính chuỗi code), tách code,
-    kiểm state, đổi lấy token. Trả pending-free: connected | error."""
+    """Take the redirect URL the user pasted (or a bare code), check the state
+    and trade the code for tokens. Returns connected or error."""
     if not _browser_pending:
-        return {"status": "error", "error": localefmt.chu("Chưa bắt đầu đăng nhập bằng trình duyệt.", "Browser sign-in has not started.")}
-    if time.time() - _browser_pending["ts"] > 15 * 60:
+        return _fail(
+            localefmt.chu(
+                'Chưa bắt đầu đăng nhập bằng trình duyệt.', 'Browser sign-in has not started.'
+            )
+        )
+    if time.time() - _browser_pending['ts'] > _SIGN_IN_WINDOW:
         _browser_pending.clear()
-        return {"status": "error", "error": localefmt.chu("Phiên hết hạn (15 phút), thử lại.", "The session expired (15 minutes), try again.")}
-    raw = (callback or "").strip()
-    if not raw:
-        return {"status": "error", "error": localefmt.chu("Chưa dán đường dẫn callback.", "No callback link was pasted.")}
-    code = None
-    state = None
-    if raw.startswith("http://") or raw.startswith("https://"):
-        q = parse_qs(urlparse(raw).query)
-        code = (q.get("code") or [None])[0]
-        state = (q.get("state") or [None])[0]
-        err = (q.get("error") or [None])[0]
-        if err:
-            return {"status": "error", "error": localefmt.chu(f"OpenAI trả lỗi: {err}", f"OpenAI returned an error: {err}")}
+        return _fail(
+            localefmt.chu(
+                'Phiên hết hạn (15 phút), thử lại.', 'The session expired (15 minutes), try again.'
+            )
+        )
+    pasted = (callback or '').strip()
+    if not pasted:
+        return _fail(localefmt.chu('Chưa dán đường dẫn callback.', 'No callback link was pasted.'))
+
+    returned_state = None
+    if pasted.startswith(('http://', 'https://')):
+        query = parse_qs(urlparse(pasted).query)
+
+        def first(name):
+            return (query.get(name) or [None])[0]
+
+        code, returned_state, denied = first('code'), first('state'), first('error')
+        if denied:
+            return _fail(
+                localefmt.chu(f'OpenAI trả lỗi: {denied}', f'OpenAI returned an error: {denied}')
+            )
     else:
-        code = raw   # user dán thẳng mã code
+        code = pasted  # the user pasted the code on its own
+
     if not code:
-        return {"status": "error", "error": localefmt.chu("Không tìm thấy 'code' trong đường dẫn dán vào.",
-                                                         "No 'code' found in the pasted link.")}
-    if state and state != _browser_pending.get("state"):
-        return {"status": "error", "error": localefmt.chu("State không khớp - đăng nhập lại cho chắc.",
-                                                         "State mismatch - sign in again to be safe.")}
+        return _fail(
+            localefmt.chu(
+                "Không tìm thấy 'code' trong đường dẫn dán vào.",
+                "No 'code' found in the pasted link.",
+            )
+        )
+    if returned_state and returned_state != _browser_pending.get('state'):
+        return _fail(
+            localefmt.chu(
+                'State không khớp - đăng nhập lại cho chắc.',
+                'State mismatch - sign in again to be safe.',
+            )
+        )
     try:
-        _save_tokens(_exchange(code, _browser_pending["verifier"], redirect_uri=BROWSER_REDIRECT_URI))
-    except Exception as e:
-        return {"status": "error", "error": localefmt.chu(f"Đổi token lỗi: {type(e).__name__}: {e}",
-                                                         f"Token exchange failed: {type(e).__name__}: {e}")}
+        tok = _exchange(code, _browser_pending['verifier'], redirect_uri=BROWSER_REDIRECT_URI)
+        _save_tokens(tok)
+    except Exception as exc:
+        return _exchange_failed(exc)
     _browser_pending.clear()
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-    return {"status": "connected", "account_id": o.get("account_id", ""), "plan": o.get("plan", "")}
+    return _connected_main()
+
+
+# ---- valid credentials ----
 
 
 def valid_creds():
-    """(access_token, account_id) hợp lệ - tự refresh nếu hết hạn. None nếu chưa kết nối.
+    """A working {access_token, account_id} for account 1, refreshing when expired.
+    None when not connected.
 
-    Kèm cờ ``stale=True`` khi refresh HỎNG và ta đành trả lại token cũ. Nơi gọi dùng cờ đó để
-    KHÔNG ghi bộ token đã chết đè lên ~/.codex/auth.json. Thiếu cờ này thì một lần refresh
-    trượt là Naota tự tay bẻ luôn phiên Codex CLI đang tốt trên máy.
+    When the refresh fails and the old token is all we have, the result also
+    carries ``stale=True``. Callers use it to avoid writing a dead pair over
+    ~/.codex/auth.json; without it one failed refresh would break a healthy
+    Codex CLI session on the machine.
     """
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-    if not o.get("access_token") and not o.get("refresh_token"):
+    block = _stored()
+    if not block.get('access_token') and not block.get('refresh_token'):
         return None
-    if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
-        return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-    # One refresh at a time: two threads refreshing the same refresh token is the second one told "already
-    # used". The one that waited reads what the first one saved.
+    ready = _creds_if_fresh(block)
+    if ready:
+        return ready
     with _MAIN_REFRESH_LOCK:
-        o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-        if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
-            return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-        # Hết hạn. TRƯỚC khi tự refresh, xem Codex CLI đã xoay giúp chưa: mã trên đĩa MỚI HƠN mã
-        # trong tay ta nghĩa là nó xoay rồi, và OpenAI đã huỷ mã của ta ngay lúc đó. Refresh bằng
-        # mã chết vừa chắc chắn hỏng, vừa đẩy ta vào nhánh `stale` một cách vô cớ. Mã trên đĩa
-        # CŨ HƠN là mã Naota vừa tiêu (`_disk_is_newer`): kéo nó về là tự giết phiên.
-        dtok = doc_codex_auth()
-        drt = (dtok.get("refresh_token") or "").strip()
-        if (drt and drt != (o.get("refresh_token") or "").strip() and _cung_tai_khoan(dtok, o)
-                and _disk_is_newer(dtok, o)):
-            o = _nhan_token_tu_codex(dtok)
-            if o.get("access_token") and time.time() < (o.get("expires_at") or 0):
-                return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
-        rt = o.get("refresh_token")
-        if rt:
+        block = _stored()
+        ready = _creds_if_fresh(block)
+        if ready:
+            return ready
+        # Expired. First see whether Codex CLI already rotated for us: a newer
+        # pair on disk means OpenAI revoked ours when it did, so refreshing
+        # with ours is bound to fail and would push us into the stale path for
+        # nothing. An older pair on disk is the one Naota itself just spent
+        # (_disk_is_newer), and adopting it would kill the session.
+        disk = doc_codex_auth()
+        disk_refresh = _stripped(disk, 'refresh_token')
+        rotated_by_codex = (
+            disk_refresh
+            and disk_refresh != _stripped(block, 'refresh_token')
+            and _same_account(disk, block)
+            and _disk_is_newer(disk, block)
+        )
+        if rotated_by_codex:
+            block = _nhan_token_tu_codex(disk)
+            ready = _creds_if_fresh(block)
+            if ready:
+                return ready
+        refresh_token = block.get('refresh_token')
+        if refresh_token:
             try:
-                r = httpx.post(OAUTH_TOKEN_URL, data={
-                    "grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": rt,
-                }, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, timeout=30)
-                r.raise_for_status()
-                _save_tokens(r.json())
-                o = cfgmod.read_settings()["model"]["openai_oauth"]
-                _mirror_to_codex(o, dtok)
-                return {"access_token": o["access_token"], "account_id": o.get("account_id", "")}
+                _save_tokens(_refresh_grant(refresh_token))
+                block = cfgmod.read_settings()['model']['openai_oauth']
+                _mirror_to_codex(block, disk)
+                return {
+                    'access_token': block['access_token'],
+                    'account_id': block.get('account_id', ''),
+                }
             except Exception:
                 pass
-        if o.get("access_token"):
-            return {"access_token": o["access_token"], "account_id": o.get("account_id", ""), "stale": True}
+        if block.get('access_token'):
+            return {
+                'access_token': block['access_token'],
+                'account_id': block.get('account_id', ''),
+                'stale': True,
+            }
         return None
-
-
-# valid_creds refreshes the main ChatGPT account under this lock (extra accounts have _EXTRA_CREDS_LOCK).
-_MAIN_REFRESH_LOCK = threading.Lock()
 
 
 def _mirror_to_codex(o, dtok):
-    """Naota just refreshed: the pair on disk holds the refresh token it spent. Write the new pair there at once
-, so a Codex turn never refreshes with the spent one. Only over Naota's own bridged pair (the same
-    account); an empty disk is left to `write_codex_auth`, another account's `codex login` is never touched."""
-    if not (dtok or {}).get("refresh_token") or not _cung_tai_khoan(dtok, o):
+    """After Naota refreshes, the disk still holds the refresh token it just
+    spent. Write the new pair there right away so a Codex turn never refreshes
+    with the spent one. Only over Naota's own bridged pair for the same
+    account: an empty disk is left to write_codex_auth, and another account's
+    `codex login` is never touched."""
+    if not (dtok or {}).get('refresh_token') or not _same_account(dtok, o):
         return
     try:
-        _write_codex_file(o, o.get("access_token", ""), o.get("account_id", ""))
-    except Exception:  # noqa: BLE001 - the next Codex turn writes it through write_codex_auth
+        _write_codex_file(o, o.get('access_token', ''), o.get('account_id', ''))
+    except Exception:  # noqa: BLE001 - write_codex_auth retries on the next Codex turn
         pass
 
 
-
-# Bot Responses API uses tokens directly; unlike Codex CLI it does not
-# automatically choose CODEX_HOME or refresh an extra account's auth.json.
-# Keep extra-account tokens in their own Codex login, never in model settings.
-_EXTRA_CREDS_LOCK = threading.Lock()
-
-
 def valid_creds_for(account_key: str):
-    """Valid ChatGPT OAuth credentials for ONE account in the Models list.
+    """Working ChatGPT OAuth credentials for one account of the Models list.
 
-    Extra logins are stored in STATE_DIR/accounts/<id>/codex/auth.json.
-    The owner may reorder them without changing account 1's settings.json.
-    Refresh is serialized inside Naota and written atomically, preserving the
-    same Codex auth file; do not swap accounts when a refresh fails.
+    Extra sign-ins live in STATE_DIR/accounts/<id>/codex/auth.json, so the
+    owner can reorder them without touching account 1 in settings.json.
+    Refreshes are serialised here and written atomically into that same Codex
+    file; a failed refresh never falls back to another account.
     """
     import plan_accounts
 
     if not account_key or account_key == plan_accounts.MAIN:
         return valid_creds()
-    folder = plan_accounts.home("openai-oauth", account_key, create=False)
+    folder = plan_accounts.home('openai-oauth', account_key, create=False)
     if not folder:
         return None
-    path = Path(folder) / "auth.json"
-    if path.is_symlink():  # an auth file must never redirect outside its own login folder
+    auth_path = Path(folder) / 'auth.json'
+    if auth_path.is_symlink():  # never follow an auth file out of its own login folder
         return None
 
-    def read_auth():
+    def load():
         try:
-            blob = json.loads(path.read_text(encoding="utf-8"))
-            tok = blob.get("tokens")
-            if isinstance(blob, dict) and isinstance(tok, dict):
-                return blob, tok
+            document = json.loads(auth_path.read_text(encoding='utf-8'))
+            tokens = document.get('tokens')
+            if isinstance(document, dict) and isinstance(tokens, dict):
+                return document, tokens
         except (OSError, ValueError, AttributeError):
             pass
         return {}, {}
 
-    def fresh(tok):
-        access = str(tok.get("access_token") or "")
+    def usable(tokens):
+        access = str(tokens.get('access_token') or '')
         if not access:
             return None
-        exp = _decode_jwt_claims(access).get("exp")
+        exp = _decode_jwt_claims(access).get('exp')
         if exp:
             try:
-                if float(exp) <= time.time() + 75:
-                    return None
+                expiring = float(exp) <= time.time() + 75
             except (TypeError, ValueError):
                 return None
-        return {"access_token": access, "account_id": str(tok.get("account_id") or "")}
+            if expiring:
+                return None
+        return {'access_token': access, 'account_id': str(tokens.get('account_id') or '')}
+
+    def save_atomically(document):
+        staging = auth_path.with_name('auth.json.tmp-' + secrets.token_hex(8))
+        try:
+            handle = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(handle, 'w', encoding='utf-8') as out:
+                json.dump(document, out, ensure_ascii=False)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(staging, auth_path)
+        finally:
+            try:
+                staging.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     with _EXTRA_CREDS_LOCK:
-        blob, tok = read_auth()
-        ready = fresh(tok)
+        _, tokens = load()
+        ready = usable(tokens)
         if ready:
             return ready
-        rt = str(tok.get("refresh_token") or "")
-        if not rt:
+        spent = str(tokens.get('refresh_token') or '')
+        if not spent:
             return None
         try:
-            r = httpx.post(OAUTH_TOKEN_URL, data={
-                "grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": rt,
-            }, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA}, timeout=30)
-            r.raise_for_status()
-            updated = r.json()
-            at = str(updated.get("access_token") or "")
-            if not at:
+            granted = _refresh_grant(spent)
+            access = str(granted.get('access_token') or '')
+            if not access:
                 return None
 
-            # Codex CLI can also refresh its token. Never replace its newer
-            # login with a token derived from an already-replaced refresh key.
-            latest, latest_tok = read_auth()
-            if str(latest_tok.get("refresh_token") or "") != rt:
-                return fresh(latest_tok)
-            old_account = str(tok.get("account_id") or "")
-            claims = _decode_jwt_claims(str(updated.get("id_token") or "")).get(
-                "https://api.openai.com/auth") or {}
-            new_account = str(claims.get("chatgpt_account_id") or old_account)
-            if old_account and new_account and old_account != new_account:
+            # Codex CLI may have refreshed this login meanwhile. Its newer
+            # session must not be replaced by one derived from a refresh
+            # token it has already rotated away.
+            document, latest = load()
+            if str(latest.get('refresh_token') or '') != spent:
+                return usable(latest)
+            previous_account = str(tokens.get('account_id') or '')
+            claim = _auth_claim(str(granted.get('id_token') or ''))
+            account = str(claim.get('chatgpt_account_id') or previous_account)
+            if previous_account and account and previous_account != account:
                 return None
 
-            latest_tok.update({
-                "access_token": at,
-                "refresh_token": str(updated.get("refresh_token") or rt),
-                "id_token": str(updated.get("id_token") or latest_tok.get("id_token") or ""),
-                "account_id": new_account,
-            })
-            latest["tokens"] = latest_tok
-            latest["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
-            tmp = path.with_name("auth.json.tmp-" + secrets.token_hex(8))
-            try:
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(latest, fh, ensure_ascii=False)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, path)
-            finally:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return {"access_token": at, "account_id": new_account}
+            latest.update(
+                {
+                    'access_token': access,
+                    'refresh_token': str(granted.get('refresh_token') or spent),
+                    'id_token': str(granted.get('id_token') or latest.get('id_token') or ''),
+                    'account_id': account,
+                }
+            )
+            document['tokens'] = latest
+            document['last_refresh'] = _utc_stamp()
+            save_atomically(document)
+            return {'access_token': access, 'account_id': account}
         except Exception:
-            # Never expose access/refresh tokens in logs or mutate account 1.
+            # Swallow everything: tokens must never reach a log, and account 1 stays untouched.
             return None
+
 
 def write_codex_auth():
-    """Đồng bộ token ChatGPT giữa settings.json và ~/.codex/auth.json. Gọi mỗi lượt chat.
+    """Keep the ChatGPT tokens in settings.json and ~/.codex/auth.json in step.
+    Called on every chat turn.
 
-    Device-code dùng CÙNG client_id với codex → token tương thích → KHỎI phải chạy `codex login`
-    riêng (login đó khó trên VPS headless). Nhưng bắc cầu KHÔNG còn nghĩa là ghi đè: bản trước
-    ghi đè vô điều kiện và chưa bao giờ đọc file đang có, nên nó giẫm lên cả phiên `codex login`
-    người dùng tự tạo lẫn bộ token Codex vừa xoay. Xem luật một nguồn sự thật ở đầu file.
+    The device flow shares Codex's client id, so its tokens work in Codex and
+    nobody has to run `codex login` (awkward on a headless VPS). Bridging no
+    longer means blind overwriting, though; see the module docstring.
 
-    Bốn nhánh, theo thứ tự:
-      - đĩa là tài khoản KHÁC          → không đụng, trả False
-      - đĩa có mã MỚI HƠN              → kéo về settings, không ghi, trả True
-      - token trong tay đã chết (stale)→ không ghi, trả False
-      - còn lại                        → ghi như cũ
+    Decisions, in order:
+      - disk pair is another account     -> leave it, return False
+      - disk pair is newer than ours     -> pull it into settings, return True
+      - our token is stale (refresh died)-> write nothing, return False
+      - otherwise                        -> write our pair
     """
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-    if not (o.get("access_token") or o.get("refresh_token")):
-        return False          # Naota chưa kết nối: phiên trên đĩa là của máy, không đụng vào
-    dtok = doc_codex_auth()
-    drt = (dtok.get("refresh_token") or "").strip()
-    if drt:
-        if not _cung_tai_khoan(dtok, o):
+    block = _stored()
+    if not (block.get('access_token') or block.get('refresh_token')):
+        return False  # Naota is not connected; the disk session belongs to the machine
+    disk = doc_codex_auth()
+    disk_refresh = _stripped(disk, 'refresh_token')
+    if disk_refresh:
+        if not _same_account(disk, block):
             return False
-        if drt != (o.get("refresh_token") or "").strip() and _disk_is_newer(dtok, o):
-            _nhan_token_tu_codex(dtok)
+        if disk_refresh != _stripped(block, 'refresh_token') and _disk_is_newer(disk, block):
+            _nhan_token_tu_codex(disk)
             return True
-        # An OLDER pair on disk is the one Naota already spent: it is overwritten below, never taken.
+        # An older disk pair is one Naota already spent; it gets overwritten below.
     creds = valid_creds()
-    if not creds or not creds.get("access_token") or creds.get("stale"):
+    if not creds or not creds.get('access_token') or creds.get('stale'):
         return False
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
+    block = _stored()
     try:
-        _write_codex_file(o, creds["access_token"], creds.get("account_id", ""))
-        return True
+        _write_codex_file(block, creds['access_token'], creds.get('account_id', ''))
     except Exception:
         return False
+    return True
 
 
-def _list_models_backend(creds):
-    """Nguồn dự phòng cho Codex CLI cũ chưa có app-server ``model/list``."""
-    if not creds or not creds.get("access_token"):
-        return None
-    headers = {
-        "Authorization": f"Bearer {creds['access_token']}",
-        "chatgpt-account-id": creds.get("account_id", ""),
-        "originator": "codex_cli_rs",
-        "User-Agent": UA,
-        "Accept": "application/json",
-    }
-    if not creds.get("account_id"):
-        headers.pop("chatgpt-account-id", None)
-    # CHỈ endpoint codex: trả đúng model chạy được qua Codex. KHÔNG fallback /backend-api/models
-    # (nó trả cả model ChatGPT chung như gpt-5-mini/gpt-4o - Codex account từ chối → picker chào sai).
-    # Endpoint codex hỏng → return None → caller dùng catalog curated (đã đúng).
-    for url in ("https://chatgpt.com/backend-api/codex/models",):
-        try:
-            r = httpx.get(url, headers=headers, timeout=20)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-        except Exception:
-            continue
-        items = data.get("models") if isinstance(data, dict) else None
-        if items is None and isinstance(data, dict):
-            items = data.get("data")
-        if items is None and isinstance(data, list):
-            items = data
-        if not items:
-            continue
-        ids = []
-        for it in items:
-            if isinstance(it, str):
-                mid = it
-            elif isinstance(it, dict):
-                mid = it.get("id") or it.get("slug") or it.get("model") or it.get("name")
-            else:
-                mid = None
-            if mid and not str(mid).endswith("-pro"):
-                ids.append(str(mid))
-        if ids:
-            return ids
+# ---- model list ----
+
+# Only the Codex catalogue: it lists exactly the models Codex accepts. The
+# generic /backend-api/models also returns plain ChatGPT models (gpt-5-mini,
+# gpt-4o) that a Codex account refuses, which would make the picker lie. If
+# this endpoint fails the caller falls back to the curated catalogue.
+_CODEX_MODELS_URL = 'https://chatgpt.com/backend-api/codex/models'
+
+
+def _model_id(entry):
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        return entry.get('id') or entry.get('slug') or entry.get('model') or entry.get('name')
     return None
 
 
+def _list_models_backend(creds):
+    """Fallback for older Codex CLI builds that lack app-server ``model/list``."""
+    if not creds or not creds.get('access_token'):
+        return None
+    headers = {'Authorization': f'Bearer {creds["access_token"]}'}
+    if creds.get('account_id'):
+        headers['chatgpt-account-id'] = creds['account_id']
+    headers.update({'originator': 'codex_cli_rs', 'User-Agent': UA, 'Accept': 'application/json'})
+    try:
+        reply = httpx.get(_CODEX_MODELS_URL, headers=headers, timeout=20)
+        if reply.status_code != 200:
+            return None
+        data = reply.json()
+    except Exception:
+        return None
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        entries = data.get('models')
+        if entries is None:
+            entries = data.get('data')
+    else:
+        entries = None
+    if not entries:
+        return None
+    found = []
+    for entry in entries:
+        model_id = _model_id(entry)
+        if model_id and not str(model_id).endswith('-pro'):
+            found.append(str(model_id))
+    return found or None
+
+
 def list_models(account_key=None):
-    """Lấy model LIVE từ chính Codex, không ghim version model trong Naota.
+    """Live model ids straight from Codex; Naota pins no model versions.
 
-    Nguồn chính là ``codex app-server`` / ``model/list``: cùng catalog và cùng
-    quyền account mà model picker chính thức của Codex dùng. Endpoint backend
-    trực tiếp chỉ còn là đường tương thích cho Codex CLI cũ.
+    The main source is ``codex app-server`` ``model/list``, the same catalogue
+    and account rights Codex's own picker uses. The direct backend endpoint is
+    only kept for older Codex CLI builds.
 
-    ``account_key``: the plan account to ask (``plan_accounts``). None asks the account a Codex run uses now
-    (``plan_accounts.current``), so the picker shows the models of the account that will answer.
+    ``account_key`` picks the plan account to ask (see ``plan_accounts``).
+    None asks whichever account a Codex run would use now
+    (``plan_accounts.current``), so the picker shows the models of the account
+    that will actually answer.
 
-    Bug fixed: this always asked account 1. It wrote
-    account 1's tokens into the shared ~/.codex and asked the app-server there, even with account 1 (Free) switched
-    off and a Plus account on. Every refresh of the picker then wrote the Free list (3 models) back over the Plus list
-    (10). An extra account is now asked in its own login folder, and the shared folder is left alone.
+    This used to always ask account 1: it wrote account 1's tokens into the
+    shared ~/.codex and queried the app-server there even with account 1
+    (Free) switched off and a Plus account on, so every picker refresh put
+    the Free list (3 models) back over the Plus one (10). An extra account is
+    now asked in its own login folder and the shared folder is left alone.
     """
     import plan_accounts
 
-    aid = account_key or plan_accounts.current(cfgmod.read_settings().get("model") or {}, PROVIDER)
-    if aid == plan_accounts.MAIN:
-        creds = valid_creds()
-        if not creds or not creds.get("access_token"):
+    account = account_key
+    if not account:
+        account = plan_accounts.current(cfgmod.read_settings().get('model') or {}, PROVIDER)
+
+    if account != plan_accounts.MAIN:
+        if not plan_accounts.signed_in(PROVIDER, account):
             return None
-        # Naota có luồng OAuth riêng; bắc cầu token sang kho Codex trước để
-        # app-server nhìn đúng account ngay cả khi user chưa từng chạy `codex login`.
-        write_codex_auth()
-        live = codex_models.list_models()
-    else:
-        if not plan_accounts.signed_in(PROVIDER, aid):
+        home = plan_accounts.home(PROVIDER, account)
+        if not home:
             return None
-        folder = plan_accounts.home(PROVIDER, aid)
-        if not folder:
-            return None
-        plan_accounts.prepare(PROVIDER, folder)   # the same config.toml a chat turn on this account gets
-        live = codex_models.list_models(codex_home=str(folder))
-        creds = None
-    if live and live.get("models"):
-        return live["models"]
-    # Old Codex CLI without model/list: ask the backend with the SAME account's token, never account 1's.
-    return _list_models_backend(creds if creds is not None else valid_creds_for(aid))
+        plan_accounts.prepare(PROVIDER, home)  # same config.toml a chat turn here would get
+        catalogue = codex_models.list_models(codex_home=str(home))
+        if catalogue and catalogue.get('models'):
+            return catalogue['models']
+        # Old Codex CLI without model/list: ask the backend with this same
+        # account's token, never account 1's.
+        return _list_models_backend(valid_creds_for(account))
+
+    main_creds = valid_creds()
+    if not (main_creds and main_creds.get('access_token')):
+        return None
+    # Naota signs in on its own, so bridge the tokens into Codex's store first;
+    # the app-server then sees the right account even if `codex login` never ran.
+    write_codex_auth()
+    catalogue = codex_models.list_models()
+    if catalogue and catalogue.get('models'):
+        return catalogue['models']
+    return _list_models_backend(main_creds)
+
+
+# ---- disconnect and status ----
 
 
 def disconnect():
-    cfg = cfgmod.read_settings()
-    o = cfg["model"].get("openai_oauth") or {}
-    # Dọn luôn bộ token đã bắc cầu sang Codex, không thì "Ngắt kết nối" chỉ xoá nửa trong
-    # settings còn file trên đĩa vẫn đăng nhập - `codex exec` chạy tiếp bằng tài khoản người
-    # dùng tưởng đã ngắt. CHỈ xoá khi file đúng là của phiên này: máy có thể đã `codex login`
-    # riêng, và xoá nhầm là người dùng mất phiên họ tự tạo mà Naota không dựng lại được.
-    dtok = doc_codex_auth()
-    if dtok and _la_token_cua_naota(dtok, o):
-        try:
-            _codex_auth_path().unlink()
-        except Exception:
-            pass
-    cfg["model"]["openai_oauth"] = _empty()
-    cfgmod.write_settings(cfg)
+    def forget(previous):
+        # Delete the pair bridged into Codex as well, or "Disconnect" would only
+        # clear settings while `codex exec` kept using the account the user
+        # believes is gone. Only when the file really is Naota's: deleting a
+        # machine's own `codex login` would lose a session we cannot rebuild.
+        disk = doc_codex_auth()
+        if disk and _is_naota_pair(disk, previous):
+            try:
+                _codex_auth_path().unlink()
+            except Exception:
+                pass
+        return _empty()
+
+    _rewrite_block(forget)
     _pending.clear()
     _browser_pending.clear()
 
 
 def status():
-    o = cfgmod.read_settings()["model"].get("openai_oauth") or {}
-    return {"connected": bool(o.get("access_token") or o.get("refresh_token")),
-            "account_id": o.get("account_id", ""), "plan": o.get("plan", "")}
+    block = _stored()
+    return {
+        'connected': bool(block.get('access_token') or block.get('refresh_token')),
+        'account_id': block.get('account_id', ''),
+        'plan': block.get('plan', ''),
+    }

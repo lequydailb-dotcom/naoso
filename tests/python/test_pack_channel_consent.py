@@ -76,7 +76,11 @@ packs_js = (DASHBOARD / 'packs.js').read_text(encoding='utf-8')
 expect('consent screen reads d.channels', '(d.channels || [])' in packs_js)
 expect(
     'consent screen lists the four powers',
-    all(f'tw("store.inspect.channel.{power}")' in packs_js for power in POWERS),
+    all(
+        f'tw("store.inspect.channel.{power}")' in packs_js
+        or f"tw('store.inspect.channel.{power}')" in packs_js
+        for power in POWERS
+    ),
 )
 
 # ---- 3. every string is translated ----

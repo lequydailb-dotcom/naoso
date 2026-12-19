@@ -23,11 +23,11 @@ function check(name, cond, extra) {
 const pet = read('dashboard/pet.js');
 const svg = read('dashboard/logo.svg');
 
-check('linh vật mặc định là Ô VUÔNG như logo', /var MAC_DINH = \{[^}]*shape: "square"/.test(pet));
+check('linh vật mặc định là Ô VUÔNG như logo', /const DEFAULTS = \{[^}]*shape: 'square'/.test(pet));
 check(
   'linh vật mặc định màu VÀNG NAOTA',
-  /var MAC_DINH = \{[^}]*palette: "naota"/.test(pet) &&
-    /naota:\s+\{ key: "pet\.color\.naota",\s+sun: \["#FCCB1D"/.test(pet),
+  /const DEFAULTS = \{[^}]*palette: 'naota'/.test(pet) &&
+    /naota: tones\('pet\.color\.naota', '#FCCB1D /.test(pet),
 );
 check(
   'nút Đặt lại trả về ô vuông vàng NAOTA',

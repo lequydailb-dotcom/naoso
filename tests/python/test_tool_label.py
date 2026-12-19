@@ -87,10 +87,17 @@ check('dài quá thì cắt theo trần', len(qua) == tool_label.TRAN and qua.en
 # main.py gửi `detail` ở mọi chỗ đẩy tool_call xuống khung chat từ engine có tham số
 MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('main.py import tool_label', re.search(r'^import tool_label', MAIN, re.M) is not None)
+# The two streaming yields carry detail themselves; every chat-turn send goes through
+# _Turn.tool_step, which must carry detail, and is called from the 6 engine branches.
+_m_step = re.search(r'async def tool_step\(self, ev, label=None\):(.*?)\n    (?:#|async def|def)', MAIN, re.S)
+check(
+    'main.py: tool_step gửi detail',
+    _m_step is not None and '"detail": tool_label.chi_tiet(ev)' in _m_step.group(1),
+)
 check(
     'main.py gửi detail ở >= 7 chỗ',
-    MAIN.count('"detail": tool_label.chi_tiet(') >= 7,
-    str(MAIN.count('"detail": tool_label.chi_tiet(')),
+    MAIN.count('"detail": tool_label.chi_tiet(') - 1 + len(re.findall(r'\.tool_step\(', MAIN)) >= 7,
+    str(MAIN.count('"detail": tool_label.chi_tiet(') - 1 + len(re.findall(r'\.tool_step\(', MAIN))),
 )
 ENG = (SERVER / 'engine.py').read_text(encoding='utf-8')
 check(

@@ -315,7 +315,7 @@ _src = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
 _rpc = _src.split('    async def _rpc(self, method, params=None, notify=False', 1)[1].split(
     '\n    async def ', 1
 )[0]
-verify('CANARY: _rpc của HTTP có đọc status_code', 'r.status_code >= 400' in _rpc)
+verify('CANARY: _rpc của HTTP có đọc status_code', 'reply.status_code >= 400' in _rpc)
 verify(
     'CANARY: và mã lỗi HTTP được NÉM RA chứ không nuốt thành kết quả rỗng',
     'raise McpHttpError' in _rpc,

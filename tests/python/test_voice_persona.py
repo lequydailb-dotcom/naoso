@@ -222,7 +222,7 @@ check(
 )
 check(
     'the agent turn of a call gets the voice channel line',
-    'else "voice" if "call_lang" in (meta or {})' in src,
+    'return "voice" if "call_lang" in (meta or {}) else "cli"' in src,
 )
 route = src[src.index('async def voice_live_ws(') :]
 route = route[: route.index('\n@app.')]

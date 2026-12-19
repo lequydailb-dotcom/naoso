@@ -1,4 +1,9 @@
-"""Immutable technical evidence, settlement and cold authentication; no executor."""
+"""Evidence and results of a qualification query.
+
+This module stores what one qualification query produced (staged evidence, cleanup facts, the
+final result) as immutable blobs, and re-authenticates them later from the database alone. It
+never runs anything itself: execution belongs to the trial runner and the native parent.
+"""
 
 from __future__ import annotations
 
@@ -14,20 +19,124 @@ from improvement_blobs import AssetUnavailable, MAX_ASSET_BYTES
 from improvement_native_protocol import _canonical, _digest, _fields, _parse
 from improvement_qualification_records import read_attempt, read_run
 
-_COMPLETION = object()
-_STAGE = object()
-_CLEANUP = object()
-_RESULT = object()
+# Private capability tokens: only code in this module can build the frozen records below.
+_COMPLETION_TOKEN = object()
+_STAGE_TOKEN = object()
+_CLEANUP_TOKEN = object()
+_RESULT_TOKEN = object()
+
 _EVIDENCE = 'native_qualification_query_evidence'
 _FINAL = 'native_qualification_query_result'
+_CLEANUP_DIAGNOSTIC = 'native_qualification_query_cleanup_diagnostic'
+
+# Binding hashes copied verbatim into a result.
+_BINDING_HASHES = (
+    'request_hash',
+    'materialization_hash',
+    'workspace_hash',
+    'engine_config_hash',
+    'preflight_hash',
+)
+# Stage fields copied verbatim into a result.
+_STAGE_COPIES = (
+    'trace_hashes',
+    'native_decisions',
+    'installation_hash',
+    'input_delivery_hash',
+    'checks',
+    'execution_status',
+)
+_RESULT_DIGESTS = (
+    'run_hash',
+    'request_hash',
+    'materialization_hash',
+    'workspace_hash',
+    'engine_config_hash',
+    'query_authority_hash',
+    'attempt_link_hash',
+    'preflight_hash',
+    'release_fingerprint',
+    'review_hash',
+    'launch_nonce',
+    'environment_hash',
+    'installation_hash',
+    'input_delivery_hash',
+    'cleanup_evidence_hash',
+)
+_STAGE_KEYS = frozenset(
+    {
+        'version',
+        'identity',
+        'binding',
+        'preflight',
+        'link',
+        'request',
+        'manifest',
+        'workspace',
+        'contract',
+        'ack',
+        'trace_hashes',
+        'native_decisions',
+        'installation_hash',
+        'input_delivery_hash',
+        'checks',
+        'execution_status',
+        'launch_nonce',
+        'environment_hash',
+        'usage_completion',
+    }
+)
+_ACK_KEYS = frozenset(
+    {
+        'call_id',
+        'engine_at',
+        'engine_start_request_sequence',
+        'ack_identity_hash',
+        'ack_send_complete',
+    }
+)
+_CLEANUP_FLAGS = ('workspace_removed', 'lifetime_released', 'native_drained')
+# Checks that must pass before a stage may be recorded at all.
+_REQUIRED_PASSES = (
+    'native_input_delivery',
+    'materialization',
+    'workspace_binding',
+    'worker_protocol',
+)
+_NO_CLAIMS = ('supported', 'account_ready', 'business_proof')
+_PREFLIGHT_PURPOSES = ('adapter_version', 'auth_status')
+_WORKER_IDENTITY = ('launch_nonce', 'worker_pid', 'worker_birth')
+_DISPATCH_IDENTITY = ('nonce', 'native_pid', 'native_birth', 'dispatch_hash')
+_USAGE_SOURCE = 'improvement-native-v1'
 
 
-def _freeze(value):
+def _hashable(value):
+    """Turn nested dicts and lists into tuples so a frozen dataclass can hold them."""
     if type(value) is dict:
-        return tuple((key, _freeze(item)) for key, item in sorted(value.items()))
+        return tuple((name, _hashable(value[name])) for name in sorted(value))
     if type(value) is list:
-        return tuple(_freeze(item) for item in value)
+        return tuple(_hashable(item) for item in value)
     return value
+
+
+def _is_version_one(value) -> bool:
+    return type(value) is int and value == 1
+
+
+def _counts_from_one(value) -> bool:
+    return type(value) is int and value >= 1
+
+
+def _engine_events(bodies, event_type):
+    return [
+        body['event']
+        for body in bodies
+        if body['type'] == 'engine_event' and body['event'].get('type') == event_type
+    ]
+
+
+def _packet_bodies(packets):
+    return [packet['body'] for packet in packets]
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -54,78 +163,84 @@ class QualificationQueryResult:
     environment_hash: str
     call_id: int
     engine_at: float
-    trace_hashes: tuple
-    native_decisions: tuple
+    trace_hashes: tuple[str, ...]
+    native_decisions: tuple[tuple, ...]
     installation_hash: str
     input_delivery_hash: str
-    checks: tuple
+    checks: tuple[tuple, ...]
     execution_status: str
     cleanup: str
     cleanup_evidence_hash: str
 
     def __init__(self, token, values):
-        if token is not _RESULT:
+        if token is not _RESULT_TOKEN:
             raise TypeError('authenticated_qualification_result_required')
         _validate_result(values)
-        for name in self.__dataclass_fields__:
-            object.__setattr__(self, name, _freeze(values[name]))
+        for field_name in self.__dataclass_fields__:
+            object.__setattr__(self, field_name, _hashable(values[field_name]))
+
+
+def _result_header_ok(value) -> bool:
+    engine_at = value['engine_at']
+    return (
+        _is_version_one(value['version'])
+        and value['domain'] == 'qualification'
+        and all(value[claim] is False for claim in _NO_CLAIMS)
+        and value['kind'] == 'trial'
+        and _counts_from_one(value['attempt'])
+        and value['cleanup'] == 'proven'
+        and value['execution_status'] in ('completed', 'failed')
+        and _counts_from_one(value['call_id'])
+        and type(engine_at) in (int, float)
+        and engine_at > 0
+    )
 
 
 def _validate_result(value):
     _fields(value, set(QualificationQueryResult.__dataclass_fields__))
-    if (
-        type(value['version']) is not int
-        or value['version'] != 1
-        or value['domain'] != 'qualification'
-        or any(
-            value[name] is not False for name in ('supported', 'account_ready', 'business_proof')
-        )
-        or value['kind'] != 'trial'
-        or type(value['attempt']) is not int
-        or value['attempt'] < 1
-        or value['cleanup'] != 'proven'
-        or value['execution_status'] not in ('completed', 'failed')
-        or type(value['call_id']) is not int
-        or value['call_id'] < 1
-        or type(value['engine_at']) not in (int, float)
-        or value['engine_at'] <= 0
-    ):
+    if not _result_header_ok(value):
         raise AssetUnavailable('qualification_result_invalid')
-    for name in (
-        'run_hash',
-        'request_hash',
-        'materialization_hash',
-        'workspace_hash',
-        'engine_config_hash',
-        'query_authority_hash',
-        'attempt_link_hash',
-        'preflight_hash',
-        'release_fingerprint',
-        'review_hash',
-        'launch_nonce',
-        'environment_hash',
-        'installation_hash',
-        'input_delivery_hash',
-        'cleanup_evidence_hash',
-    ):
-        _digest(value[name])
-    if type(value['trace_hashes']) is not list or not value['trace_hashes']:
+    for field_name in _RESULT_DIGESTS:
+        _digest(value[field_name])
+    traces = value['trace_hashes']
+    if type(traces) is not list or not traces:
         raise AssetUnavailable('qualification_trace_missing')
-    for item in value['trace_hashes']:
-        _digest(item)
-    if type(value['native_decisions']) is not list or len(value['native_decisions']) != 4:
+    for trace in traces:
+        _digest(trace)
+    decisions = value['native_decisions']
+    if type(decisions) is not list or len(decisions) != 4:
         raise AssetUnavailable('qualification_decisions_missing')
-    for decision in value['native_decisions']:
-        _fields(decision, {'decision', 'durable_evidence_hash'})
-        if decision['decision'] != 'allow':
+    for entry in decisions:
+        _fields(entry, {'decision', 'durable_evidence_hash'})
+        if entry['decision'] != 'allow':
             raise AssetUnavailable('qualification_decisions_missing')
-        _digest(decision['durable_evidence_hash'])
-    if type(value['checks']) is not list or not value['checks']:
+        _digest(entry['durable_evidence_hash'])
+    checks = value['checks']
+    if type(checks) is not list or not checks:
         raise AssetUnavailable('qualification_checks_missing')
-    for check in value['checks']:
-        _fields(check, {'id', 'verdict', 'reason', 'evidence'})
-        if check['verdict'] not in ('pass', 'fail', 'unknown'):
+    for entry in checks:
+        _fields(entry, {'id', 'verdict', 'reason', 'evidence'})
+        if entry['verdict'] not in ('pass', 'fail', 'unknown'):
             raise AssetUnavailable('qualification_checks_invalid')
+
+
+def _owner_completed(boundary, owner) -> bool:
+    """Every native owner of the query has finished cleanly and been accounted for."""
+    return (
+        boundary._qualification_complete
+        and boundary._owner_state == 'DETACHED'
+        and boundary._evidence_settled
+        and owner.closed is True
+        and owner.native_drained
+        and owner._worker_complete
+        and owner._allowed == {'adapter_version', 'auth_status', 'sdk_version', 'query'}
+        and owner._accounting_acknowledged
+        and boundary._ack_witness is not None
+        and all(
+            type(code) is int and code == 0
+            for code in (owner._worker_exit_code, owner._guardian_exit_code)
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -135,14 +250,11 @@ class _NativeCompletion:
     input_delivery_hash: str
 
     def __init__(self, token, boundary, ack, delivery):
-        if token is not _COMPLETION:
+        if token is not _COMPLETION_TOKEN:
             raise TypeError('completed_native_owner_required')
-        for name, value in (
-            ('boundary', boundary),
-            ('ack', _canonical(ack)),
-            ('input_delivery_hash', delivery),
-        ):
-            object.__setattr__(self, name, value)
+        object.__setattr__(self, 'boundary', boundary)
+        object.__setattr__(self, 'ack', _canonical(ack))
+        object.__setattr__(self, 'input_delivery_hash', delivery)
 
     @classmethod
     def _from_boundary(cls, boundary):
@@ -150,39 +262,18 @@ class _NativeCompletion:
 
         if type(boundary) is not NativeParentBoundary or not hasattr(boundary, '_query_binding'):
             raise TypeError('completed_native_owner_required')
-        context = boundary._qualification._query_context(boundary._query_binding)
-        owner = boundary._guardian
-        if (
-            context['boundary'] is not boundary
-            or not boundary._qualification_complete
-            or boundary._owner_state != 'DETACHED'
-            or not boundary._evidence_settled
-            or owner.closed is not True
-            or not owner.native_drained
-            or not owner._worker_complete
-            or owner._allowed != {'adapter_version', 'auth_status', 'sdk_version', 'query'}
-            or not owner._accounting_acknowledged
-            or boundary._ack_witness is None
-            or any(
-                type(status) is not int or status != 0
-                for status in (owner._worker_exit_code, owner._guardian_exit_code)
-            )
-        ):
+        query = boundary._qualification._query_context(boundary._query_binding)
+        guardian = boundary._guardian
+        if query['boundary'] is not boundary or not _owner_completed(boundary, guardian):
             raise PermissionError('qualification_native_completion_unproven')
-        receipts = [
-            packet['body']['event']
-            for packet in boundary._qualification_packets.values()
-            if packet['body']['type'] == 'engine_event'
-            and packet['body']['event'].get('type') == 'installation_receipt'
-        ]
-        if len(receipts) != 1 or not receipts[0]['receipt'].get('native_input_delivery'):
+        bodies = _packet_bodies(boundary._qualification_packets.values())
+        installs = _engine_events(bodies, 'installation_receipt')
+        if len(installs) != 1:
             raise PermissionError('qualification_input_delivery_unproven')
-        return cls(
-            _COMPLETION,
-            boundary,
-            boundary._ack_witness,
-            IM._hash(receipts[0]['receipt']['native_input_delivery']),
-        )
+        delivery = installs[0]['receipt'].get('native_input_delivery')
+        if not delivery:
+            raise PermissionError('qualification_input_delivery_unproven')
+        return cls(_COMPLETION_TOKEN, boundary, boundary._ack_witness, IM._hash(delivery))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -194,16 +285,13 @@ class _StagedEvidence:
     envelope: bytes
 
     def __init__(self, token, session, context, value, envelope):
-        if token is not _STAGE:
+        if token is not _STAGE_TOKEN:
             raise TypeError('owned_staged_evidence_required')
-        for name, item in (
-            ('session', session),
-            ('context', context),
-            ('raw', _canonical(value)),
-            ('digest', IM._hash(value)),
-            ('envelope', _canonical(envelope)),
-        ):
-            object.__setattr__(self, name, item)
+        object.__setattr__(self, 'session', session)
+        object.__setattr__(self, 'context', context)
+        object.__setattr__(self, 'raw', _canonical(value))
+        object.__setattr__(self, 'digest', IM._hash(value))
+        object.__setattr__(self, 'envelope', _canonical(envelope))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -213,388 +301,398 @@ class _CleanupReceipt:
     raw: bytes
 
     def __init__(self, token, session, context, values):
-        if token is not _CLEANUP:
+        if token is not _CLEANUP_TOKEN:
             raise TypeError('owned_cleanup_required')
-        for name, item in (('session', session), ('context', context), ('raw', _canonical(values))):
-            object.__setattr__(self, name, item)
+        object.__setattr__(self, 'session', session)
+        object.__setattr__(self, 'context', context)
+        object.__setattr__(self, 'raw', _canonical(values))
 
     @classmethod
     def _from_runner(cls, runner, context, handles):
         from improvement_trial_runner import TrialRunner
 
-        if (
-            type(runner) is not TrialRunner
-            or runner._qualification is None
-            or context['owner'] is not runner.trials
-            or handles is None
-            or any(not handle.closed for handle in handles)
-            or context['boundary']._owner_state != 'DETACHED'
-        ):
-            raise PermissionError('qualification_cleanup_unproven')
+        owned = (
+            type(runner) is TrialRunner
+            and runner._qualification is not None
+            and context['owner'] is runner.trials
+            and handles is not None
+            and all(handle.closed for handle in handles)
+            and context['boundary']._owner_state == 'DETACHED'
+        )
         binding = context['binding']
-        if not runner.trials.workspace.cleanup_proven(
+        # The workspace is asked about only once the runner is known to own the attempt.
+        if not owned or not runner.trials.workspace.cleanup_proven(
             binding.subject_id, binding.attempt, context['receipt']
         ):
             raise PermissionError('qualification_cleanup_unproven')
-        return cls(
-            _CLEANUP,
-            runner._qualification,
-            context,
-            dict(
-                version=1,
-                run_hash=binding.run_hash,
-                kind=binding.kind,
-                subject_id=binding.subject_id,
-                attempt=binding.attempt,
-                workspace_hash=binding.workspace_hash,
-                evidence_hash=(
-                    context['stage'].digest
-                    if context['stage'] is not None
-                    else IM._hash({'incomplete': binding.authority_hash})
-                ),
-                workspace_removed=True,
-                lifetime_released=True,
-                native_drained=True,
-            ),
-        )
+        staged = context['stage']
+        if staged is not None:
+            evidence_hash = staged.digest
+        else:
+            evidence_hash = IM._hash({'incomplete': binding.authority_hash})
+        facts = {
+            'version': 1,
+            'run_hash': binding.run_hash,
+            'kind': binding.kind,
+            'subject_id': binding.subject_id,
+            'attempt': binding.attempt,
+            'workspace_hash': binding.workspace_hash,
+            'evidence_hash': evidence_hash,
+            'workspace_removed': True,
+            'lifetime_released': True,
+            'native_drained': True,
+        }
+        return cls(_CLEANUP_TOKEN, runner._qualification, context, facts)
 
 
 def _identity(run_hash, kind, identifier, attempt):
-    return dict(run_hash=run_hash, kind=kind, subject_id=identifier, attempt=attempt)
+    return {'run_hash': run_hash, 'kind': kind, 'subject_id': identifier, 'attempt': attempt}
 
 
 def _key(operation, identity):
-    return operation + ':' + IM._hash(identity)
+    return f'{operation}:{IM._hash(identity)}'
 
 
 def _write(assets, principal, value):
+    """Store `value` canonically, split in blob-sized chunks; returns the envelope that finds it."""
     raw = _canonical(value)
-    return dict(
-        version=1,
-        content_hash=hashlib.sha256(raw).hexdigest(),
-        blob_hashes=[
-            assets.blobs.write(principal.brain_id, raw[index : index + MAX_ASSET_BYTES])
-            for index in range(0, len(raw), MAX_ASSET_BYTES)
-        ],
-    )
+    chunks = [raw[start : start + MAX_ASSET_BYTES] for start in range(0, len(raw), MAX_ASSET_BYTES)]
+    return {
+        'version': 1,
+        'content_hash': hashlib.sha256(raw).hexdigest(),
+        'blob_hashes': [assets.blobs.write(principal.brain_id, chunk) for chunk in chunks],
+    }
 
 
 def _read(assets, principal, envelope):
+    """Read back what `_write` stored, refusing anything changed or not canonical."""
     _fields(envelope, {'version', 'content_hash', 'blob_hashes'})
-    if (
-        type(envelope['version']) is not int
-        or envelope['version'] != 1
-        or type(envelope['blob_hashes']) is not list
-        or not envelope['blob_hashes']
-    ):
+    parts = envelope['blob_hashes']
+    if not _is_version_one(envelope['version']) or type(parts) is not list or not parts:
         raise AssetUnavailable('qualification_evidence_unavailable')
     _digest(envelope['content_hash'])
-    for digest in envelope['blob_hashes']:
-        _digest(digest)
-    raw = b''.join(
-        assets.blobs.read(principal.brain_id, digest) for digest in envelope['blob_hashes']
-    )
-    if (
-        hashlib.sha256(raw).hexdigest() != envelope['content_hash']
-        or _canonical(_parse(raw)) != raw
-    ):
+    for part in parts:
+        _digest(part)
+    raw = b''.join(assets.blobs.read(principal.brain_id, part) for part in parts)
+    intact = hashlib.sha256(raw).hexdigest() == envelope['content_hash']
+    if not intact or _canonical(_parse(raw)) != raw:
         raise AssetUnavailable('qualification_evidence_changed')
     return _parse(raw)
 
 
 def _stored(assets, principal, connection, operation, identity):
-    key = _key(operation, identity)
-    rows = list(
-        connection.execute(
-            'SELECT event_key FROM improvement_events WHERE brain_id=? AND operation=? AND request_hash=?',
-            (principal.brain_id, operation, IM._hash(identity)),
-        )
-    )
-    if len(rows) != 1 or rows[0]['event_key'] != key:
+    """(value, envelope) of the single event recorded for `operation` on `identity`."""
+    expected_key = _key(operation, identity)
+    matches = connection.execute(
+        'SELECT event_key FROM improvement_events WHERE brain_id=? AND operation=? AND request_hash=?',
+        (principal.brain_id, operation, IM._hash(identity)),
+    ).fetchall()
+    if len(matches) != 1 or matches[0]['event_key'] != expected_key:
         raise AssetUnavailable('qualification_evidence_unavailable')
-    envelope = assets._replay(connection, principal.brain_id, key, operation, identity)
+    envelope = assets._replay(connection, principal.brain_id, expected_key, operation, identity)
     return _read(assets, principal, envelope), envelope
 
 
+def _stage_inputs_match(stage, binding) -> bool:
+    request, workspace, manifest = stage['request'], stage['workspace'], stage['manifest']
+    return (
+        IM._hash(request) == binding['request_hash']
+        and IM._hash(workspace) == binding['workspace_hash']
+        and IM._hash(manifest) == binding['materialization_hash']
+        and workspace['input_hash'] == IM._hash(manifest)
+        and IM._hash(request['engine_config']) == binding['engine_config_hash']
+        and IM._hash(stage['contract']) == request['pins']['contract_hash']
+    )
+
+
+def _accounting_matches(attempt_row, call, ack, stage, binding) -> bool:
+    if attempt_row is None or call is None:
+        return False
+    return (
+        attempt_row['call_id'] == call['id']
+        and ack['call_id'] == call['id']
+        and call['engine_at'] is not None
+        and ack['engine_at'] == call['engine_at']
+        and attempt_row['engine_at'] == call['engine_at']
+        and ack['ack_send_complete'] is True
+        and json.loads(attempt_row['workspace_json']) == stage['workspace']
+        and attempt_row['materialization_hash'] == binding['materialization_hash']
+        and attempt_row['result_json'] is None
+    )
+
+
+def _settled(attempt_row, call, status) -> bool:
+    call_status = 'ok' if status == 'completed' else 'error'
+    return (
+        attempt_row['status'] == status
+        and call['status'] == call_status
+        and attempt_row['lease_token'] is None
+        and attempt_row['lease_until'] is None
+    )
+
+
+def _usage_matches(stage, identity) -> bool:
+    usage = stage['usage_completion']
+    request = stage['request']
+    execution = usage.get('execution', {}) if type(usage) is dict else {}
+    wanted = {
+        'experiment_id': request['pins']['experiment_id'],
+        'trial_id': identity['subject_id'],
+        'attempt': identity['attempt'],
+        'execution_id': 'improvement_trial:' + identity['subject_id'],
+        'role': 'solver',
+        'purpose': 'improve_probe',
+    }
+    return (
+        usage.get('event_kind') == 'execution'
+        and usage.get('source_id') == _USAGE_SOURCE
+        and usage.get('status') == stage['execution_status']
+        and usage.get('provider') == request['engine_config']['provider']
+        and usage.get('model') == request['engine_config']['model']
+        and all(execution.get(name) == expected for name, expected in wanted.items())
+    )
+
+
+def _delivery_matches(packets, stage, ack) -> bool:
+    bodies = _packet_bodies(packets)
+    starts = [packet for packet in packets if packet['body']['type'] == 'engine_start_requested']
+    installs = _engine_events(bodies, 'installation_receipt')
+    if len(starts) != 1 or starts[0]['sequence'] != ack['engine_start_request_sequence']:
+        return False
+    if len(installs) != 1:
+        return False
+    install = installs[0]
+    return (
+        IM._hash(install['receipt']) == install['hash']
+        and install['hash'] == stage['installation_hash']
+        and IM._hash(install['receipt'].get('native_input_delivery'))
+        == stage['input_delivery_hash']
+        and all(packet['launch_nonce'] == stage['launch_nonce'] for packet in packets)
+    )
+
+
 def _authenticate(assets, principal, connection, stage, *, terminal):
-    """No workspace/runtime/source observations: immutable joins remain cold."""
+    """Re-check a stage against what the database holds, and return its trace packets.
+
+    Only immutable records are joined here: no workspace, runtime or source is looked at, so
+    the check can run cold, long after the attempt ended."""
     from improvement_qualification_protocol import validate_query_binding
     from improvement_trial_evidence import decode_trace
     from improvement_native_trace_checks import validated_history, reread_native_decisions
     from improvement_native_decisions import NativeImageDecisionStore, attempt_scope
 
-    _fields(
-        stage,
-        {
-            'version',
-            'identity',
-            'binding',
-            'preflight',
-            'link',
-            'request',
-            'manifest',
-            'workspace',
-            'contract',
-            'ack',
-            'trace_hashes',
-            'native_decisions',
-            'installation_hash',
-            'input_delivery_hash',
-            'checks',
-            'execution_status',
-            'launch_nonce',
-            'environment_hash',
-            'usage_completion',
-        },
-    )
-    if type(stage['version']) is not int or stage['version'] != 1:
+    _fields(stage, _STAGE_KEYS)
+    if not _is_version_one(stage['version']):
         raise AssetUnavailable('qualification_stage_version')
-    binding, identity = stage['binding'], stage['identity']
-    scope = read_run(assets, principal, connection=connection)
-    if scope is None or IM._hash(scope) != identity['run_hash']:
+    binding = stage['binding']
+    identity = stage['identity']
+    subject, attempt = identity['subject_id'], identity['attempt']
+    run = read_run(assets, principal, connection=connection)
+    if run is None or IM._hash(run) != identity['run_hash']:
         raise AssetUnavailable('qualification_run_changed')
-    _authenticate_preflight(assets, principal, connection, stage['preflight'], scope)
+    _authenticate_preflight(assets, principal, connection, stage['preflight'], run)
     link = read_attempt(
         assets,
         principal,
         kind=identity['kind'],
-        subject_id=identity['subject_id'],
-        attempt=identity['attempt'],
+        subject_id=subject,
+        attempt=attempt,
         capability_hash=binding['authority_hash'],
         connection=connection,
     )
     if link != stage['link']:
         raise AssetUnavailable('qualification_link_changed')
     validate_query_binding(binding, link=link, preflight_hash=IM._hash(stage['preflight']))
-    workspace, request, manifest = stage['workspace'], stage['request'], stage['manifest']
-    if (
-        IM._hash(request) != binding['request_hash']
-        or IM._hash(workspace) != binding['workspace_hash']
-        or IM._hash(manifest) != binding['materialization_hash']
-        or workspace['input_hash'] != IM._hash(manifest)
-        or IM._hash(request['engine_config']) != binding['engine_config_hash']
-        or IM._hash(stage['contract']) != request['pins']['contract_hash']
-    ):
+    if not _stage_inputs_match(stage, binding):
         raise AssetUnavailable('qualification_stage_changed')
-    row = connection.execute(
+    attempt_row = connection.execute(
         'SELECT * FROM improvement_trial_attempts WHERE trial_id=? AND brain_id=? AND attempt=?',
-        (identity['subject_id'], principal.brain_id, identity['attempt']),
+        (subject, principal.brain_id, attempt),
     ).fetchone()
     call = connection.execute('SELECT * FROM agent_calls WHERE id=?', (link['call_id'],)).fetchone()
     ack = stage['ack']
-    _fields(
-        ack,
-        {
-            'call_id',
-            'engine_at',
-            'engine_start_request_sequence',
-            'ack_identity_hash',
-            'ack_send_complete',
-        },
-    )
-    if (
-        row is None
-        or call is None
-        or row['call_id'] != call['id']
-        or ack['call_id'] != call['id']
-        or call['engine_at'] is None
-        or ack['engine_at'] != call['engine_at']
-        or row['engine_at'] != call['engine_at']
-        or ack['ack_send_complete'] is not True
-        or json.loads(row['workspace_json']) != workspace
-        or row['materialization_hash'] != binding['materialization_hash']
-        or row['result_json'] is not None
-    ):
+    _fields(ack, _ACK_KEYS)
+    if not _accounting_matches(attempt_row, call, ack, stage, binding):
         raise AssetUnavailable('qualification_accounting_changed')
     _digest(ack['ack_identity_hash'])
-    if terminal and (
-        row['status'] != stage['execution_status']
-        or call['status'] != ('ok' if stage['execution_status'] == 'completed' else 'error')
-        or row['lease_token'] is not None
-        or row['lease_until'] is not None
-    ):
+    if terminal and not _settled(attempt_row, call, stage['execution_status']):
         raise AssetUnavailable('qualification_settlement_changed')
-    usage = stage['usage_completion']
-    execution = usage.get('execution', {}) if type(usage) is dict else {}
-    expected_usage = dict(
-        experiment_id=request['pins']['experiment_id'],
-        trial_id=identity['subject_id'],
-        attempt=identity['attempt'],
-        execution_id='improvement_trial:' + identity['subject_id'],
-        role='solver',
-        purpose='improve_probe',
-    )
-    if (
-        usage.get('event_kind') != 'execution'
-        or usage.get('source_id') != 'improvement-native-v1'
-        or usage.get('status') != stage['execution_status']
-        or usage.get('provider') != request['engine_config']['provider']
-        or usage.get('model') != request['engine_config']['model']
-        or any(execution.get(name) != item for name, item in expected_usage.items())
-    ):
+    if not _usage_matches(stage, identity):
         raise AssetUnavailable('qualification_usage_completion_changed')
-    records = list(
-        connection.execute(
-            'SELECT * FROM improvement_trial_observations WHERE trial_id=? AND brain_id=? AND attempt=? ORDER BY sequence',
-            (identity['subject_id'], principal.brain_id, identity['attempt']),
-        )
-    )
+    observations = connection.execute(
+        'SELECT * FROM improvement_trial_observations WHERE trial_id=? AND brain_id=? AND attempt=? ORDER BY sequence',
+        (subject, principal.brain_id, attempt),
+    ).fetchall()
     packets = validated_history(
-        records,
-        lambda row: decode_trace(assets.blobs, principal.brain_id, row),
+        observations,
+        lambda stored: decode_trace(assets.blobs, principal.brain_id, stored),
         kind='trial',
-        receipt=workspace,
+        receipt=stage['workspace'],
     )
-    if [row['payload_hash'] for row in records] != stage['trace_hashes']:
+    if [stored['payload_hash'] for stored in observations] != stage['trace_hashes']:
         raise AssetUnavailable('qualification_trace_changed')
     decision_scope = attempt_scope(
         kind='trial',
         brain_id=principal.brain_id,
-        receipt=workspace,
-        config_pin=request['engine_config'],
+        receipt=stage['workspace'],
+        config_pin=stage['request']['engine_config'],
         capability_hash=binding['authority_hash'],
     )
-    decisions = NativeImageDecisionStore(assets)
-    actual = reread_native_decisions(
+    decision_store = NativeImageDecisionStore(assets)
+    reread = reread_native_decisions(
         packets,
         kind='trial',
-        receipt=workspace,
-        read_decision=lambda joined: decisions.read(
+        receipt=stage['workspace'],
+        read_decision=lambda joined: decision_store.read(
             principal, joined, scope_hash=decision_scope, connection=connection
         ),
     )
     if (
-        actual != stage['native_decisions']
-        or len(actual) != 4
-        or any(item['decision'] != 'allow' for item in actual)
+        reread != stage['native_decisions']
+        or len(reread) != 4
+        or not all(entry['decision'] == 'allow' for entry in reread)
     ):
         raise AssetUnavailable('qualification_decisions_changed')
-    starts = [packet for packet in packets if packet['body']['type'] == 'engine_start_requested']
-    installations = [
-        packet['body']['event']
-        for packet in packets
-        if packet['body']['type'] == 'engine_event'
-        and packet['body']['event'].get('type') == 'installation_receipt'
-    ]
-    if (
-        len(starts) != 1
-        or starts[0]['sequence'] != ack['engine_start_request_sequence']
-        or len(installations) != 1
-        or IM._hash(installations[0]['receipt']) != installations[0]['hash']
-        or installations[0]['hash'] != stage['installation_hash']
-        or IM._hash(installations[0]['receipt'].get('native_input_delivery'))
-        != stage['input_delivery_hash']
-        or any(packet['launch_nonce'] != stage['launch_nonce'] for packet in packets)
-    ):
+    if not _delivery_matches(packets, stage, ack):
         raise AssetUnavailable('qualification_delivery_changed')
-    expected_ack = {
-        'type': 'engine_start_ack',
-        'trial_id': identity['subject_id'],
-        'attempt': identity['attempt'],
-        'input_hash': workspace['input_hash'],
-    }
     from improvement_native_transport import _control_json
 
-    if hashlib.sha256(_control_json(expected_ack)).hexdigest() != ack['ack_identity_hash']:
+    ack_identity = {
+        'type': 'engine_start_ack',
+        'trial_id': subject,
+        'attempt': attempt,
+        'input_hash': stage['workspace']['input_hash'],
+    }
+    if hashlib.sha256(_control_json(ack_identity)).hexdigest() != ack['ack_identity_hash']:
         raise AssetUnavailable('qualification_ack_changed')
     return packets
 
 
-def _authenticate_preflight(assets, principal, connection, proof, scope):
+def _preflight_header_ok(proof, run) -> bool:
+    return (
+        proof['version'] == 1
+        and type(proof['version']) is int
+        and proof['domain'] == 'qualification'
+        and proof['supported'] is False
+        and proof['account_ready'] is False
+        and proof['technical_ready'] is True
+        and proof['cleanup'] == 'proven'
+        and proof['run_hash'] == IM._hash(run)
+        and proof['pin_hash'] == run['pin_hash']
+        and proof['release_fingerprint'] == run['release_fingerprint']
+        and proof['review_hash'] == run['review_hash']
+    )
+
+
+def _preflight_decision_input(packets, purpose):
+    """The joined record a preflight decision was taken on, rebuilt from its trace, or None when
+    the trace does not hold exactly one dispatch and one image for `purpose`."""
+    dispatches = []
+    images = []
+    for packet in packets:
+        body = packet['body']
+        if body['type'] == 'dispatch_observed' and body['purpose'] == purpose:
+            dispatches.append(packet)
+        elif body['type'] == 'image_observed' and body['purpose'] == purpose:
+            images.append(packet)
+    if len(dispatches) != 1 or len(images) != 1:
+        return None
+    dispatch_packet, image_packet = dispatches[0], images[0]
+    dispatch = dispatch_packet['body']
+    worker = {name: dispatch_packet[name] for name in _WORKER_IDENTITY}
+    # Built with keyword expansion on purpose: a repeated key is an error, not an overwrite.
+    image = dict(
+        version=2, sequence=image_packet['source_sequence'], **worker, **image_packet['body']
+    )
+    joined = dict(
+        version=2,
+        **worker,
+        purpose=purpose,
+        **{name: dispatch[name] for name in _DISPATCH_IDENTITY},
+        observation_hash=image['observation_hash'],
+        dispatch=dispatch['dispatch'],
+        image=image,
+    )
+    return joined, dispatch
+
+
+def _authenticate_preflight(assets, principal, connection, proof, run):
     from improvement_qualification_session import QualificationPreflight
     from improvement_native_decisions import NativeImageDecisionStore
 
     _fields(proof, set(QualificationPreflight.__dataclass_fields__))
-    if (
-        proof['version'] != 1
-        or type(proof['version']) is not int
-        or proof['domain'] != 'qualification'
-        or proof['supported'] is not False
-        or proof['account_ready'] is not False
-        or proof['technical_ready'] is not True
-        or proof['cleanup'] != 'proven'
-        or proof['run_hash'] != IM._hash(scope)
-        or proof['pin_hash'] != scope['pin_hash']
-        or proof['release_fingerprint'] != scope['release_fingerprint']
-        or proof['review_hash'] != scope['review_hash']
-    ):
+    if not _preflight_header_ok(proof, run):
         raise AssetUnavailable('qualification_preflight_changed')
     scope_hash = IM._hash(
-        dict(version=1, domain='qualification', run_hash=proof['run_hash'], phase='preflight')
+        {
+            'version': 1,
+            'domain': 'qualification',
+            'run_hash': proof['run_hash'],
+            'phase': 'preflight',
+        }
     )
-    payload = dict(
-        scope_hash=scope_hash,
-        launch_nonce=proof['launch_nonce'],
-        trace_hash=proof['trace_hash'],
-        engine_config_hash=scope['pin_hash'],
+    expected = {
+        'scope_hash': scope_hash,
+        'launch_nonce': proof['launch_nonce'],
+        'trace_hash': proof['trace_hash'],
+        'engine_config_hash': run['pin_hash'],
+    }
+    event_key = 'native-preflight:' + IM._hash(
+        [scope_hash, proof['launch_nonce'], proof['trace_hash']]
     )
-    key = 'native-preflight:' + IM._hash([scope_hash, proof['launch_nonce'], proof['trace_hash']])
     record = assets._replay(
-        connection, principal.brain_id, key, 'native_preflight_evidence', payload
+        connection, principal.brain_id, event_key, 'native_preflight_evidence', expected
     )
     if record is None:
         raise AssetUnavailable('qualification_preflight_unavailable')
-    _fields(record, {'version', *payload, 'blob_hashes'})
-    if record['version'] != 1 or any(record[name] != item for name, item in payload.items()):
+    _fields(record, {'version', *expected, 'blob_hashes'})
+
+    def read_decision(joined):
+        return NativeImageDecisionStore(assets).read(
+            principal, joined, scope_hash=scope_hash, connection=connection
+        )
+
+    if not _preflight_trace_intact(assets, principal, record, expected, proof, read_decision):
         raise AssetUnavailable('qualification_preflight_changed')
-    raw = b''.join(
-        assets.blobs.read(principal.brain_id, digest) for digest in record['blob_hashes']
-    )
+
+
+def _preflight_trace_intact(assets, principal, record, expected, proof, read_decision) -> bool:
+    """The stored preflight trace still yields the proof's observation and allow decisions.
+
+    Stops at the first mismatch, so no later blob or decision is read once one is found."""
+    if record['version'] != 1 or any(record[name] != want for name, want in expected.items()):
+        return False
+    raw = b''.join(assets.blobs.read(principal.brain_id, part) for part in record['blob_hashes'])
     if hashlib.sha256(raw).hexdigest() != proof['trace_hash']:
-        raise AssetUnavailable('qualification_preflight_changed')
+        return False
     packets = _parse(raw)
-    completions = [
+    runtimes = [
         packet['body']['runtime']
         for packet in packets
         if packet['body']['type'] == 'preflight_complete'
     ]
-    if len(completions) != 1 or IM._hash(completions[0]) != proof['observation_hash']:
-        raise AssetUnavailable('qualification_preflight_changed')
-    actual = []
-    for purpose in ('adapter_version', 'auth_status'):
-        dispatches = [
-            packet
-            for packet in packets
-            if packet['body']['type'] == 'dispatch_observed'
-            and packet['body']['purpose'] == purpose
-        ]
-        images = [
-            packet
-            for packet in packets
-            if packet['body']['type'] == 'image_observed' and packet['body']['purpose'] == purpose
-        ]
-        if len(dispatches) != 1 or len(images) != 1:
-            raise AssetUnavailable('qualification_preflight_changed')
-        packet, dispatch, image_packet = dispatches[0], dispatches[0]['body'], images[0]
-        wire = dict(
-            version=2,
-            sequence=image_packet['source_sequence'],
-            **{key: packet[key] for key in ('launch_nonce', 'worker_pid', 'worker_birth')},
-            **image_packet['body'],
-        )
-        joined = dict(
-            version=2,
-            **{key: packet[key] for key in ('launch_nonce', 'worker_pid', 'worker_birth')},
-            purpose=purpose,
-            **{
-                key: dispatch[key]
-                for key in ('nonce', 'native_pid', 'native_birth', 'dispatch_hash')
-            },
-            observation_hash=wire['observation_hash'],
-            dispatch=dispatch['dispatch'],
-            image=wire,
-        )
-        decision = NativeImageDecisionStore(assets).read(
-            principal, joined, scope_hash=scope_hash, connection=connection
-        )
-        if (
-            decision['decision'] != 'allow'
-            or dispatch['dispatch']['environment_hash'] != proof['environment_hash']
-        ):
-            raise AssetUnavailable('qualification_preflight_changed')
-        actual.append(decision['durable_evidence_hash'])
-    if actual != proof['decision_hashes']:
-        raise AssetUnavailable('qualification_preflight_changed')
+    if len(runtimes) != 1 or IM._hash(runtimes[0]) != proof['observation_hash']:
+        return False
+    durable = []
+    for purpose in _PREFLIGHT_PURPOSES:
+        rebuilt = _preflight_decision_input(packets, purpose)
+        if rebuilt is None:
+            return False
+        joined, dispatch = rebuilt
+        decision = read_decision(joined)
+        same_environment = dispatch['dispatch']['environment_hash'] == proof['environment_hash']
+        if decision['decision'] != 'allow' or not same_environment:
+            return False
+        durable.append(decision['durable_evidence_hash'])
+    return durable == proof['decision_hashes']
+
+
+def _cleanup_settled_for(context) -> bool:
+    """The owners of the attempt are gone and the workspace folder no longer exists."""
+    return (
+        context['boundary']._owner_state == 'DETACHED'
+        and not Path(context['receipt']['path']).exists()
+    )
 
 
 class QualificationQueryResults:
@@ -616,6 +714,10 @@ class QualificationQueryResults:
         binding,
         native_completion,
     ):
+        """Check a finished native query, record its evidence and commit the stage.
+
+        Returns the evidence digest. The proof is kept on the session as soon as the commit has
+        returned, so a later cancellation cannot skip cleanup and publication."""
         from improvement_native_trace_checks import (
             validated_history,
             validate_native_trace,
@@ -627,281 +729,267 @@ class QualificationQueryResults:
         from improvement_sandbox import trial_system_prompt
 
         session = self.session
-        context = session._query_current(binding)
-        if (
-            context['owner'] is not owner
-            or principal is not session.principal
-            or identifier != binding.subject_id
-            or lease_token != context['lease_token']
-            or type(native_completion) is not _NativeCompletion
-            or context['completion'] is not native_completion
-            or native_completion.boundary is not context['boundary']
-        ):
+        query = session._query_current(binding)
+        ours = (
+            query['owner'] is owner
+            and principal is session.principal
+            and identifier == binding.subject_id
+            and lease_token == query['lease_token']
+            and type(native_completion) is _NativeCompletion
+            and query['completion'] is native_completion
+            and native_completion.boundary is query['boundary']
+        )
+        if not ours:
             raise PermissionError('qualification_completion_foreign')
-        boundary = context['boundary']
+        boundary = query['boundary']
+        receipt = query['receipt']
+        request = query['request']
+        manifest = query['manifest']
         with closing(session.assets.store._conn()) as connection:
-            row, attempt = owner._leased(
+            _leased_row, _leased_attempt = owner._leased(
                 connection, principal, identifier, expected_generation, lease_token, time.time()
             )
-            records = list(
-                connection.execute(
-                    'SELECT * FROM improvement_trial_observations WHERE trial_id=? AND attempt=? ORDER BY sequence',
-                    (identifier, binding.attempt),
-                )
-            )
+            observations = connection.execute(
+                'SELECT * FROM improvement_trial_observations WHERE trial_id=? AND attempt=? ORDER BY sequence',
+                (identifier, binding.attempt),
+            ).fetchall()
             packets = validated_history(
-                records,
-                lambda row: decode_trace(owner.blobs, principal.brain_id, row),
+                observations,
+                lambda stored: decode_trace(owner.blobs, principal.brain_id, stored),
                 kind='trial',
-                receipt=context['receipt'],
+                receipt=receipt,
             )
-            if packets != [
-                boundary._qualification_packets[key]
-                for key in sorted(boundary._qualification_packets)
-            ]:
+            seen = boundary._qualification_packets
+            if packets != [seen[number] for number in sorted(seen)]:
                 raise PermissionError('qualification_completion_trace_changed')
-            contract = json.loads(
-                connection.execute(
-                    'SELECT contract_json FROM improvement_contracts WHERE brain_id=? AND manifest_hash=?',
-                    (principal.brain_id, context['request']['pins']['contract_hash']),
-                ).fetchone()[0]
-            )
-            scope = attempt_scope(
+            contract_row = connection.execute(
+                'SELECT contract_json FROM improvement_contracts WHERE brain_id=? AND manifest_hash=?',
+                (principal.brain_id, request['pins']['contract_hash']),
+            ).fetchone()
+            contract = json.loads(contract_row[0])
+            decision_scope = attempt_scope(
                 kind='trial',
                 brain_id=principal.brain_id,
-                receipt=context['receipt'],
+                receipt=receipt,
                 config_pin=session._pin,
                 capability_hash=binding.authority_hash,
             )
-            decisions = NativeImageDecisionStore(session.assets)
-            read_decision = lambda joined: decisions.read(
-                principal, joined, scope_hash=scope, connection=connection
-            )
-            manifest = context['manifest']
-            prompt = IM._json(
+            decision_store = NativeImageDecisionStore(session.assets)
+
+            def read_decision(joined):
+                return decision_store.read(
+                    principal, joined, scope_hash=decision_scope, connection=connection
+                )
+
+            case = manifest['case']
+            user_prompt = IM._json(
                 {
-                    'task': manifest['case']['task'],
+                    'task': case['task'],
                     'fixtures': [
-                        {key: item[key] for key in ('snapshot_id', 'source')}
-                        for item in manifest['case']['fixtures']
+                        {'snapshot_id': fixture['snapshot_id'], 'source': fixture['source']}
+                        for fixture in case['fixtures']
                     ],
                 }
             )
             native = validate_native_trace(
                 packets,
                 kind='trial',
-                receipt=context['receipt'],
+                receipt=receipt,
                 pin=session._pin,
                 capability_hash=binding.authority_hash,
                 system_prompt=trial_system_prompt(manifest),
-                user_prompt=prompt,
+                user_prompt=user_prompt,
                 data_hash=binding.materialization_hash,
                 read_decision=read_decision,
                 tool_policy='baseline_inline',
             )
             require_durable_allow(native)
             checks = execution_invariants(
-                context['request'],
+                request,
                 manifest,
-                context['receipt'],
+                receipt,
                 packets,
                 binding.authority_hash,
                 contract=contract,
                 read_decision=read_decision,
             )
-        installations = [
-            body['event']
-            for body in native['worker_bodies']
-            if body['type'] == 'engine_event'
-            and body['event'].get('type') == 'installation_receipt'
-        ]
-        terminals = [
-            body['event']
-            for body in native['worker_bodies']
-            if body['type'] == 'engine_event' and body['event'].get('type') == 'terminal'
-        ]
-        if (
-            len(installations) != 1
-            or len(terminals) != 1
-            or type(terminals[0]['is_error']) is not bool
-        ):
+        installs = _engine_events(native['worker_bodies'], 'installation_receipt')
+        terminals = _engine_events(native['worker_bodies'], 'terminal')
+        complete = (
+            len(installs) == 1
+            and len(terminals) == 1
+            and type(terminals[0]['is_error']) is bool
+            and all(
+                check['verdict'] == 'pass' for check in checks if check['id'] in _REQUIRED_PASSES
+            )
+        )
+        if not complete:
             raise PermissionError('qualification_execution_incomplete')
-        if any(
-            check['verdict'] != 'pass'
-            for check in checks
-            if check['id']
-            in ('native_input_delivery', 'materialization', 'workspace_binding', 'worker_protocol')
-        ):
-            raise PermissionError('qualification_execution_incomplete')
+        failed = terminals[0]['is_error']
         identity = _identity(session.run_hash, 'trial', identifier, binding.attempt)
         import usage_index
 
-        usage_events, _ = usage_index.improvement_events(
-            context['request']['pins']['experiment_id'], identifier
-        )
-        usage_completions = [
+        events, _ = usage_index.improvement_events(request['pins']['experiment_id'], identifier)
+        completions = [
             event
-            for event in usage_events
+            for event in events
             if event.get('event_kind') == 'execution'
-            and event.get('source_id') == 'improvement-native-v1'
+            and event.get('source_id') == _USAGE_SOURCE
             and event.get('execution', {}).get('attempt') == binding.attempt
         ]
-        if len(usage_completions) != 1:
+        if len(completions) != 1:
             raise PermissionError('qualification_usage_completion_required')
-        value = dict(
-            version=1,
-            identity=identity,
-            binding=asdict(binding),
-            preflight=json.loads(IM._json(asdict(session._require_preflight()))),
-            link=context['link'],
-            request=context['request'],
-            manifest=manifest,
-            workspace=context['receipt'],
-            contract=contract,
-            ack=_parse(native_completion.ack),
-            trace_hashes=[row['payload_hash'] for row in records],
-            native_decisions=native['decisions'],
-            installation_hash=installations[0]['hash'],
-            input_delivery_hash=native_completion.input_delivery_hash,
-            checks=checks,
-            execution_status='failed' if terminals[0]['is_error'] else 'completed',
-            launch_nonce=boundary._guardian._nonce,
-            environment_hash=IM._hash(boundary._qualification_seed['environment']),
-            usage_completion=usage_completions[0],
-        )
-        envelope = _write(session.assets, principal, value)
-        evidence = _StagedEvidence(_STAGE, session, context, value, envelope)
-        context['stage'] = evidence
+        preflight = json.loads(IM._json(asdict(session._require_preflight())))
+        evidence_value = {
+            'version': 1,
+            'identity': identity,
+            'binding': asdict(binding),
+            'preflight': preflight,
+            'link': query['link'],
+            'request': request,
+            'manifest': manifest,
+            'workspace': receipt,
+            'contract': contract,
+            'ack': _parse(native_completion.ack),
+            'trace_hashes': [stored['payload_hash'] for stored in observations],
+            'native_decisions': native['decisions'],
+            'installation_hash': installs[0]['hash'],
+            'input_delivery_hash': native_completion.input_delivery_hash,
+            'checks': checks,
+            'execution_status': 'failed' if failed else 'completed',
+            'launch_nonce': boundary._guardian._nonce,
+            'environment_hash': IM._hash(boundary._qualification_seed['environment']),
+            'usage_completion': completions[0],
+        }
+        envelope = _write(session.assets, principal, evidence_value)
+        staged = _StagedEvidence(_STAGE_TOKEN, session, query, evidence_value, envelope)
+        query['stage'] = staged
         owner.finish_qualification(
             session,
             principal,
             identifier,
             expected_generation=expected_generation,
             lease_token=lease_token,
-            evidence=evidence,
+            evidence=staged,
         )
-        # Only a returned transaction has committed a stage. Retain its proof
-        # before cancellation can bypass the following cleanup/publication.
-        session._pending_proofs[(identifier, binding.attempt)] = context
-        return evidence.digest
+        # The stage is committed only once that call returns; keep the proof right away so a
+        # cancellation cannot skip the cleanup and publication that follow.
+        session._pending_proofs[(identifier, binding.attempt)] = query
+        return staged.digest
+
+    def _publishable(self, query, owner, principal, identifier, attempt, evidence_hash, receipt):
+        session = self.session
+        return (
+            query is not None
+            and query['owner'] is owner
+            and principal is session.principal
+            and type(receipt) is _CleanupReceipt
+            and receipt is query['cleanup']
+            and receipt.context is query
+            and receipt.session is session
+            and type(query['stage']) is _StagedEvidence
+            and query['stage'].digest == evidence_hash
+            and session._pending_proofs.get((identifier, attempt)) is query
+        )
+
+    def _held_elsewhere(self, query, identifier, attempt) -> bool:
+        """Some host task other than this query's publisher still works on the attempt."""
+        publisher = query.get('publisher')
+        return any(
+            held == (identifier, attempt) and task is not publisher
+            for task, held in self.session._host_operations.items()
+        )
 
     def publish(self, owner, principal, identifier, *, attempt, evidence_hash, cleanup_receipt):
+        """Turn a committed stage plus its proven cleanup into the final, stored result."""
         session = self.session
-        context = session._queries.get((identifier, attempt))
-        if (
-            context is None
-            or context['owner'] is not owner
-            or principal is not session.principal
-            or type(cleanup_receipt) is not _CleanupReceipt
-            or cleanup_receipt is not context['cleanup']
-            or cleanup_receipt.context is not context
-            or cleanup_receipt.session is not session
-            or type(context['stage']) is not _StagedEvidence
-            or context['stage'].digest != evidence_hash
-            or session._pending_proofs.get((identifier, attempt)) is not context
+        query = session._queries.get((identifier, attempt))
+        if not self._publishable(
+            query, owner, principal, identifier, attempt, evidence_hash, cleanup_receipt
         ):
             raise PermissionError('qualification_cleanup_foreign')
-        binding = context['binding']
+        binding = query['binding']
         identity = _identity(session.run_hash, 'trial', identifier, attempt)
-        stage = _parse(context['stage'].raw)
+        stage = _parse(query['stage'].raw)
         cleanup = _parse(cleanup_receipt.raw)
         cleanup_envelope = _write(session.assets, principal, cleanup)
-        result = dict(
-            version=1,
-            domain='qualification',
-            supported=False,
-            account_ready=False,
-            business_proof=False,
-            **identity,
-            **{
-                name: stage['binding'][name]
-                for name in (
-                    'request_hash',
-                    'materialization_hash',
-                    'workspace_hash',
-                    'engine_config_hash',
-                    'preflight_hash',
-                )
-            },
-            query_authority_hash=binding.authority_hash,
-            attempt_link_hash=IM._hash(stage['link']),
-            release_fingerprint=session._scope['release_fingerprint'],
-            review_hash=session._scope['review_hash'],
-            launch_nonce=stage['launch_nonce'],
-            environment_hash=stage['environment_hash'],
-            call_id=stage['ack']['call_id'],
-            engine_at=stage['ack']['engine_at'],
-            **{
-                name: stage[name]
-                for name in (
-                    'trace_hashes',
-                    'native_decisions',
-                    'installation_hash',
-                    'input_delivery_hash',
-                    'checks',
-                    'execution_status',
-                )
-            },
-            cleanup='proven',
-            cleanup_evidence_hash=IM._hash(cleanup),
-        )
-        value = dict(
-            version=1, result=result, evidence_hash=evidence_hash, cleanup=cleanup_envelope
-        )
-        envelope = _write(session.assets, principal, value)
-        with session.assets.store._Tx(session.assets.store) as connection:
+        result = {
+            'version': 1,
+            'domain': 'qualification',
+            'supported': False,
+            'account_ready': False,
+            'business_proof': False,
+        }
+        result.update(identity)
+        result.update({name: stage['binding'][name] for name in _BINDING_HASHES})
+        result['query_authority_hash'] = binding.authority_hash
+        result['attempt_link_hash'] = IM._hash(stage['link'])
+        result['release_fingerprint'] = session._scope['release_fingerprint']
+        result['review_hash'] = session._scope['review_hash']
+        result['launch_nonce'] = stage['launch_nonce']
+        result['environment_hash'] = stage['environment_hash']
+        result['call_id'] = stage['ack']['call_id']
+        result['engine_at'] = stage['ack']['engine_at']
+        result.update({name: stage[name] for name in _STAGE_COPIES})
+        result['cleanup'] = 'proven'
+        result['cleanup_evidence_hash'] = IM._hash(cleanup)
+        final_value = {
+            'version': 1,
+            'result': result,
+            'evidence_hash': evidence_hash,
+            'cleanup': cleanup_envelope,
+        }
+        envelope = _write(session.assets, principal, final_value)
+        assets = session.assets
+        with assets.store._Tx(assets.store) as connection:
             session._query_current(binding, connection=connection, workspace=False, leased=False)
-            stored, _ = _stored(session.assets, principal, connection, _EVIDENCE, identity)
-            if stored != stage:
+            recorded, _ = _stored(assets, principal, connection, _EVIDENCE, identity)
+            if recorded != stage:
                 raise AssetUnavailable('qualification_stage_changed')
-            _authenticate(session.assets, principal, connection, stage, terminal=True)
+            _authenticate(assets, principal, connection, stage, terminal=True)
             if (
-                context['boundary']._owner_state != 'DETACHED'
-                or any(
-                    key == (identifier, attempt) and task is not context.get('publisher')
-                    for task, key in session._host_operations.items()
-                )
-                or Path(context['receipt']['path']).exists()
+                query['boundary']._owner_state != 'DETACHED'
+                or self._held_elsewhere(query, identifier, attempt)
+                or Path(query['receipt']['path']).exists()
             ):
                 raise PermissionError('qualification_attempt_owners_unsettled')
-            session.assets._event(
-                connection, principal, _key(_FINAL, identity), _FINAL, identity, envelope
-            )
+            assets._event(connection, principal, _key(_FINAL, identity), _FINAL, identity, envelope)
             session._query_current(binding, connection=connection, workspace=False, leased=False)
-            _authenticate(session.assets, principal, connection, stage, terminal=True)
+            _authenticate(assets, principal, connection, stage, terminal=True)
             session._assert_native_current(connection=connection)
         session._pending_proofs.pop((identifier, attempt), None)
         session._assert_native_current()
-        return QualificationQueryResult(_RESULT, result)
+        return QualificationQueryResult(_RESULT_TOKEN, result)
 
     def _save_cleanup_diagnostic(self, context):
-        """Close/expiry may save owned cleanup facts, never a successful result."""
+        """On close or expiry, record the owned cleanup facts only, never a success."""
         session = self.session
         binding = context['binding']
-        if (
-            session._queries.get((binding.subject_id, binding.attempt)) is not context
-            or type(context['stage']) is not _StagedEvidence
-            or type(context['cleanup']) is not _CleanupReceipt
-            or context['cleanup'].context is not context
-            or context['cleanup'].session is not session
-            or context['boundary']._owner_state != 'DETACHED'
-            or Path(context['receipt']['path']).exists()
-        ):
+        receipt = context['cleanup']
+        owned = (
+            session._queries.get((binding.subject_id, binding.attempt)) is context
+            and type(context['stage']) is _StagedEvidence
+            and type(receipt) is _CleanupReceipt
+            and receipt.context is context
+            and receipt.session is session
+            and _cleanup_settled_for(context)
+        )
+        if not owned:
             raise PermissionError('qualification_cleanup_unproven')
         identity = _identity(session.run_hash, binding.kind, binding.subject_id, binding.attempt)
-        cleanup = _parse(context['cleanup'].raw)
-        envelope = _write(session.assets, session.principal, cleanup)
-        with session.assets.store._Tx(session.assets.store) as connection:
-            stage, _ = _stored(session.assets, session.principal, connection, _EVIDENCE, identity)
-            if IM._hash(stage) != context['stage'].digest:
+        facts = _parse(receipt.raw)
+        assets, principal = session.assets, session.principal
+        envelope = _write(assets, principal, facts)
+        with assets.store._Tx(assets.store) as connection:
+            recorded, _ = _stored(assets, principal, connection, _EVIDENCE, identity)
+            if IM._hash(recorded) != context['stage'].digest:
                 raise AssetUnavailable('qualification_stage_changed')
-            _authenticate(session.assets, session.principal, connection, stage, terminal=True)
-            operation = 'native_qualification_query_cleanup_diagnostic'
-            session.assets._event(
+            _authenticate(assets, principal, connection, recorded, terminal=True)
+            assets._event(
                 connection,
-                session.principal,
-                _key(operation, identity),
-                operation,
+                principal,
+                _key(_CLEANUP_DIAGNOSTIC, identity),
+                _CLEANUP_DIAGNOSTIC,
                 identity,
                 envelope,
             )
@@ -909,20 +997,20 @@ class QualificationQueryResults:
 
     @staticmethod
     def read_stored(assets, principal, *, kind, subject_id, attempt, expected_run_hash):
+        """Load and fully re-authenticate a published result from storage."""
         _digest(expected_run_hash)
         if assets.qualification_anchor != expected_run_hash or kind != 'trial':
             raise PermissionError('qualification_run_anchor_required')
         identity = _identity(expected_run_hash, kind, subject_id, attempt)
         with closing(assets.store._conn()) as connection:
-            scope = read_run(assets, principal, connection=connection)
-            if scope is None or IM._hash(scope) != expected_run_hash:
+            run = read_run(assets, principal, connection=connection)
+            if run is None or IM._hash(run) != expected_run_hash:
                 raise AssetUnavailable('qualification_run_changed')
             stage, stage_envelope = _stored(assets, principal, connection, _EVIDENCE, identity)
             final, _ = _stored(assets, principal, connection, _FINAL, identity)
             _fields(final, {'version', 'result', 'evidence_hash', 'cleanup'})
             if (
-                type(final['version']) is not int
-                or final['version'] != 1
+                not _is_version_one(final['version'])
                 or final['evidence_hash'] != stage_envelope['content_hash']
             ):
                 raise AssetUnavailable('qualification_final_changed')
@@ -930,60 +1018,39 @@ class QualificationQueryResults:
             cleanup = _read(assets, principal, final['cleanup'])
             _fields(
                 cleanup,
-                {
-                    *identity,
-                    'version',
-                    'workspace_hash',
-                    'evidence_hash',
-                    'workspace_removed',
-                    'lifetime_released',
-                    'native_drained',
-                },
+                {*identity, 'version', 'workspace_hash', 'evidence_hash', *_CLEANUP_FLAGS},
             )
             result = final['result']
             _validate_result(result)
-            if (
-                any(
-                    cleanup[name] != item or result[name] != item for name, item in identity.items()
-                )
-                or type(cleanup['version']) is not int
-                or cleanup['version'] != 1
-                or any(
-                    cleanup[name] is not True
-                    for name in ('workspace_removed', 'lifetime_released', 'native_drained')
-                )
-                or cleanup['evidence_hash'] != final['evidence_hash']
-                or cleanup['workspace_hash'] != stage['binding']['workspace_hash']
-                or result['cleanup_evidence_hash'] != IM._hash(cleanup)
-                or result['query_authority_hash'] != stage['binding']['authority_hash']
-                or result['attempt_link_hash'] != IM._hash(stage['link'])
-                or result['call_id'] != stage['ack']['call_id']
-                or result['engine_at'] != stage['ack']['engine_at']
-                or result['release_fingerprint'] != scope['release_fingerprint']
-                or result['review_hash'] != scope['review_hash']
-                or any(
-                    result[name] != stage['binding'][name]
-                    for name in (
-                        'request_hash',
-                        'materialization_hash',
-                        'workspace_hash',
-                        'engine_config_hash',
-                        'preflight_hash',
-                    )
-                )
-                or any(
-                    result[name] != stage[name]
-                    for name in (
-                        'trace_hashes',
-                        'native_decisions',
-                        'installation_hash',
-                        'input_delivery_hash',
-                        'checks',
-                        'execution_status',
-                        'launch_nonce',
-                        'environment_hash',
-                    )
-                )
-            ):
+            if not _final_consistent(identity, cleanup, result, final, stage, run):
                 raise AssetUnavailable('qualification_final_changed')
-            return QualificationQueryResult(_RESULT, result)
+            return QualificationQueryResult(_RESULT_TOKEN, result)
+
+
+def _final_consistent(identity, cleanup, result, final, stage, run) -> bool:
+    """A published result agrees with its cleanup facts, its stage and the run, field by field."""
+    binding = stage['binding']
+    for name, value in identity.items():
+        if cleanup[name] != value or result[name] != value:
+            return False
+    if not _is_version_one(cleanup['version']):
+        return False
+    if any(cleanup[flag] is not True for flag in _CLEANUP_FLAGS):
+        return False
+    if cleanup['evidence_hash'] != final['evidence_hash']:
+        return False
+    if cleanup['workspace_hash'] != binding['workspace_hash']:
+        return False
+    expected = {
+        'cleanup_evidence_hash': IM._hash(cleanup),
+        'query_authority_hash': binding['authority_hash'],
+        'attempt_link_hash': IM._hash(stage['link']),
+        'call_id': stage['ack']['call_id'],
+        'engine_at': stage['ack']['engine_at'],
+        'release_fingerprint': run['release_fingerprint'],
+        'review_hash': run['review_hash'],
+    }
+    expected.update({name: binding[name] for name in _BINDING_HASHES})
+    carried = _STAGE_COPIES + ('launch_nonce', 'environment_hash')
+    expected.update({name: stage[name] for name in carried})
+    return all(result[name] == value for name, value in expected.items())

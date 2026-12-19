@@ -41,23 +41,24 @@ check(
 const cf = read('composer-folder.js');
 check(
   'the list asks the server which folders have subfolders, and lists inside the one gone into',
-  cf.includes('"/files/list?subdirs=1&brain="') &&
-    cf.includes('"&path=" + encodeURIComponent(here.path)'),
+  cf.includes("'/files/list?subdirs=1&brain='") &&
+    cf.includes("'&path=' + encodeURIComponent(current.path)"),
 );
 check(
   "a folder with folders inside gets a separate '>' button; the name button pins",
-  /\(r\.dirs \? '<button type="button" class="cp-in" data-in="'/.test(cf) &&
-    cf.includes('data-pin="\' + i + \'"'),
+  /if \(row\.dirs\) \{[\s\S]{0,200}<button type="button" class="cp-in" data-in="\$\{idx\}"/.test(
+    cf,
+  ) && cf.includes('data-pin="${idx}"'),
 );
 check(
   'inside a folder: a back row and a row to pin the folder you are in',
   cf.includes('data-back="1"') &&
     cf.includes('data-pin-here="1"') &&
-    /trail\.push\(\{ name: d\.name, path: d\.path \}\)/.test(cf),
+    /trail\.push\(\{ name: row\.name, path: row\.path \}\)/.test(cf),
 );
 check(
   'the panel is reusable (team chat passes its own brain, folder and pin)',
-  /panelFor: makePanel/.test(cf) && /var panel = makePanel\(\);/.test(cf),
+  /panelFor: makePanel/.test(cf) && /const panel = makePanel\(\);/.test(cf),
 );
 
 // ---- team chat ----
@@ -166,7 +167,7 @@ check(
 check(
   "Naota Core's Jobs tab has no Assign button and its own empty line",
   ws.includes('noAssign: !!entry.system,') &&
-    aj.includes('if (ui.noAssign) return "";') &&
+    aj.includes("if (ui.noAssign) return '';") &&
     vi['ajobs.empty_core'] &&
     en['ajobs.empty_core'],
 );

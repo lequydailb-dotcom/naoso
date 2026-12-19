@@ -1,167 +1,191 @@
-"""Tag của agent: mỗi agent gắn nhiều tag, nhóm cũ thành một tag.
+"""Agent tags: an agent carries several tags, and the old single group becomes one tag.
 
-Hàm thuần, không đọc ghi file, để test được và để server, chỉ mục, giao diện hiểu tag giống nhau.
-Hợp đồng đầy đủ: agent-tags.
+Pure helpers with no file access, so the server, the index and the dashboard all agree on what a
+tag is and the rules can be tested in isolation. The full contract is the agent-tags spec.
 
-- `tags` trong frontmatter là nguồn chuẩn khi khoá có mặt, kể cả danh sách rỗng.
-- File cũ chưa có `tags`: `group` thật (chuỗi không rỗng) thành đúng một tag. Không suy từ nhãn
-  "Chung" mà API cũ tự điền khi file không khai `group`.
-- Chỉ áp cho AGENT. Workflow và skill vẫn dùng `group`.
-"""
+- When the `tags` key is present in the frontmatter it is the source of truth, even if empty.
+- An older file without `tags` turns a real `group` (a non-empty string) into exactly one tag.
+  The "Chung" label the old API filled in for files without a group is not a tag.
+- Only agents use this. Workflows and skills keep their `group`."""
+
 from __future__ import annotations
 
 import json
-import re
 import unicodedata
+from typing import Iterable
 
-TAG_MAX_CHARS = 40
-TAGS_MAX = 20
+_TAG_CHARS = 40  # longest tag a user may add
+_TAG_COUNT = 20  # most tags an agent may reach by adding
 
-_WS = re.compile(r"\s+")
+_KEPT_CONTROLS = frozenset('\t\n\r')
 
 
 class TagError(ValueError):
-    """Mã lỗi máy (`tag_too_long`, `too_many_tags`, `bad_tags`), giao diện dịch sang câu người đọc."""
+    """Carries a machine code (`tag_too_long`, `too_many_tags`, `bad_tags`, ...) for the UI to word."""
 
 
-def clean_tag(value) -> str:
-    """Dạng chuẩn của một tag, "" nếu không phải tag: NFC, bỏ ký tự điều khiển, gộp khoảng trắng.
-    KHÔNG áp giới hạn độ dài: dùng khi ĐỌC dữ liệu đang có và khi so khoá."""
-    if not isinstance(value, str):
-        return ""
-    s = unicodedata.normalize("NFC", value)
-    s = "".join(ch for ch in s if not unicodedata.category(ch).startswith("C") or ch in "\t\n\r")
-    return _WS.sub(" ", s).strip()
+def _printable(text: str) -> str:
+    """Drop Unicode control/format characters, keeping tab and newlines for the space collapse."""
+    return ''.join(ch for ch in text if ch in _KEPT_CONTROLS or unicodedata.category(ch)[0] != 'C')
 
 
-def normalize_tag(value) -> str:
-    """Như `clean_tag`, cộng giới hạn độ dài: chỉ dùng cho tag người dùng THÊM MỚI hay đổi tên tới."""
-    s = clean_tag(value)
-    if len(s) > TAG_MAX_CHARS:
-        raise TagError("tag_too_long")
-    return s
+def clean_tag(text: object) -> str:
+    """The canonical spelling of a tag ('' for a non-tag): NFC, no control characters, single
+    spaces. No length limit: this is for reading stored data and for comparing keys."""
+    if not isinstance(text, str):
+        return ''
+    composed = unicodedata.normalize('NFC', text)
+    return ' '.join(_printable(composed).split())
 
 
-def tag_key(value) -> str:
-    """Khoá định danh của một tag, DÙNG CHUNG cho server và giao diện (API trả kèm `tag_keys`, giao diện
-    không tự tính): dạng chuẩn rồi Unicode casefold ("Straße" và "STRASSE" là một tag). Giữ dấu:
-    "Viết" khác "Viet". Không giới hạn độ dài, để bỏ hay đổi tên được cả tag cũ dài."""
-    return clean_tag(value).casefold()
+def normalize_tag(text: object) -> str:
+    """`clean_tag` plus the length limit, for tags a user adds or renames to."""
+    tag = clean_tag(text)
+    if len(tag) <= _TAG_CHARS:
+        return tag
+    raise TagError('tag_too_long')
 
 
-def _dedupe(values) -> list:
-    out, seen = [], set()
-    for v in values:
-        t = clean_tag(v)
-        k = t.casefold()
-        if t and k not in seen:
-            seen.add(k)
-            out.append(t)
-    return out
+def tag_key(tag: object) -> str:
+    """The identity of a tag, shared by server and dashboard (the API sends `tag_keys`, the UI
+    never computes them): the canonical spelling, Unicode casefolded, so "Straße" equals
+    "STRASSE". Diacritics count ("Viết" is not "Viet"). No length limit, so long old tags can
+    still be removed or renamed."""
+    return clean_tag(tag).casefold()
 
 
-def read_tags(values) -> list:
-    """Tag ĐANG CÓ (file, gói nhập): chuẩn hoá, bỏ trùng theo khoá, giữ cách viết gặp trước, bỏ phần tử
-    không phải chuỗi hay rỗng. KHÔNG cắt theo độ dài hay số lượng: giới hạn chỉ dành cho đầu vào mới, còn
-    dữ liệu đã có thì giữ nguyên để thao tác khác (ghim, lưu form) không làm mất phân loại."""
-    return _dedupe(v for v in values or [] if isinstance(v, str))
+def _unique(values) -> list:
+    """Clean every value and keep the first spelling of each key, dropping empties."""
+    kept = {}
+    for value in values:
+        tag = clean_tag(value)
+        if tag:
+            kept.setdefault(tag.casefold(), tag)
+    return list(kept.values())
 
 
-def normalize_tags(values) -> list:
-    """Tập tag MỚI do người dùng gửi (thay cả tập): chuẩn hoá, bỏ trùng, áp đủ giới hạn."""
-    out = _dedupe(normalize_tag(v) for v in values or [])
-    if len(out) > TAGS_MAX:
-        raise TagError("too_many_tags")
-    return out
+def read_tags(values: Iterable | None) -> list:
+    """Tags that already exist (in a file or an imported pack): cleaned, de-duplicated by key,
+    first spelling kept, non-strings and empties dropped. Nothing is cut for length or count:
+    limits only guard new input, so that pinning or saving a form never loses a classification."""
+    return _unique(value for value in values or [] if isinstance(value, str))
 
 
-def tags_of(meta) -> list:
-    """Tag của một agent đọc từ frontmatter (luật đọc tương thích, không cắt dữ liệu đang có)."""
-    meta = meta if isinstance(meta, dict) else {}
-    if "tags" in meta:
-        raw = meta.get("tags")
-        if isinstance(raw, str):
-            raw = [raw]
-        elif not isinstance(raw, (list, tuple)):
-            raw = []
-        return read_tags(raw)
-    g = meta.get("group")
-    if isinstance(g, str) and g.strip():
-        return read_tags([g])
-    return []
+def normalize_tags(values: Iterable | None) -> list:
+    """A whole new tag set sent by the user: cleaned, de-duplicated, every limit enforced."""
+    tags = _unique(normalize_tag(value) for value in values or [])
+    if len(tags) <= _TAG_COUNT:
+        return tags
+    raise TagError('too_many_tags')
 
 
-def write_tags(meta: dict, tags: list) -> dict:
-    """Ghi dạng chuẩn vào `meta` (sửa tại chỗ và trả lại): `tags` + gương `group` để hạ phiên bản
-    vẫn có nhãn. Không còn tag thì xoá `group`, để mã cũ hiện "Chung" chứ không hiện tag đã bỏ.
-    Ghi đúng tập đã cho (đã đọc hay đã kiểm ở nơi gọi), không cắt lại."""
-    tags = read_tags(tags)
-    meta["tags"] = list(tags)
-    if tags:
-        meta["group"] = tags[0]
-    else:
-        meta.pop("group", None)
+def tags_of(meta: object) -> list:
+    """An agent's tags from its frontmatter, by the compatible read rule (stored data never cut)."""
+    info = meta if isinstance(meta, dict) else {}
+    if 'tags' not in info:
+        group = info.get('group')
+        has_group = isinstance(group, str) and bool(group.strip())
+        return read_tags([group]) if has_group else []
+    stored = info.get('tags')
+    if isinstance(stored, str):
+        return read_tags([stored])
+    return read_tags(stored if isinstance(stored, (list, tuple)) else [])
+
+
+def write_tags(meta: dict, tags: Iterable | None) -> dict:
+    """Store `tags` in `meta` in canonical form (in place, and returned).
+
+    `group` mirrors the first tag so an older NAOTA still shows a label, and is removed when no
+    tag is left so old code shows "Chung" instead of a dropped tag. The given set is written as
+    it is (the caller already read or validated it), with no second cut.
+    """
+    canonical = read_tags(tags)
+    meta['tags'] = list(canonical)
+    if not canonical:
+        meta.pop('group', None)
+        return meta
+    meta['group'] = canonical[0]
     return meta
 
 
+def _json_list(text: str) -> list:
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise TagError('bad_tags') from exc
+    if isinstance(parsed, list) and all(isinstance(item, str) for item in parsed):
+        return parsed
+    raise TagError('bad_tags')
+
+
 def parse_list(raw) -> list | None:
-    """Tham số danh sách từ form: None = không gửi. Nhận JSON (danh sách chuỗi) hoặc một chuỗi đơn."""
-    if raw is None:
-        return None
-    if not isinstance(raw, str):
-        raise TagError("bad_tags")
-    s = raw.strip()
-    if not s:
-        return []
-    if s.startswith("["):
-        try:
-            v = json.loads(s)
-        except ValueError as e:
-            raise TagError("bad_tags") from e
-        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-            raise TagError("bad_tags")
-        return v
-    return [s]
+    """A list parameter from a form. None means it was not sent; otherwise a JSON list of strings
+    or one plain string."""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith('['):
+            return _json_list(text)
+        return [text] if text else []
+    if raw is not None:
+        raise TagError('bad_tags')
+    return None
 
 
-def apply_ops(current: list, *, replace=None, add=None, remove=None) -> list:
-    """Tập tag mới: thay cả tập (nếu có), rồi thêm, rồi bỏ theo khoá. Không gửi gì thì giữ nguyên.
-
-    Giới hạn chỉ áp cho phần MỚI: tag thay cả tập và tag thêm vào phải hợp lệ; tag đang có giữ nguyên dù
-    dài hay nhiều hơn giới hạn (dữ liệu cũ). Thêm làm tập vượt `TAGS_MAX` thì từ chối; bỏ thì luôn được."""
-    out = normalize_tags(replace) if replace is not None else read_tags(current)
-    if add:
-        co = {t.casefold() for t in out}
-        moi = [t for t in _dedupe(normalize_tag(x) for x in add) if t.casefold() not in co]
-        if moi and len(out) + len(moi) > TAGS_MAX:
-            raise TagError("too_many_tags")
-        out = out + moi
-    if remove:
-        bo = {k for k in (tag_key(x) for x in remove) if k}
-        out = [t for t in out if t.casefold() not in bo]
-    return out
+def _with_added(tags: list, additions) -> list:
+    """Append valid new tags not already present; refuse when that would pass the count limit."""
+    if not additions:
+        return tags
+    present = {tag.casefold() for tag in tags}
+    fresh = [tag for tag in _unique(map(normalize_tag, additions)) if tag.casefold() not in present]
+    if fresh and len(tags) + len(fresh) > _TAG_COUNT:
+        raise TagError('too_many_tags')
+    return [*tags, *fresh]
 
 
-def from_old_group(current: list, group: str) -> list:
-    """Luật tương thích cho client cũ chỉ gửi `group` (một nhóm). Agent đang có từ hai tag trở lên
-    thì từ chối (`stale_client`): thay nhiều tag bằng một là mất dữ liệu. Còn lại: nhóm không rỗng
-    thành đúng một tag, rỗng là bỏ tag (nghĩa cũ "về Chưa xếp nhóm")."""
-    if len(current or []) > 1:
-        raise TagError("stale_client")
-    g = normalize_tag(group or "")
-    return [g] if g else []
+def _without(tags: list, removals) -> list:
+    """Drop every tag whose key matches one of `removals` (always allowed)."""
+    if not removals:
+        return tags
+    dropped = set(filter(None, map(tag_key, removals)))
+    return [tag for tag in tags if tag.casefold() not in dropped]
 
 
-def rename(current: list, src: str, dst: str) -> tuple[list, bool]:
-    """Đổi tag `src` thành `dst` trên một agent, giữ các tag khác và vị trí. Trả (tập mới, có đổi).
-    `src` so theo khoá (đổi được cả tag cũ dài); `dst` là tên mới nên phải hợp lệ. `dst` trùng khoá một
-    tag khác của agent thì gộp, không nhân đôi."""
-    ks = tag_key(src)
-    d = normalize_tag(dst)
-    if not ks or not d:
-        raise TagError("bad_tags")
-    cur = read_tags(current)
-    if not any(t.casefold() == ks for t in cur):
-        return cur, False
-    out = _dedupe(d if t.casefold() == ks else t for t in cur)
-    return out, out != cur
+def apply_ops(current: list | None, *, replace=None, add=None, remove=None) -> list:
+    """The new tag set: replace the whole set (when given), then add, then remove by key.
+
+    Limits only apply to what is new: a replacement set and added tags must be valid, while tags
+    already there stay even if longer or more numerous than allowed (old data). An addition that
+    would pass the count limit is refused; removing always works. Nothing sent keeps the set.
+    """
+    base = read_tags(current) if replace is None else normalize_tags(replace)
+    return _without(_with_added(base, add), remove)
+
+
+def from_old_group(current: list | None, group: str | None) -> list:
+    """Compatibility for an old client that only sends `group` (a single group).
+
+    An agent that already has two or more tags is refused (`stale_client`), since turning many
+    tags into one would lose data. Otherwise a non-empty group becomes exactly one tag, and an
+    empty one clears the tags (the old meaning of "back to Ungrouped").
+    """
+    if len(current or []) >= 2:
+        raise TagError('stale_client')
+    tag = normalize_tag(group or '')
+    return [tag] if tag else []
+
+
+def rename(current: list | None, src: str, dst: str) -> tuple[list, bool]:
+    """Rename tag `src` to `dst` on one agent, keeping the other tags and their order.
+
+    Returns (new set, changed). `src` is matched by key, so long old tags can be renamed; `dst` is
+    a new name and must be valid. When `dst` matches another tag of the agent the two merge.
+    """
+    old_key = tag_key(src)
+    new_tag = normalize_tag(dst)
+    if not (old_key and new_tag):
+        raise TagError('bad_tags')
+    tags = read_tags(current)
+    if old_key not in {tag.casefold() for tag in tags}:
+        return tags, False
+    renamed = _unique(new_tag if tag.casefold() == old_key else tag for tag in tags)
+    return renamed, renamed != tags

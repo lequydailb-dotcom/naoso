@@ -108,7 +108,7 @@ check(
     '"reasoning": model_routing.DEFAULT_LEVEL}' in main_src,
 )
 for path, needle in (
-    ('dashboard/model-picker.js', 'state.reasoning = m.reasoning || "high"'),
+    ('dashboard/model-picker.js', "settings.reasoning = model.reasoning || 'high'"),
     (
         'dashboard/console.js',
         "const prof = (key) => (R.profiles || {})[key] || { model: '', reasoning: 'high' };",

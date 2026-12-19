@@ -1,32 +1,37 @@
-"""Codex chat turns that take the owner's messages mid-way.
+"""Codex chat turns that accept the owner's new messages while they run.
 
-`codex exec` reads one prompt from stdin and runs to the end, so until 0.212 a message sent while a Codex turn ran
-waited for the next turn (steer_inbox "after"). Codex's own app (Enter while it works) uses `turn/steer` of
-`codex app-server`: the message joins the running turn at the next model request, and a message that arrives while
-the final answer is being written makes Codex run one more round in the same turn. Checked against the pinned 0.153.4
-with a fake Responses endpoint (tests/python/test_codex_steer_0213.py): steer while a command runs, steer during the
-final answer, resume of a thread `codex exec` created, the profile's MCP entry passed as `-c`.
+`codex exec` reads one prompt from stdin and runs to the end, so up to 0.212 a message typed
+during a Codex turn waited for the next turn (steer_inbox "after"). Codex's own app (Enter while
+it works) uses `turn/steer` of `codex app-server` instead: the message joins the running turn at
+the next model request, and one that arrives while the final answer is being written makes Codex
+do another round in the same turn. Checked on the pinned 0.153.4 against a fake Responses endpoint
+(tests/python/test_codex_steer_0213.py): steering while a command runs, steering during the final
+answer, resuming a thread `codex exec` created, the profile's MCP entry passed as `-c`.
 
-Only the main chat engine of a web or chat-channel turn takes this path (`CodexCLI.steer`, set by main.py) and only
-while that turn's steer inbox is open. Background work, workflows and loops keep `codex exec`. Anything that fails
-before the turn has started (the profile cannot be read, app-server does not answer, the thread cannot open) falls
-back to `codex exec`, i.e. exactly the old behaviour. NAOTA_CODEX_STEER=0 turns the whole path off.
+Only the main chat engine of a web or chat-channel turn comes here (`CodexCLI.steer`, set by
+main.py), and only while that turn's steer inbox is open. Background work, workflows and loops
+stay on `codex exec`. Whatever fails before the turn starts (an unreadable profile, a silent
+app-server, a thread that will not open) falls back to `codex exec`, the old behaviour exactly.
+NAOTA_CODEX_STEER=0 switches this path off.
 
-Differences from exec handled here, each found by trying it:
-- app-server ignores the root flags `-m`, `--sandbox`, `--ask-for-approval` and
-  `--dangerously-bypass-approvals-and-sandbox`, so model, sandbox and approval go in `thread/start`;
-- app-server refuses `-p <profile>`, so the profile file is flattened into `-c key=value` overrides;
-- items arrive in camelCase (`commandExecution`, `aggregatedOutput`): `exec_item` turns them into the exec shape the
-  rest of Naota reads (tool labels, file paths, `aggregated_output`).
+How app-server differs from exec, each found by trying:
+- it ignores the root flags `-m`, `--sandbox`, `--ask-for-approval` and
+  `--dangerously-bypass-approvals-and-sandbox`, so model, sandbox and approval go in
+  `thread/start`;
+- it refuses `-p <profile>`, so the profile file is flattened into `-c key=value` overrides;
+- its items are camelCase (`commandExecution`, `aggregatedOutput`); `exec_item` turns them into
+  the exec shape the rest of Naota reads (tool labels, file paths, `aggregated_output`).
 
-Chat-turn speed (toc-do-luot-chat-spec):
-- the answer streams as Codex writes it (`item/agentMessage/delta`) instead of one block per finished message;
-- the system prompt goes once, as `developerInstructions` of `thread/start`, instead of in front of every message.
-  Checked with Codex 0.160: a new process that resumes the thread without them still follows them;
-- a conversation that sets `cli.warm_key` keeps its app-server and thread for the next turn (warm_pool.py), which then
-  starts with `turn/start` only. On POSIX a turn that ran a shell command hands its process back the old way (stdin
-  closed, process group recorded) so tien_trinh_nen still adopts what it left running.
+For chat speed (toc-do-luot-chat-spec):
+- the answer streams as Codex writes it (`item/agentMessage/delta`), not one block per message;
+- the system prompt is sent once, as `developerInstructions` of `thread/start`, not in front of
+  every message (Codex 0.160: a new process resuming the thread without them still follows them);
+- a conversation with `cli.warm_key` keeps its app-server and thread for the next turn
+  (warm_pool.py), which then only needs `turn/start`. On POSIX a turn that ran a shell command
+  hands its process back the old way (stdin closed, process group recorded) so tien_trinh_nen
+  can still adopt whatever it left running.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -44,241 +49,335 @@ import turn_plan
 import turn_lane
 import warm_pool
 
-ENV_SWITCH = "NAOTA_CODEX_STEER"
-POLL_S = 0.25            # how often a running turn looks for messages to pass on
-START_TIMEOUT_S = 120.0  # initialize + thread/start (a required MCP server may take its startup_timeout_sec)
-STEER_SETTLE_S = 2.0     # after turn/completed, wait this long for answers to steer requests still in flight
+ENV_SWITCH = 'NAOTA_CODEX_STEER'
+_INBOX_POLL_S = 0.25  # how often a running turn checks the inbox for messages to pass on
+# initialize + thread/start; a required MCP server may use up its startup_timeout_sec here.
+START_TIMEOUT_S = 120.0
+# After turn/completed, how long to wait for answers to steer requests still on their way.
+_STEER_GRACE_S = 2.0
+_WARM_START_TIMEOUT_S = 30.0
+_POOL_KIND = 'codex'
+_REFUSAL = 'Naota does not grant requests from a chat turn'
+_CLIENT_INFO = {'clientInfo': {'name': 'naota', 'version': '1'}}
 
-TOOL_TYPES = ("commandExecution", "mcpToolCall", "webSearch", "dynamicToolCall")
-_QUIET_TYPES = ("userMessage", "agentMessage", "reasoning", "plan", "hookPrompt", "contextCompaction")
+TOOL_TYPES = ('commandExecution', 'mcpToolCall', 'webSearch', 'dynamicToolCall')
+# Item types that need no event of their own when they complete.
+_SILENT_ITEMS = (
+    'userMessage',
+    'agentMessage',
+    'reasoning',
+    'plan',
+    'hookPrompt',
+    'contextCompaction',
+)
 
 
 class Fallback(Exception):
-    """The turn could not start on app-server: run it with `codex exec` instead."""
+    """The turn could not start on app-server; run it with `codex exec` instead."""
 
 
 def enabled() -> bool:
-    return str(os.getenv(ENV_SWITCH, "1")).strip().lower() not in ("0", "false", "no", "off")
+    switch = str(os.getenv(ENV_SWITCH, '1')).strip().lower()
+    return switch not in ('0', 'false', 'no', 'off')
 
 
 def wanted(cli) -> bool:
-    """This query is the main engine of a chat turn whose inbox is open."""
-    if not enabled() or not getattr(cli, "steer", False):
+    """True when this query is the main engine of a chat turn whose steer inbox is open."""
+    if not (enabled() and getattr(cli, 'steer', False)):
         return False
-    sid = steer_inbox.current_sid()
-    return bool(sid) and steer_inbox.INBOX.running(sid)
+    inbox_id = steer_inbox.current_sid()
+    return bool(inbox_id) and steer_inbox.INBOX.running(inbox_id)
 
 
-# ---- profile -> `-c` overrides ---------------------------------------------------------------
-def _toml_value(v) -> str:
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, (int, float)):
-        return str(v)
-    if isinstance(v, str):
-        return json.dumps(v, ensure_ascii=False)   # JSON string escapes are valid TOML basic-string escapes
-    if isinstance(v, list):
-        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
-    if isinstance(v, dict):
-        return "{" + ", ".join(f"{json.dumps(str(k))} = {_toml_value(x)}" for k, x in v.items()) + "}"
-    raise ValueError(f"unsupported TOML value {type(v).__name__}")
+# ---- profile as `-c` overrides ----
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        # JSON string escapes are also valid escapes in a TOML basic string.
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return '[' + ', '.join(map(_toml_value, value)) + ']'
+    if isinstance(value, dict):
+        pairs = (f'{json.dumps(str(key))} = {_toml_value(item)}' for key, item in value.items())
+        return '{' + ', '.join(pairs) + '}'
+    raise ValueError(f'unsupported TOML value {type(value).__name__}')
 
 
 def _flatten(prefix: str, d: dict, out: List[str]) -> None:
-    for k, v in d.items():
-        k = str(k)
-        if "." in k or not k:
-            # Codex splits a `-c` key on every dot and keeps quotes literally (see mcp_hub, CODEX_VAULT_KEY): such a
-            # key cannot be written as an override.
-            raise ValueError(f"key {k!r} cannot be passed with -c")
-        key = f"{prefix}.{k}" if prefix else k
-        if isinstance(v, dict) and v:
-            _flatten(key, v, out)
+    for raw_key, value in d.items():
+        key = str(raw_key)
+        if not key or '.' in key:
+            # Codex splits a `-c` key at every dot and keeps quotes as written (see mcp_hub,
+            # CODEX_VAULT_KEY), so such a key has no override form.
+            raise ValueError(f'key {key!r} cannot be passed with -c')
+        path = f'{prefix}.{key}' if prefix else key
+        if isinstance(value, dict) and value:
+            _flatten(path, value, out)
         else:
-            out.append(f"{key}={_toml_value(v)}")
+            out.append(f'{path}={_toml_value(value)}')
 
 
 def profile_overrides(profile: Optional[str], codex_home: Path) -> List[str]:
-    """`-c` overrides equal to `codex -p <profile>` (app-server refuses -p). Raises Fallback when unreadable."""
+    """The `-c` overrides that equal `codex -p <profile>` (app-server refuses -p). Raises Fallback
+    when the profile cannot be found or read."""
     if not profile:
         return []
     try:
         import tomllib
-    except Exception as e:   # Python 3.10
-        raise Fallback(f"tomllib missing: {e}")
-    for base in (codex_home, Path.home() / ".codex"):
-        p = base / f"{profile}.config.toml"
-        if p.is_file():
-            try:
-                with open(p, "rb") as f:
-                    data = tomllib.load(f) or {}
-                out: List[str] = []
-                _flatten("", data, out)
-                return out
-            except Exception as e:
-                raise Fallback(f"profile {p.name}: {type(e).__name__}: {e}")
-    raise Fallback(f"profile {profile!r} not found")
+    except Exception as exc:  # Python 3.10
+        raise Fallback(f'tomllib missing: {exc}')
+    for folder in (codex_home, Path.home() / '.codex'):
+        candidate = folder / f'{profile}.config.toml'
+        if not candidate.is_file():
+            continue
+        try:
+            with open(candidate, 'rb') as handle:
+                settings = tomllib.load(handle) or {}
+            flat: List[str] = []
+            _flatten('', settings, flat)
+        except Exception as exc:
+            raise Fallback(f'profile {candidate.name}: {type(exc).__name__}: {exc}')
+        return flat
+    raise Fallback(f'profile {profile!r} not found')
 
 
-# ---- v2 items -> the `codex exec --json` shape ---------------------------------------------------
-_STATUS = {"inProgress": "in_progress", "completed": "completed", "failed": "failed", "declined": "declined"}
+# ---- app-server items in the `codex exec --json` shape ----
+_EXEC_STATUS = {
+    'inProgress': 'in_progress',
+    'completed': 'completed',
+    'failed': 'failed',
+    'declined': 'declined',
+}
+
+
+def _change_kind(change: dict):
+    kind = change.get('kind')
+    return (kind or {}).get('type') if isinstance(kind, dict) else kind
+
+
+def _snake_case(name: str) -> str:
+    return ''.join('_' + ch.lower() if ch.isupper() else ch for ch in name)
 
 
 def exec_item(it: dict) -> dict:
-    """An app-server ThreadItem in the shape `codex exec --json` prints, which the rest of Naota reads."""
-    t = str(it.get("type") or "")
-    iid = str(it.get("id") or "")
-    st = _STATUS.get(str(it.get("status") or ""), it.get("status"))
-    if t == "commandExecution":
-        return {"id": iid, "type": "command_execution", "command": it.get("command") or "",
-                "aggregated_output": it.get("aggregatedOutput") or "", "exit_code": it.get("exitCode"), "status": st}
-    if t == "mcpToolCall":
-        return {"id": iid, "type": "mcp_tool_call", "server": it.get("server") or "", "tool": it.get("tool") or "",
-                "arguments": it.get("arguments"), "result": it.get("result"), "error": it.get("error"), "status": st}
-    if t == "webSearch":
-        return {"id": iid, "type": "web_search_call", "query": it.get("query") or "", "action": it.get("action")}
-    if t == "dynamicToolCall":
-        return {"id": iid, "type": "tool_call", "name": it.get("tool") or "", "arguments": it.get("arguments"),
-                "status": st}
-    if t == "fileChange":
-        return {"id": iid, "type": "file_change", "status": st,
-                "changes": [{"path": c.get("path"), "kind": (c.get("kind") or {}).get("type")
-                             if isinstance(c.get("kind"), dict) else c.get("kind")}
-                            for c in (it.get("changes") or []) if isinstance(c, dict)]}
-    snake = "".join("_" + c.lower() if c.isupper() else c for c in t)
-    out = {k: v for k, v in it.items() if k not in ("type", "id")}
-    out.update({"id": iid, "type": snake})
-    return out
+    """An app-server ThreadItem as `codex exec --json` prints it, the shape the rest of Naota reads."""
+    kind = str(it.get('type') or '')
+    item_id = str(it.get('id') or '')
+    status = _EXEC_STATUS.get(str(it.get('status') or ''), it.get('status'))
+    if kind == 'commandExecution':
+        return {
+            'id': item_id,
+            'type': 'command_execution',
+            'command': it.get('command') or '',
+            'aggregated_output': it.get('aggregatedOutput') or '',
+            'exit_code': it.get('exitCode'),
+            'status': status,
+        }
+    if kind == 'mcpToolCall':
+        return {
+            'id': item_id,
+            'type': 'mcp_tool_call',
+            'server': it.get('server') or '',
+            'tool': it.get('tool') or '',
+            'arguments': it.get('arguments'),
+            'result': it.get('result'),
+            'error': it.get('error'),
+            'status': status,
+        }
+    if kind == 'webSearch':
+        return {
+            'id': item_id,
+            'type': 'web_search_call',
+            'query': it.get('query') or '',
+            'action': it.get('action'),
+        }
+    if kind == 'dynamicToolCall':
+        return {
+            'id': item_id,
+            'type': 'tool_call',
+            'name': it.get('tool') or '',
+            'arguments': it.get('arguments'),
+            'status': status,
+        }
+    if kind == 'fileChange':
+        changes = [
+            {'path': change.get('path'), 'kind': _change_kind(change)}
+            for change in it.get('changes') or []
+            if isinstance(change, dict)
+        ]
+        return {'id': item_id, 'type': 'file_change', 'status': status, 'changes': changes}
+    converted = {key: value for key, value in it.items() if key not in ('type', 'id')}
+    converted['id'] = item_id
+    converted['type'] = _snake_case(kind)
+    return converted
 
 
-# ---- one turn ----------------------------------------------------------------------------------
-class _Rpc:
-    """JSON-RPC over the app-server's stdin/stdout. Reader threads feed one asyncio queue (codex_realtime's pattern)."""
+# ---- talking to app-server ----
+class _PipeClient:
+    """JSON-RPC over app-server's stdin and stdout. Two reader threads feed one asyncio queue (the
+    same pattern as codex_realtime)."""
+
+    _PARK_LIMIT = 500
 
     def __init__(self, proc, loop: asyncio.AbstractEventLoop):
-        self.proc = proc
-        self.loop = loop
-        self.queue: asyncio.Queue = asyncio.Queue()
-        self.stderr: List[str] = []
-        self._ids = 0
-        self._lock = threading.Lock()
-        self._held: list = []     # lines that came while no turn listened (a warm process between turns)
-        self.keep_reading = False  # True for a warm process: outlive the loop of the turn that opened it
-        threading.Thread(target=self._read_out, daemon=True).start()
-        threading.Thread(target=self._read_err, daemon=True).start()
+        self.child = proc
+        self.listener = loop
+        self.lines: asyncio.Queue = asyncio.Queue()
+        self.err_tail: List[str] = []
+        self._last_id = 0
+        self._guard = threading.Lock()
+        # Lines that arrived while no turn was listening (a warm process between turns).
+        self._parked: list = []
+        # True for a warm process: it outlives the event loop of the turn that opened it.
+        self.outlives_turn = False
+        for reader in (self._pump_stdout, self._pump_stderr):
+            threading.Thread(target=reader, daemon=True).start()
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
-        """A new turn listens on a warm process. What came between turns belongs to the last one: dropped, except
-        EOF (the process died meanwhile)."""
-        with self._lock:
-            died = None in self._held
-            self._held = []
-            self.loop = loop
-            self.queue = asyncio.Queue()
-        if died:
-            self.queue.put_nowait(None)
+        """Let a new turn listen on a warm process. Lines that came between turns belonged to the
+        previous one and are dropped, except end of file (the process died meanwhile)."""
+        with self._guard:
+            ended = None in self._parked
+            self._parked = []
+            self.listener = loop
+            self.lines = asyncio.Queue()
+        if ended:
+            self.lines.put_nowait(None)
 
     def detach(self) -> None:
-        with self._lock:
-            self.loop = None
+        with self._guard:
+            self.listener = None
+
+    def _park(self, item) -> None:
+        if item is None or len(self._parked) < self._PARK_LIMIT:
+            self._parked.append(item)
 
     def _push(self, item) -> bool:
-        with self._lock:
-            loop, queue = self.loop, self.queue
-            if loop is None:
-                if len(self._held) < 500 or item is None:
-                    self._held.append(item)
+        with self._guard:
+            target_loop, target_queue = self.listener, self.lines
+            if target_loop is None:
+                self._park(item)
                 return True
         try:
-            loop.call_soon_threadsafe(queue.put_nowait, item)
-            return True
-        except RuntimeError:   # the turn is over and its loop closed
-            if not self.keep_reading:
-                return False   # nobody is listening any more
-            with self._lock:
-                if self.loop is loop:
-                    self.loop = None
-                self._held.append(item)
-            return True
+            target_loop.call_soon_threadsafe(target_queue.put_nowait, item)
+        except RuntimeError:  # that turn is over and its loop is closed
+            if not self.outlives_turn:
+                return False  # nobody will listen again
+            with self._guard:
+                if self.listener is target_loop:
+                    self.listener = None
+                self._parked.append(item)
+        return True
 
-    def _read_out(self):
+    def _pump_stdout(self):
         try:
-            for line in self.proc.stdout:
-                line = line.strip()
-                if line and not self._push(line):
+            for raw in self.child.stdout:
+                text = raw.strip()
+                if text and not self._push(text):
                     return
         except Exception:
             pass
-        self._push(None)   # EOF
+        self._push(None)  # end of file
 
-    def _read_err(self):
+    def _pump_stderr(self):
         try:
-            for line in self.proc.stderr:
-                line = line.rstrip()
-                if line:
-                    self.stderr.append(line)
-                    del self.stderr[:-200]
+            for raw in self.child.stderr:
+                text = raw.rstrip()
+                if not text:
+                    continue
+                self.err_tail.append(text)
+                del self.err_tail[:-200]
         except Exception:
             pass
 
+    def _send_line(self, payload: str) -> None:
+        self.child.stdin.write(payload + '\n')
+        self.child.stdin.flush()
+
     def send(self, method: str, params: dict, notify: bool = False) -> int:
-        msg = {"method": method, "params": params}
-        mid = 0
-        with self._lock:
+        message = {'method': method, 'params': params}
+        request_id = 0
+        with self._guard:
             if not notify:
-                self._ids += 1
-                mid = msg["id"] = self._ids
-            self.proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-            self.proc.stdin.flush()
-        return mid
+                self._last_id += 1
+                request_id = self._last_id
+                message['id'] = request_id
+            self._send_line(json.dumps(message, ensure_ascii=False))
+        return request_id
 
     def reply(self, mid, error: str) -> None:
-        with self._lock:
-            self.proc.stdin.write(json.dumps({"id": mid, "error": {"code": -32601, "message": error}}) + "\n")
-            self.proc.stdin.flush()
+        with self._guard:
+            self._send_line(json.dumps({'id': mid, 'error': {'code': -32601, 'message': error}}))
 
 
-async def _call(rpc: _Rpc, method: str, params: dict, deadline: float, seen: list) -> dict:
-    """Send a request and wait for its answer; notifications that arrive meanwhile are kept in `seen`."""
-    mid = rpc.send(method, params)
+async def _call(rpc: _PipeClient, method: str, params: dict, deadline: float, seen: list) -> dict:
+    """Send a request and wait for its answer; notifications arriving meanwhile go into `seen`."""
+    request_id = rpc.send(method, params)
     while True:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise Fallback(f"{method}: no answer")
-        line = await asyncio.wait_for(rpc.queue.get(), timeout=left)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Fallback(f'{method}: no answer')
+        line = await asyncio.wait_for(rpc.lines.get(), timeout=remaining)
         if line is None:
-            raise Fallback(f"{method}: app-server exited ({' | '.join(rpc.stderr[-3:])[:300]})")
+            last_words = ' | '.join(rpc.err_tail[-3:])[:300]
+            raise Fallback(f'{method}: app-server exited ({last_words})')
         try:
-            m = json.loads(line)
+            message = json.loads(line)
         except Exception:
             continue
-        if m.get("id") == mid and "method" not in m:
-            if "error" in m:
-                raise Fallback(f"{method}: {(m.get('error') or {}).get('message')}")
-            return m.get("result") or {}
-        if "method" in m and "id" in m:
-            rpc.reply(m["id"], "Naota does not grant requests from a chat turn")
+        is_request = 'method' in message
+        if message.get('id') == request_id and not is_request:
+            if 'error' in message:
+                raise Fallback(f'{method}: {(message.get("error") or {}).get("message")}')
+            return message.get('result') or {}
+        if is_request and 'id' in message:
+            rpc.reply(message['id'], _REFUSAL)
             continue
         seen.append(line)
 
 
+async def _handshake(rpc: _PipeClient, deadline: float, seen: list) -> None:
+    await _call(rpc, 'initialize', _CLIENT_INFO, deadline, seen)
+    rpc.send('initialized', {}, notify=True)
+
+
 def _thread_params(cli, start: bool = False) -> dict:
-    p = {"cwd": cli.cwd, "approvalPolicy": "never",
-         "sandbox": cli.sandbox or "danger-full-access"}
+    params = {
+        'cwd': cli.cwd,
+        'approvalPolicy': 'never',
+        'sandbox': cli.sandbox or 'danger-full-access',
+    }
     if cli.model:
-        p["model"] = cli.model
-    if start and (cli.instructions or "").strip():
-        # Once per thread. A resumed thread already carries them: from its own thread/start, or, for a thread
-        # an older Naota or `codex exec` opened, in front of its first message.
-        p["developerInstructions"] = cli.instructions.strip()
-    return p
+        params['model'] = cli.model
+    instructions = (cli.instructions or '').strip()
+    if start and instructions:
+        # Sent once per thread. A resumed thread has them already: from its own thread/start, or,
+        # for a thread an older Naota or `codex exec` opened, in front of its first message.
+        params['developerInstructions'] = cli.instructions.strip()
+    return params
+
+
+def _resume_params(cli, thread_id: str) -> dict:
+    return {**_thread_params(cli), 'threadId': thread_id, 'excludeTurns': True}
+
+
+def _text_input(text: str) -> list:
+    return [{'type': 'text', 'text': text}]
+
+
+def _id_of(result: dict, key: str) -> str:
+    return str((result.get(key) or {}).get('id') or '')
 
 
 class CodexHandle(warm_pool.Handle):
-    """A `codex app-server` with its thread open, kept between turns of one conversation."""
-    kind = "codex"
+    """A `codex app-server` whose thread is open, kept between the turns of one conversation."""
 
-    def __init__(self, proc, rpc: "_Rpc", thread_id: str, lane=None):
+    kind = _POOL_KIND
+
+    def __init__(self, proc, rpc: '_PipeClient', thread_id: str, lane=None):
         self.proc = proc
         self.rpc = rpc
         self.thread_id = thread_id
@@ -294,117 +393,147 @@ class CodexHandle(warm_pool.Handle):
 
 
 def _close_proc(proc) -> None:
-    """Close the way `codex exec` ends: stdin closed, so background commands keep their process group."""
+    """End the process the way `codex exec` ends: close stdin, so background commands keep their
+    process group, then reap it on a side thread."""
     try:
         proc.stdin.close()
     except Exception:
         pass
 
-    def _reap(p=proc):
+    def reap(target=proc):
         try:
-            p.wait(timeout=10)
+            target.wait(timeout=10)
         except Exception:
             try:
-                p.terminate()
+                target.terminate()
             except Exception:
                 pass
-    threading.Thread(target=_reap, daemon=True).start()
+
+    threading.Thread(target=reap, daemon=True).start()
 
 
-_INSTR_FILE = "codex_instr_threads.json"
+# Threads that received the system prompt as developerInstructions, newest last.
+_INSTR_FILE = 'codex_instr_threads.json'
 _INSTR_MAX = 2000
 _instr_lock = threading.Lock()
 
 
 def _instr_path() -> Path:
     from config import STATE_DIR
+
     return Path(STATE_DIR) / _INSTR_FILE
 
 
 def _instr_threads() -> List[str]:
     try:
-        data = json.loads(_instr_path().read_text(encoding="utf-8"))
-        return [str(x) for x in data] if isinstance(data, list) else []
+        stored = json.loads(_instr_path().read_text(encoding='utf-8'))
     except Exception:
         return []
+    return [str(entry) for entry in stored] if isinstance(stored, list) else []
 
 
 def mark_instructions(thread_id: str) -> None:
-    """This thread got the system prompt as developerInstructions at thread/start."""
+    """Record that this thread got the system prompt as developerInstructions at thread/start."""
     if not thread_id:
         return
     with _instr_lock:
-        ids = [t for t in _instr_threads() if t != thread_id] + [thread_id]
+        remembered = [known for known in _instr_threads() if known != thread_id]
+        remembered.append(thread_id)
         try:
-            p = _instr_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(ids[-_INSTR_MAX:]), encoding="utf-8")
-            os.replace(tmp, p)
-        except Exception as e:  # noqa: BLE001 - worst case the next turn sends the prompt again, as before
-            print(f"[codex steer] cannot record instructions of {thread_id}: {e}", file=sys.stderr)
+            target = _instr_path()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging = target.with_suffix('.tmp')
+            staging.write_text(json.dumps(remembered[-_INSTR_MAX:]), encoding='utf-8')
+            os.replace(staging, target)
+        except Exception as exc:  # noqa: BLE001 - at worst the next turn sends the prompt again
+            print(
+                f'[codex steer] cannot record instructions of {thread_id}: {exc}', file=sys.stderr
+            )
 
 
 def carries_instructions(thread_id: str) -> bool:
-    """False for a thread an older Naota or `codex exec` opened: its rules are only in its first message, which
-    Codex's own compaction may summarise away, so such a thread keeps getting them in front of every message."""
+    """False for a thread an older Naota or `codex exec` opened: its rules sit only in its first
+    message, which Codex's compaction may summarise away, so it keeps getting them in front of every
+    message."""
     return bool(thread_id) and thread_id in _instr_threads()
 
 
 def _stat(p) -> str:
     try:
-        st = os.stat(p)
-        return f"{st.st_size}:{st.st_mtime_ns}"
+        info = os.stat(p)
     except OSError:
-        return "-"
+        return '-'
+    return f'{info.st_size}:{info.st_mtime_ns}'
 
 
 def _codex_account(home: str) -> str:
-    """Who Codex is signed in as, without the file's stat: Naota rewrites auth.json on every turn when it holds the
-    ChatGPT tokens (openai_oauth.write_codex_auth stamps last_refresh), and a refreshed token is the same account."""
+    """Who Codex is signed in as. Not the file's stat: Naota rewrites auth.json every turn when it
+    holds the ChatGPT tokens (openai_oauth.write_codex_auth stamps last_refresh), and a refreshed
+    token is still the same account."""
     try:
-        with open(os.path.join(home, "auth.json"), encoding="utf-8") as f:
-            data = json.load(f) or {}
-        tokens = data.get("tokens") or {}
-        return str(tokens.get("account_id") or ("api-key" if data.get("OPENAI_API_KEY") else ""))
+        with open(os.path.join(home, 'auth.json'), encoding='utf-8') as handle:
+            auth = json.load(handle) or {}
+        account = (auth.get('tokens') or {}).get('account_id')
+        return str(account or ('api-key' if auth.get('OPENAI_API_KEY') else ''))
     except Exception:
-        return "-"
+        return '-'
 
 
 def _fingerprint(cli, args: List[str]) -> str:
-    """What the warm process was opened with. The thread id is part of it: a rotated or reset thread runs cold."""
+    """What the warm process was opened with. The thread id is part of it, so a rotated or reset
+    thread runs cold."""
     import hashlib
+
+    import claude_cli as cc
+
     try:
-        st = os.stat(cli.cli_path)
-        binary = f"{cli.cli_path}:{st.st_size}:{st.st_mtime_ns}"
+        info = os.stat(cli.cli_path)
+        binary = f'{cli.cli_path}:{info.st_size}:{info.st_mtime_ns}'
     except OSError:
         binary = str(cli.cli_path)
-    # The hub turn key changes with every lane, so it is left out: the slot keeps its own lane.
-    args = [a for a in args if not a.startswith("mcp_servers.naota.http_headers.X-Naota-Turn")]
-    import claude_cli as cc
-    home = str(getattr(cli, "codex_home", None) or cc._codex_home())
-    raw = json.dumps([binary, args, home, cli.cwd, cli.sandbox or "", cli.model or "", str(cli.session_id or ""),
-                      # another account or a config edit needs a new process (Codex reads both at start-up)
-                      _codex_account(home), _stat(os.path.join(home, "config.toml"))],
-                     ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    # The hub turn key changes with every lane, so it stays out: a pooled slot keeps its own lane.
+    stable_args = [
+        arg for arg in args if not arg.startswith('mcp_servers.naota.http_headers.X-Naota-Turn')
+    ]
+    home = str(getattr(cli, 'codex_home', None) or cc._codex_home())
+    described = [
+        binary,
+        stable_args,
+        home,
+        cli.cwd,
+        cli.sandbox or '',
+        cli.model or '',
+        str(cli.session_id or ''),
+        # Codex reads the account and config.toml at start-up, so a change of either needs a
+        # new process.
+        _codex_account(home),
+        _stat(os.path.join(home, 'config.toml')),
+    ]
+    raw = json.dumps(described, ensure_ascii=False)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
 def _args(cli, turn_key: Optional[str]) -> List[str]:
-    """argv of app-server. `turn_key` is the `-c` carrying the hub turn key (a lane's fixed key on a warm process)."""
+    """argv for app-server. `turn_key` is the `-c` value with the hub turn key (a lane's fixed key
+    on a warm process)."""
     import claude_cli as cc
-    _acct_home = getattr(cli, "codex_home", None)   # extra ChatGPT account (plan_accounts)
-    overrides = profile_overrides(cli.profile, Path(_acct_home) if _acct_home else cc._codex_home())
-    args = [cli.cli_path]
-    for c in overrides + list(cli.extra_config or []) + cc.codex_windows_sandbox_config(cli.sandbox, _acct_home):
-        args += ["-c", c]
+
+    account_home = getattr(cli, 'codex_home', None)  # an extra ChatGPT account (plan_accounts)
+    home = Path(account_home) if account_home else cc._codex_home()
+    settings = [
+        *profile_overrides(cli.profile, home),
+        *(cli.extra_config or []),
+        *cc.codex_windows_sandbox_config(cli.sandbox, account_home),
+    ]
     if turn_key:
-        args += ["-c", turn_key]
-    if (cli.transport or cc.codex_transport()) == "http":
-        for c in cc.codex_http_config():
-            args += ["-c", c]
-    args.append("app-server")
-    return args
+        settings.append(turn_key)
+    if (cli.transport or cc.codex_transport()) == 'http':
+        settings.extend(cc.codex_http_config())
+    argv = [cli.cli_path]
+    for setting in settings:
+        argv.extend(('-c', setting))
+    argv.append('app-server')
+    return argv
 
 
 def _turn_key(cli, lane) -> Optional[str]:
@@ -412,399 +541,591 @@ def _turn_key(cli, lane) -> Optional[str]:
         return None
     try:
         import turn_context
-        if lane is not None:
-            return f'{turn_context.CODEX_HEADER_KEY}="{lane.key}"'
-        return turn_context.codex_override()
+
+        if lane is None:
+            return turn_context.codex_override()
+        return f'{turn_context.CODEX_HEADER_KEY}="{lane.key}"'
     except Exception:
         return None
 
 
-def _spawn(args: List[str], cwd: str, acct_home, tag: str = ""):
+def _spawn(args: List[str], cwd: str, acct_home, tag: str = ''):
     import claude_cli as cc
+
     env = cc.codex_env(acct_home)
     if tag:
-        env = cc._mark_env(env, tag)    # what its commands leave running is adopted (tien_trinh_nen.ENV_MARK)
+        # Whatever its commands leave running can then be adopted (tien_trinh_nen.ENV_MARK).
+        env = cc._mark_env(env, tag)
+    on_windows = os.name == 'nt'
     return subprocess.Popen(
-        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, text=True,
-        encoding="utf-8", errors="replace", bufsize=1,
-        creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
-        start_new_session=(os.name != "nt"), env=env)
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        bufsize=1,
+        creationflags=subprocess.CREATE_NO_WINDOW if on_windows else 0,
+        start_new_session=not on_windows,
+        env=env,
+    )
+
+
+def _note_turn_mark(tag) -> None:
+    # A warm app-server carries its conversation's mark from when it started; this turn still has
+    # to be found by it.
+    try:
+        import tien_trinh_nen
+
+        tien_trinh_nen.note_mark(tag, tien_trinh_nen.mark_for(tag))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_group(tag, pid) -> None:
+    try:
+        import tien_trinh_nen
+
+        tien_trinh_nen.ghi_nhom(tag, pid)
+    except Exception:
+        pass
+
+
+async def _start_on_warm(pooled, prompt: str, loop) -> tuple:
+    """Start the turn on a pooled process: (turn id, notifications seen). The id is '' when the
+    process would not take the turn; the caller then opens a new one."""
+    warm = pooled.handle
+    warm.rpc.attach(loop)
+    if warm.lane is not None:
+        warm.lane.attach()
+    early_lines: list = []
+    request = {'threadId': warm.thread_id, 'input': _text_input(prompt)}
+    try:
+        reply = await _call(
+            warm.rpc, 'turn/start', request, time.monotonic() + _WARM_START_TIMEOUT_S, early_lines
+        )
+    except (Fallback, asyncio.TimeoutError, OSError, ValueError) as exc:
+        print(
+            f'[codex warm] turn/start on the warm process failed ({exc}), opening a new one',
+            file=sys.stderr,
+        )
+        return '', early_lines
+    except BaseException:
+        # Stopped, or the socket dropped right here: the process may have taken the turn with
+        # nobody listening, so it cannot go back to the pool.
+        warm_pool.POOL.release(pooled, keep=False)
+        raise
+    return _id_of(reply, 'turn'), early_lines
+
+
+async def _start_cold(cli, pipe: _PipeClient, prompt: str, early_lines: list) -> tuple:
+    """Initialise a fresh app-server, open or resume the thread and start the turn:
+    (thread id, turn id). Raises Fallback for anything that goes wrong."""
+    give_up_at = time.monotonic() + START_TIMEOUT_S
+    try:
+        await _handshake(pipe, give_up_at, early_lines)
+        if cli.session_id:
+            thread_reply = await _call(
+                pipe, 'thread/resume', _resume_params(cli, cli.session_id), give_up_at, early_lines
+            )
+            instructed = False
+        else:
+            params = _thread_params(cli, start=True)
+            thread_reply = await _call(pipe, 'thread/start', params, give_up_at, early_lines)
+            instructed = 'developerInstructions' in params
+        thread_id = _id_of(thread_reply, 'thread')
+        if not thread_id:
+            raise Fallback('no thread id')
+        if instructed:
+            await asyncio.to_thread(mark_instructions, thread_id)
+        request = {'threadId': thread_id, 'input': _text_input(prompt)}
+        turn_reply = await _call(pipe, 'turn/start', request, give_up_at, early_lines)
+        turn_id = _id_of(turn_reply, 'turn')
+        if not turn_id:
+            raise Fallback('no turn id')
+    except asyncio.TimeoutError:
+        raise Fallback('start timed out')
+    except (OSError, ValueError) as exc:
+        raise Fallback(f'{type(exc).__name__}: {exc}')
+    return thread_id, turn_id
+
+
+class _TurnStream:
+    """Turns app-server notifications of one turn into CodexCLI's events, keeping the tallies."""
+
+    def __init__(self, cli, thread_id: str, turn_id: str, usage, resumed: bool, started_at: float):
+        self.cli = cli
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.usage = usage
+        self.resumed = resumed
+        self.started_at = started_at
+        # This turn's agent messages; `final` leaves the lead-ins out (cc.codex_answer_text).
+        self.messages: list = []
+        self.streamed: set = set()  # agentMessage ids already shown delta by delta
+        self.shown_any = False  # some answer text has gone out this turn
+        self.tools_running = 0
+        self.ran_command = False
+        self.sandbox_broken = False
+        self.error_text = ''
+        self.tokens = (0, 0, 0)  # input, cache read, output
+        self.done = False
+        self.status = ''
+        self.grace_until = 0.0
+
+    def _resume_failed(self, text: str) -> bool:
+        import claude_cli as cc
+
+        return self.resumed and cc._looks_like_codex_resume_error(text)
+
+    def _separator(self) -> list:
+        return [{'type': 'text', 'content': '\n'}] if self.shown_any else []
+
+    def handle(self, method, params: dict) -> list:
+        if method == 'item/agentMessage/delta':
+            return self._delta(params)
+        if method == 'item/started':
+            return self._item_started(params.get('item') or {})
+        if method == 'item/completed':
+            return self._item_completed(params.get('item') or {})
+        if method == 'turn/plan/updated':
+            # The plan Codex keeps for this turn (its update_plan tool), drawn as a checklist.
+            plan = turn_plan.from_codex_notification(params)
+            return [plan] if plan else []
+        if method == 'account/rateLimits/updated':
+            try:  # the plan's 5-hour and weekly meters, for the composer ring
+                import plan_limits
+
+                plan_limits.ghi_codex(params)
+            except Exception:  # noqa: BLE001
+                pass
+            return []
+        if method == 'thread/tokenUsage/updated':
+            if params.get('turnId') == self.turn_id:
+                self.usage.observe(params.get('tokenUsage') or {})
+                self.cli._usage_total = self.usage.previous
+                self.tokens = (self.usage.input, self.usage.cache, self.usage.output)
+            return []
+        if method == 'error':
+            return self._error(params)
+        if method == 'turn/completed':
+            turn = params.get('turn') or {}
+            if turn.get('id') == self.turn_id:
+                return self._completed(turn)
+        return []
+
+    def _delta(self, params: dict) -> list:
+        import engine
+
+        piece = engine.strip_provider_markers(str(params.get('delta') or ''))
+        if not piece:
+            return []
+        message_id = str(params.get('itemId') or '')
+        events = self._separator() if message_id not in self.streamed else []
+        self.streamed.add(message_id)
+        self.shown_any = True
+        events.append({'type': 'text', 'content': piece})
+        return events
+
+    def _item_started(self, item: dict) -> list:
+        import claude_cli as cc
+
+        kind = item.get('type')
+        if kind in TOOL_TYPES or kind == 'fileChange':
+            cc.codex_mark_step(self.messages)
+        if kind not in TOOL_TYPES:
+            return []
+        self.tools_running += 1
+        self.ran_command = self.ran_command or kind == 'commandExecution'
+        shaped = exec_item(item)
+        return [
+            {
+                'type': 'progress',
+                'name': cc._codex_tool_name(shaped),
+                'item': shaped,
+                'id': shaped['id'],
+            }
+        ]
+
+    def _item_completed(self, item: dict) -> list:
+        import claude_cli as cc
+        import engine
+
+        kind = item.get('type')
+        if kind == 'contextCompaction':
+            # Codex summarised the thread, so earlier tool results may be gone (tool_result_reuse).
+            import tool_result_reuse
+
+            tool_result_reuse.forget_current_turn()
+        if kind == 'agentMessage':
+            text = engine.strip_provider_markers(item.get('text') or '')
+            if not text.strip():
+                return []
+            self.messages.append({'text': text, 'phase': item.get('phase')})
+            if str(item.get('id') or '') in self.streamed:
+                return []
+            events = self._separator()
+            self.shown_any = True
+            events.append({'type': 'text', 'content': text})
+            return events
+        if kind in TOOL_TYPES:
+            cc.codex_mark_step(self.messages)
+            self.tools_running = max(0, self.tools_running - 1)
+            self.ran_command = self.ran_command or kind == 'commandExecution'
+            shaped = exec_item(item)
+            return [
+                {
+                    'type': 'tool_call',
+                    'name': cc._codex_tool_name(shaped),
+                    'item': shaped,
+                    'id': shaped['id'],
+                }
+            ]
+        if kind and kind not in _SILENT_ITEMS:
+            return [{'type': 'item', 'item': exec_item(item)}]
+        return []
+
+    def _error(self, params: dict) -> list:
+        import claude_cli as cc
+
+        text = str((params.get('error') or {}).get('message') or '')
+        if params.get('willRetry') or cc.la_thong_bao_ket_noi_lai(text):
+            if 'websocket' in text.lower():
+                cc.ghi_codex_ws_hong(text)
+            return [{'type': 'retry', 'content': text}]
+        self.error_text = text or self.error_text
+        return []
+
+    def _completed(self, turn: dict) -> list:
+        import claude_cli as cc
+        import localefmt
+
+        self.status = str(turn.get('status') or '')
+        self.done = True
+        self.grace_until = time.monotonic() + _STEER_GRACE_S
+        if self.status == 'completed' and not self.messages and self.error_text:
+            # A 'completed' turn with no answer after Codex reported an error (a model the plan
+            # does not include, a refused request): the error is the outcome, not an empty answer.
+            return [
+                {
+                    'type': 'error',
+                    'content': 'Codex: ' + self.error_text,
+                    'resume_failed': self._resume_failed(self.error_text),
+                }
+            ]
+        if self.status == 'completed':
+            answer = cc.codex_answer_text(self.messages)
+            if self.sandbox_broken:
+                note = localefmt.chu(cc._NOTE_SANDBOX_HONG, cc._NOTE_SANDBOX_HONG_EN)
+                answer = (answer + '\n\n' if answer else '') + note
+            try:
+                import anh_codex
+
+                answer, _ = anh_codex.dua_anh_ve_brain(
+                    answer, self.thread_id, self.started_at, self.cli.vault_root or self.cli.cwd
+                )
+            except Exception as exc:
+                print(f'[anh codex] {type(exc).__name__}: {exc}', file=sys.stderr)
+            tokens_in, tokens_cache, tokens_out = self.tokens
+            return [
+                {
+                    'type': 'final',
+                    'content': answer,
+                    'session_id': self.thread_id,
+                    'tokens_in': tokens_in,
+                    'tokens_cache_read': tokens_cache,
+                    'tokens_out': tokens_out,
+                    'usage_telemetry': self.usage.summary(),
+                    'request_usage': self.usage.requests,
+                }
+            ]
+        if self.status == 'failed':
+            reason = str(
+                (turn.get('error') or {}).get('message') or self.error_text or 'turn failed'
+            )
+            return [
+                {
+                    'type': 'error',
+                    'content': 'Codex: ' + reason,
+                    'resume_failed': self._resume_failed(reason),
+                }
+            ]
+        # 'interrupted': the owner pressed Stop, nothing to add.
+        return []
+
+
+def _silence_message(limit: float, cause: str) -> str:
+    import localefmt
+
+    waiting_vi = 'đang chờ công cụ' if cause == 'tool' else 'giữa câu trả lời'
+    waiting_en = 'waiting on a tool' if cause == 'tool' else 'mid-answer'
+    return localefmt.chu(
+        f'Codex im {int(limit)}s ({waiting_vi}) - đã dừng để tránh treo server.',
+        f'Codex was silent for {int(limit)}s ({waiting_en}) - stopped to avoid hanging the server.',
+    )
 
 
 async def run(cli, prompt: str) -> AsyncIterator[dict]:
-    """One chat turn on `codex app-server`, yielding CodexCLI's event dicts. Raises Fallback before anything is yielded
-    when the turn cannot start there."""
+    """One chat turn on `codex app-server`, yielding CodexCLI's event dicts. Raises Fallback before
+    yielding anything when the turn cannot start there."""
     import claude_cli as cc
-    import engine as engine_mod
     import localefmt
     from claude_sdk_engine import tran_watchdog
 
-    sid = steer_inbox.current_sid()
-    _acct_home = getattr(cli, "codex_home", None)
-    warm_key = str(getattr(cli, "warm_key", "") or "")
-    try:
-        # A warm app-server keeps the mark of its conversation from its start: this turn still has to look for it.
-        import tien_trinh_nen
-        tien_trinh_nen.note_mark(cli.tag, tien_trinh_nen.mark_for(cli.tag))
-    except Exception:  # noqa: BLE001
-        pass
+    inbox_id = steer_inbox.current_sid()
+    account_home = getattr(cli, 'codex_home', None)
+    pool_key = str(getattr(cli, 'warm_key', '') or '')
+    _note_turn_mark(cli.tag)
     if cli.session_id and cli.instructions and not carries_instructions(cli.session_id):
-        prompt = cli.instructions.strip() + "\n\n" + prompt   # a thread from before the warm path: as before
-    lane = None
-    if warm_key:
-        import turn_context
-        lane = turn_lane.Lane()
+        # A thread from before the warm path keeps its rules in front of every message.
+        prompt = cli.instructions.strip() + '\n\n' + prompt
+    hub_lane = turn_lane.Lane() if pool_key else None
     try:
-        args = _args(cli, _turn_key(cli, lane))      # an unreadable profile raises Fallback here, as before
+        argv = _args(cli, _turn_key(cli, hub_lane))  # an unreadable profile raises Fallback here
     except BaseException:
-        if lane is not None:
-            lane.close()
+        if hub_lane is not None:
+            hub_lane.close()
         raise
-    fp = _fingerprint(cli, args) if warm_key else ""
+    opened_with = _fingerprint(cli, argv) if pool_key else ''
     resume_requested = bool(cli.session_id)
-    t_start = time.time()
+    started_at = time.time()
     loop = asyncio.get_running_loop()
-    why: dict = {}
-    slot = warm_pool.POOL.take(warm_key, "codex", fp, why) if (warm_key and cli.session_id) else None
-    if slot is None and not why.get("cold"):
-        why["cold"] = "new_thread" if warm_key else "no_key"     # no thread to resume, or a lane that keeps none
-    proc = rpc = None
-    seen: list = []
-    started = False
-    thread_id = ""
-    turn_id = ""
-    if slot is not None:
-        # Warm: the process and the thread are open already, so the lane made above is not needed.
-        if lane is not None:
-            lane.close()
-        h = slot.handle
-        proc, rpc, lane, thread_id = h.proc, h.rpc, h.lane, h.thread_id
-        rpc.attach(loop)
-        if lane is not None:
-            lane.attach()
-        try:
-            res = await _call(rpc, "turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]},
-                              time.monotonic() + 30.0, seen)
-            turn_id = str(((res.get("turn") or {}).get("id")) or "")
-        except (Fallback, asyncio.TimeoutError, OSError, ValueError) as e:
-            print(f"[codex warm] turn/start on the warm process failed ({e}), opening a new one", file=sys.stderr)
-            turn_id = ""
-        except BaseException:
-            # Stop or a dropped socket right here: the process may have taken the turn with nobody listening.
-            warm_pool.POOL.release(slot, keep=False)
-            raise
+    pool_note: dict = {}
+    pooled = None
+    if pool_key and cli.session_id:
+        pooled = warm_pool.POOL.take(pool_key, _POOL_KIND, opened_with, pool_note)
+    if pooled is None and not pool_note.get('cold'):
+        # No thread to resume, or a conversation that keeps no process.
+        pool_note['cold'] = 'new_thread' if pool_key else 'no_key'
+    child = pipe = None
+    early_lines: list = []
+    thread_id = turn_id = ''
+    if pooled is not None:
+        # Warm: process and thread are open already, so the lane made above is not needed.
+        if hub_lane is not None:
+            hub_lane.close()
+        warm = pooled.handle
+        child, pipe, hub_lane, thread_id = warm.proc, warm.rpc, warm.lane, warm.thread_id
+        turn_id, early_lines = await _start_on_warm(pooled, prompt, loop)
         if not turn_id:
-            warm_pool.POOL.release(slot, keep=False)
-            slot = None
-            proc = rpc = None
-            seen = []
-            import turn_context
-            lane = turn_lane.Lane()
+            warm_pool.POOL.release(pooled, keep=False)
+            pooled = None
+            child = pipe = None
+            early_lines = []
+            hub_lane = turn_lane.Lane()
             try:
-                args = _args(cli, _turn_key(cli, lane))
+                argv = _args(cli, _turn_key(cli, hub_lane))
             except BaseException:
-                lane.close()
+                hub_lane.close()
                 raise
-    if proc is None:
-        if lane is not None:
-            lane.attach()
+    if child is None:
+        if hub_lane is not None:
+            hub_lane.attach()
         try:
-            proc = _spawn(args, cli.cwd, _acct_home, cli.tag)
-        except Exception as e:
-            if lane is not None:
-                lane.close()
-            raise Fallback(f"spawn: {type(e).__name__}: {e}")
-        rpc = _Rpc(proc, loop)
-        rpc.keep_reading = bool(warm_key)
-        if not warm_key:
-            # One process per turn, as before: its group is recorded now. A warm-capable turn records it only
-            # when it hands the process back (end of this function), else the warm process itself would read as work
-            # left running in the background.
-            try:
-                import tien_trinh_nen
-                tien_trinh_nen.ghi_nhom(cli.tag, proc.pid)
-            except Exception:
-                pass
+            child = _spawn(argv, cli.cwd, account_home, cli.tag)
+        except Exception as exc:
+            if hub_lane is not None:
+                hub_lane.close()
+            raise Fallback(f'spawn: {type(exc).__name__}: {exc}')
+        pipe = _PipeClient(child, loop)
+        pipe.outlives_turn = bool(pool_key)
+        if not pool_key:
+            # One process per turn, as before, so its group is recorded now. A turn that may keep
+            # its process records the group only when handing it back (end of this function);
+            # otherwise the warm process itself would look like work left running.
+            _record_group(cli.tag, child.pid)
     with cc._PROC_LOCK:
-        cc._ACTIVE_PROCS[proc] = cli.tag
+        cc._ACTIVE_PROCS[child] = cli.tag
+    turn_open = False
     keep = False
+    stream = None
     try:
         if not turn_id:
-            deadline = time.monotonic() + START_TIMEOUT_S
-            try:
-                await _call(rpc, "initialize", {"clientInfo": {"name": "naota", "version": "1"}}, deadline, seen)
-                rpc.send("initialized", {}, notify=True)
-                if cli.session_id:
-                    res = await _call(rpc, "thread/resume", {**_thread_params(cli), "threadId": cli.session_id,
-                                                              "excludeTurns": True}, deadline, seen)
-                else:
-                    tparams = _thread_params(cli, start=True)
-                    res = await _call(rpc, "thread/start", tparams, deadline, seen)
-                thread_id = str(((res.get("thread") or {}).get("id")) or "")
-                if not thread_id:
-                    raise Fallback("no thread id")
-                if not cli.session_id and "developerInstructions" in tparams:
-                    await asyncio.to_thread(mark_instructions, thread_id)
-                res = await _call(rpc, "turn/start", {"threadId": thread_id,
-                                                      "input": [{"type": "text", "text": prompt}]}, deadline, seen)
-                turn_id = str(((res.get("turn") or {}).get("id")) or "")
-                if not turn_id:
-                    raise Fallback("no turn id")
-            except asyncio.TimeoutError:
-                raise Fallback("start timed out")
-            except (OSError, ValueError) as e:
-                raise Fallback(f"{type(e).__name__}: {e}")
-        started = True
+            thread_id, turn_id = await _start_cold(cli, pipe, prompt, early_lines)
+        turn_open = True
         cli.session_id = thread_id
-        yield {"type": "session", "session_id": thread_id, "warm": slot is not None,
-               **({} if slot is not None else {"cold": why.get("cold")})}
+        opening = {'type': 'session', 'session_id': thread_id, 'warm': pooled is not None}
+        if pooled is None:
+            opening['cold'] = pool_note.get('cold')
+        yield opening
 
-        IDLE = tran_watchdog("NAOTA_CLAUDE_IDLE_TIMEOUT", "0")
-        TOOL_IDLE = tran_watchdog("NAOTA_CLAUDE_TOOL_TIMEOUT", "0")
-        last = time.monotonic()
-        busy = 0
-        final_text = ""
-        messages = []          # this turn's agent messages; `final` leaves the lead-ins out (cc.codex_answer_text)
+        idle_cap = tran_watchdog('NAOTA_CLAUDE_IDLE_TIMEOUT', '0')
+        tool_cap = tran_watchdog('NAOTA_CLAUDE_TOOL_TIMEOUT', '0')
         from subscription_usage import CodexUsage
-        baseline = getattr(slot.handle, "usage_total", None) if slot else getattr(cli, "_usage_total", None)
-        usage = CodexUsage(baseline if resume_requested else {"input": 0, "cache": 0, "output": 0})
-        tok_in = tok_out = tok_cache = 0
-        error_msg = ""
-        sandbox_broken = False
-        steering: Dict[int, list] = {}   # steer request id -> inbox items, put back if Codex refuses
-        done = False
-        status = ""
-        ran_command = False
-        settle_until = 0.0
-        pending = list(seen)
-        streamed = set()       # agentMessage ids already shown delta by delta
-        shown_any = False      # some answer text already went out this turn
+
+        if pooled:
+            baseline = getattr(pooled.handle, 'usage_total', None)
+        else:
+            baseline = getattr(cli, '_usage_total', None)
+        if not resume_requested:
+            baseline = {'input': 0, 'cache': 0, 'output': 0}
+        stream = _TurnStream(
+            cli, thread_id, turn_id, CodexUsage(baseline), resume_requested, started_at
+        )
+        last_heard = time.monotonic()
+        # steer request id -> the inbox items it carried, put back if Codex refuses them
+        steering: Dict[int, list] = {}
+        backlog = list(early_lines)
 
         while True:
-            if not done and sid:
-                items = steer_inbox.INBOX.take(sid)
-                if items:
-                    note = steer_inbox.note_for([i["text"] for i in items])
+            if inbox_id and not stream.done:
+                queued = steer_inbox.INBOX.take(inbox_id)
+                if queued:
+                    note = steer_inbox.note_for([entry['text'] for entry in queued])
+                    request = {
+                        'threadId': thread_id,
+                        'expectedTurnId': turn_id,
+                        'input': _text_input(note),
+                    }
                     try:
-                        mid = rpc.send("turn/steer", {"threadId": thread_id, "expectedTurnId": turn_id,
-                                                      "input": [{"type": "text", "text": note}]})
-                        steering[mid] = items
+                        steering[pipe.send('turn/steer', request)] = queued
                     except Exception:
-                        steer_inbox.INBOX.requeue(sid, items)
-            if done and (not steering or time.monotonic() > settle_until):
+                        steer_inbox.INBOX.requeue(inbox_id, queued)
+            if stream.done and (not steering or time.monotonic() > stream.grace_until):
                 break
-            if pending:
-                line = pending.pop(0)
+            if backlog:
+                line = backlog.pop(0)
             else:
                 try:
-                    line = await asyncio.wait_for(rpc.queue.get(), timeout=POLL_S)
+                    line = await asyncio.wait_for(pipe.lines.get(), timeout=_INBOX_POLL_S)
                 except asyncio.TimeoutError:
-                    limit, why = (TOOL_IDLE, "tool") if busy else (IDLE, "im")
-                    if limit and time.monotonic() - last > limit and not done:
-                        cc._kill_tree(proc)
-                        yield {"type": "error", "content": localefmt.chu(
-                            f"Codex im {int(limit)}s ({'đang chờ công cụ' if why == 'tool' else 'giữa câu trả lời'})"
-                            f" - đã dừng để tránh treo server.",
-                            f"Codex was silent for {int(limit)}s ({'waiting on a tool' if why == 'tool' else 'mid-answer'})"
-                            f" - stopped to avoid hanging the server.")}
+                    limit, cause = (tool_cap, 'tool') if stream.tools_running else (idle_cap, 'im')
+                    if limit and time.monotonic() - last_heard > limit and not stream.done:
+                        cc._kill_tree(child)
+                        yield {'type': 'error', 'content': _silence_message(limit, cause)}
                         return
                     continue
-            if line is None:   # app-server gone
-                if not done:
-                    rc = proc.poll()
-                    if rc is not None and rc >= 0 and rc != 0:
-                        yield {"type": "error", "content": cc.codex_error_text(rc, rpc.stderr[-20:])}
-                    elif started:
-                        # Gone before the turn ended, exit 0 or unknown: never an empty bubble.
-                        yield {"type": "error", "content": "Codex: " + (error_msg or localefmt.chu(
-                            "dừng giữa chừng, chưa trả lời và không báo lỗi",
-                            "stopped before answering and reported no error"))}
+            if line is None:  # app-server is gone
+                if not stream.done:
+                    code = child.poll()
+                    if code is not None and code > 0:
+                        yield {
+                            'type': 'error',
+                            'content': cc.codex_error_text(code, pipe.err_tail[-20:]),
+                        }
+                    else:
+                        # Gone before the turn ended, with exit 0 or no code: never an empty bubble.
+                        reason = stream.error_text or localefmt.chu(
+                            'dừng giữa chừng, chưa trả lời và không báo lỗi',
+                            'stopped before answering and reported no error',
+                        )
+                        yield {'type': 'error', 'content': 'Codex: ' + reason}
                 break
-            last = time.monotonic()
-            if not sandbox_broken and cc._SANDBOX_HONG.search(line):
-                sandbox_broken = True
+            last_heard = time.monotonic()
+            if not stream.sandbox_broken and cc._SANDBOX_HONG.search(line):
+                stream.sandbox_broken = True
             try:
-                m = json.loads(line)
+                message = json.loads(line)
             except Exception:
                 continue
-            method = m.get("method")
-            if "id" in m and not method:   # an answer
-                items = steering.pop(m["id"], None)
-                if items is not None and "error" in m:
-                    steer_inbox.INBOX.requeue(sid, items)   # the turn ended first: they run as the next turn
+            method = message.get('method')
+            if not method and 'id' in message:  # an answer to one of our requests
+                carried = steering.pop(message['id'], None)
+                if carried is not None and 'error' in message:
+                    # The turn ended first: these messages run as the next turn.
+                    steer_inbox.INBOX.requeue(inbox_id, carried)
                 continue
-            if method and "id" in m:
-                rpc.reply(m["id"], "Naota does not grant requests from a chat turn")
+            if method and 'id' in message:
+                pipe.reply(message['id'], _REFUSAL)
                 continue
-            p = m.get("params") or {}
-            if p.get("threadId") not in (None, thread_id):
-                continue   # a sub-agent's own thread
-            if p.get("turnId") not in (None, turn_id):
-                continue   # late news of an earlier turn on a warm process
-            if method == "item/agentMessage/delta":
-                d = engine_mod.strip_provider_markers(str(p.get("delta") or ""))
-                iid = str(p.get("itemId") or "")
-                if d:
-                    if iid not in streamed and shown_any:
-                        yield {"type": "text", "content": "\n"}
-                    streamed.add(iid)
-                    shown_any = True
-                    yield {"type": "text", "content": d}
-            elif method == "item/started":
-                it = p.get("item") or {}
-                if it.get("type") in TOOL_TYPES or it.get("type") == "fileChange":
-                    cc.codex_mark_step(messages)
-                if it.get("type") in TOOL_TYPES:
-                    busy += 1
-                    ran_command = ran_command or it.get("type") == "commandExecution"
-                    ei = exec_item(it)
-                    yield {"type": "progress", "name": cc._codex_tool_name(ei), "item": ei, "id": ei["id"]}
-            elif method == "item/completed":
-                it = p.get("item") or {}
-                t = it.get("type")
-                if t == "contextCompaction":
-                    # Codex summarised the thread: earlier tool results may be gone (tool_result_reuse).
-                    import tool_result_reuse
-                    tool_result_reuse.forget_current_turn()
-                if t == "agentMessage":
-                    txt = engine_mod.strip_provider_markers(it.get("text") or "")
-                    if txt.strip():
-                        messages.append({"text": txt, "phase": it.get("phase")})
-                        if str(it.get("id") or "") not in streamed:
-                            if shown_any:
-                                yield {"type": "text", "content": "\n"}
-                            shown_any = True
-                            yield {"type": "text", "content": txt}
-                elif t in TOOL_TYPES:
-                    cc.codex_mark_step(messages)
-                    busy = max(0, busy - 1)
-                    ran_command = ran_command or t == "commandExecution"
-                    ei = exec_item(it)
-                    yield {"type": "tool_call", "name": cc._codex_tool_name(ei), "item": ei, "id": ei["id"]}
-                elif t and t not in _QUIET_TYPES:
-                    yield {"type": "item", "item": exec_item(it)}
-            elif method == "turn/plan/updated":
-                # The plan Codex keeps for this turn (its update_plan tool): the chat draws it as a checklist.
-                pev = turn_plan.from_codex_notification(p)
-                if pev:
-                    yield pev
-            elif method == "account/rateLimits/updated":
-                try:   # the plan's 5-hour and weekly meters, for the composer ring
-                    import plan_limits
-                    plan_limits.ghi_codex(p)
-                except Exception:  # noqa: BLE001
-                    pass
-            elif method == "thread/tokenUsage/updated" and p.get("turnId") == turn_id:
-                usage.observe(p.get("tokenUsage") or {})
-                cli._usage_total = usage.previous
-                tok_in, tok_cache, tok_out = usage.input, usage.cache, usage.output
-            elif method == "error":
-                e = p.get("error") or {}
-                msg = str(e.get("message") or "")
-                if p.get("willRetry") or cc.la_thong_bao_ket_noi_lai(msg):
-                    if "websocket" in msg.lower():
-                        cc.ghi_codex_ws_hong(msg)
-                    yield {"type": "retry", "content": msg}
-                else:
-                    error_msg = msg or error_msg
-            elif method == "turn/completed" and (p.get("turn") or {}).get("id") == turn_id:
-                turn = p.get("turn") or {}
-                status = str(turn.get("status") or "")
-                done = True
-                settle_until = time.monotonic() + STEER_SETTLE_S
-                if status == "completed" and not messages and error_msg:
-                    # The turn "completed" with no answer after Codex reported an error (a model the plan
-                    # does not carry, a refused request). The error is the outcome, not an empty answer.
-                    yield {"type": "error", "content": "Codex: " + error_msg,
-                           "resume_failed": resume_requested and cc._looks_like_codex_resume_error(error_msg)}
-                elif status == "completed":
-                    final_text = cc.codex_answer_text(messages)
-                    if sandbox_broken:
-                        final_text = ((final_text + "\n\n" if final_text else "")
-                                      + localefmt.chu(cc._NOTE_SANDBOX_HONG, cc._NOTE_SANDBOX_HONG_EN))
-                    try:
-                        import anh_codex
-                        final_text, _ = anh_codex.dua_anh_ve_brain(final_text, thread_id, t_start,
-                                                                   cli.vault_root or cli.cwd)
-                    except Exception as e:
-                        print(f"[anh codex] {type(e).__name__}: {e}", file=sys.stderr)
-                    yield {"type": "final", "content": final_text, "session_id": thread_id,
-                           "tokens_in": tok_in, "tokens_cache_read": tok_cache, "tokens_out": tok_out,
-                           "usage_telemetry": usage.summary(), "request_usage": usage.requests}
-                elif status == "failed":
-                    msg = str(((turn.get("error") or {}).get("message")) or error_msg or "turn failed")
-                    yield {"type": "error", "content": "Codex: " + msg,
-                           "resume_failed": resume_requested and cc._looks_like_codex_resume_error(msg)}
-                # "interrupted": the owner pressed Stop; nothing to add.
-        # Keep the process for the next turn only after a clean, finished turn that ran no shell command. A command may
-        # have left something running: on POSIX only the old hand-back lets tien_trinh_nen adopt it, and on Windows a
-        # later Stop (taskkill /T on the warm process) would take it down with the process.
-        keep = (bool(warm_key) and done and status == "completed" and not steering
-                and proc.poll() is None and not ran_command)
+            params = message.get('params') or {}
+            if params.get('threadId') not in (None, thread_id):
+                continue  # a sub-agent's own thread
+            if params.get('turnId') not in (None, turn_id):
+                continue  # late news of an earlier turn on a warm process
+            for event in stream.handle(method, params):
+                yield event
+        # Keep the process only after a clean, finished turn that ran no shell command. A command
+        # may have left something running: on POSIX only the old hand-back lets tien_trinh_nen
+        # adopt it, and on Windows a later Stop (taskkill /T on the warm process) would kill it.
+        keep = (
+            bool(pool_key)
+            and stream.done
+            and stream.status == 'completed'
+            and not steering
+            and child.poll() is None
+            and not stream.ran_command
+        )
     finally:
-        if not started:
-            print(f"[codex steer] fallback to exec ({' | '.join(rpc.stderr[-2:])[:200]})", file=sys.stderr)
+        if not turn_open:
+            print(
+                f'[codex steer] fallback to exec ({" | ".join(pipe.err_tail[-2:])[:200]})',
+                file=sys.stderr,
+            )
         with cc._PROC_LOCK:
-            cc._ACTIVE_PROCS.pop(proc, None)
-        if lane is not None:
-            lane.detach()
-        handled = False
+            cc._ACTIVE_PROCS.pop(child, None)
+        if hub_lane is not None:
+            hub_lane.detach()
+        handed_off = False
         if keep:
-            rpc.detach()
-            fp_now = _fingerprint(cli, args)    # the session id is this thread now
-            if slot is not None:
-                slot.handle.usage_total = usage.previous
-                warm_pool.POOL.release(slot, fingerprint=fp_now)
-                handled = True
+            pipe.detach()
+            current = _fingerprint(cli, argv)  # the session id is this thread now
+            if pooled is not None:
+                pooled.handle.usage_total = stream.usage.previous
+                warm_pool.POOL.release(pooled, fingerprint=current)
+                handed_off = True
             else:
-                new = warm_pool.POOL.admit(warm_key, "codex", fp_now, CodexHandle(proc, rpc, thread_id, lane),
-                                           recipe=_recipe(cli, args, _acct_home, thread_id))
-                if new is not None:
-                    new.handle.usage_total = usage.previous
-                    warm_pool.POOL.release(new)
-                    handled = True
-        elif slot is not None:
-            # A warm turn that ends badly: hand the process back the old way so a left-over command is adopted.
-            warm_pool.POOL.forget(warm_key)
-            slot = None
-        if not handled:
-            if warm_key:
-                try:
-                    import tien_trinh_nen
-                    tien_trinh_nen.ghi_nhom(cli.tag, proc.pid)
-                except Exception:
-                    pass
-            _close_proc(proc)
-            if lane is not None:
-                lane.close()
+                admitted = warm_pool.POOL.admit(
+                    pool_key,
+                    _POOL_KIND,
+                    current,
+                    CodexHandle(child, pipe, thread_id, hub_lane),
+                    recipe=_recipe(cli, argv, account_home, thread_id),
+                )
+                if admitted is not None:
+                    admitted.handle.usage_total = stream.usage.previous
+                    warm_pool.POOL.release(admitted)
+                    handed_off = True
+        elif pooled is not None:
+            # A warm turn that ended badly: hand the process back the old way so a command it left
+            # behind is adopted.
+            warm_pool.POOL.forget(pool_key)
+            pooled = None
+        if not handed_off:
+            if pool_key:
+                _record_group(cli.tag, child.pid)
+            _close_proc(child)
+            if hub_lane is not None:
+                hub_lane.close()
 
 
-def _recipe(cli, args: List[str], acct_home, thread_id: str):
-    """How to reopen this process for a prewarm: same argv, same thread, resumed. The instructions live on the thread."""
-    cwd, params = cli.cwd, {**_thread_params(cli), "threadId": thread_id, "excludeTurns": True}
-    tag = str(getattr(cli, "tag", "") or "")
+def _recipe(cli, base_argv: List[str], acct_home, thread_id: str):
+    """How to reopen this process ahead of the next turn: same argv, same thread, resumed. The
+    instructions live on the thread."""
     import turn_context
-    # Match the turn header ONLY. The flattened hub profile also puts `...http_headers.Authorization=` (and
-    # `X-Naota-Mode`, `X-Naota-Vault`) in args, ahead of the turn key: matching the bare `http_headers.` prefix swapped
-    # the hub Bearer for the lane key, so every prewarmed process got 401 from /hub/mcp and ran without Naota tools.
-    lane_arg = next((a for a in args if a.startswith(turn_context.CODEX_HEADER_KEY + "=")), None)
 
-    async def _open() -> CodexHandle:
-        lane = turn_lane.Lane() if lane_arg else None
-        argv = [(f'{turn_context.CODEX_HEADER_KEY}="{lane.key}"' if (lane and a == lane_arg) else a) for a in args]
-        proc = _spawn(argv, cwd, acct_home, tag)
-        rpc = _Rpc(proc, asyncio.get_running_loop())
-        rpc.keep_reading = True
+    workdir = cli.cwd
+    resume_request = _resume_params(cli, thread_id)
+    tag = str(getattr(cli, 'tag', '') or '')
+    header_key = turn_context.CODEX_HEADER_KEY
+    # Match the turn header ONLY. The flattened hub profile also puts `...http_headers.Authorization=`
+    # (and `X-Naota-Mode`, `X-Naota-Vault`) in args ahead of the turn key; matching the bare
+    # `http_headers.` prefix once replaced the hub Bearer with the lane key, so every prewarmed
+    # process got 401 from /hub/mcp and ran without Naota's tools.
+    lane_arg = next((arg for arg in base_argv if arg.startswith(header_key + '=')), None)
+
+    async def reopen() -> CodexHandle:
+        hub_lane = turn_lane.Lane() if lane_arg else None
+        launch_argv = list(base_argv)
+        if hub_lane is not None:
+            launch_argv = [
+                f'{header_key}="{hub_lane.key}"' if arg == lane_arg else arg for arg in launch_argv
+            ]
+        child = _spawn(launch_argv, workdir, acct_home, tag)
+        pipe = _PipeClient(child, asyncio.get_running_loop())
+        pipe.outlives_turn = True
         try:
             deadline = time.monotonic() + START_TIMEOUT_S
-            await _call(rpc, "initialize", {"clientInfo": {"name": "naota", "version": "1"}}, deadline, [])
-            rpc.send("initialized", {}, notify=True)
-            await _call(rpc, "thread/resume", params, deadline, [])
+            await _handshake(pipe, deadline, [])
+            await _call(pipe, 'thread/resume', resume_request, deadline, [])
         except BaseException:
-            _close_proc(proc)
-            if lane is not None:
-                lane.close()
+            _close_proc(child)
+            if hub_lane is not None:
+                hub_lane.close()
             raise
-        rpc.detach()
-        return CodexHandle(proc, rpc, thread_id, lane)
-    return _open
+        pipe.detach()
+        return CodexHandle(child, pipe, thread_id, hub_lane)
+
+    return reopen

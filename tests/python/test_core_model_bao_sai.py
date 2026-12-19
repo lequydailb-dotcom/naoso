@@ -163,7 +163,7 @@ check(
     (prov, model),
 )
 mp = (ROOT / 'dashboard' / 'model-picker.js').read_text(encoding='utf-8')
-check("model bar: a Core chat's pin says it is for every Core chat", '"mpick.core_pin_title"' in mp)
+check("model bar: a Core chat's pin says it is for every Core chat", "'mpick.core_pin_title'" in mp)
 
 # ---- 2. Đèn não: không dò chữ trong câu trả lời thường ----
 check(

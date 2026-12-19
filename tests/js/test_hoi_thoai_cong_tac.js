@@ -188,7 +188,7 @@ check(
   /policy\.codeLabel\(silence\.code\)/.test(CV) &&
     /toFixed\(2\)/.test(CV) &&
     /function codeLabel\(code\)/.test(RP) &&
-    /CODE_LB\[code\] \? tt\(CODE_LB\[code\]\) : String\(code \|\| ""\)/.test(RP),
+    /var key = SILENCE_LABELS\[code\];\s*if \(key\) return tt\(key\);\s*return String\(code \|\| ''\);/.test(RP),
 );
 check(
   "the silence line offers 'Ask the A.I. to answer this' only when it can (allowed, auto mode, bot running, customer last)",

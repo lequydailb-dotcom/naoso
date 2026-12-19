@@ -1,33 +1,34 @@
-"""Trang Gói: xem, cài từ tệp .zip, bật tắt, gỡ.
+"""HTTP side of the Packs page: list, install from a .zip, switch on or off, uninstall.
 
-Bóc thành module riêng ngay từ đầu thay vì viết thẳng vào main.py (đã 14.6k dòng). Theo đúng
-hai luật ở `routes/__init__.py`: không bao giờ `import main`, và lời gọi `register` trong
-main.py phải nằm đúng vị trí vì `tests/python/route_table.json` khoá cả thứ tự.
+This lives in its own router module, following the two rules in `routes/__init__.py`:
+it never imports `main`, and the `register` call in main.py must stay at its exact spot
+because `tests/python/route_table.json` pins the route order too.
 
-Xác thực: mọi endpoint ở đây đòi PHIÊN ĐĂNG NHẬP THẬT
------------------------------------------------------
-Middleware xác thực của main.py chỉ chạy khi `cfgmod.gate_active()` là True, mà hàm đó trả
-False trên một bản cài local chưa đặt mật khẩu. Với các trang khác thì đó là lựa chọn thoải mái
-có chủ ý; với TRANG NÀY thì không, vì cài một gói là chạy mã lạ trong tiến trình server. Nên
-`_doi_phien` kiểm độc lập, không phụ thuộc cổng chung.
+Every endpoint needs a real signed-in session
+---------------------------------------------
+main.py's auth middleware only runs when `cfgmod.gate_active()` is True, and that is False
+on a local install without a password. That relaxed default is fine for most pages, not for
+this one: installing a pack runs someone else's code inside the server. So each handler
+checks the session itself through `deps.co_phien`.
 
-Và cài KHÔNG nhận API token: token dành cho tự động hoá, mà "tự động cài một gói" đúng là thứ
-không nên có đường tồn tại. Đường cài phải có người ngồi trước màn hình.
+API tokens are not accepted either. Tokens exist for automation, and "install a pack
+automatically" is exactly the path that should not exist; a person has to be at the screen.
 
-Cài hai bước
-------------
-`POST /packs/inspect` mở tệp, kiểm mọi luật, giải nén vào staging (NGOÀI thư mục kho, nên chưa
-gì được nạp) rồi trả về đúng cái sắp xảy ra kèm `sha256`. `POST /packs/install` chỉ nhận nếu
-người gọi đưa lại đúng sha256 đó - ràng buộc này làm cái đã hiện ra trên màn hình phải chính là
-cái được cài.
+Installing takes two calls
+--------------------------
+`POST /packs/inspect` opens the file, checks every rule, unpacks it into a staging folder
+(outside the packs folder, so nothing is loaded yet) and reports what would happen along
+with a `sha256`. `POST /packs/install` only proceeds when the caller hands back that same
+sha256, which ties what was shown on screen to what actually gets installed.
 """
+
 import asyncio
 import inspect
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from fastapi import APIRouter, File, Form, Request, UploadFile
+from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 
 import pack_install
@@ -37,450 +38,549 @@ import packs_store
 import localefmt
 import config as cfgmod
 
-# Chỉ ảnh, và KHÔNG SVG: một SVG phục vụ cùng origin thì trơ trong thẻ <img> nhưng chạy script
-# khi người dùng mở thẳng nó ra một tab, tức là XSS trên chính origin của dashboard.
-ANH = {".png": "image/png", ".webp": "image/webp", ".jpg": "image/jpeg",
-       ".jpeg": "image/jpeg", ".gif": "image/gif"}
+# Raster images only. An SVG served from our own origin is inert inside <img>, but it runs
+# script when opened directly in a tab, which would be XSS on the dashboard origin.
+_IMAGE_TYPES = {
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+}
 
 MAX_UPLOAD = pack_install.MAX_ZIP
+_MAX_MB = MAX_UPLOAD // 1024 // 1024
+
+# Brain item kinds a pack can place; a pack with only these lives entirely in the brain.
+_BRAIN_KINDS = ('agents', 'workflows', 'skills')
+
+_EMPTY_BRAIN_INFO = {'brain': '', 'name': '', 'present': 0, 'here': 0, 'other': False, 'names': []}
 
 
 @dataclass
 class PacksDeps:
-    """Thứ duy nhất cần từ main: cách hỏi "request này có phiên đăng nhập thật không"."""
-    co_phien: Callable[[Request], bool]
-    lam_moi_hub: Callable[[], None]
-    brain_root: Callable[[str], str]
-    # 2026-11-11: a pack just placed or removed assistant files in this brain root. main brings the Auto registry in
-    # step (agent_presence.sync) and tells the open tabs. May be async. Default: nothing (tests, tools).
+    """Everything this module needs from main, injected so it never imports main."""
+
+    co_phien: Callable[[Request], bool]  # does this request carry a real session?
+    lam_moi_hub: Callable[[], None]  # refresh the MCP hub after packs change
+    brain_root: Callable[[str], str]  # brain name from the dashboard -> folder on disk
+    # Called after a pack placed or removed assistant files in a brain folder, so main can
+    # resync the Auto registry and notify open tabs. May return an awaitable.
     agents_changed: Callable[[str], Any] = lambda root: None
 
 
 _DEPS: PacksDeps = None
 
 
-def _nn(v, mac=""):
-    """`name`/`description` là map đa ngôn ngữ. Lấy tiếng Việt, rơi về en, rồi về giá trị đầu."""
-    if isinstance(v, dict):
-        return v.get("vi") or v.get("en") or next(iter(v.values()), mac)
-    return str(v or mac)
+def _localized(value, fallback=''):
+    """Pick a display string from a {lang: text} map: Vietnamese, then English, then any."""
+    if not isinstance(value, dict):
+        return str(value or fallback)
+    return value.get('vi') or value.get('en') or next(iter(value.values()), fallback)
 
 
-def _nhom(g: dict) -> str:
-    """Tên NHÓM hiển thị của một mục trong kho.
+def _group_label(item: dict) -> str:
+    """The group a Store card is listed under, keyed by the words people see.
 
-    Gộp theo CHỮ NGƯỜI ĐỌC THẤY chứ không theo mã. Danh mục kho khai `category` là mã máy
-    (`ban-hang`) kèm `category_label` để hiện; còn catalog connector đi kèm app từ xưa tới nay
-    chỉ có một trường `category` viết thẳng tiếng Việt ("Bán hàng"). Gộp theo mã thì hai thứ
-    cùng nghĩa nằm ở hai nhóm rời nhau, và cột nhóm bên trái hiện "Bán hàng" hai lần."""
-    return _nn(g.get("category_label")) or str(g.get("category") or "") or "Khác"
+    Store catalog entries carry a machine `category` (like `ban-hang`) plus a
+    `category_label` to show, while the connectors bundled with the app only have a
+    `category` already written in Vietnamese. Grouping by the code would split the
+    same meaning into two groups and show the same heading twice.
+    """
+    label = _localized(item.get('category_label'))
+    return label or str(item.get('category') or '') or 'Khác'
+
+
+def _error(vi: str, en: str, status: int, **extra) -> JSONResponse:
+    body = {'ok': False, **extra, 'error': localefmt.chu(vi, en)}
+    return JSONResponse(body, status_code=status)
+
+
+def _vault():
+    # Imported on use: a broken pack_vault must only break the calls that need it.
+    import pack_vault
+
+    return pack_vault
+
+
+def _catalog_parts():
+    import core_off
+    import mcp_catalog
+
+    return core_off, mcp_catalog
 
 
 def _id_app_dang_cap() -> set:
-    """Id connector app đang THẬT SỰ cấp - đã trừ những cái người dùng gỡ đi.
+    """Connector ids the app itself provides right now, minus the ones the user removed.
 
-    Trừ phần đã gỡ mới đúng: gỡ xong thì id không còn bị chiếm, nên gói trong kho cấp đúng id
-    đó phải hiện ra và cài được. Không trừ thì người dùng gỡ một dịch vụ của app rồi không có
-    đường nào lấy lại bản của kho."""
+    Removed ones must not count: once the user removes a bundled service its id is free,
+    and a Store pack offering that same id has to show up and be installable, otherwise
+    there is no way back to the Store's version.
+    """
     try:
-        import core_off
-        import mcp_catalog
-        return set(mcp_catalog.tat_ca() or {}) - core_off.da_go("connectors")
+        removals, catalog = _catalog_parts()
+        return set(catalog.tat_ca() or {}) - removals.da_go('connectors')
     except Exception:
         return set()
 
 
-def _connector_cua_app() -> list:
-    """Connector ship theo app, đóng gói lại thành mục của kho.
+def _bundled_connector_card(cid: str, spec: dict, removed: set) -> dict:
+    # Launching a command is code-level trust even without a line of Python:
+    # `transport: stdio` makes Naota run `npx` with the server's whole environment.
+    runs_command = str(spec.get('transport') or 'http').lower() == 'stdio'
+    runs_command = runs_command or bool(spec.get('command'))
+    group = str(spec.get('category') or 'Khác')
+    return {
+        'id': cid,
+        'kind': 'connector',
+        'name': {'vi': spec.get('name', cid)},
+        'description': {'vi': spec.get('description', '')},
+        'version': '',
+        'author': {'name': 'Naota'},
+        'category': group,
+        'category_label': {'vi': group},
+        'nhom': group,
+        'tier': 'code' if runs_command else 'data',
+        'verified': True,
+        'icon': spec.get('icon', ''),
+        'installed': cid not in removed,
+        'installed_version': '',
+        'nguon': 'app',
+        'download': {'url': '', 'sha256': '', 'size': 0},
+    }
 
-    `tat_ca()` trả về catalog ĐẦY ĐỦ kể cả cái đã gỡ - đúng thứ cần ở đây, vì cái đã gỡ phải
-    hiện ra để bấm cài lại được. Cố ý KHÔNG lấy connector do gói cấp: gói đó đã là một mục
-    riêng trong kho rồi, liệt kê thêm connector của nó là đếm hai lần."""
+
+def _connector_cua_app() -> list:
+    """The connectors shipped with the app, shaped as Store cards.
+
+    `tat_ca()` returns the full catalog including removed entries, which is what we want:
+    a removed one must still show so it can be installed again. Connectors that come from
+    packs are left out on purpose; their pack already has its own card.
+    """
     try:
-        import core_off
-        import mcp_catalog
-        # Khoá là "connectors" số NHIỀU (`core_off.LOAI`). Gõ số ít thì `da_go` trả rỗng một
-        # cách hoàn toàn im lặng, và mọi connector mãi mãi hiện là "đã cài" - kể cả cái vừa gỡ.
-        da_go = core_off.da_go("connectors")
-        ra = []
-        for cid, c in (mcp_catalog.tat_ca() or {}).items():
-            # Chạy LỆNH thì là bậc code, dù không một dòng Python nào: `transport: stdio` khiến
-            # Naota chạy `npx` với toàn bộ biến môi trường của máy chủ.
-            code = str(c.get("transport") or "http").lower() == "stdio" or bool(c.get("command"))
-            nhom = str(c.get("category") or "Khác")
-            ra.append({
-                "id": cid, "kind": "connector",
-                "name": {"vi": c.get("name", cid)},
-                "description": {"vi": c.get("description", "")},
-                "version": "", "author": {"name": "Naota"},
-                "category": nhom, "category_label": {"vi": nhom}, "nhom": nhom,
-                "tier": "code" if code else "data",
-                "verified": True, "icon": c.get("icon", ""),
-                "installed": cid not in da_go, "installed_version": "",
-                "nguon": "app",
-                "download": {"url": "", "sha256": "", "size": 0},
-            })
-        return ra
-    except Exception as e:
-        # Kho vẫn phải vẽ được nếu chỗ này hỏng: mục tải từ kho không dính dáng gì tới catalog.
-        print(f"[packs] không gộp được connector của app vào kho: {e}", file=sys.stderr)
+        removals, catalog = _catalog_parts()
+        # The key is the plural "connectors" (`core_off.LOAI`). The singular silently
+        # returns nothing, and every connector would then look installed forever.
+        removed = removals.da_go('connectors')
+        entries = catalog.tat_ca() or {}
+        return [_bundled_connector_card(cid, spec, removed) for cid, spec in entries.items()]
+    except Exception as exc:
+        # The Store must still render: downloaded packs do not depend on this catalog.
+        print(f'[packs] không gộp được connector của app vào kho: {exc}', file=sys.stderr)
         return []
 
 
 def _gone_from_brain(pid: str, hang: dict, g: dict) -> bool:
-    """True when this installed pack is only brain items (no connector, no plugin) and none is left.
+    """True when an installed pack only placed brain items and none of them is left.
 
-    A pack with a connector or a plugin stays installed whatever happens in the brain: those live in the
-    pack folder and keep working."""
-    if (hang.get("connectors") or []) or (hang.get("plugins") or []):
-        return False
-    prov = g.get("provides") or {}
-    if (prov.get("connectors") or []) or (prov.get("plugins") or []):
-        return False
-    if not any(prov.get(k) for k in ("agents", "workflows", "skills")):
+    A pack with a connector or a plugin counts as installed regardless of the brain:
+    those live in the pack folder and keep working.
+    """
+    provides = g.get('provides') or {}
+    for source in (hang, provides):
+        if (source.get('connectors') or []) or (source.get('plugins') or []):
+            return False
+    if not any(provides.get(kind) for kind in _BRAIN_KINDS):
         return False
     try:
-        import pack_vault
-        return pack_vault.con_lai(pid)["present"] == 0
+        return _vault().con_lai(pid)['present'] == 0
     except Exception:
         return False
 
 
 def _items_brain(pid: str, brain: str) -> dict:
-    """pack_vault.brain_of for the brain the dashboard has open (`brain` as the dashboard sends it). Never raises:
-    a Store page must not fail over a label."""
+    """Where pack `pid` placed its items, seen from the brain the dashboard has open.
+
+    Never raises: a Store page must not break over a label.
+    """
     try:
-        import pack_vault
-        return pack_vault.brain_of(pid, _DEPS.brain_root(str(brain or "brain")) if brain else "")
-    except Exception:       # noqa: BLE001
-        return {"brain": "", "name": "", "present": 0, "here": 0, "other": False, "names": []}
+        root = _DEPS.brain_root(str(brain)) if brain else ''
+        return _vault().brain_of(pid, root)
+    except Exception:  # noqa: BLE001
+        return dict(_EMPTY_BRAIN_INFO, names=[])
 
 
 async def _agents_changed(root: str) -> None:
-    """Tell main that the assistant files of brain `root` changed. Never fails the install or uninstall it follows."""
-    if not root:
-        return
-    try:
-        res = _DEPS.agents_changed(root)
-        if inspect.isawaitable(res):
-            await res
-    except Exception as e:  # noqa: BLE001
-        print(f"[packs] agents_changed: {type(e).__name__}: {e}", file=sys.stderr)
+    """Tell main the assistants of brain folder `root` changed; never fails the caller."""
+    if root:
+        try:
+            pending = _DEPS.agents_changed(root)
+            if inspect.isawaitable(pending):
+                await pending
+        except Exception as exc:  # noqa: BLE001
+            print(f'[packs] agents_changed: {type(exc).__name__}: {exc}', file=sys.stderr)
 
 
 def _pack_brains(pid: str) -> list:
-    """The brain roots that hold items pack `pid` placed (one pack can be in several brains), [] when none."""
+    """Every brain folder holding items of pack `pid` (a pack can sit in several)."""
     try:
-        import pack_vault
-        return pack_vault.brains(pid)
+        return _vault().brains(pid)
     except Exception:  # noqa: BLE001
         return []
 
 
 def _tu_choi():
-    # A local install with no password has every other page open, yet no session can exist, so the
-    # Store stayed shut with nothing saying why (owner report 2026-11-17). `need_password` lets the page
-    # say a sign-in password must be set first and send the user to Account instead of "Sign in".
+    # With no password set, a local install leaves every other page open but no session
+    # can ever exist, so the Store used to stay shut without saying why. `need_password`
+    # lets the page ask for a password first and point to Account instead of "Sign in".
     no_password = not cfgmod.auth_enabled()
-    return JSONResponse({"ok": False, "need_password": no_password,
-                         "error": localefmt.chu("Naota Store cần mật khẩu đăng nhập. Đặt mật khẩu ở trang Tài khoản rồi đăng nhập.",
-                                                "Naota Store needs a sign-in password. Set one on the Account page, then sign in.")
-                         if no_password else
-                         localefmt.chu("Cần đăng nhập vào Naota để quản lý gói.",
-                                       "Sign in to Naota to manage packs.")},
-                        status_code=401)
+    if no_password:
+        message = localefmt.chu(
+            'Naota Store cần mật khẩu đăng nhập. Đặt mật khẩu ở trang Tài khoản rồi đăng nhập.',
+            'Naota Store needs a sign-in password. Set one on the Account page, then sign in.',
+        )
+    else:
+        message = localefmt.chu(
+            'Cần đăng nhập vào Naota để quản lý gói.',
+            'Sign in to Naota to manage packs.',
+        )
+    payload = {'ok': False, 'need_password': no_password, 'error': message}
+    return JSONResponse(payload, status_code=401)
 
 
-def _make_router() -> APIRouter:
+def _session_refusal(request: Request):
+    """None when the request has a real session, otherwise the 401 answer to send."""
+    return None if _DEPS.co_phien(request) else _tu_choi()
+
+
+def _ok_or(result: dict, status: int):
+    return result if result.get('ok') else JSONResponse(result, status_code=status)
+
+
+def _clean_source(raw):
+    """Keep only a short `kind` and `url` from the client-sent source note.
+
+    The note is just written into the install ledger to say where a pack came from;
+    nothing trusts it, so trimming is all it needs.
+    """
+    if not isinstance(raw, dict):
+        return None
+    if not raw:
+        return raw
+    return {'kind': str(raw.get('kind') or '')[:16], 'url': str(raw.get('url') or '')[:500]}
+
+
+def _decorate_store_card(card: dict, ledger: dict, brain: str, kept: dict | None = None) -> None:
+    """Fill in install state for one Store card, in place. `kept` holds the versions that ran before
+    each pack's last update (pack_rollback.all_previous)."""
+    entry = ledger.get(card['id'])
+    if not entry:
+        # A pack that changed id lists the old ids in `replaces`; a machine with the old
+        # id installed sees the new card as installed with an update available.
+        older = next((old for old in (card.get('replaces') or []) if old in ledger), '')
+        if older:
+            entry = ledger[older]
+            card['replaces_installed'] = older
+    card['installed'] = bool(entry)
+    card['installed_version'] = (entry or {}).get('version', '')
+    owner_id = card.get('replaces_installed') or card['id']
+    # The version that ran before the last update, when one is kept: "Back to <version>".
+    if entry and (kept or {}).get(owner_id):
+        card['previous_version'] = kept[owner_id].get('version') or ''
+    if entry and _gone_from_brain(owner_id, entry, card):
+        # Brain-only pack whose items were all deleted: offer Install again.
+        card['installed'] = False
+        card['removed_from_brain'] = True
+    elif entry:
+        # Installed, but its items sit in a brain other than the open one: say which,
+        # and offer to add them here as well.
+        where = _items_brain(owner_id, brain)
+        if where['other']:
+            card['items_brain'] = where['name']
+            card['add_to_brain'] = True
+    # Packs dropped into the folder by hand have no ledger entry and count as on.
+    card['enabled'] = bool(entry.get('enabled', True)) if entry else True
+    card['nguon'] = 'kho'
+    card['nhom'] = _group_label(card)
+
+
+def _build_router() -> APIRouter:
     router = APIRouter()
 
-    @router.get("/packs")
+    @router.get('/packs')
     async def packs_list(request: Request):
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
+        if denied := _session_refusal(request):
+            return denied
         import pack_rollback
-        return {"packs": packs.installed(), "dir": str(packs.PACKS_DIR),
-                "disabled": packs.tat_het(), "ledger": pack_install.doc_so(),
-                "previous": pack_rollback.all_previous(),
-                "max_mb": MAX_UPLOAD // 1024 // 1024}
 
-    @router.post("/packs/inspect")
+        return {
+            'packs': packs.installed(),
+            'dir': str(packs.PACKS_DIR),
+            'disabled': packs.tat_het(),
+            'ledger': pack_install.doc_so(),
+            'previous': pack_rollback.all_previous(),
+            'max_mb': _MAX_MB,
+        }
+
+    @router.post('/packs/inspect')
     async def packs_inspect(request: Request, file: UploadFile = File(...)):
-        """Soi tệp .zip rồi trả về đúng cái sắp xảy ra. Chưa đặt gì vào kho."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        # Đọc theo KHỐI và bỏ ngay khi vượt trần: `await file.read()` nạp cả tệp vào RAM rồi
-        # mới kiểm, tức một tệp 2GB làm hết bộ nhớ máy chủ trước khi tới được dòng kiểm.
-        khoi, tong = [], 0
-        while True:
-            b = await file.read(1 << 20)
-            if not b:
-                break
-            tong += len(b)
-            if tong > MAX_UPLOAD:
-                return JSONResponse({"ok": False, "stage": "verify",
-                                     "error": localefmt.chu(f"tệp quá lớn, trần {MAX_UPLOAD // 1024 // 1024}MB",
-                                                            f"file too large, limit {MAX_UPLOAD // 1024 // 1024}MB")},
-                                    status_code=413)
-            khoi.append(b)
-        return pack_install.soi(b"".join(khoi), (file.filename or "").strip())
+        """Look inside an uploaded .zip and report what installing it would do. Places nothing."""
+        if denied := _session_refusal(request):
+            return denied
+        # Read in 1 MB pieces and give up as soon as the limit is passed; reading the whole
+        # upload first would let a huge file fill the server's memory before any check.
+        pieces = []
+        received = 0
+        while chunk := await file.read(1 << 20):
+            received += len(chunk)
+            if received > MAX_UPLOAD:
+                return _error(
+                    f'tệp quá lớn, trần {_MAX_MB}MB',
+                    f'file too large, limit {_MAX_MB}MB',
+                    413,
+                    stage='verify',
+                )
+            pieces.append(chunk)
+        return pack_install.soi(b''.join(pieces), (file.filename or '').strip())
 
-    @router.post("/packs/install")
+    @router.post('/packs/install')
     async def packs_install(request: Request):
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
-        # `source` do client gửi lại nguyên văn từ kết quả soi, chỉ để GHI VÀO SỔ cho biết gói
-        # này đến từ đâu. Không có gì trong hệ thống tin vào nó, nên nó chỉ là ghi chú.
-        ng = d.get("source") if isinstance(d.get("source"), dict) else None
-        if ng:
-            ng = {"kind": str(ng.get("kind") or "")[:16], "url": str(ng.get("url") or "")[:500]}
-        # Brain ĐANG MỞ lúc bấm Cài. Agent/workflow/skill thuộc về một brain cụ thể (khác
-        # connector và plugin vốn dùng chung mọi brain), nên "cài vào tất cả" là áp đặt: người
-        # dùng có brain việc và brain cá nhân, và họ không muốn mọi thứ ở cả hai nơi.
-        root = _DEPS.brain_root(str(d.get("brain") or "brain"))
-        r = pack_install.cai(str(d.get("staging_id") or ""),
-                             str(d.get("consent_sha256") or ""),
-                             enable=bool(d.get("enable")), nguon=ng,
-                             brain_root=root)
-        if r.get("ok"):
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
+        source = _clean_source(body.get('source'))
+        # Agents, workflows and skills belong to one brain (unlike connectors and plugins,
+        # which every brain shares), so they go into the brain open when Install was
+        # pressed. People keep work and personal brains apart and want them that way.
+        root = _DEPS.brain_root(str(body.get('brain') or 'brain'))
+        result = pack_install.cai(
+            str(body.get('staging_id') or ''),
+            str(body.get('consent_sha256') or ''),
+            enable=bool(body.get('enable')),
+            nguon=source,
+            brain_root=root,
+        )
+        if result.get('ok'):
             _DEPS.lam_moi_hub()
-            # The pack's assistants are back in the brain: the Auto registry takes its own back at once, so nobody
-            # has to open the Partners page (or confirm 17 cards) before a team or a goal can use them again.
+            # Let the Auto registry take the pack's assistants back right away, so a team
+            # or goal can use them without anyone visiting the Partners page first.
             await _agents_changed(root)
-        return r if r.get("ok") else JSONResponse(r, status_code=400)
+        return _ok_or(result, 400)
 
-    @router.post("/packs/toggle")
+    @router.post('/packs/toggle')
     async def packs_toggle(request: Request):
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
-        r = pack_install.dat_bat_tat(str(d.get("id") or ""), bool(d.get("enabled")))
-        if r.get("ok"):
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
+        result = pack_install.dat_bat_tat(str(body.get('id') or ''), bool(body.get('enabled')))
+        if result.get('ok'):
             _DEPS.lam_moi_hub()
-        return r if r.get("ok") else JSONResponse(r, status_code=400)
+        return _ok_or(result, 400)
 
-    @router.post("/packs/restore-previous")
+    @router.post('/packs/restore-previous')
     async def packs_restore_previous(request: Request):
         """Swap a pack with the version that ran before its last update (pack_rollback). Pressed
         again, it goes forward to the newer version."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
         import pack_rollback
-        r = await asyncio.to_thread(pack_rollback.restore, str(d.get("id") or ""))
-        if r.get("ok"):
+
+        result = await asyncio.to_thread(pack_rollback.restore, str(body.get('id') or ''))
+        if result.get('ok'):
             _DEPS.lam_moi_hub()
-        return r if r.get("ok") else JSONResponse(r, status_code=409)
+        return _ok_or(result, 409)
 
-    @router.post("/packs/add-to-brain")
+    @router.post('/packs/add-to-brain')
     async def packs_add_to_brain(request: Request):
-        """Put an installed pack's assistants, workflows and skills into the brain open now (16/11/2026).
+        """Copy an installed pack's assistants, workflows and skills into the open brain.
 
-        The pack is already on the machine (checked and consented to when it was installed), so this copies from its
-        folder and downloads nothing. The same rules as an install apply: the user's own files are never
-        overwritten, a name clash puts the pack's copy in under a free name."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
-        pid = str(d.get("id") or "").strip()
-        thu_muc = packs.PACKS_DIR / pid
-        if (not packs._ID_RE.match(pid) or pid not in pack_install.doc_so() or not thu_muc.is_dir()
-                or packs.PACKS_DIR.resolve() not in thu_muc.resolve().parents):
-            return JSONResponse({"ok": False, "error": localefmt.chu("Gói này chưa được cài trên máy.",
-                                                                 "This pack is not installed on this machine.")},
-                                status_code=404)
-        root = _DEPS.brain_root(str(d.get("brain") or "brain"))
-        import pack_vault
-        bao = await asyncio.to_thread(pack_vault.cai, pid, thu_muc, root)
-        if not any(bao.get(k) for k in ("them", "cap_nhat", "doi_ten")):
-            loi = "; ".join(bao.get("loi") or []) or localefmt.chu(
-                "Gói không có trợ lý, quy trình hay skill nào để đặt vào brain này.",
-                "The pack has no assistants, workflows or skills to put in this brain.")
-            return JSONResponse({"ok": False, "error": loi, "vault": bao}, status_code=400)
-        _DEPS.lam_moi_hub()
-        await _agents_changed(root)
-        return {"ok": True, "vault": bao}
+        The pack is already on this machine (checked and agreed to at install time), so
+        this copies from its folder and downloads nothing. Install rules still apply: the
+        user's own files are never overwritten, and a name clash gets a free name instead.
+        """
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
+        pid = str(body.get('id') or '').strip()
+        pack_dir = packs.PACKS_DIR / pid
+        installed_here = (
+            packs._ID_RE.match(pid)
+            and pid in pack_install.doc_so()
+            and pack_dir.is_dir()
+            and packs.PACKS_DIR.resolve() in pack_dir.resolve().parents
+        )
+        if not installed_here:
+            return _error(
+                'Gói này chưa được cài trên máy.',
+                'This pack is not installed on this machine.',
+                404,
+            )
+        root = _DEPS.brain_root(str(body.get('brain') or 'brain'))
+        place = _vault().cai
+        report = await asyncio.to_thread(place, pid, pack_dir, root)
+        if any(report.get(key) for key in ('them', 'cap_nhat', 'doi_ten')):
+            _DEPS.lam_moi_hub()
+            await _agents_changed(root)
+            return {'ok': True, 'vault': report}
+        reason = '; '.join(report.get('loi') or []) or localefmt.chu(
+            'Gói không có trợ lý, quy trình hay skill nào để đặt vào brain này.',
+            'The pack has no assistants, workflows or skills to put in this brain.',
+        )
+        return JSONResponse({'ok': False, 'error': reason, 'vault': report}, status_code=400)
 
-    @router.get("/packs/uninstall-plan")
-    async def packs_uninstall_plan(request: Request, id: str = "", brain: str = ""):
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        plan = pack_install.ke_hoach_go(id.strip())
-        # The items sit in the brain that was open at install time. Name it, and say when that is not the
-        # brain open now, so nobody removes assistants from a brain they are not looking at without being told.
-        # Since 16/11/2026 a pack can be in several brains: uninstalling it clears all of them, so name them all.
-        if isinstance(plan, dict) and plan.get("ok") and isinstance(plan.get("vault"), dict):
-            w = _items_brain(id.strip(), brain)
-            plan["vault"]["brain_name"] = ", ".join(w.get("names") or []) or w["name"]
-            plan["vault"]["other_brain"] = bool(brain) and len(w.get("names") or []) > (1 if w.get("here") else 0)
+    @router.get('/packs/uninstall-plan')
+    async def packs_uninstall_plan(request: Request, id: str = '', brain: str = ''):
+        if denied := _session_refusal(request):
+            return denied
+        pid = id.strip()
+        plan = pack_install.ke_hoach_go(pid)
+        # Name every brain holding the pack's items (uninstalling clears them all), and flag
+        # when one of them is not the brain open now, so nobody loses assistants unawares.
+        if isinstance(plan, dict) and plan.get('ok') and isinstance(plan.get('vault'), dict):
+            where = _items_brain(pid, brain)
+            names = where.get('names') or []
+            vault = plan['vault']
+            vault['brain_name'] = ', '.join(names) or where['name']
+            vault['other_brain'] = bool(brain) and len(names) > (1 if where.get('here') else 0)
         return plan
 
-    @router.post("/packs/uninstall")
+    @router.post('/packs/uninstall')
     async def packs_uninstall(request: Request):
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
-        # BEFORE the files go: the registry records that these assistants are this pack's own (their origin), which
-        # is what lets it take them back without asking when the pack is installed again. AFTER: it sees them gone.
-        roots = _pack_brains(str(d.get("id") or "").strip())
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
+        raw_id = str(body.get('id') or '')
+        # Sync before the files go, so the registry records these assistants as the pack's
+        # own (that lets a reinstall take them back silently), and again afterwards.
+        roots = _pack_brains(raw_id.strip())
         for root in roots:
             await _agents_changed(root)
-        r = await pack_install.go(str(d.get("id") or ""),
-                                  purge_data=bool(d.get("purge_data")),
-                                  purge_audit=bool(d.get("purge_audit")))
-        if r.get("ok"):
+        result = await pack_install.go(
+            raw_id,
+            purge_data=bool(body.get('purge_data')),
+            purge_audit=bool(body.get('purge_audit')),
+        )
+        if result.get('ok'):
             _DEPS.lam_moi_hub()
             for root in roots:
                 await _agents_changed(root)
-        return r if r.get("ok") else JSONResponse(r, status_code=409)
+        return _ok_or(result, 409)
 
-    @router.get("/packs/store")
-    async def packs_store_list(request: Request, refresh: int = 0, brain: str = ""):
-        """Danh mục gói trong kho. Fetch ở PHÍA SERVER, không ở trình duyệt.
+    @router.get('/packs/store')
+    async def packs_store_list(request: Request, refresh: int = 0, brain: str = ''):
+        """The Store catalog, fetched by the server rather than the browser.
 
-        Ba lý do: chốt SSRF nằm ở server nên đường tải phải đi qua đó mới được gác; trình
-        duyệt sẽ vướng CORS với phần lớn nơi đặt tệp; và nếu về sau có kho riêng cần token thì
-        token không bao giờ nên rơi vào JavaScript."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await packs_store.lay(lam_moi=bool(refresh))
-        # Dịch vụ mà APP đang cấp. Gói trong kho cấp đúng id đó thì BỎ thẻ của kho đi: `packs.py`
-        # từ chối cài một connector trùng id với kho gốc (một gói ship `id: pancake-pos` kèm
-        # url khác sẽ âm thầm bẻ hướng một kết nối đang đăng nhập thật), nên thẻ đó bấm cũng
-        # không cài được. Hiện hai thẻ cho cùng một dịch vụ, một cái vô dụng, là tệ hơn hẳn.
-        #
-        # Người dùng gỡ dịch vụ của app đi thì id thôi bị chiếm, thẻ của kho hiện ra và cài
-        # được - đó chính là đường di trú dần từ app sang kho.
+        The SSRF guard lives on the server, most file hosts would hit CORS from a browser,
+        and a private store that needs a token must never put that token in JavaScript.
+        """
+        if denied := _session_refusal(request):
+            return denied
+        catalog = await packs_store.lay(lam_moi=bool(refresh))
+
+        # Hide Store cards for a connector id the app already provides: `packs.py` refuses
+        # a pack connector that reuses a bundled id (it could quietly redirect a live,
+        # signed-in connection), so such a card could never install anyway. Once the user
+        # removes the bundled service the id frees up and the Store card appears; that is
+        # the gradual path from bundled connectors to Store packs.
         app_dang_cap = _id_app_dang_cap()
-        d["packs"] = [g for g in (d.get("packs") or [])
-                      if not (set((g.get("provides") or {}).get("connectors") or [])
-                              & app_dang_cap)]
-        # Gói nào đã cài rồi thì đánh dấu, để lưới hiện "Đã cài" thay vì mời cài lại.
-        da_cai = pack_install.doc_so()
-        # gói đổi mã khai `replaces`. Thẻ của mã cũ thôi hiện (gói mới đứng thay), và máy
-        # đang cài mã cũ thấy thẻ mới ở trạng thái "đã cài, có bản mới": bấm cập nhật là trình cài
-        # chuyển dữ liệu sang mã mới (pack_install._thay_the).
-        bi_thay = {o for g in d.get("packs") or [] for o in (g.get("replaces") or [])}
-        d["packs"] = [g for g in d.get("packs") or [] if g["id"] not in bi_thay]
+        visible = []
+        for card in catalog.get('packs') or []:
+            offered = set((card.get('provides') or {}).get('connectors') or [])
+            if not offered & app_dang_cap:
+                visible.append(card)
+
+        ledger = pack_install.doc_so()
+        # A card listed in another card's `replaces` is superseded and no longer shown.
+        replaced_ids = {old for card in visible for old in (card.get('replaces') or [])}
+        catalog['packs'] = [card for card in visible if card['id'] not in replaced_ids]
         import pack_rollback
+
         kept = pack_rollback.all_previous()
-        for g in d.get("packs") or []:
-            hang = da_cai.get(g["id"])
-            if not hang:
-                cu = next((o for o in (g.get("replaces") or []) if o in da_cai), "")
-                if cu:
-                    hang = da_cai[cu]
-                    g["replaces_installed"] = cu
-            g["installed"] = bool(hang)
-            g["installed_version"] = (hang or {}).get("version", "")
-            # The version that ran before the last update, when one is kept: "Back to <version>".
-            if hang and kept.get(g.get("replaces_installed") or g["id"]):
-                g["previous_version"] = kept[g.get("replaces_installed") or g["id"]].get("version") or ""
-            # a pack that only brings agents/workflows/skills, whose items the
-            # user deleted from the app, kept saying "Installed" with only an Uninstall button. Nothing of
-            # it is left in the brain, so it is not installed: the card offers Install again.
-            if hang and _gone_from_brain(g.get("replaces_installed") or g["id"], hang, g):
-                g["installed"] = False
-                g["removed_from_brain"] = True
-            elif hang:
-                # Installed for the machine, but its assistants and skills are in another brain than the
-                # one open now. The card says which, and (16/11/2026) offers to install it in this brain too.
-                w = _items_brain(g.get("replaces_installed") or g["id"], brain)
-                if w["other"]:
-                    g["items_brain"] = w["name"]
-                    g["add_to_brain"] = True
-            # Thẻ cần biết gói đang bật hay tắt để vẽ đúng nút. Gói thả tay vào thư mục (không
-            # có hàng trong sổ) mặc định là BẬT - người vận hành đã tự đặt nó vào rồi.
-            g["enabled"] = bool(hang.get("enabled", True)) if hang else True
-            g["nguon"] = "kho"
-            g["nhom"] = _nhom(g)
-        # Connector đi kèm app cũng hiện TRONG kho, đánh dấu sẵn là đã cài. Người dùng không
-        # phân biệt "thứ ship theo app" với "thứ tải từ kho" - họ chỉ muốn một chỗ để nhìn xem
-        # Naota nối được với cái gì. Trộn vào đây thì lưới Kết nối của kho có đủ mặt hàng ngay
-        # từ ngày đầu, thay vì trống trơn cho tới khi ai đó phát hành gói connector.
-        #
-        # Chúng KHÔNG tải về từ đâu cả (`download.url` rỗng), và gỡ chúng đi qua `core_off`
-        # chứ không qua trình gỡ gói - nên phải có `nguon` để giao diện biết bấm nút nào.
-        (d.setdefault("packs", [])).extend(_connector_cua_app())
-        return d
+        for card in catalog['packs']:
+            _decorate_store_card(card, ledger, brain, kept)
 
-    @router.post("/packs/install-url")
+        # Bundled connectors appear in the Store too, marked installed. Users do not care
+        # whether something shipped with the app or came from the Store; they want one
+        # place to see what Naota connects to. They download from nowhere (empty
+        # `download.url`) and are removed through `core_off`, not the pack uninstaller,
+        # which is why each card carries `nguon`.
+        catalog.setdefault('packs', []).extend(_connector_cua_app())
+        return catalog
+
+    @router.post('/packs/install-url')
     async def packs_install_url(request: Request):
-        """Tải một gói từ địa chỉ rồi SOI như tệp tải lên. Chưa cài gì cả.
+        """Download a pack from an address and inspect it like an upload. Installs nothing.
 
-        Cố ý dừng ở bước soi: đường từ kho về máy không được phép ngắn hơn đường từ tệp. Cùng
-        một màn hình xác nhận, cùng một chốt dấu vân tay - chỉ khác chỗ lấy byte."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
+        Stopping at inspection is deliberate: a pack from the Store must take the same
+        road as one from a file, with the same confirmation screen and fingerprint lock.
+        """
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
         try:
-            url = packs_fetch.url_zip_github(str(d.get("url") or ""))
-            du_lieu = await packs_fetch.tai(url)
-        except packs_fetch.LoiTai as e:
-            return JSONResponse({"ok": False, "stage": "download", "error": str(e)},
-                                status_code=400)
-        r = pack_install.soi(du_lieu, url.rsplit("/", 1)[-1] or "goi.zip")
-        # Kho khai sẵn dấu vân tay thì đối chiếu NGAY: một tệp khác cái kho nói là dấu hiệu
-        # đường tải bị chen ngang, và đó là lúc phải dừng chứ không phải lúc hỏi người dùng.
-        mong = str(d.get("expect_sha256") or "").strip()
-        if mong and r.get("ok") and r.get("sha256") != mong:
-            return JSONResponse(
-                {"ok": False, "stage": "verify",
-                 "error": localefmt.chu("Tệp tải về không khớp dấu vân tay mà kho công bố. Đã dừng.",
-                                         "The downloaded file does not match the fingerprint the store published. Stopped.")},
-                status_code=400)
-        r["source"] = {"kind": "url", "url": url}
-        return r if r.get("ok") else JSONResponse(r, status_code=400)
+            url = packs_fetch.url_zip_github(str(body.get('url') or ''))
+            payload = await packs_fetch.tai(url)
+        except packs_fetch.LoiTai as exc:
+            failure = {'ok': False, 'stage': 'download', 'error': str(exc)}
+            return JSONResponse(failure, status_code=400)
+        result = pack_install.soi(payload, url.rsplit('/', 1)[-1] or 'goi.zip')
+        # When the Store published a fingerprint, compare at once: a different file means
+        # the download was tampered with, which is a reason to stop, not a question to ask.
+        expected = str(body.get('expect_sha256') or '').strip()
+        if expected and result.get('ok') and result.get('sha256') != expected:
+            return _error(
+                'Tệp tải về không khớp dấu vân tay mà kho công bố. Đã dừng.',
+                'The downloaded file does not match the fingerprint the store published. Stopped.',
+                400,
+                stage='verify',
+            )
+        result['source'] = {'kind': 'url', 'url': url}
+        return _ok_or(result, 400)
 
-    @router.get("/packs/token")
+    @router.get('/packs/token')
     async def packs_token_list(request: Request):
-        """Danh sách host đã lưu token. KHÔNG bao giờ trả giá trị token."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        kho = (cfgmod.read_settings().get("packs") or {}).get("tokens") or {}
-        return {"hosts": sorted(kho)}
+        """Hosts that have a saved token. The token values themselves are never returned."""
+        if denied := _session_refusal(request):
+            return denied
+        tokens = (cfgmod.read_settings().get('packs') or {}).get('tokens') or {}
+        return {'hosts': sorted(tokens)}
 
-    @router.post("/packs/token")
+    @router.post('/packs/token')
     async def packs_token_set(request: Request):
-        """Lưu hoặc xoá token cho một host. Token được mã hoá khi ghi xuống đĩa."""
-        if not _DEPS.co_phien(request):
-            return _tu_choi()
-        d = await request.json()
-        host = str(d.get("host") or "").strip().lower()
-        if not host or "/" in host or " " in host:
-            return JSONResponse({"ok": False, "error": localefmt.chu("Tên máy không hợp lệ", "Invalid host name")}, status_code=400)
-        tk = str(d.get("token") or "").strip()
-        cfg = cfgmod.read_settings()
-        kho = dict((cfg.get("packs") or {}).get("tokens") or {})
-        if tk:
-            kho[host] = tk
+        """Save or clear the token for one host; settings encrypt it on disk."""
+        if denied := _session_refusal(request):
+            return denied
+        body = await request.json()
+        host = str(body.get('host') or '').strip().lower()
+        if not host or '/' in host or ' ' in host:
+            return _error('Tên máy không hợp lệ', 'Invalid host name', 400)
+        value = str(body.get('token') or '').strip()
+        settings = cfgmod.read_settings()
+        saved = dict((settings.get('packs') or {}).get('tokens') or {})
+        if value:
+            saved[host] = value
         else:
-            kho.pop(host, None)
-        cfg.setdefault("packs", {})["tokens"] = kho
-        cfgmod.write_settings(cfg)
-        return {"ok": True, "hosts": sorted(kho)}
+            saved.pop(host, None)
+        settings.setdefault('packs', {})['tokens'] = saved
+        cfgmod.write_settings(settings)
+        return {'ok': True, 'hosts': sorted(saved)}
 
-    @router.get("/packs/{pid}/asset/{duong:path}")
+    @router.get('/packs/{pid}/asset/{duong:path}')
     async def packs_asset(pid: str, duong: str):
-        """Ảnh của gói. KHÔNG đòi phiên: nó đi vào thẻ <img> của trang Kết nối như mọi logo
-        khác, và nội dung là thứ chính người dùng vừa cài. Bù lại thì chặt về KIỂU tệp."""
-        f = packs.asset_path(pid, duong)
-        if f is None or f.suffix.lower() not in ANH:
-            return JSONResponse({"error": "not found"}, status_code=404)
-        return FileResponse(str(f), media_type=ANH[f.suffix.lower()], headers={
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-            "Cache-Control": "public, max-age=300",
-        })
+        """A pack's image. No session needed: it goes into <img> tags like any other logo
+        and comes from a pack the user installed. In return the file type is strict."""
+        target = packs.asset_path(pid, duong)
+        kind = _IMAGE_TYPES.get(target.suffix.lower()) if target is not None else None
+        if kind is None:
+            return JSONResponse({'error': 'not found'}, status_code=404)
+        return FileResponse(
+            str(target),
+            media_type=kind,
+            headers={
+                'X-Content-Type-Options': 'nosniff',
+                'Content-Security-Policy': "default-src 'none'; sandbox",
+                'Cache-Control': 'public, max-age=300',
+            },
+        )
 
     return router
 
 
 def register(app, deps: PacksDeps):
-    """Gắn router vào app. Gọi ĐÚNG vị trí dòng cũ trong main.py - xem routes/__init__.py."""
+    """Attach the router. Must be called at its fixed spot in main.py, see routes/__init__.py."""
     global _DEPS
     _DEPS = deps
-    router = _make_router()
-    app.include_router(router)
-    return router
+    built = _build_router()
+    app.include_router(built)
+    return built

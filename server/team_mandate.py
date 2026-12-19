@@ -1,36 +1,38 @@
-"""Department mandate of a Team and opportunity detection from granted sources.
+"""A Team's department mandate, and the opportunities it spots in the sources it was granted.
 
-Design: team-duyet-muc-tieu-nghiem-thu, part 2.
+Design note: team-duyet-muc-tieu-nghiem-thu, part 2.
 
-A team can carry ONE mandate, set only by the owner (HTTP routes in team_api, never a NAOTA_TEAM directive):
+Only the owner writes a mandate (team_api HTTP routes; a NAOTA_TEAM directive can never set one). A team has at most
+one, made of:
 
-    outcome        what the department is for ("Giữ trang bán hàng chạy và đúng giá")
-    metrics        how the owner judges it (lines of text, shown to members)
-    sources        what the team may watch, each a granted reference:
-                     folder:<path inside the brain>   files (mtime, size) of that folder
-                     kanban                            failed or blocked Kanban jobs of the brain
-                     mcp:<connection id>               health of one connection (missing = shown, never invented)
-                     test:<check command>              exit code of a command the OWNER wrote (run_command at `auto`:
-                                                      it can run code such as pytest; a timeout counts as failing)
-    scope          the boundary of what the team may take on
-    budget         observations per day, jobs the mandate may open per day
-    cadence_min    how often the sources are observed
-    autonomy       per opportunity kind: `act` (open the job), `approve` (open it waiting for the owner's approval card),
-                   `propose` (a card in the chat, the owner decides), anything else is only watched
-    stop           {"max_open_jobs": N}: above it nothing new is opened, only proposed
+    outcome        what the department exists for, in the owner's words
+    metrics        lines of text saying how the owner judges it (shown to members)
+    sources        what the team may look at, each one a granted reference:
+                     folder:<path inside the brain>   the files of that folder (size and mtime)
+                     kanban                            Kanban jobs of the brain that failed or got blocked
+                     mcp:<connection id>               whether that connection is healthy (absent = reported, never guessed)
+                     test:<check command>              exit code of a command written by the OWNER (it runs at the `auto`
+                                                      level, so it may run code such as pytest; a timeout is a failure)
+    scope          the edge of what the team may pick up
+    budget         observations per day, and jobs per day the mandate may open
+    cadence_min    minutes between two looks at the sources
+    autonomy       per opportunity kind: `act` opens the job, `approve` opens it behind an approval card, `propose` puts a
+                   card in the chat for the owner; a kind in no list is only watched
+    stop           {"max_open_jobs": N}: past N open jobs, new ones are proposed instead of opened
 
-Status: off (no row or switched off) | active | paused | revoked. An existing team has no mandate, so nothing changes for
-it until the owner writes one. Every edit is a new version (history kept); revoking cancels the mandate's jobs that have
-not started and closes its open opportunities and requests.
+Status is off (no row, or switched off), active, paused or revoked. Teams without a mandate behave exactly as before.
+Each edit stores a new version and keeps the old ones; revoking cancels the mandate's jobs that have not started and
+closes its pending opportunities and approval requests.
 
-Observation is code only (no model): each granted source is read, the observation is stored with its version key, and
-a change from the previous observation of the same source becomes an opportunity carrying the source, the reference,
-the data version, the reason tied to the outcome and the expected benefit. A source that cannot be read is recorded as
-missing and shown; no opportunity is made up for it. Opportunities are deduplicated by (team, source, ref, version), a
-rejected one never reopens until the data version changes, each (source, ref) has a cooldown, and an opportunity left
-open expires. The decision none | watch | propose | ask | enqueue follows the autonomy table, the budget and the stop
-rule; a job the mandate opens carries the trace mandate@version -> observation -> opportunity in its source reference
-and intent, and its approval (if any) goes through the approval gate like any other.
+Watching uses no model. Every granted source is read and the reading is stored with a version key; when the key moves
+compared with the previous reading of the same source, that change becomes an opportunity which carries the source,
+the reference, the data version, why it matters to the outcome and what it should bring. An unreadable source is
+stored as missing and shown, and never produces an opportunity. Opportunities are unique per (team, source, ref,
+version): a rejected one stays closed until the data moves again. Each (source, ref) rests for a cooldown after it
+produced one, and an opportunity nobody acts on expires. The decision (none, watch, propose, ask, enqueue) comes from
+the autonomy table, the budget and the stop rule. A job opened by the mandate records the chain mandate@version ->
+observation -> opportunity in its source reference and in its brief, and any approval it needs goes through the same
+approval gate as every other job.
 """
 
 from __future__ import annotations
@@ -40,9 +42,10 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -71,316 +74,449 @@ KIND_BENEFIT = {
     'connection_down': 'khôi phục nguồn dữ liệu của nhóm',
 }
 
+# Autonomy levels from the most to the least free, with the decision each one asks for.
+_LEVEL_DECISION = (('act', 'enqueue'), ('approve', 'ask'), ('propose', 'propose'))
+# Columns stored as JSON on a mandate row, with the value an empty column stands for.
+_MANDATE_JSON_COLUMNS = {
+    'metrics': '[]',
+    'sources': '[]',
+    'budget': '{}',
+    'autonomy': '{}',
+    'stop': '{}',
+}
+_EDITABLE_OPP_FIELDS = frozenset(
+    {'decision', 'status', 'task_id', 'approval_id', 'message_id', 'decided_by'}
+)
+_VIEW_FIELDS = (
+    'opp_id',
+    'team_id',
+    'mandate_version',
+    'source',
+    'ref',
+    'version_key',
+    'kind',
+    'reason',
+    'benefit',
+    'evidence',
+    'decision',
+    'status',
+    'task_id',
+    'approval_id',
+    'created_at',
+    'expires_at',
+    'decided_by',
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS team_mandates(
-  team_id TEXT PRIMARY KEY, version INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'off',
-  outcome TEXT NOT NULL DEFAULT '', metrics_json TEXT NOT NULL DEFAULT '[]', sources_json TEXT NOT NULL DEFAULT '[]',
-  scope TEXT NOT NULL DEFAULT '', budget_json TEXT NOT NULL DEFAULT '{}', cadence_min INTEGER NOT NULL DEFAULT 60,
-  autonomy_json TEXT NOT NULL DEFAULT '{}', stop_json TEXT NOT NULL DEFAULT '{}', updated_by TEXT NOT NULL DEFAULT '',
-  created_at REAL NOT NULL, updated_at REAL NOT NULL, last_observed_at REAL);
+  team_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'off',
+  outcome TEXT NOT NULL DEFAULT '',
+  metrics_json TEXT NOT NULL DEFAULT '[]',
+  sources_json TEXT NOT NULL DEFAULT '[]',
+  scope TEXT NOT NULL DEFAULT '',
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  cadence_min INTEGER NOT NULL DEFAULT 60,
+  autonomy_json TEXT NOT NULL DEFAULT '{}',
+  stop_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  last_observed_at REAL
+);
 CREATE TABLE IF NOT EXISTS team_mandate_versions(
-  team_id TEXT NOT NULL, version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, by TEXT NOT NULL DEFAULT '',
-  at REAL NOT NULL, PRIMARY KEY(team_id, version));
+  team_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  snapshot_json TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  at REAL NOT NULL,
+  PRIMARY KEY(team_id, version)
+);
 CREATE TABLE IF NOT EXISTS team_mandate_events(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, kind TEXT NOT NULL, by TEXT NOT NULL DEFAULT '',
-  detail_json TEXT NOT NULL DEFAULT '{}', at REAL NOT NULL);
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS team_mandate_events_team ON team_mandate_events(team_id, id);
 CREATE TABLE IF NOT EXISTS mandate_observations(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, mandate_version INTEGER NOT NULL, source TEXT NOT NULL,
-  ref TEXT NOT NULL, version_key TEXT NOT NULL, ok INTEGER NOT NULL, summary_json TEXT NOT NULL DEFAULT '{}',
-  observed_at REAL NOT NULL);
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_id TEXT NOT NULL,
+  mandate_version INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  version_key TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  observed_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS mandate_observations_src ON mandate_observations(team_id, source, ref, id);
 CREATE INDEX IF NOT EXISTS mandate_observations_day ON mandate_observations(team_id, observed_at);
 CREATE TABLE IF NOT EXISTS mandate_opportunities(
-  opp_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, mandate_version INTEGER NOT NULL, source TEXT NOT NULL,
-  ref TEXT NOT NULL, version_key TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, benefit TEXT NOT NULL,
-  evidence_json TEXT NOT NULL DEFAULT '[]', observation_id INTEGER, decision TEXT NOT NULL DEFAULT 'none',
-  status TEXT NOT NULL DEFAULT 'open', task_id TEXT, approval_id TEXT, message_id INTEGER,
-  created_at REAL NOT NULL, updated_at REAL NOT NULL, expires_at REAL NOT NULL, decided_by TEXT NOT NULL DEFAULT '',
-  UNIQUE(team_id, source, ref, version_key));
+  opp_id TEXT PRIMARY KEY,
+  team_id TEXT NOT NULL,
+  mandate_version INTEGER NOT NULL,
+  source TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  version_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  benefit TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  observation_id INTEGER,
+  decision TEXT NOT NULL DEFAULT 'none',
+  status TEXT NOT NULL DEFAULT 'open',
+  task_id TEXT,
+  approval_id TEXT,
+  message_id INTEGER,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  decided_by TEXT NOT NULL DEFAULT '',
+  UNIQUE(team_id, source, ref, version_key)
+);
 CREATE INDEX IF NOT EXISTS mandate_opps_team ON mandate_opportunities(team_id, status, created_at);
 """
 
 
-def _j(v: Any) -> str:
-    return json.dumps(v, ensure_ascii=False, sort_keys=True)
+def _dumps(value: Any) -> str:
+    """Stable JSON: sorted keys, so equal data always hashes and compares the same."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _clip(v: Any, n: int = TEXT_MAX) -> str:
-    return str(v or '').strip()[:n]
+def _trim(value: Any, limit: int = TEXT_MAX) -> str:
+    return str(value or '').strip()[:limit]
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_dumps(value).encode('utf-8')).hexdigest()[:24]
+
+
+def _placeholders(count: int) -> str:
+    return ','.join('?' * count)
 
 
 class MandateError(ValueError):
     pass
 
 
-# One lock per team for everything that changes what a mandate may do (status, revoke) and everything that acts on it
-# (opening a job, an owner's accept). Review: a revoke during a long observation must stop what follows.
-_TEAM_LOCKS: dict = {}
-_TEAM_LOCKS_GUARD = threading.Lock()
+# Everything that changes what a mandate may do (status, revoke) and everything that acts in its name (opening a job,
+# the owner accepting a card) takes the team's lock, so a revoke that lands during a long observation pass stops
+# whatever that pass would have done next.
+_locks_by_team: dict = {}
+_locks_guard = threading.Lock()
 
 
 def team_lock(team_id: str) -> threading.RLock:
-    with _TEAM_LOCKS_GUARD:
-        lk = _TEAM_LOCKS.get(team_id)
-        if lk is None:
-            lk = _TEAM_LOCKS[team_id] = threading.RLock()
-        return lk
+    with _locks_guard:
+        return _locks_by_team.setdefault(team_id, threading.RLock())
 
 
 def parse_source(raw: Any) -> Optional[dict]:
-    """`folder:<rel>`, `kanban`, `mcp:<id>`, `test:<cmd>` -> {"type", "ref", "raw"}; None when not a granted source."""
-    s = str(raw or '').strip()
-    if not s:
+    """Read a granted source ("folder:<rel>", "kanban", "mcp:<id>", "test:<cmd>") into {type, ref, raw}.
+
+    None means it is not something a mandate may be granted."""
+    text = str(raw or '').strip()
+    if not text:
         return None
-    typ, _, ref = s.partition(':')
-    typ = typ.strip().lower()
-    ref = ref.strip()
-    if typ not in SOURCE_TYPES:
+    head, _, tail = text.partition(':')
+    kind = head.strip().lower()
+    ref = tail.strip()
+    if kind not in SOURCE_TYPES:
         return None
-    if typ == 'kanban':
+    if kind == 'kanban':
         return {'type': 'kanban', 'ref': 'kanban', 'raw': 'kanban'}
     if not ref:
         return None
-    if typ == 'folder':
-        p = Path(ref)
-        if p.is_absolute() or '..' in p.parts:
+    if kind == 'folder':
+        rel = Path(ref)
+        # Only a relative path that stays inside the brain.
+        if rel.is_absolute() or '..' in rel.parts:
             return None
-    return {'type': typ, 'ref': ref[:400], 'raw': f'{typ}:{ref[:400]}'}
+    short = ref[:400]
+    return {'type': kind, 'ref': short, 'raw': kind + ':' + short}
+
+
+def _clean_sources(given: Any) -> list:
+    parsed, rejected = [], []
+    for raw in (given or [])[:20]:
+        source = parse_source(raw)
+        if source is None:
+            rejected.append(str(raw)[:80])
+            continue
+        if all(seen['raw'] != source['raw'] for seen in parsed):
+            parsed.append(source)
+    if rejected:
+        raise MandateError('nguồn không hợp lệ: ' + ', '.join(rejected))
+    if not parsed:
+        raise MandateError('cần ít nhất một nguồn được giao')
+    return [source['raw'] for source in parsed]
+
+
+def _clean_budget(given: Any) -> dict:
+    budget = dict(DEFAULT_BUDGET)
+    for name in DEFAULT_BUDGET:
+        if name not in (given or {}):
+            continue
+        try:
+            budget[name] = min(1000, max(0, int(given[name])))
+        except (TypeError, ValueError):
+            raise MandateError(f'ngân sách {name} phải là số')
+    return budget
+
+
+def _clean_autonomy(given: Any) -> dict:
+    """Keep known kinds only, and put each kind at one level: the first (freest) level that lists it."""
+    placed: set = set()
+    autonomy = {}
+    wanted = {
+        level: [k for k in (given.get(level) or []) if k in KINDS] for level, _ in _LEVEL_DECISION
+    }
+    for level, _ in _LEVEL_DECISION:
+        kept = []
+        for kind in wanted[level]:
+            if kind not in placed:
+                placed.add(kind)
+                kept.append(kind)
+        autonomy[level] = kept
+    return autonomy
 
 
 def clean(body: dict) -> dict:
-    """Validate an owner's mandate. Raises MandateError with a reason a person can act on."""
-    outcome = _clip(body.get('outcome'), 1000)
+    """Check an owner's mandate and return it normalised; MandateError says what to fix."""
+    outcome = _trim(body.get('outcome'), 1000)
     if not outcome:
         raise MandateError('thiếu mục tiêu (outcome)')
-    metrics = [_clip(m, 300) for m in (body.get('metrics') or []) if str(m or '').strip()][:12]
-    sources, bad = [], []
-    for raw in (body.get('sources') or [])[:20]:
-        got = parse_source(raw)
-        if got is None:
-            bad.append(str(raw)[:80])
-        elif got['raw'] not in [x['raw'] for x in sources]:
-            sources.append(got)
-    if bad:
-        raise MandateError('nguồn không hợp lệ: ' + ', '.join(bad))
-    if not sources:
-        raise MandateError('cần ít nhất một nguồn được giao')
-    budget = dict(DEFAULT_BUDGET)
-    for k in DEFAULT_BUDGET:
-        if k in (body.get('budget') or {}):
-            try:
-                budget[k] = max(0, min(1000, int(body['budget'][k])))
-            except (TypeError, ValueError):
-                raise MandateError(f'ngân sách {k} phải là số')
+    metrics = [_trim(line, 300) for line in (body.get('metrics') or []) if str(line or '').strip()]
+    sources = _clean_sources(body.get('sources'))
+    budget = _clean_budget(body.get('budget'))
     try:
-        cadence = max(5, min(7 * 24 * 60, int(body.get('cadence_min') or DEFAULT_CADENCE_MIN)))
+        minutes = int(body.get('cadence_min') or DEFAULT_CADENCE_MIN)
     except (TypeError, ValueError):
         raise MandateError('chu kỳ quan sát phải là số phút')
-    auto = body.get('autonomy') or {}
-    autonomy = {}
-    for lvl in ('act', 'approve', 'propose'):
-        autonomy[lvl] = [k for k in (auto.get(lvl) or []) if k in KINDS]
-    seen = set()
-    for lvl in (
-        'act',
-        'approve',
-        'propose',
-    ):  # a kind sits at one level only, the strictest wins below
-        autonomy[lvl] = [k for k in autonomy[lvl] if not (k in seen or seen.add(k))]
+    autonomy = _clean_autonomy(body.get('autonomy') or {})
     stop = {}
-    if (body.get('stop') or {}).get('max_open_jobs') not in (None, ''):
+    limit = (body.get('stop') or {}).get('max_open_jobs')
+    if limit not in (None, ''):
         try:
             stop['max_open_jobs'] = max(0, int(body['stop']['max_open_jobs']))
         except (TypeError, ValueError):
             raise MandateError('giới hạn việc mở phải là số')
     return {
         'outcome': outcome,
-        'metrics': metrics,
-        'sources': [s['raw'] for s in sources],
-        'scope': _clip(body.get('scope'), 1000),
+        'metrics': metrics[:12],
+        'sources': sources,
+        'scope': _trim(body.get('scope'), 1000),
         'budget': budget,
-        'cadence_min': cadence,
+        'cadence_min': min(7 * 24 * 60, max(5, minutes)),
         'autonomy': autonomy,
         'stop': stop,
     }
 
 
+def _with_json(row, column: str, key: str) -> Optional[dict]:
+    if row is None:
+        return None
+    return dict(row, **{key: json.loads(row[column])})
+
+
 class MandateStore:
+    """SQLite storage for mandates, their versions and events, observations and opportunities."""
+
     def __init__(self, path: Path, clock: Callable[[], float] = time.time):
         self.path = Path(path)
         self.clock = clock
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._conn()) as c:
-            c.executescript(SCHEMA)
+        with closing(self._connect()) as conn:
+            conn.executescript(SCHEMA)
 
-    def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
-        c.row_factory = sqlite3.Row
-        c.execute('PRAGMA journal_mode=WAL')
-        return c
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA journal_mode=WAL')
+        return conn
 
-    class _Tx:
-        def __init__(self, store):
-            self.c = store._conn()
-
-        def __enter__(self):
-            self.c.execute('BEGIN IMMEDIATE')
-            return self.c
-
-        def __exit__(self, et, ev, tb):
+    @contextmanager
+    def _write(self):
+        """One IMMEDIATE transaction: committed when the block ends, rolled back when it raises."""
+        conn = self._connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
             try:
-                self.c.execute('ROLLBACK' if et else 'COMMIT')
-            finally:
-                self.c.close()
+                yield conn
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            conn.execute('COMMIT')
+        finally:
+            conn.close()
+
+    def _read(self, sql: str, args=()) -> list:
+        with closing(self._connect()) as conn:
+            return conn.execute(sql, args).fetchall()
 
     @staticmethod
-    def _m(r) -> Optional[dict]:
-        if r is None:
+    def _mandate(row) -> Optional[dict]:
+        if row is None:
             return None
-        d = dict(r)
-        for k in ('metrics', 'sources', 'budget', 'autonomy', 'stop'):
-            d[k] = json.loads(d.pop(k + '_json') or ('[]' if k in ('metrics', 'sources') else '{}'))
-        return d
+        out = dict(row)
+        for name, empty in _MANDATE_JSON_COLUMNS.items():
+            out[name] = json.loads(out.pop(name + '_json') or empty)
+        return out
 
-    def _event(self, c, team_id: str, kind: str, by: str, detail: Optional[dict] = None) -> None:
-        c.execute(
+    @staticmethod
+    def _opp(row) -> Optional[dict]:
+        if row is None:
+            return None
+        out = dict(row)
+        out['evidence'] = json.loads(out.pop('evidence_json') or '[]')
+        return out
+
+    def _log(self, conn, team_id: str, kind: str, by: str, detail: Optional[dict] = None) -> None:
+        conn.execute(
             'INSERT INTO team_mandate_events(team_id, kind, by, detail_json, at) VALUES(?,?,?,?,?)',
-            (team_id, kind, by, _j(detail or {}), self.clock()),
+            (team_id, kind, by, _dumps(detail or {}), self.clock()),
         )
 
+    # ---- the mandate itself ----
     def get(self, team_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            return self._m(
-                c.execute('SELECT * FROM team_mandates WHERE team_id=?', (team_id,)).fetchone()
-            )
+        rows = self._read('SELECT * FROM team_mandates WHERE team_id=?', (team_id,))
+        return self._mandate(rows[0] if rows else None)
 
     def active(self) -> list:
-        with closing(self._conn()) as c:
-            return [
-                self._m(r)
-                for r in c.execute("SELECT * FROM team_mandates WHERE status='active'").fetchall()
-            ]
+        rows = self._read("SELECT * FROM team_mandates WHERE status='active'")
+        return [self._mandate(row) for row in rows]
 
     def put(
         self, team_id: str, body: dict, by: str = 'owner', status: Optional[str] = None
     ) -> dict:
-        """Create or edit (a new version). A new mandate starts `off` unless `status` says otherwise."""
-        m = clean(body)
+        """Write the mandate as a new version. A first mandate starts `off` unless `status` is given."""
+        mandate = clean(body)
         if status not in (None, 'off', 'active', 'paused'):
             raise MandateError(
                 'sửa mục tiêu chỉ đặt được trạng thái tắt, bật hay tạm dừng; thu hồi dùng nút Thu hồi'
             )
         now = self.clock()
-        with team_lock(team_id), self._Tx(self) as c:
-            old = c.execute(
+        with team_lock(team_id), self._write() as conn:
+            previous = conn.execute(
                 'SELECT version, status, created_at FROM team_mandates WHERE team_id=?', (team_id,)
             ).fetchone()
-            ver = (int(old['version']) + 1) if old else 1
-            st = status or (old['status'] if old and old['status'] != 'revoked' else 'off')
-            if st not in STATUSES:
+            if previous is None:
+                version, kept_status, created = 1, 'off', now
+            else:
+                version = int(previous['version']) + 1
+                # A revoked mandate does not come back to life by being edited.
+                kept_status = previous['status'] if previous['status'] != 'revoked' else 'off'
+                created = previous['created_at']
+            new_status = status or kept_status
+            if new_status not in STATUSES:
                 raise MandateError('trạng thái không hợp lệ')
-            c.execute(
-                'INSERT OR REPLACE INTO team_mandates(team_id, version, status, outcome, metrics_json, sources_json,'
-                ' scope, budget_json, cadence_min, autonomy_json, stop_json, updated_by, created_at, updated_at,'
-                ' last_observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
-                (
-                    team_id,
-                    ver,
-                    st,
-                    m['outcome'],
-                    _j(m['metrics']),
-                    _j(m['sources']),
-                    m['scope'],
-                    _j(m['budget']),
-                    m['cadence_min'],
-                    _j(m['autonomy']),
-                    _j(m['stop']),
-                    by,
-                    old['created_at'] if old else now,
-                    now,
-                ),
+            row = {
+                'team_id': team_id,
+                'version': version,
+                'status': new_status,
+                'outcome': mandate['outcome'],
+                'metrics_json': _dumps(mandate['metrics']),
+                'sources_json': _dumps(mandate['sources']),
+                'scope': mandate['scope'],
+                'budget_json': _dumps(mandate['budget']),
+                'cadence_min': mandate['cadence_min'],
+                'autonomy_json': _dumps(mandate['autonomy']),
+                'stop_json': _dumps(mandate['stop']),
+                'updated_by': by,
+                'created_at': created,
+                'updated_at': now,
+                'last_observed_at': None,
+            }
+            conn.execute(
+                f'INSERT OR REPLACE INTO team_mandates({", ".join(row)}) '
+                f'VALUES({_placeholders(len(row))})',
+                tuple(row.values()),
             )
-            c.execute(
+            conn.execute(
                 'INSERT INTO team_mandate_versions(team_id, version, snapshot_json, by, at) VALUES(?,?,?,?,?)',
-                (team_id, ver, _j(dict(m, status=st)), by, now),
+                (team_id, version, _dumps(dict(mandate, status=new_status)), by, now),
             )
-            self._event(
-                c, team_id, 'edited' if old else 'created', by, {'version': ver, 'status': st}
+            self._log(
+                conn,
+                team_id,
+                'created' if previous is None else 'edited',
+                by,
+                {'version': version, 'status': new_status},
             )
         return self.get(team_id)
 
     def set_status(self, team_id: str, status: str, by: str = 'owner') -> Optional[dict]:
         if status not in STATUSES:
             raise MandateError('trạng thái không hợp lệ')
-        with team_lock(team_id), self._Tx(self) as c:
-            r = c.execute('SELECT status FROM team_mandates WHERE team_id=?', (team_id,)).fetchone()
-            if r is None:
+        with team_lock(team_id), self._write() as conn:
+            row = conn.execute(
+                'SELECT status FROM team_mandates WHERE team_id=?', (team_id,)
+            ).fetchone()
+            if row is None:
                 raise MandateError('nhóm chưa có mục tiêu')
-            if r['status'] == 'revoked':
+            if row['status'] == 'revoked':
                 raise MandateError('mục tiêu đã thu hồi; viết lại mục tiêu mới để dùng tiếp')
-            c.execute(
+            conn.execute(
                 'UPDATE team_mandates SET status=?, updated_at=? WHERE team_id=?',
                 (status, self.clock(), team_id),
             )
-            self._event(c, team_id, 'status', by, {'from': r['status'], 'to': status})
+            self._log(conn, team_id, 'status', by, {'from': row['status'], 'to': status})
         return self.get(team_id)
 
     def versions(self, team_id: str) -> list:
-        with closing(self._conn()) as c:
-            return [
-                dict(r, snapshot=json.loads(r['snapshot_json']))
-                for r in c.execute(
-                    'SELECT team_id, version, snapshot_json, by, at FROM team_mandate_versions WHERE team_id=? '
-                    'ORDER BY version',
-                    (team_id,),
-                ).fetchall()
-            ]
+        rows = self._read(
+            'SELECT team_id, version, snapshot_json, by, at FROM team_mandate_versions '
+            'WHERE team_id=? ORDER BY version',
+            (team_id,),
+        )
+        return [_with_json(row, 'snapshot_json', 'snapshot') for row in rows]
 
     def events(self, team_id: str) -> list:
-        with closing(self._conn()) as c:
-            return [
-                dict(r, detail=json.loads(r['detail_json']))
-                for r in c.execute(
-                    'SELECT * FROM team_mandate_events WHERE team_id=? ORDER BY id', (team_id,)
-                ).fetchall()
-            ]
+        rows = self._read(
+            'SELECT * FROM team_mandate_events WHERE team_id=? ORDER BY id', (team_id,)
+        )
+        return [_with_json(row, 'detail_json', 'detail') for row in rows]
 
     def mark_observed(self, team_id: str, at: float) -> None:
-        with self._Tx(self) as c:
-            c.execute('UPDATE team_mandates SET last_observed_at=? WHERE team_id=?', (at, team_id))
+        with self._write() as conn:
+            conn.execute(
+                'UPDATE team_mandates SET last_observed_at=? WHERE team_id=?', (at, team_id)
+            )
 
     # ---- observations ----
     def last_observation(self, team_id: str, source: str, ref: str) -> Optional[dict]:
-        """The baseline for the next comparison: the last observation whose change was not held back by a cooldown
-        (review: a change seen during the cooldown must still come out once the cooldown is over)."""
-        with closing(self._conn()) as c:
-            r = c.execute(
-                'SELECT * FROM mandate_observations WHERE team_id=? AND source=? AND ref=? AND '
-                "json_extract(summary_json, '$.suppressed') IS NULL ORDER BY id DESC LIMIT 1",
-                (team_id, source, ref),
-            ).fetchone()
-            return dict(r, summary=json.loads(r['summary_json'])) if r else None
+        """The reading the next one is compared with. Readings whose change was held back by a cooldown are skipped,
+        so that change still surfaces once the cooldown ends."""
+        rows = self._read(
+            'SELECT * FROM mandate_observations '
+            'WHERE team_id=? AND source=? AND ref=? '
+            "AND json_extract(summary_json, '$.suppressed') IS NULL "
+            'ORDER BY id DESC LIMIT 1',
+            (team_id, source, ref),
+        )
+        return _with_json(rows[0], 'summary_json', 'summary') if rows else None
 
     def observation(self, obs_id: int) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            r = c.execute(
-                'SELECT * FROM mandate_observations WHERE id=?', (int(obs_id or 0),)
-            ).fetchone()
-            return dict(r, summary=json.loads(r['summary_json'])) if r else None
+        rows = self._read('SELECT * FROM mandate_observations WHERE id=?', (int(obs_id or 0),))
+        return _with_json(rows[0], 'summary_json', 'summary') if rows else None
 
     def suppress_observation(self, obs_id: int) -> None:
-        with self._Tx(self) as c:
-            r = c.execute(
+        with self._write() as conn:
+            row = conn.execute(
                 'SELECT summary_json FROM mandate_observations WHERE id=?', (int(obs_id),)
             ).fetchone()
-            if r is not None:
-                d = json.loads(r['summary_json'] or '{}')
-                d['suppressed'] = True
-                c.execute(
-                    'UPDATE mandate_observations SET summary_json=? WHERE id=?',
-                    (_j(d), int(obs_id)),
-                )
+            if row is None:
+                return
+            summary = json.loads(row['summary_json'] or '{}')
+            summary['suppressed'] = True
+            conn.execute(
+                'UPDATE mandate_observations SET summary_json=? WHERE id=?',
+                (_dumps(summary), int(obs_id)),
+            )
 
     def add_observation(
         self,
@@ -393,62 +529,58 @@ class MandateStore:
         summary: dict,
         at: float,
     ) -> int:
-        with self._Tx(self) as c:
-            cur = c.execute(
-                'INSERT INTO mandate_observations(team_id, mandate_version, source, ref, version_key, ok, '
-                'summary_json, observed_at) VALUES(?,?,?,?,?,?,?,?)',
-                (team_id, int(version), source, ref, version_key, 1 if ok else 0, _j(summary), at),
+        with self._write() as conn:
+            cursor = conn.execute(
+                'INSERT INTO mandate_observations'
+                '(team_id, mandate_version, source, ref, version_key, ok, summary_json, observed_at) '
+                'VALUES(?,?,?,?,?,?,?,?)',
+                (
+                    team_id,
+                    int(version),
+                    source,
+                    ref,
+                    version_key,
+                    int(bool(ok)),
+                    _dumps(summary),
+                    at,
+                ),
             )
-            return int(cur.lastrowid)
+            return int(cursor.lastrowid)
 
     def observations(self, team_id: str, limit: int = 50) -> list:
-        with closing(self._conn()) as c:
-            return [
-                dict(r, summary=json.loads(r['summary_json']))
-                for r in c.execute(
-                    'SELECT * FROM mandate_observations WHERE team_id=? ORDER BY id DESC LIMIT ?',
-                    (team_id, int(limit)),
-                ).fetchall()
-            ]
+        rows = self._read(
+            'SELECT * FROM mandate_observations WHERE team_id=? ORDER BY id DESC LIMIT ?',
+            (team_id, int(limit)),
+        )
+        return [_with_json(row, 'summary_json', 'summary') for row in rows]
 
     def observations_since(self, team_id: str, since: float) -> int:
-        with closing(self._conn()) as c:
-            return int(
-                c.execute(
-                    'SELECT COUNT(DISTINCT observed_at) FROM mandate_observations WHERE team_id=? AND '
-                    'observed_at>=?',
-                    (team_id, since),
-                ).fetchone()[0]
-            )
+        # One pass stores every source with the same timestamp, so distinct timestamps count passes.
+        rows = self._read(
+            'SELECT COUNT(DISTINCT observed_at) FROM mandate_observations '
+            'WHERE team_id=? AND observed_at>=?',
+            (team_id, since),
+        )
+        return int(rows[0][0])
 
     # ---- opportunities ----
-    @staticmethod
-    def _o(r) -> Optional[dict]:
-        if r is None:
-            return None
-        d = dict(r)
-        d['evidence'] = json.loads(d.pop('evidence_json') or '[]')
-        return d
-
     def opportunity(self, opp_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            return self._o(
-                c.execute(
-                    'SELECT * FROM mandate_opportunities WHERE opp_id=?', (opp_id,)
-                ).fetchone()
-            )
+        rows = self._read('SELECT * FROM mandate_opportunities WHERE opp_id=?', (opp_id,))
+        return self._opp(rows[0] if rows else None)
 
     def opportunities(
         self, team_id: str, statuses: Optional[tuple] = None, limit: int = 50
     ) -> list:
-        q, args = 'SELECT * FROM mandate_opportunities WHERE team_id=?', [team_id]
+        where, args = 'team_id=?', [team_id]
         if statuses:
-            q += f" AND status IN ({','.join('?' * len(statuses))})"
-            args += list(statuses)
-        q += ' ORDER BY created_at DESC LIMIT ?'
+            where += f' AND status IN ({_placeholders(len(statuses))})'
+            args.extend(statuses)
         args.append(int(limit))
-        with closing(self._conn()) as c:
-            return [self._o(r) for r in c.execute(q, args).fetchall()]
+        rows = self._read(
+            f'SELECT * FROM mandate_opportunities WHERE {where} ORDER BY created_at DESC LIMIT ?',
+            args,
+        )
+        return [self._opp(row) for row in rows]
 
     def add_opportunity(
         self,
@@ -467,168 +599,176 @@ class MandateStore:
         expire_h: float,
         cooldown_min: float,
     ) -> Any:
-        """A new opportunity, or the reason there is none: "dup" (same data version already seen, rejected ones
-        included) or "cooldown" (the source is still resting after its last opportunity)."""
-        with self._Tx(self) as c:
-            if c.execute(
-                'SELECT 1 FROM mandate_opportunities WHERE team_id=? AND source=? AND ref=? AND version_key=?',
-                (team_id, source, ref, version_key),
-            ).fetchone():
-                return 'dup'
-            last = c.execute(
-                'SELECT created_at FROM mandate_opportunities WHERE team_id=? AND source=? AND ref=? '
-                'ORDER BY created_at DESC LIMIT 1',
-                (team_id, source, ref),
+        """Store a new opportunity and return it. Instead returns "dup" when this data version was already turned
+        into one (rejected ones count), or "cooldown" while the source rests after its previous one."""
+        key = (team_id, source, ref)
+        with self._write() as conn:
+            seen = conn.execute(
+                'SELECT 1 FROM mandate_opportunities '
+                'WHERE team_id=? AND source=? AND ref=? AND version_key=?',
+                key + (version_key,),
             ).fetchone()
-            if last is not None and at - float(last['created_at']) < cooldown_min * 60:
+            if seen:
+                return 'dup'
+            latest = conn.execute(
+                'SELECT MAX(created_at) AS at FROM mandate_opportunities '
+                'WHERE team_id=? AND source=? AND ref=?',
+                key,
+            ).fetchone()
+            if latest['at'] is not None and at - float(latest['at']) < cooldown_min * 60:
                 return 'cooldown'
-            oid = 'op_' + secrets.token_hex(8)
-            c.execute(
-                'INSERT INTO mandate_opportunities(opp_id, team_id, mandate_version, source, ref, version_key, kind,'
-                ' reason, benefit, evidence_json, observation_id, created_at, updated_at, expires_at) '
-                'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    oid,
-                    team_id,
-                    int(version),
-                    source,
-                    ref,
-                    version_key,
-                    kind,
-                    _clip(reason, 600),
-                    _clip(benefit, 300),
-                    _j(list(evidence)[:10]),
-                    observation_id,
-                    at,
-                    at,
-                    at + expire_h * 3600,
-                ),
+            opp_id = 'op_' + secrets.token_hex(8)
+            row = {
+                'opp_id': opp_id,
+                'team_id': team_id,
+                'mandate_version': int(version),
+                'source': source,
+                'ref': ref,
+                'version_key': version_key,
+                'kind': kind,
+                'reason': _trim(reason, 600),
+                'benefit': _trim(benefit, 300),
+                'evidence_json': _dumps(list(evidence)[:10]),
+                'observation_id': observation_id,
+                'created_at': at,
+                'updated_at': at,
+                'expires_at': at + expire_h * 3600,
+            }
+            conn.execute(
+                f'INSERT INTO mandate_opportunities({", ".join(row)}) '
+                f'VALUES({_placeholders(len(row))})',
+                tuple(row.values()),
             )
-            self._event(
-                c,
+            self._log(
+                conn,
                 team_id,
                 'opportunity',
                 'host',
                 {
-                    'opp_id': oid,
+                    'opp_id': opp_id,
                     'source': source,
                     'ref': ref,
                     'version_key': version_key,
                     'kind': kind,
                 },
             )
-            return self._o(
-                c.execute('SELECT * FROM mandate_opportunities WHERE opp_id=?', (oid,)).fetchone()
-            )
+            stored = conn.execute(
+                'SELECT * FROM mandate_opportunities WHERE opp_id=?', (opp_id,)
+            ).fetchone()
+            return self._opp(stored)
 
     def update_opportunity(self, opp_id: str, *, expect: Optional[tuple] = None, **fields) -> bool:
-        allowed = {'decision', 'status', 'task_id', 'approval_id', 'message_id', 'decided_by'}
-        if set(fields) - allowed:
+        """Change some fields; with `expect`, only while the status is one of those (compare-and-set)."""
+        if not set(fields) <= _EDITABLE_OPP_FIELDS:
             raise MandateError('trường không đổi được')
-        with self._Tx(self) as c:
-            q = (
-                'UPDATE mandate_opportunities SET '
-                + ', '.join(f'{k}=?' for k in fields)
-                + ', updated_at=? WHERE opp_id=?'
-            )
-            args = list(fields.values()) + [self.clock(), opp_id]
-            if expect:
-                q += f" AND status IN ({','.join('?' * len(expect))})"
-                args += list(expect)
-            n = c.execute(q, args).rowcount
-            if n and 'status' in fields:
-                r = c.execute(
+        assignments = ', '.join(f'{name}=?' for name in fields)
+        sql = f'UPDATE mandate_opportunities SET {assignments}, updated_at=? WHERE opp_id=?'
+        args = [*fields.values(), self.clock(), opp_id]
+        if expect:
+            sql += f' AND status IN ({_placeholders(len(expect))})'
+            args.extend(expect)
+        with self._write() as conn:
+            changed = conn.execute(sql, args).rowcount
+            if changed and 'status' in fields:
+                owner = conn.execute(
                     'SELECT team_id FROM mandate_opportunities WHERE opp_id=?', (opp_id,)
                 ).fetchone()
-                self._event(
-                    c,
-                    r['team_id'],
-                    'opportunity_' + str(fields['status']),
+                self._log(
+                    conn,
+                    owner['team_id'],
+                    f'opportunity_{fields["status"]}',
                     fields.get('decided_by') or 'host',
                     {'opp_id': opp_id},
                 )
-            return n == 1
+            return changed == 1
 
     def jobs_opened_since(self, team_id: str, since: float) -> int:
-        with closing(self._conn()) as c:
-            return int(
-                c.execute(
-                    'SELECT COUNT(*) FROM mandate_opportunities WHERE team_id=? AND task_id IS NOT NULL '
-                    "AND decided_by='mandate' AND updated_at>=?",
-                    (team_id, since),
-                ).fetchone()[0]
-            )
+        rows = self._read(
+            'SELECT COUNT(*) FROM mandate_opportunities '
+            "WHERE team_id=? AND task_id IS NOT NULL AND decided_by='mandate' AND updated_at>=?",
+            (team_id, since),
+        )
+        return int(rows[0][0])
 
     def expire_due(self, at: float) -> list:
-        with self._Tx(self) as c:
-            rows = c.execute(
-                "SELECT * FROM mandate_opportunities WHERE status IN ('open','proposed','accepting') "
-                'AND expires_at<?',
+        with self._write() as conn:
+            overdue = conn.execute(
+                'SELECT * FROM mandate_opportunities '
+                "WHERE status IN ('open','proposed','accepting') AND expires_at<?",
                 (at,),
             ).fetchall()
-            for r in rows:
-                c.execute(
+            for row in overdue:
+                conn.execute(
                     "UPDATE mandate_opportunities SET status='expired', updated_at=? WHERE opp_id=?",
-                    (at, r['opp_id']),
+                    (at, row['opp_id']),
                 )
-                self._event(c, r['team_id'], 'opportunity_expired', 'host', {'opp_id': r['opp_id']})
-            return [self._o(r) for r in rows]
+                self._log(
+                    conn, row['team_id'], 'opportunity_expired', 'host', {'opp_id': row['opp_id']}
+                )
+            return [self._opp(row) for row in overdue]
 
 
-# ───────────── observers (code only) ─────────────
+# ---------------------------------------------------------------------------
+# Reading the sources (plain code, no model)
+# ---------------------------------------------------------------------------
 
 
 def folder_listing(root: Path, rel: str, limit: int = FOLDER_MAX_FILES) -> Optional[dict]:
-    """{path: [size, int(mtime)]} of the files under `root/rel`, or None when the folder is not there."""
-    base = (Path(root) / rel).resolve()
+    """Map each file under `root/rel` to [size, int(mtime)]; None when that folder does not exist inside `root`.
+
+    Hidden entries and symlinks are left out. Past `limit` files the walk stops and adds a "__truncated__" entry."""
+    folder = (Path(root) / rel).resolve()
     try:
-        base.relative_to(Path(root).resolve())
+        folder.relative_to(Path(root).resolve())
     except ValueError:
         return None
-    if not base.is_dir():
+    if not folder.is_dir():
         return None
-    out = {}
-    for dp, dns, fns in os.walk(base):
-        dns[:] = sorted(d for d in dns if not d.startswith('.'))
-        for fn in sorted(fns):
-            if fn.startswith('.'):
+    listing: dict = {}
+    for here, subdirs, names in os.walk(folder):
+        subdirs[:] = sorted(name for name in subdirs if not name.startswith('.'))
+        for name in sorted(names):
+            if name.startswith('.'):
                 continue
-            p = Path(dp) / fn
-            if p.is_symlink():
-                continue  # never read through a link that may point outside the brain
+            path = Path(here) / name
+            if path.is_symlink():
+                continue  # a link could lead outside the brain
             try:
-                st = p.lstat()
+                info = path.lstat()
             except OSError:
                 continue
-            out[str(p.relative_to(base)).replace(os.sep, '/')] = [int(st.st_size), int(st.st_mtime)]
-            if len(out) >= limit:
-                out['__truncated__'] = [limit, 0]
-                return out
-    return out
+            listing[path.relative_to(folder).as_posix()] = [int(info.st_size), int(info.st_mtime)]
+            if len(listing) >= limit:
+                listing['__truncated__'] = [limit, 0]
+                return listing
+    return listing
 
 
-class _NullLock:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-
-def _hash(v: Any) -> str:
-    return hashlib.sha256(_j(v).encode('utf-8')).hexdigest()[:24]
+def _change(
+    source: str, ref: str, key: str, kind: str, obs_id: int, evidence: list, detail: str
+) -> dict:
+    return {
+        'source': source,
+        'ref': ref,
+        'version_key': key,
+        'kind': kind,
+        'obs': obs_id,
+        'evidence': evidence,
+        'detail': detail,
+    }
 
 
 class MandateEngine:
-    """One observation pass per due mandate (`tick`), and the owner's decisions on proposals. `deps`:
+    """Runs one observation pass over every mandate that is due (`tick`) and applies the owner's decisions on
+    proposals. `deps` provides:
 
-        brain_root(team) -> Path          folder sources resolve inside the team's brain
+        brain_root(team) -> Path          folder sources are resolved inside the team's brain
         kanban_failures(brain, since) -> [{"ref", "title", "error", "at"}]
         mcp_status(conn_id) -> {"known": bool, "ok": bool, "label": str, "error": str}
         run_test(command, cwd) -> {"ran": bool, "exit": int, "output": str, "error": str}
         open_job(team, title, intent, source_ref) -> (task_id, created)
         clock() -> float
-    The TeamRunner gives posting, approvals and blocking (approval gate)."""
+    Posting, approvals and blocking (the approval gate) come from the TeamRunner."""
 
     def __init__(
         self,
@@ -638,16 +778,20 @@ class MandateEngine:
         cooldown_min: float = DEFAULT_COOLDOWN_MIN,
         expire_h: float = DEFAULT_EXPIRE_H,
     ):
-        self.store, self.runner, self.deps = store, runner, deps
-        self.cooldown_min, self.expire_h = cooldown_min, expire_h
+        self.store = store
+        self.runner = runner
+        self.deps = deps
+        self.cooldown_min = cooldown_min
+        self.expire_h = expire_h
 
-    def _now(self) -> float:
+    def _clock_now(self) -> float:
         return float(self.deps.clock())
 
     @staticmethod
-    def _day_start(now: float) -> float:
-        lt = time.localtime(now)
-        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    def _midnight(now: float) -> float:
+        """Local midnight of the day `now` falls in: daily budgets reset there."""
+        day = time.localtime(now)
+        return time.mktime((day.tm_year, day.tm_mon, day.tm_mday, 0, 0, 0, 0, 0, -1))
 
     def due(self, m: dict, now: float) -> bool:
         if m['status'] != 'active':
@@ -655,239 +799,207 @@ class MandateEngine:
         last = m.get('last_observed_at')
         if last is not None and now - float(last) < int(m['cadence_min']) * 60:
             return False
-        cap = int((m.get('budget') or {}).get('observe_per_day', DEFAULT_BUDGET['observe_per_day']))
-        return self.store.observations_since(m['team_id'], self._day_start(now)) < cap
+        per_day = (m.get('budget') or {}).get('observe_per_day', DEFAULT_BUDGET['observe_per_day'])
+        return self.store.observations_since(m['team_id'], self._midnight(now)) < int(per_day)
 
     def tick(self) -> list:
-        """Observe every due mandate once and act on what changed. Returns a list of what happened (for logs/tests)."""
-        now = self._now()
-        done = []
-        for o in self.store.expire_due(now):
-            self._refresh_card(o['team_id'], o['opp_id'])
-        for m in self.store.active():
+        """Look once at every due mandate and act on what changed; returns what happened (for logs and tests)."""
+        now = self._clock_now()
+        for expired in self.store.expire_due(now):
+            self._redraw_card(expired['team_id'], expired['opp_id'])
+        results = []
+        for mandate in self.store.active():
             try:
-                team = self.runner.teams.get(m['team_id'])
-                if not team or team.get('status') != 'active' or not self.due(m, now):
-                    continue
-                self.store.mark_observed(m['team_id'], now)
-                for raw in m['sources']:
-                    src = parse_source(raw)
-                    if src is None:
-                        continue
-                    for ev in self._observe(team, m, src, now):
-                        done.append(self._act(team, m, ev, now))
-            except Exception as ex:  # noqa: BLE001 - one broken mandate must not stop the others
-                import sys
-
+                self._pass(mandate, now, results)
+            except Exception as ex:  # noqa: BLE001 - a broken mandate must not stop the rest
                 print(
-                    f"[team mandate] {m.get('team_id')}: {type(ex).__name__}: {ex}", file=sys.stderr
+                    f'[team mandate] {mandate.get("team_id")}: {type(ex).__name__}: {ex}',
+                    file=sys.stderr,
                 )
-        return [d for d in done if d]
+        return [outcome for outcome in results if outcome]
 
-    def _still(self, m: dict) -> Optional[dict]:
-        """The mandate as it is NOW, only if still active and the same version (call under team_lock)."""
-        cur = self.store.get(m['team_id'])
-        if not cur or cur['status'] != 'active' or int(cur['version']) != int(m['version']):
+    def _pass(self, mandate: dict, now: float, results: list) -> None:
+        """Observe one mandate if it is due, appending each outcome to `results` as it happens (so a failure halfway
+        still reports what was already done)."""
+        team = self.runner.teams.get(mandate['team_id'])
+        if not team or team.get('status') != 'active' or not self.due(mandate, now):
+            return
+        self.store.mark_observed(mandate['team_id'], now)
+        for raw in mandate['sources']:
+            source = parse_source(raw)
+            if source is None:
+                continue
+            for change in self._read_source(team, mandate, source, now):
+                results.append(self._handle_change(team, mandate, change, now))
+
+    def _current(self, m: dict) -> Optional[dict]:
+        """The stored mandate, but only if it is still active at the same version. Call it under team_lock."""
+        stored = self.store.get(m['team_id'])
+        if not stored or stored['status'] != 'active':
             return None
-        return cur
+        if int(stored['version']) != int(m['version']):
+            return None
+        return stored
 
-    # ---- observe ----
-    def _observe(self, team: dict, m: dict, src: dict, now: float) -> list:
-        """Store one observation per reference of the source; return the changes worth an opportunity."""
-        tid, ver = team['team_id'], int(m['version'])
-        typ, ref = src['type'], src['ref']
-        out = []
-        if typ == 'folder':
-            listing = folder_listing(self.deps.brain_root(team), ref)
-            if listing is None:
-                self.store.add_observation(
-                    tid,
-                    ver,
-                    typ,
-                    ref,
-                    'missing',
-                    False,
-                    {'missing': f"không có thư mục '{ref}' trong bộ não"},
-                    now,
-                )
-                return []
-            key = _hash(listing)
-            prev = self.store.last_observation(tid, typ, ref)
-            trunc = listing.pop('__truncated__', None) is not None
-            oid = self.store.add_observation(
-                tid,
-                ver,
-                typ,
-                ref,
-                key,
-                True,
-                {'files': len(listing), 'listing': listing, 'truncated': trunc},
-                now,
-            )
-            if prev is None or not prev['ok']:
-                return []  # first sight of a folder is the baseline, not news
-            if prev['version_key'] != key:
-                old = (prev.get('summary') or {}).get('listing') or {}
-                changed = sorted(p for p in set(listing) | set(old) if listing.get(p) != old.get(p))
-                out.append(
-                    {
-                        'source': typ,
-                        'ref': ref,
-                        'version_key': key,
-                        'kind': 'file_changed',
-                        'obs': oid,
-                        'evidence': [
-                            f'{ref}/{p}' + ('' if p in listing else ' (đã xoá)')
-                            for p in changed[:10]
-                        ],
-                        'detail': f"{len(changed)} tệp trong '{ref}' thay đổi",
-                    }
-                )
-            return out
-        if typ == 'kanban':
-            last = self.store.last_observation(tid, typ, ref)
-            since = float(last['observed_at']) if last else now - 24 * 3600
-            items = self.deps.kanban_failures(team['brain_id'], since) or []
-            oid = self.store.add_observation(
-                tid,
-                ver,
-                typ,
-                ref,
-                _hash([(i['ref'], i.get('at')) for i in items]),
-                True,
-                {'failed': len(items)},
-                now,
-            )
-            for i in items[:20]:
-                out.append(
-                    {
-                        'source': typ,
-                        'ref': str(i['ref']),
-                        'version_key': str(i.get('at') or ''),
-                        'kind': 'job_failed',
-                        'obs': oid,
-                        'evidence': [f"kanban:{i['ref']} {i.get('error') or ''}"[:300]],
-                        'detail': f"việc \"{_clip(i.get('title'), 120)}\" đang lỗi: {_clip(i.get('error'), 200)}",
-                    }
-                )
-            return out
-        if typ == 'mcp':
-            st = self.deps.mcp_status(ref) or {}
-            if not st.get('known'):
-                self.store.add_observation(
-                    tid,
-                    ver,
-                    typ,
-                    ref,
-                    'missing',
-                    False,
-                    {'missing': f"chưa có kết nối '{ref}'"},
-                    now,
-                )
-                return []
-            key = 'ok' if st.get('ok') else 'down:' + _clip(st.get('error'), 80)
-            prev = self.store.last_observation(tid, typ, ref)
-            oid = self.store.add_observation(
-                tid,
-                ver,
-                typ,
-                ref,
-                key,
-                True,
-                {'label': st.get('label'), 'ok': bool(st.get('ok'))},
-                now,
-            )
-            if not st.get('ok') and (prev is None or prev['version_key'] != key):
-                out.append(
-                    {
-                        'source': typ,
-                        'ref': ref,
-                        'version_key': key,
-                        'kind': 'connection_down',
-                        'obs': oid,
-                        'evidence': [f"mcp:{ref} {st.get('error') or ''}"[:300]],
-                        'detail': f"kết nối {st.get('label') or ref} đang lỗi",
-                    }
-                )
-            return out
-        if typ == 'test':
-            res = self.deps.run_test(ref, self.deps.brain_root(team)) or {}
-            if not res.get('ran'):
-                self.store.add_observation(
-                    tid,
-                    ver,
-                    typ,
-                    ref,
-                    'missing',
-                    False,
-                    {'missing': _clip(res.get('error') or 'lệnh không chạy được', 300)},
-                    now,
-                )
-                return []
-            code = int(res.get('exit') or 0)
-            key = f"exit:{code}:{_hash(_clip(res.get('output'), 4000))}"
-            prev = self.store.last_observation(tid, typ, ref)
-            oid = self.store.add_observation(tid, ver, typ, ref, key, True, {'exit': code}, now)
-            if code != 0 and (prev is None or prev['version_key'] != key):
-                out.append(
-                    {
-                        'source': typ,
-                        'ref': ref,
-                        'version_key': key,
-                        'kind': 'test_failing',
-                        'obs': oid,
-                        'evidence': [f'test:{ref} exit {code}', _clip(res.get('output'), 280)],
-                        'detail': f'lệnh kiểm tra `{ref}` trả mã {code}',
-                    }
-                )
-            return out
-        return out
+    # ---- observing ----
+    def _read_source(self, team: dict, m: dict, src: dict, now: float) -> list:
+        """Store a reading of one source and return the changes that deserve an opportunity."""
+        readers = {
+            'folder': self._read_folder,
+            'kanban': self._read_kanban,
+            'mcp': self._read_mcp,
+            'test': self._read_test,
+        }
+        reader = readers.get(src['type'])
+        if reader is None:
+            return []
+        return reader(team['team_id'], int(m['version']), team, src['ref'], now)
 
-    # ---- decide and act ----
+    def _record_missing(self, team_id, version, source, ref, why, now) -> None:
+        self.store.add_observation(
+            team_id, version, source, ref, 'missing', False, {'missing': why}, now
+        )
+
+    def _read_folder(self, team_id, version, team, ref, now) -> list:
+        brain = self.deps.brain_root(team)
+        listing = folder_listing(brain, ref)
+        if listing is None:
+            self._record_missing(
+                team_id, version, 'folder', ref, f"không có thư mục '{ref}' trong bộ não", now
+            )
+            return []
+        key = _digest(listing)  # the truncation marker is part of the version on purpose
+        previous = self.store.last_observation(team_id, 'folder', ref)
+        truncated = listing.pop('__truncated__', None) is not None
+        summary = {'files': len(listing), 'listing': listing, 'truncated': truncated}
+        obs_id = self.store.add_observation(
+            team_id, version, 'folder', ref, key, True, summary, now
+        )
+        # The first good reading is the baseline, not news.
+        if previous is None or not previous['ok'] or previous['version_key'] == key:
+            return []
+        before = (previous.get('summary') or {}).get('listing') or {}
+        touched = sorted(
+            path for path in set(listing) | set(before) if listing.get(path) != before.get(path)
+        )
+        evidence = [
+            f'{ref}/{path}' + ('' if path in listing else ' (đã xoá)') for path in touched[:10]
+        ]
+        detail = f"{len(touched)} tệp trong '{ref}' thay đổi"
+        return [_change('folder', ref, key, 'file_changed', obs_id, evidence, detail)]
+
+    def _read_kanban(self, team_id, version, team, ref, now) -> list:
+        previous = self.store.last_observation(team_id, 'kanban', ref)
+        since = float(previous['observed_at']) if previous else now - 24 * 3600
+        failures = self.deps.kanban_failures(team['brain_id'], since) or []
+        key = _digest([(item['ref'], item.get('at')) for item in failures])
+        obs_id = self.store.add_observation(
+            team_id, version, 'kanban', ref, key, True, {'failed': len(failures)}, now
+        )
+        changes = []
+        for item in failures[:20]:
+            title = _trim(item.get('title'), 120)
+            error = _trim(item.get('error'), 200)
+            changes.append(
+                _change(
+                    'kanban',
+                    str(item['ref']),
+                    str(item.get('at') or ''),
+                    'job_failed',
+                    obs_id,
+                    [f"kanban:{item['ref']} {item.get('error') or ''}"[:300]],
+                    f'việc "{title}" đang lỗi: {error}',
+                )
+            )
+        return changes
+
+    def _read_mcp(self, team_id, version, team, ref, now) -> list:
+        status = self.deps.mcp_status(ref) or {}
+        if not status.get('known'):
+            self._record_missing(team_id, version, 'mcp', ref, f"chưa có kết nối '{ref}'", now)
+            return []
+        healthy = bool(status.get('ok'))
+        key = 'ok' if healthy else 'down:' + _trim(status.get('error'), 80)
+        previous = self.store.last_observation(team_id, 'mcp', ref)
+        summary = {'label': status.get('label'), 'ok': healthy}
+        obs_id = self.store.add_observation(team_id, version, 'mcp', ref, key, True, summary, now)
+        if healthy or (previous is not None and previous['version_key'] == key):
+            return []
+        evidence = [f"mcp:{ref} {status.get('error') or ''}"[:300]]
+        detail = f"kết nối {status.get('label') or ref} đang lỗi"
+        return [_change('mcp', ref, key, 'connection_down', obs_id, evidence, detail)]
+
+    def _read_test(self, team_id, version, team, ref, now) -> list:
+        result = self.deps.run_test(ref, self.deps.brain_root(team)) or {}
+        if not result.get('ran'):
+            why = _trim(result.get('error') or 'lệnh không chạy được', 300)
+            self._record_missing(team_id, version, 'test', ref, why, now)
+            return []
+        exit_code = int(result.get('exit') or 0)
+        key = f"exit:{exit_code}:{_digest(_trim(result.get('output'), 4000))}"
+        previous = self.store.last_observation(team_id, 'test', ref)
+        obs_id = self.store.add_observation(
+            team_id, version, 'test', ref, key, True, {'exit': exit_code}, now
+        )
+        if exit_code == 0 or (previous is not None and previous['version_key'] == key):
+            return []
+        evidence = [f'test:{ref} exit {exit_code}', _trim(result.get('output'), 280)]
+        detail = f'lệnh kiểm tra `{ref}` trả mã {exit_code}'
+        return [_change('test', ref, key, 'test_failing', obs_id, evidence, detail)]
+
+    # ---- deciding and acting ----
     def classify(self, m: dict, kind: str, now: float) -> str:
-        auto = m.get('autonomy') or {}
-        if kind in (auto.get('act') or []):
-            want = 'enqueue'
-        elif kind in (auto.get('approve') or []):
-            want = 'ask'
-        elif kind in (auto.get('propose') or []):
-            want = 'propose'
-        else:
+        autonomy = m.get('autonomy') or {}
+        wanted = next(
+            (
+                decision
+                for level, decision in _LEVEL_DECISION
+                if kind in (autonomy.get(level) or [])
+            ),
+            None,
+        )
+        if wanted is None:
             return 'watch'
-        if want in ('enqueue', 'ask'):
-            cap = int((m.get('budget') or {}).get('jobs_per_day', DEFAULT_BUDGET['jobs_per_day']))
-            if self.store.jobs_opened_since(m['team_id'], self._day_start(now)) >= cap:
-                return 'propose'
-            mx = (m.get('stop') or {}).get('max_open_jobs')
-            if mx is not None and self._open_jobs(m['team_id']) >= int(mx):
-                return 'propose'
-        return want
+        if wanted == 'propose':
+            return wanted
+        # Opening a job (directly or behind approval) is limited by the daily budget and the stop rule.
+        per_day = (m.get('budget') or {}).get('jobs_per_day', DEFAULT_BUDGET['jobs_per_day'])
+        if self.store.jobs_opened_since(m['team_id'], self._midnight(now)) >= int(per_day):
+            return 'propose'
+        ceiling = (m.get('stop') or {}).get('max_open_jobs')
+        if ceiling is not None and self._live_job_count(m['team_id']) >= int(ceiling):
+            return 'propose'
+        return wanted
 
-    def _open_jobs(self, team_id: str) -> int:
-        n = 0
-        for o in self.store.opportunities(team_id, ('enqueued', 'asked'), limit=200):
-            t = self.runner.tasks.get_task(o['task_id']) if o.get('task_id') else None
-            if t and t['status'] not in ('done', 'cancelled') and t.get('block_kind') != 'rejected':
-                n += 1
-        return n
+    def _live_job_count(self, team_id: str) -> int:
+        """Jobs the mandate opened that are still alive (not finished, cancelled or rejected)."""
+        live = 0
+        for opp in self.store.opportunities(team_id, ('enqueued', 'asked'), limit=200):
+            task = self.runner.tasks.get_task(opp['task_id']) if opp.get('task_id') else None
+            if not task or task['status'] in ('done', 'cancelled'):
+                continue
+            if task.get('block_kind') != 'rejected':
+                live += 1
+        return live
 
-    def _act(self, team: dict, m: dict, ev: dict, now: float) -> Optional[dict]:
+    def _handle_change(self, team: dict, m: dict, ev: dict, now: float) -> Optional[dict]:
         with team_lock(team['team_id']):
-            if self._still(m) is None:
-                return None  # paused, revoked or edited while the sources were read: act on nothing
-            return self._act_locked(team, m, ev, now)
+            # Paused, revoked or edited while the sources were being read: do nothing in its name.
+            if self._current(m) is None:
+                return None
+            return self._turn_into_opportunity(team, m, ev, now)
 
-    def _act_locked(self, team: dict, m: dict, ev: dict, now: float) -> Optional[dict]:
-        reason = f"{KIND_LABEL[ev['kind']]}: {ev['detail']}. Gắn với mục tiêu: {m['outcome'][:200]}"
+    def _turn_into_opportunity(self, team: dict, m: dict, ev: dict, now: float) -> Optional[dict]:
+        kind = ev['kind']
         opp = self.store.add_opportunity(
             team_id=team['team_id'],
             version=int(m['version']),
             source=ev['source'],
             ref=ev['ref'],
             version_key=ev['version_key'],
-            kind=ev['kind'],
-            reason=reason,
-            benefit=KIND_BENEFIT[ev['kind']],
+            kind=kind,
+            reason=f"{KIND_LABEL[kind]}: {ev['detail']}. Gắn với mục tiêu: {m['outcome'][:200]}",
+            benefit=KIND_BENEFIT[kind],
             evidence=ev['evidence'],
             observation_id=ev['obs'],
             at=now,
@@ -895,116 +1007,133 @@ class MandateEngine:
             cooldown_min=self.cooldown_min,
         )
         if opp == 'cooldown':
+            # Keep the previous reading as the baseline so this change comes back after the cooldown.
             self.store.suppress_observation(ev['obs'])
             return None
         if not isinstance(opp, dict):
             return None
-        decision = self.classify(m, ev['kind'], now)
-        self.store.update_opportunity(opp['opp_id'], decision=decision)
+        opp_id = opp['opp_id']
+        decision = self.classify(m, kind, now)
+        self.store.update_opportunity(opp_id, decision=decision)
         if decision == 'watch':
-            self.store.update_opportunity(opp['opp_id'], status='watched')
+            self.store.update_opportunity(opp_id, status='watched')
         elif decision in ('enqueue', 'ask'):
-            self._open(
-                team, m, self.store.opportunity(opp['opp_id']), by='mandate', ask=decision == 'ask'
+            self._open_job(
+                team, m, self.store.opportunity(opp_id), by='mandate', ask=decision == 'ask'
             )
         elif decision == 'propose':
-            self._propose(team, m, self.store.opportunity(opp['opp_id']))
-        return {'opp_id': opp['opp_id'], 'decision': decision, 'kind': ev['kind'], 'ref': ev['ref']}
+            self._post_proposal(team, self.store.opportunity(opp_id))
+        return {'opp_id': opp_id, 'decision': decision, 'kind': kind, 'ref': ev['ref']}
 
-    def _intent(self, m: dict, opp: dict) -> str:
-        ev = '\n'.join(f'- {e}' for e in opp['evidence']) or '- (không có)'
-        return (
-            f"{opp['reason']}\n\nLợi ích dự kiến: {opp['benefit']}.\nPhạm vi được giao: {m['scope'] or '(theo mục tiêu)'}"
-            f"\nBằng chứng:\n{ev}\n\nDấu vết: mục tiêu v{m['version']} -> quan sát #{opp['observation_id']} -> cơ hội "
+    @staticmethod
+    def _job_brief(m: dict, opp: dict) -> str:
+        """What the job is told: why, what for, the limits, the evidence, and the trace back to the mandate."""
+        evidence = '\n'.join(f'- {item}' for item in opp['evidence']) or '- (không có)'
+        trace = (
+            f"Dấu vết: mục tiêu v{m['version']} -> quan sát #{opp['observation_id']} -> cơ hội "
             f"{opp['opp_id']} ({opp['source']}:{opp['ref']} @ {opp['version_key']})."
         )
+        return '\n'.join(
+            [
+                opp['reason'],
+                '',
+                f"Lợi ích dự kiến: {opp['benefit']}.",
+                f"Phạm vi được giao: {m['scope'] or '(theo mục tiêu)'}",
+                'Bằng chứng:',
+                evidence,
+                '',
+                trace,
+            ]
+        )
 
-    def _open(self, team: dict, m: dict, opp: dict, *, by: str, ask: bool) -> Optional[str]:
+    def _open_job(self, team: dict, m: dict, opp: dict, *, by: str, ask: bool) -> Optional[str]:
         title = f"[Mục tiêu] {KIND_LABEL[opp['kind']].capitalize()}: {opp['ref']}"[:160]
-        # Opening and stopping for approval happen under the runner's pool lock, so the dispatcher cannot claim the job
-        # in between and run it before the owner decides.
-        # Review: an approve-level job is created already stopped (same transaction), so neither an error nor a
-        # crash before its approval card exists can leave it runnable.
-        tid, created = self.deps.open_job(
+        # The host creates the job and, for the approve level, blocks it in the same step under the runner's pool lock:
+        # the dispatcher can never grab it before the owner decides, and a crash before the approval card exists
+        # cannot leave a runnable job behind.
+        task_id, created = self.deps.open_job(
             team,
             title,
-            self._intent(m, opp),
+            self._job_brief(m, opp),
             f"mandate:{opp['opp_id']}",
             blocked_kind='waiting_user' if ask else '',
         )
-        aid = None
-        if ask and created:
-            try:
-                aid = self.runner.mandate_job_needs_approval(team, tid, title, opp, m)
-            except Exception:
-                self.runner.cancel_job(tid, 'không tạo được thẻ duyệt cho việc của mục tiêu')
-                raise
         if not created:
+            # The job already existed: just link it.
             self.store.update_opportunity(
-                opp['opp_id'], status='enqueued', task_id=tid, decided_by=by
+                opp['opp_id'], status='enqueued', task_id=task_id, decided_by=by
             )
-            return tid
+            return task_id
+        approval_id = None
+        if ask:
+            try:
+                approval_id = self.runner.mandate_job_needs_approval(team, task_id, title, opp, m)
+            except Exception:
+                self.runner.cancel_job(task_id, 'không tạo được thẻ duyệt cho việc của mục tiêu')
+                raise
         self.store.update_opportunity(
             opp['opp_id'],
             status='asked' if ask else 'enqueued',
-            task_id=tid,
-            approval_id=aid,
+            task_id=task_id,
+            approval_id=approval_id,
             decided_by=by,
         )
-        self.runner._system(
-            team,
-            (
-                f'Mục tiêu phòng ban mở việc "{title}"'
-                + (' (chờ bạn duyệt)' if ask else '')
-                + f". Lý do: {opp['reason'][:240]}"
-            ),
-            'mandate_job',
-        )
+        note = f'Mục tiêu phòng ban mở việc "{title}"'
+        if ask:
+            note += ' (chờ bạn duyệt)'
+        note += f". Lý do: {opp['reason'][:240]}"
+        self.runner._system(team, note, 'mandate_job')
         self.runner._state(team['team_id'])
-        return tid
+        return task_id
 
-    def _propose(self, team: dict, m: dict, opp: dict) -> None:
-        mid = self.runner._post(
+    def _post_proposal(self, team: dict, opp: dict) -> None:
+        message_id = self.runner._post(
             team,
             f"Cơ hội theo mục tiêu: {opp['reason'][:300]}",
             author_kind='system',
             meta={'kind': 'mandate_opportunity', 'opportunity': view(opp)},
         )
-        self.store.update_opportunity(opp['opp_id'], status='proposed', message_id=mid)
+        self.store.update_opportunity(opp['opp_id'], status='proposed', message_id=message_id)
 
-    def _refresh_card(self, team_id: str, opp_id: str) -> None:
+    def _redraw_card(self, team_id: str, opp_id: str) -> None:
+        """Push the opportunity's new state into its chat card, if it has one."""
         opp = self.store.opportunity(opp_id)
         team = self.runner.teams.get(team_id)
         if not opp or not team or not opp.get('message_id'):
             return
-        self.runner.sessions.update_team_message_meta(
-            team['session_id'], int(opp['message_id']), {'opportunity': view(opp)}
+        sessions = self.runner.sessions
+        message_id = int(opp['message_id'])
+        sessions.update_team_message_meta(
+            team['session_id'], message_id, {'opportunity': view(opp)}
         )
-        msg = self.runner.sessions.team_message(team['session_id'], int(opp['message_id']))
-        if msg:
-            self.runner._publish(
-                {
-                    'type': 'team_message',
-                    'team_id': team_id,
-                    'message': self.runner.message_view(team, msg),
-                }
-            )
+        message = sessions.team_message(team['session_id'], message_id)
+        if not message:
+            return
+        self.runner._publish(
+            {
+                'type': 'team_message',
+                'team_id': team_id,
+                'message': self.runner.message_view(team, message),
+            }
+        )
 
     def decide(self, team_id: str, opp_id: str, decision: str, by: str = 'owner') -> dict:
-        """Owner on a proposal card: `accept` opens the job (owner-opened, not counted against the mandate budget),
-        `reject` closes it; the same data version never comes back. Compare-and-set on the open states."""
+        """The owner answers a proposal card. `accept` opens the job as the owner's own (it does not use the mandate's
+        budget); `reject` closes it for good, at least until the data version changes. Only open cards can be decided."""
         opp = self.store.opportunity(opp_id)
         if not opp or opp['team_id'] != team_id:
             return {'ok': False, 'error': 'not_found'}
         with team_lock(team_id):
-            m = self.store.get(team_id)
+            mandate = self.store.get(team_id)
             team = self.runner.teams.get(team_id)
             if decision == 'reject':
                 ok = self.store.update_opportunity(
                     opp_id, expect=OPEN_OPP, status='rejected', decided_by=by
                 )
-            elif decision == 'accept':
-                if not m or m['status'] in ('revoked', 'off'):
+            elif decision != 'accept':
+                return {'ok': False, 'error': 'bad_decision'}
+            else:
+                if not mandate or mandate['status'] in ('revoked', 'off'):
                     return {'ok': False, 'error': 'mandate_off'}
                 if not team or team.get('status') != 'active':
                     return {'ok': False, 'error': 'team_inactive'}
@@ -1013,16 +1142,16 @@ class MandateEngine:
                 )
                 if ok:
                     try:
-                        self._open(team, m, self.store.opportunity(opp_id), by=by, ask=False)
+                        self._open_job(
+                            team, mandate, self.store.opportunity(opp_id), by=by, ask=False
+                        )
                     except Exception:
-                        # Never stuck in `accepting`: back to the owner's card.
+                        # Never leave it stuck in `accepting`: the card goes back to the owner.
                         self.store.update_opportunity(
                             opp_id, expect=('accepting',), status='proposed', decided_by=''
                         )
                         raise
-            else:
-                return {'ok': False, 'error': 'bad_decision'}
-        self._refresh_card(team_id, opp_id)
+        self._redraw_card(team_id, opp_id)
         return {
             'ok': ok,
             'error': '' if ok else 'already_decided',
@@ -1030,117 +1159,97 @@ class MandateEngine:
         }
 
     def revoke(self, team_id: str, by: str = 'owner') -> dict:
-        """Revoke: nothing new from this mandate. Jobs it opened that did not start are cancelled, open opportunities
-        close, its waiting approval cards close (through the job cancel)."""
+        """Withdraw the mandate: it opens nothing more, its jobs that never started are cancelled, its pending
+        opportunities close, and its waiting approval cards close with the cancelled jobs."""
         with team_lock(team_id):
-            return self._revoke_locked(team_id, by)
-
-    def _revoke_locked(self, team_id: str, by: str) -> dict:
-        m = self.store.set_status(team_id, 'revoked', by)
-        cancelled, closed = [], []
-        for o in self.store.opportunities(team_id, limit=500):
-            if o['status'] in OPEN_OPP + ('accepting',):
-                self.store.update_opportunity(o['opp_id'], status='dismissed', decided_by=by)
-                closed.append(o['opp_id'])
-                self._refresh_card(team_id, o['opp_id'])
-            if o.get('task_id'):
-                t = self.runner.tasks.get_task(o['task_id'])
-                if t and t['status'] in ('team_queued', 'team_blocked'):
-                    if (
-                        self.runner.cancel_job(o['task_id'], 'mục tiêu phòng ban đã thu hồi')
-                        is not None
-                    ):
-                        cancelled.append(o['task_id'])
-        return {'ok': True, 'mandate': m, 'cancelled': cancelled, 'closed': closed}
+            mandate = self.store.set_status(team_id, 'revoked', by)
+            cancelled, closed = [], []
+            for opp in self.store.opportunities(team_id, limit=500):
+                if opp['status'] in OPEN_OPP + ('accepting',):
+                    self.store.update_opportunity(opp['opp_id'], status='dismissed', decided_by=by)
+                    closed.append(opp['opp_id'])
+                    self._redraw_card(team_id, opp['opp_id'])
+                task_id = opp.get('task_id')
+                if not task_id:
+                    continue
+                task = self.runner.tasks.get_task(task_id)
+                if not task or task['status'] not in ('team_queued', 'team_blocked'):
+                    continue
+                if self.runner.cancel_job(task_id, 'mục tiêu phòng ban đã thu hồi') is not None:
+                    cancelled.append(task_id)
+            return {'ok': True, 'mandate': mandate, 'cancelled': cancelled, 'closed': closed}
 
     def trace(self, team_id: str, opp_id: str) -> Optional[dict]:
-        """goal -> observation -> opportunity -> decision -> approval -> job -> steps -> result."""
+        """Follow one opportunity end to end: mandate version, observation, opportunity, decision, approvals, job,
+        steps, and the product acceptance of the job."""
         opp = self.store.opportunity(opp_id)
         if not opp or opp['team_id'] != team_id:
             return None
-        vers = {v['version']: v for v in self.store.versions(team_id)}
-        obs = self.store.observation(opp['observation_id']) if opp.get('observation_id') else None
-        task = self.runner.tasks.get_task(opp['task_id']) if opp.get('task_id') else None
-        approvals = (
-            self.runner.approvals_view(team_id, opp['task_id']) if opp.get('task_id') else []
+        by_version = {entry['version']: entry for entry in self.store.versions(team_id)}
+        observation = (
+            self.store.observation(opp['observation_id']) if opp.get('observation_id') else None
         )
-        steps = self.runner.teams.steps(opp['task_id']) if opp.get('task_id') else []
+        task_id = opp.get('task_id')
+        task = self.runner.tasks.get_task(task_id) if task_id else None
+        approvals = self.runner.approvals_view(team_id, task_id) if task_id else []
+        steps = self.runner.teams.steps(task_id) if task_id else []
+        acceptance = None
+        if task_id and getattr(self.runner, 'acceptance', None) is not None:
+            # None as well when the owner set no acceptance criteria.
+            acceptance = self.runner.acceptance_view(self.runner.teams.get(team_id), task_id)
+        job = None
+        if task:
+            job = {
+                field: task.get(field)
+                for field in ('id', 'title', 'status', 'block_kind', 'result', 'team_rev')
+            }
         return {
-            'mandate': vers.get(opp['mandate_version']),
-            'observation': obs,
+            'mandate': by_version.get(opp['mandate_version']),
+            'observation': observation,
             'opportunity': view(opp),
             'decision': opp['decision'],
             'approvals': approvals,
-            'job': (
-                {
-                    k: task.get(k)
-                    for k in ('id', 'title', 'status', 'block_kind', 'result', 'team_rev')
-                }
-                if task
-                else None
-            ),
+            'job': job,
             'steps': [
-                {k: s.get(k) for k in ('step_id', 'kind', 'agent_key', 'status', 'note')}
-                for s in steps
+                {
+                    field: step.get(field)
+                    for field in ('step_id', 'kind', 'agent_key', 'status', 'note')
+                }
+                for step in steps
             ],
-            # the last link, the product acceptance of the job (None when the owner set no criteria).
-            'acceptance': (
-                self.runner.acceptance_view(self.runner.teams.get(team_id), opp['task_id'])
-                if opp.get('task_id') and getattr(self.runner, 'acceptance', None) is not None
-                else None
-            ),
+            'acceptance': acceptance,
         }
 
 
 def view(opp: Optional[dict]) -> Optional[dict]:
+    """The public face of an opportunity (API and chat cards)."""
     if not opp:
         return None
-    return {
-        k: opp.get(k)
-        for k in (
-            'opp_id',
-            'team_id',
-            'mandate_version',
-            'source',
-            'ref',
-            'version_key',
-            'kind',
-            'reason',
-            'benefit',
-            'evidence',
-            'decision',
-            'status',
-            'task_id',
-            'approval_id',
-            'created_at',
-            'expires_at',
-            'decided_by',
-        )
-    }
+    return {field: opp.get(field) for field in _VIEW_FIELDS}
 
 
 def sources_view(store: MandateStore, m: Optional[dict]) -> list:
-    """Each granted source with its last observation: read fine, or missing (what is missing), or not observed yet."""
+    """Every granted source with how its last reading went: ok, missing (and what), or never read."""
     if not m:
         return []
-    out = []
+    rows = []
     for raw in m.get('sources') or []:
-        src = parse_source(raw)
-        if not src:
+        source = parse_source(raw)
+        if not source:
             continue
-        last = (
-            store.last_observation(m['team_id'], src['type'], src['ref'])
-            if src['type'] != 'kanban'
-            else store.last_observation(m['team_id'], 'kanban', 'kanban')
-        )
-        out.append(
+        last = store.last_observation(m['team_id'], source['type'], source['ref'])
+        if last is None:
+            state, missing = 'never', ''
+        elif last['ok']:
+            state, missing = 'ok', ''
+        else:
+            state, missing = 'missing', last.get('summary', {}).get('missing', '')
+        rows.append(
             {
                 'source': raw,
-                'state': 'never' if last is None else ('ok' if last['ok'] else 'missing'),
-                'missing': (last or {}).get('summary', {}).get('missing', '')
-                if last and not last['ok']
-                else '',
+                'state': state,
+                'missing': missing,
                 'observed_at': (last or {}).get('observed_at'),
             }
         )
-    return out
+    return rows

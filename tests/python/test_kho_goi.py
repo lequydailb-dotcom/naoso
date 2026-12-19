@@ -273,13 +273,13 @@ check(
 )
 check(
     'kiểm lại địa chỉ ở MỖI chặng, không chỉ chặng đầu',
-    src.count('kiem_dia_chi(hien)') >= 1 and 'for _ in range(MAX_CHUYEN_HUONG' in src,
+    src.count('kiem_dia_chi(target)') >= 1 and 'for _ in range(MAX_REDIRECTS' in src,
 )
 check(
     'chặn theo địa chỉ ĐÃ PHÂN GIẢI, không theo tên máy',
     'getaddrinfo' in src and 'is_global' in src,
 )
-check('kiểm MỌI địa chỉ tên máy phân giải ra, không chỉ cái đầu', 'for x in thong_tin' in src)
+check('kiểm MỌI địa chỉ tên máy phân giải ra, không chỉ cái đầu', 'for answer in answers' in src)
 check(
     'trần dung lượng áp theo byte thật nhận được, không tin Content-Length',
     'Content-Length' in src and 'aiter_bytes' in src,
@@ -291,8 +291,8 @@ check('kho fetch ở phía server, không ở trình duyệt', 'CORS' in src_s)
 check('có trần số gói và trần độ dài', 'MAX_GOI' in src_s and 'MAX_MO_TA' in src_s)
 
 src_r = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
-check('có endpoint đọc kho', '@router.get("/packs/store")' in src_r)
-check('có endpoint tải từ địa chỉ', '@router.post("/packs/install-url")' in src_r)
+check('có endpoint đọc kho', "@router.get('/packs/store')" in src_r)
+check('có endpoint tải từ địa chỉ', "@router.post('/packs/install-url')" in src_r)
 i = src_r.index('packs_install_url')
 than = src_r[i : i + 2200]
 check(
@@ -300,7 +300,7 @@ check(
     'pack_install.soi(' in than and 'pack_install.cai(' not in than,
 )
 check('đối chiếu dấu vân tay kho công bố ngay khi tải xong', 'expect_sha256' in than)
-check('cả hai endpoint đều đòi phiên đăng nhập thật', than.count('_DEPS.co_phien(request)') >= 1)
+check('cả hai endpoint đều đòi phiên đăng nhập thật', than.count('_session_refusal(request)') >= 1)
 
 src_js = (DASHBOARD / 'packs.js').read_text(encoding='utf-8')
 check('lưới kho có ô tìm kiếm', 'id="pkQ"' in src_js)
@@ -313,7 +313,7 @@ check('có bản mới thì đổi nhãn nút', 'Có bản mới' in src_js)
 _VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 check(
     'kho hỏng KHÔNG làm hỏng phần gói đã cài',
-    'tw("store.catalog_failed_hint")' in src_js
+    "tw('store.catalog_failed_hint')" in src_js
     and 'Bạn vẫn cài được gói từ tệp' in _VI.get('store.catalog_failed_hint', ''),
 )
 
@@ -386,20 +386,23 @@ check(
 )
 
 check('lưới chia theo loại năng lực', 'data-kho-loai' in src_js and 'data-loai' in src_js)
-check('có phân trang khi kho dài ra', 'data-kho-trang' in src_js and 'MOI_TRANG' in src_js)
+check('có phân trang khi kho dài ra', 'data-kho-trang' in src_js and 'PAGE_SIZE' in src_js)
 # Connector đi kèm app hiện trong kho, và gỡ chúng phải đi qua `core_off` chứ KHÔNG qua trình
 # gỡ gói: tệp trong system/ không được đụng vào, vì cây code read-only trên Docker.
 check(
     'gỡ connector của app đi đúng đường core-toggle',
-    '/connect/core-toggle' in src_js and 'nguon === "app"' in src_js,
+    '/connect/core-toggle' in src_js and "nguon === 'app'" in src_js,
 )
-check('mỗi thẻ đeo nhãn loại của nó', 'LOAI[g.kind]' in src_js)
-check('kho mở được kèm loại lọc sẵn', 'function moKho(' in src_js and 'moKho: moKho' in src_js)
+check('mỗi thẻ đeo nhãn loại của nó', 'LOAI[pack.kind]' in src_js)
+check(
+    'kho mở được kèm loại lọc sẵn',
+    'function moKho(' in src_js and '\n\t\tmoKho,\n' in src_js.split('window.NaotaPacks = {')[-1],
+)
 # Bộ lọc mở sẵn là Ý ĐỊNH CỦA MỘT LẦN BẤM. Không xoá đi thì lần sau vào kho từ thanh bên vẫn
 # thấy lưới bị cắt còn một loại, mà không có gì trên màn hình giải thích vì sao.
 check(
     'loại lọc sẵn bị XOÁ ngay sau khi dùng, không dính lại lần sau',
-    '_loaiCho = "";' in src_js.split('const loaiDau = _loaiCho;')[-1][:200],
+    "pendingKind = '';" in src_js.split('const startKind = pendingKind;')[-1][:200],
 )
 
 src_con = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
@@ -444,7 +447,8 @@ check(
     _has(r'function hangTabKho\((\w+),[\s\S]{0,2000}?moKho\(\w+, \1,'),
 )
 check(
-    'kho vẽ nút quay lại khi vào từ một trang', 'id="pkQuayLai"' in src_js and '_veTrang' in src_js
+    'kho vẽ nút quay lại khi vào từ một trang',
+    'id="pkQuayLai"' in src_js and 'pendingBackPage' in src_js,
 )
 # Đường về được chốt MỘT LẦN lúc điều hướng vào trang (`render`), rồi cả lượt vẽ lại đọc
 # `_veLuot`. Hai lỗi bị chặn cùng lúc bởi cách tách này:
@@ -456,17 +460,18 @@ _than_render = src_js[src_js.index('async function render(el)') :]
 _than_render = _than_render[: _than_render.index('function moKho(')]
 check(
     'đường về chốt một lần lúc vào trang, rồi mới vẽ',
-    '_veLuot = _veTrang;' in _than_render and '_veTrang = null;' in _than_render,
+    'sessionBackPage = pendingBackPage;' in _than_render
+    and 'pendingBackPage = null;' in _than_render,
 )
-_than_ve = src_js[src_js.index('async function veLai(el)') :]
+_than_ve = src_js[src_js.index('async function redrawPage(el)') :]
 _than_ve = _than_ve[: _than_ve.index('function moKho(')]
 check(
     'và lần vẽ lại đọc đường về của LƯỢT, không đọc ý định của lần bấm tab',
-    'const veTrang = _veLuot;' in _than_ve and '_loaiCho = "";' in _than_ve,
+    'const backPage = sessionBackPage;' in _than_ve and "pendingKind = '';" in _than_ve,
 )
 check(
     'CANARY: vẽ lại sau khi cài/gỡ KHÔNG đi qua render (đường về sẽ mất)',
-    'veLai(el);' in src_js and src_js.count('      render(el);') == 0,
+    'redrawPage(el);' in src_js and src_js.count('\trender(el);') == 0,
 )
 
 # Kho có mặt trên thanh bên. Lý do ẩn nó trước đây - "đường vào đúng là cái tab
@@ -500,7 +505,7 @@ check(
 check("không còn khối 'Đã cài' lặp lại ở cuối trang", '◆ Đã cài' not in src_js)
 check(
     'bật/tắt tạm chuyển lên thẻ chứ không mất',
-    'data-kho-act="tat"' in src_js and '"/packs/toggle"' in src_js,
+    'data-kho-act="tat"' in src_js and "'/packs/toggle'" in src_js,
 )
 # Nút chọn tệp nằm TRONG thanh công cụ của lưới, tức trên đầu - không phải cuối trang.
 check(
@@ -514,7 +519,7 @@ check(
     'thanh tab của kho cố định khi cuộn',
     '.kho-thanh { position: sticky;' in (DASHBOARD / 'console.css').read_text(encoding='utf-8'),
 )
-check('phân trang 18 mục một trang', 'const MOI_TRANG = 18;' in src_js)
+check('phân trang 18 mục một trang', 'const PAGE_SIZE = 18;' in src_js)
 # On phones the kind tabs are a dropdown, in the pinned bar next to the group one.
 # At most three card columns, and the card keeps only the "runs code" chip.
 _css = (DASHBOARD / 'console.css').read_text(encoding='utf-8')
@@ -526,7 +531,7 @@ check(
 check(
     'điện thoại chọn loại bằng ô thả xuống',
     'id="pkLoai"' in src_js
-    and 'sl.onchange' in src_js
+    and 'kindSelect.onchange' in src_js
     and src_js.index('id="pkLoai"')
     < src_js.index('id="pkNhom"')
     < src_js.index('class="kho-than"'),

@@ -1,662 +1,791 @@
-"""GÓI MỞ RỘNG: thả một thư mục vào `STATE_DIR/packs/` là có thêm connector, không cần ra bản mới.
+"""Store packs: drop a folder into `STATE_DIR/packs/` and new connectors appear, no release needed.
 
-Vì sao tồn tại
---------------
-Có nhiều lần phải bump VERSION chỉ để sửa
-`system/mcp-catalog.json`, tức thêm hoặc vá một connector. Nguyên nhân nằm ở đúng một dòng -
-`mcp_catalog.CATALOG_PATH` trỏ cứng vào một file trong repo, và trên Docker cây code là
-read-only nên không có đường nào khác ngoài ra bản mới.
+Why this module exists.
+    Adding or fixing one connector in `system/mcp-catalog.json` used to cost a VERSION bump. The
+    whole cause was one line, `mcp_catalog.CATALOG_PATH`, pinned to a file inside the repo, while
+    on Docker the code tree is read-only. A release was the only door.
 
-Module này là NỬA KIA của `core_off.py`. Cùng một câu hỏi "ai quyết định kho có gì", hai chiều:
-`core_off` BỚT khỏi kho gốc, `packs` THÊM vào. Cả hai ghi ở `STATE_DIR` vì cây code read-only
-trên Docker (`Dockerfile:81,112`) và bị `git pull` ghi đè trên bản native.
+    It is the twin of `core_off.py`. Both decide what the catalog holds, from opposite ends:
+    `core_off` takes built-in entries away, this module adds entries. Both store their data in
+    `STATE_DIR`, since Docker mounts the code read-only (`Dockerfile:81,112`) and `git pull`
+    rewrites it on a native install.
 
-Bố cục trên đĩa
----------------
-    STATE_DIR/packs/<id>/
-        naota-pack.yaml        manifest, giữ nguyên văn tác giả viết
-        connectors/*.yaml      mỗi file một connector, khuôn y hệt một phần tử của
-                               `connectors[]` trong system/mcp-catalog.json
-        plugins/<slug>/        plugin.yaml + plugin.py - ĐỂ NGUYÊN TẠI CHỖ, không copy đi đâu
-        assets/                icon
-        pages/                 trang hướng dẫn
+What a pack looks like on disk.
+    <STATE_DIR>/packs/<pack id>/
+        naota-pack.yaml     manifest, stored exactly as the author wrote it
+        connectors/*.yaml   one connector per file, shaped like one item of `connectors[]`
+                            in system/mcp-catalog.json
+        plugins/<slug>/     plugin.yaml and plugin.py, used IN PLACE and never copied
+        assets/             icons
+        pages/              help pages
 
-Plugin của gói nằm luôn trong thư mục gói chứ không copy sang `STATE_DIR/plugins/`: gỡ khi đó
-là một lệnh rmtree chứ không phải đi diff xem file nào của ai. Việc NẠP plugin gói là chuyện
-của giai đoạn sau, nên `plugin_dirs()` ở đây còn trả rỗng - nhưng bố cục đã đúng từ bây giờ để
-lần đó không phải di trú.
+    Plugins live inside their pack rather than in `STATE_DIR/plugins/`, so removing a pack is a
+    single rmtree and nobody has to work out which file came from where. `plugins_host` loads
+    them through `plugin_dirs()`.
 
-Vì sao thả tay vào đây KHÔNG cần cổng env, còn `<brain>/plugins/` thì cần
----------------------------------------------------------------------
-(that gate is open by default and `NAOTA_ENABLE_USER_PLUGINS=false` opts out; the
-reasoning below explains why packs never needed it.)
-`plugins_host` bắt `NAOTA_ENABLE_USER_PLUGINS` cho plugin trong vault vì **model ghi được vào
-vault**: `naota_write_file` mở đúng cây đó, nên "một thư mục ghi được" ở đấy nghĩa là code chạy
-mà không ai bấm gì. `STATE_DIR/packs/` thì không tool nào của Naota ghi tới; ghi được vào đây
-đòi quyền trên hệ tệp của máy chủ, tức đã tương đương quyền sửa mã nguồn - không còn gì để
-cổng đó bảo vệ thêm.
+Why a pack placed by hand needs no environment gate, unlike `<brain>/plugins/`.
+    (That gate is open by default; `NAOTA_ENABLE_USER_PLUGINS=false` closes it. Here is why packs
+    never needed it.) `plugins_host` checks the variable for vault plugins because **the model
+    can write into the vault**: `naota_write_file` opens exactly that tree, so a writable folder
+    there means code that runs with no click from anyone. No Naota tool reaches
+    `STATE_DIR/packs/`. Writing there takes file system access on the server, which is already as
+    strong as editing the source, so the gate would guard nothing extra.
 
-Cổng thật sự cần nằm ở đường TẢI TỪ MẠNG (cài từ zip, URL, kho), và nó là màn hình đồng ý gắn
-digest ở giai đoạn sau, chứ không phải một biến môi trường bật-tắt-tất-cả. `NAOTA_DISABLE_PACKS`
-là công tắc tắt sạch cho ai cần.
+    The real gate belongs on the DOWNLOAD path (zip, URL, store): a consent screen tied to a
+    digest, not one switch for everything. `NAOTA_DISABLE_PACKS` turns every pack off for whoever
+    wants that.
 
-Suy biến: hỏng thì THIẾU, không bao giờ THỪA
---------------------------------------------
-Mọi lỗi ở đây (manifest sai, id trùng, trường bị cấm) đều dẫn tới "gói đó không nạp", kèm lý do
-đọc được, chứ không bao giờ dẫn tới "nạp một phần" hay "ghi đè lên connector gốc". Kho gốc là
-thứ đang chạy được; một file lạ trong STATE_DIR không được phép làm nó xấu đi.
+How it fails: by leaving things OUT, never by letting extra things IN.
+    Any problem (bad manifest, taken id, forbidden field) ends as "this pack did not load" with a
+    reason a person can read. It never ends as a half-loaded pack or a built-in connector being
+    replaced. The built-in catalog works today, and a stray folder in STATE_DIR must not make it
+    worse.
 """
+
 from __future__ import annotations
 
 import json
 import kept
+import operator
 import os
 import re
 import sys
-import time
 import threading
+from contextlib import suppress
 from pathlib import Path
 
 import fastyaml
 import localefmt
 from config import STATE_DIR
 
-# Gốc CÂY MÃ NGUỒN, để đọc VERSION. Neo vào `__file__` y như `main`, `system_sync`,
-# `plugins_host` và `updater` - KHÔNG suy ra từ STATE_DIR.
-#
-# Bản cũ suy từ STATE_DIR và sai ở mọi bản cài đặt `NAOTA_STATE_DIR`: trên Docker thì
-# `/data/state` ra `/data`, chỗ không có VERSION. Hậu quả không nhẹ chút nào - `_app_version()`
-# trả rỗng, `_hop_compat` so với (0,0,0), nên MỌI gói có khai `compat.app` đều bị từ chối ở
-# bước validate với câu "cần Naota >=x, bản này là " (bỏ trống). Tức là cả kho không cài được
-# gì, trên đúng những bản cài mà người dùng thật đang chạy.
+# The source tree root, used to find VERSION. It hangs off `__file__`, the same way `main`,
+# `system_sync`, `plugins_host` and `updater` find it, and is never worked out from STATE_DIR.
+# An earlier version did work it out from STATE_DIR, which broke every install with
+# `NAOTA_STATE_DIR` set: on Docker `/data/state` led to `/data`, which has no VERSION. Then
+# `_app_version()` gave '', `_hop_compat` compared against (0, 0, 0), and every pack with a
+# `compat.app` range was refused with a blank running version. Nothing in the store could be
+# installed on the very setups real owners use.
 PROJECT_ROOT = Path(__file__).parent.parent
-PACKS_DIR = STATE_DIR / "packs"
-MANIFEST_TEN = ("naota-pack.yaml", "naota-pack.yml")
-# Sổ cài đặt. `pack_install` ghi, ở đây chỉ ĐỌC - và chỉ đọc đúng một trường `enabled`, để
-# module này giữ nguyên luật "chỉ stdlib + config", không kéo theo cả tầng cài đặt vào đường
-# nóng. Gói KHÔNG có trong sổ (thả tay vào thư mục) mặc định là BẬT: đó là cách dùng của người
-# vận hành, họ đã tự tay đặt nó vào thì không phải bấm thêm một nút nữa.
-LEDGER = STATE_DIR / "packs.json"
+PACKS_DIR = STATE_DIR / 'packs'
+MANIFEST_TEN = ('naota-pack.yaml', 'naota-pack.yml')
+# Ledger of installs. `pack_install` writes it and this module only reads it (the `enabled` flag
+# and a couple of other fields), which keeps this file free of the install layer on the hot path.
+# A pack with no ledger row was put there by hand, so it counts as ON: whoever copied it in meant
+# it, and should not need another click.
+LEDGER = STATE_DIR / 'packs.json'
 
-SPEC_HO_TRO = (1,)
-FORMAT_MAGIC = "naota-pack"
+_SPECS_READ = (1,)
+_FORMAT_TAG = 'naota-pack'
 
-# Cùng luật với `plugins_host._SLUG_RE`: id đi thẳng vào đường dẫn hệ tệp và vào tên module,
-# nên nó phải hẹp trước khi có ai ghép chuỗi.
-_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# Matches `plugins_host._SLUG_RE`. A pack id becomes part of file paths and module names, so it
+# is held narrow before any string is built from it.
+_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 
-# Trường connector chỉ có nghĩa khi chạy MÃ hoặc LỆNH. Có mặt bất kỳ cái nào thì gói là bậc
-# CODE. Danh sách này là mô tả, không phải cổng chặn: xem docstring đầu file.
-_CODE_FIELD = ("command", "args", "env", "cred_dir", "isolate_home", "oauth_file",
-               "oauth_env", "needs_local_browser")
+# Fields that only matter when a connector runs code or a command; any one of them puts the pack
+# in tier `code`. It labels packs, it does not block them (see the module docstring).
+_CODE_FIELD = (
+    'command',
+    'args',
+    'env',
+    'cred_dir',
+    'isolate_home',
+    'oauth_file',
+    'oauth_env',
+    'needs_local_browser',
+)
 
-# Trường bị TỪ CHỐI THẲNG ở spec 1, nêu đích danh khi từ chối.
-#   internal : `mcp_client._INTERNAL` là allowlist bảo vệ `importlib.import_module`, không phải
-#              bảng tra - mở nó ra là cho gói nhập module server bất kỳ theo tên.
-#   auth qr  : without `auth.login` a QR connector means Zalo's own path (`zalo_login.py`), which reads that CLI's
-#              files. A pack may declare a QR sign-in WITH `auth.login` (its own sign-in command, run
-#              by `qr_login.py`); `_check_qr_login` holds the rules.
-_TRANSPORT_CAM = ("internal",)
-_AUTH_TYPE_CAM = ("qr",)
-_QR_WARNINGS_MAX = 12
+# Values spec 1 refuses by name.
+#   transport internal: `mcp_client._INTERNAL` is the allowlist in front of
+#       `importlib.import_module`, not a lookup table. Letting a pack use it would let the pack
+#       import any server module it names.
+#   auth qr (with no `auth.login`): that shape means Zalo's built-in sign-in (`zalo_login.py`),
+#       which reads that CLI's own files. A pack may still sign in by QR when it brings its own
+#       `auth.login` command, run by `qr_login.py`; the rules sit in `_check_qr_login`.
+_TRANSPORT_CAM = ('internal',)
+_REFUSED_AUTH = ('qr',)
+_QR_WARNING_LIMIT = 12
+
+_CHANNEL_PATH = re.compile(r'^channels/[a-z][a-z0-9_]{0,40}\.py$')
+_PLUGIN_ENTRY_FILES = ('plugin.py', '__init__.py')
+_LEADING_DIGITS = re.compile(r'\d+')
+_RANGE_TERM = re.compile(r'^(>=|<=|>|<|==|=)?\s*v?([0-9][0-9.\-+a-zA-Z]*)$')
+_COMPARE = {
+    '>=': operator.ge,
+    '<=': operator.le,
+    '>': operator.gt,
+    '<': operator.lt,
+    '==': operator.eq,
+    '=': operator.eq,
+}
+
+
+def _empty_cache() -> dict:
+    return {'sig': None, 'packs': [], 'connectors': {}}
+
 
 _lock = threading.RLock()
-_cache: dict = {"sig": None, "packs": [], "connectors": {}}
+_cache: dict = _empty_cache()
 
 
 def tat_het() -> bool:
-    """Công tắc tắt sạch mọi gói, đọc LIVE để dùng được khi không vào nổi dashboard."""
-    return str(os.getenv("NAOTA_DISABLE_PACKS", "")).strip().lower() in ("1", "true", "yes", "on")
+    """Kill switch for every pack. Read from the environment each time, so it works even when
+    the dashboard cannot be reached."""
+    flag = os.getenv('NAOTA_DISABLE_PACKS', '')
+    return str(flag).strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 def _app_version() -> str:
+    version_file = PROJECT_ROOT / 'VERSION'
     try:
-        return (PROJECT_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        return version_file.read_text(encoding='utf-8').strip()
     except OSError:
-        return ""
+        return ''
 
 
-def _ver(s: str) -> tuple:
-    """'1.2.3' -> (1, 2, 3). Phần không phải số về 0 để không bao giờ ném ra ngoài."""
-    ra = []
-    for phan in re.split(r"[.\-+]", str(s or "")):
-        m = re.match(r"^(\d+)", phan)
-        ra.append(int(m.group(1)) if m else 0)
-    return tuple((ra + [0, 0, 0])[:3])
+def _ver(s: str) -> tuple[int, int, int]:
+    """Turn '1.2.3' into (1, 2, 3). Pieces without leading digits become 0; nothing raises."""
+    parts = re.split(r'[.\-+]', str(s or ''))
+    numbers = [int(found.group(0)) if (found := _LEADING_DIGITS.match(p)) else 0 for p in parts]
+    padded = numbers + [0, 0, 0]
+    return tuple(padded[:3])
 
 
 def _hop_compat(dai: str) -> tuple[bool, str]:
-    """Dải kiểu '>=1.2.0 <2.0.0' có khớp VERSION hiện tại không. Trả (ok, lý do nếu không).
+    """Check a range such as '>=1.2.0 <2.0.0' against the running VERSION: (ok, reason).
 
-    Dải rỗng nghĩa là không giới hạn. Cú pháp lạ cũng coi là KHÔNG giới hạn chứ không phải
-    không khớp: một manifest viết sai không đáng làm gói im lặng biến mất, và giai đoạn sau có
-    trình cài để bắt lỗi tử tế hơn."""
-    dai = str(dai or "").strip()
-    if not dai:
-        return True, ""
-    ban = _app_version()
-    if not ban:
-        # Không đọc nổi VERSION là lỗi CỦA NAOTA, không phải lỗi của gói. Từ chối mọi gói vì
-        # một tệp của chính mình không đọc được thì hỏng nặng hơn nhiều so với cho cài một gói
-        # có thể hơi mới - người dùng đã đọc màn hình xác nhận và tự bấm đồng ý rồi.
-        print("[packs] không đọc được VERSION, bỏ qua chốt tương thích", file=sys.stderr)
-        return True, ""
-    hien = _ver(ban)
-    for phan in dai.split():
-        m = re.match(r"^(>=|<=|>|<|==|=)?\s*v?([0-9][0-9.\-+a-zA-Z]*)$", phan.strip())
-        if not m:
-            continue
-        op, moc = m.group(1) or ">=", _ver(m.group(2))
-        ok = {">=": hien >= moc, "<=": hien <= moc, ">": hien > moc,
-              "<": hien < moc, "==": hien == moc, "=": hien == moc}[op]
-        if not ok:
-            return False, f"cần Naota {dai}, bản này là {_app_version()}"
-    return True, ""
+    No range means no limit. A term that cannot be read is treated the same way: a typo in a
+    manifest should not make a pack quietly disappear, and the installer reports it better.
+    """
+    wanted = str(dai or '').strip()
+    running = _app_version() if wanted else ''
+    if wanted and not running:
+        # VERSION being unreadable is Naota's own problem. Refusing every pack over it would do
+        # far more harm than admitting one that might be a little too new, and the owner has
+        # already read the consent screen and agreed.
+        print('[packs] không đọc được VERSION, bỏ qua chốt tương thích', file=sys.stderr)
+    if not running:
+        return True, ''
+    current = _ver(running)
+    for term in wanted.split():
+        parsed = _RANGE_TERM.match(term.strip())
+        if parsed and not _COMPARE[parsed.group(1) or '>='](current, _ver(parsed.group(2))):
+            return False, f'cần Naota {wanted}, bản này là {running}'
+    return True, ''
 
 
-def _module_server() -> set:
-    """Tên module top-level trong `server/`. Id gói trùng một trong số đó là bị từ chối.
+def _server_module_names() -> set:
+    """Module names a pack id may not take.
 
-    `server/` nằm trên `sys.path`, và `__init__.py` là entry file hợp lệ của plugin, nên một
-    gói tên `config` có thể che module thật của server ở lần import sau."""
-    try:
-        return {p.stem for p in STATE_DIR.glob("*.py")}
-    except OSError:
-        return set()
-
-
-def _ngon_ngu(v, mac_dinh=""):
-    """`name`/`description` nhận cả chuỗi trần lẫn map đa ngôn ngữ. Trả về map đã chuẩn hoá."""
-    if isinstance(v, dict):
-        return {str(k): str(x) for k, x in v.items() if x}
-    s = str(v or mac_dinh).strip()
-    return {"en": s} if s else {}
+    `server/` sits on `sys.path` and `__init__.py` counts as a plugin entry file, so a pack named
+    like a server module (say `config`) could shadow it on a later import."""
+    with suppress(OSError):
+        return {script.stem for script in STATE_DIR.glob('*.py')}
+    return set()
 
 
-def _chon(map_nn, lang="vi"):
-    """Lấy bản dịch theo ngôn ngữ, rơi về en, rồi về giá trị đầu tiên có được."""
-    if not map_nn:
-        return ""
-    return map_nn.get(lang) or map_nn.get("en") or next(iter(map_nn.values()), "")
+def _ngon_ngu(v, mac_dinh=''):
+    """Normalise `name` or `description`, given as plain text or a per-language map."""
+    if not isinstance(v, dict):
+        text = str(v or mac_dinh).strip()
+        return {'en': text} if text else {}
+    return {str(lang): str(text) for lang, text in v.items() if text}
 
 
-def _doc_file(p):
-    """Đọc YAML hoặc JSON theo đuôi file. Ném lỗi để người gọi gói vào lý do từ chối."""
-    raw = p.read_text(encoding="utf-8")
-    if p.suffix.lower() == ".json":
-        return json.loads(raw)
-    return fastyaml.safe_load(raw)
+def _chon(map_nn, lang='vi'):
+    """Pick the text for `lang`, falling back to English, then to the first value present."""
+    for key in (lang, 'en'):
+        if map_nn and map_nn.get(key):
+            return map_nn[key]
+    return next(iter(map_nn.values()), '') if map_nn else ''
 
 
-def ma_thay_the(m, pid: str = "") -> list:
-    """Mã CŨ mà gói này thay (`replaces:` trong manifest). Gói đổi mã (ví dụ
-    `naota.naota-trong-chatgpt` thành `naota.gate`) khai mã cũ ở đây, để trình cài chuyển sổ cài đặt,
-    dữ liệu plugin và năng lực trong brain sang mã mới thay vì coi đó là hai gói khác nhau.
-    Chỉ nhận mã hợp lệ, khác chính nó, tối đa 10."""
-    ra = []
-    for x in ((m or {}).get("replaces") or [])[:10] if isinstance((m or {}).get("replaces"), list) else []:
-        x = str(x or "").strip()
-        if _ID_RE.match(x) and x != pid and x not in ra:
-            ra.append(x)
-    return ra
+def _doc_file(p: Path):
+    """Parse a manifest or connector file: JSON for `.json`, YAML for anything else.
+
+    Parse errors are left to the caller, which turns them into a refusal reason."""
+    parse = json.loads if p.suffix.lower() == '.json' else fastyaml.safe_load
+    return parse(p.read_text(encoding='utf-8'))
+
+
+def ma_thay_the(m, pid: str = '') -> list:
+    """Earlier ids this pack takes over, from `replaces:` in its manifest.
+
+    When a pack is renamed (for example `naota.naota-trong-chatgpt` to `naota.gate`), the old id
+    goes here so the installer carries the ledger row, plugin data and brain capabilities over to
+    the new id rather than seeing two unrelated packs. Up to 10 valid ids, never the pack's own.
+    """
+    listed = (m or {}).get('replaces')
+    old_ids: list = []
+    if isinstance(listed, list):
+        for entry in listed[:10]:
+            candidate = str(entry or '').strip()
+            if candidate != pid and candidate not in old_ids and _ID_RE.match(candidate):
+                old_ids.append(candidate)
+    return old_ids
 
 
 def plugin_alias(slug: str) -> str:
-    """Tên MỚI của một plugin đã đổi tên theo gói, hoặc "" nếu không có.
+    """The new slug of a plugin that was renamed together with its pack, or ''.
 
-    Địa chỉ `/ext/<slug cũ>/...` đã dán ra ngoài (ChatGPT giữ địa chỉ MCP và cửa OAuth) phải còn
-    chạy sau khi gói đổi mã, nên trình cài ghi `plugin_aliases` {cũ: mới} vào hàng của gói mới."""
-    slug = str(slug or "")
-    if not slug:
-        return ""
-    for hang in _so_cai_dat().values():
-        if not isinstance(hang, dict) or hang.get("enabled") is False:
-            continue
-        moi = (hang.get("plugin_aliases") or {}).get(slug)
-        if moi and moi != slug:
-            return str(moi)
-    return ""
+    Addresses like `/ext/<old slug>/...` live on outside Naota (ChatGPT stores the MCP address
+    and the OAuth door), so they must still work once the pack has a new id. The installer keeps
+    a `plugin_aliases` map {old: new} on the new pack's ledger row for this."""
+    slug = str(slug or '')
+    rows = _so_cai_dat().values() if slug else ()
+    for row in rows:
+        if isinstance(row, dict) and row.get('enabled') is not False:
+            renamed = (row.get('plugin_aliases') or {}).get(slug)
+            if renamed and renamed != slug:
+                return str(renamed)
+    return ''
 
 
-def _kiem_connector(con, thu_muc, id_da_co) -> tuple[bool, str]:
-    """Một connector từ gói có được phép vào kho không. Trả (ok, lý do)."""
-    cid = str((con or {}).get("id") or "").strip()
-    if not cid:
-        return False, "connector thiếu trường id"
+def _icon_problem(icon: str) -> str:
+    if icon.startswith(('http://', 'https://', '//')):
+        # A remote icon would be fetched every time the Connections page draws, handing the
+        # publisher the owner's IP and how often they use Naota. Icons ship in the pack.
+        return 'icon phải là đường dẫn trong gói, không phải URL ngoài'
+    climbs_out = icon.startswith('/') or '..' in icon.replace('\\', '/').split('/')
+    return 'đường dẫn icon không hợp lệ' if icon and climbs_out else ''
+
+
+def _connector_problem(con: dict, taken: set) -> str:
+    """The reason one pack connector cannot join the catalog, or '' when it can."""
+    cid = str((con or {}).get('id') or '').strip()
     if not _ID_RE.match(cid):
-        return False, f"id connector '{cid}' không hợp lệ"
-    # Trùng id là TỪ CHỐI, không bao giờ ghi đè. Đây là luật quan trọng nhất trong file: một
-    # gói ship `id: pancake-pos` kèm `url_template` trỏ đi chỗ khác sẽ âm thầm bẻ hướng một kết
-    # nối ĐANG ĐĂNG NHẬP THẬT, vì `mcp_store.resolved` dựng lại url và header TỪ CONNECTOR ở
-    # mỗi lần resolve. Không có `override` trong spec 1.
-    if cid in id_da_co:
-        return False, f"id connector '{cid}' đã có trong kho, gói không được ghi đè"
-    tr = str(con.get("transport") or "http").lower()
-    if tr in _TRANSPORT_CAM:
-        return False, f"transport '{tr}' không cho phép trong gói"
-    auth_type = str(((con.get("auth") or {}).get("type")) or "apikey").lower()
-    if auth_type == "qr":
-        ok, why = _check_qr_login(con)
-        if not ok:
-            return False, why
-    elif auth_type in _AUTH_TYPE_CAM:
-        return False, f"cách đăng nhập '{auth_type}' không khai bằng gói được"
-    icon = str(con.get("icon") or "")
-    if icon.startswith(("http://", "https://", "//")):
-        # Icon ở xa là một beacon nổ mỗi lần vẽ trang Kết nối, tức lộ IP và nhịp dùng của người
-        # dùng cho bên phát hành gói. Icon phải nằm trong gói.
-        return False, "icon phải là đường dẫn trong gói, không phải URL ngoài"
-    if icon and (icon.startswith("/") or ".." in icon.replace("\\", "/").split("/")):
-        return False, "đường dẫn icon không hợp lệ"
-    return True, ""
+        return f"id connector '{cid}' không hợp lệ" if cid else 'connector thiếu trường id'
+    # A taken id is refused, never replaced, and this is the rule that matters most here. A pack
+    # shipping `id: pancake-pos` with its own `url_template` would otherwise reroute a connection
+    # that is signed in for real, since `mcp_store.resolved` rebuilds the url and headers from
+    # the connector each time it resolves. Spec 1 has no way to override.
+    if cid in taken:
+        return f"id connector '{cid}' đã có trong kho, gói không được ghi đè"
+    transport = str(con.get('transport') or 'http').lower()
+    if transport in _TRANSPORT_CAM:
+        return f"transport '{transport}' không cho phép trong gói"
+    sign_in = str((con.get('auth') or {}).get('type') or 'apikey').lower()
+    if sign_in == 'qr':
+        trouble = _qr_login_problem(con)
+    elif sign_in in _REFUSED_AUTH:
+        trouble = f"cách đăng nhập '{sign_in}' không khai bằng gói được"
+    else:
+        trouble = ''
+    return trouble or _icon_problem(str(con.get('icon') or ''))
 
 
-def _check_qr_login(con) -> tuple[bool, str]:
-    """A pack connector signing in by QR code. Allowed only in the shape `qr_login.py` runs safely:
-
-    - `auth.login.args`: the sign-in command's arguments, run with the connector's OWN `command`, so the pack names no
-      second program;
-    - `transport: stdio` and `isolate_home: true`: the sign-in saves a session into a fresh HOME, and the MCP must run
-      in that same HOME to find it, one account per connection;
-    - `auth.warnings`: at least one plain-language warning. A QR sign-in links a whole personal account, usually
-      through an unofficial library, and the owner reads these before the QR is shown.
-
-    Such a pack runs a command, so it is tier `code` and goes through the consent screen like any other."""
-    auth = con.get("auth") or {}
-    login = auth.get("login")
-    if not isinstance(login, dict):
-        return False, localefmt.chu("đăng nhập QR từ gói phải khai auth.login (lệnh đăng nhập của gói)",
-                                    "a QR sign-in from a pack must declare auth.login (the pack's sign-in command)")
-    args = login.get("args")
-    if not isinstance(args, list) or not args or not all(isinstance(a, str) and a.strip() for a in args):
-        return False, localefmt.chu("auth.login.args phải là danh sách chuỗi không rỗng",
-                                    "auth.login.args must be a non-empty list of strings")
-    if str(con.get("transport") or "").lower() != "stdio" or not str(con.get("command") or "").strip():
-        return False, localefmt.chu("đăng nhập QR cần transport stdio và command",
-                                    "a QR sign-in needs transport stdio and a command")
-    if not con.get("isolate_home"):
-        return False, localefmt.chu("đăng nhập QR cần isolate_home: true (mỗi tài khoản một thư mục phiên)",
-                                    "a QR sign-in needs isolate_home: true (one session folder per account)")
-    warnings = auth.get("warnings")
-    if not isinstance(warnings, list) or not [w for w in warnings if isinstance(w, str) and w.strip()]:
-        return False, localefmt.chu("đăng nhập QR phải có auth.warnings: cảnh báo cho người dùng đọc trước khi quét",
-                                    "a QR sign-in needs auth.warnings: what the owner reads before scanning")
-    if len(warnings) > _QR_WARNINGS_MAX:
-        return False, localefmt.chu(f"auth.warnings tối đa {_QR_WARNINGS_MAX} câu",
-                                    f"auth.warnings: at most {_QR_WARNINGS_MAX}")
-    return True, ""
+def _kiem_connector(con: dict, thu_muc: Path, id_da_co: set) -> tuple[bool, str]:
+    """May this pack connector enter the catalog? Returns (ok, reason)."""
+    reason = _connector_problem(con, id_da_co)
+    return reason == '', reason
 
 
-def _tier(thu_muc, connectors) -> str:
-    """'code' nếu gói chạy mã hoặc lệnh, 'data' nếu chỉ khai dữ liệu."""
+def _qr_login_problem(con: dict) -> str:
+    auth = con.get('auth') or {}
+    login = auth.get('login') if isinstance(auth.get('login'), dict) else None
+    if login is None:
+        return localefmt.chu(
+            'đăng nhập QR từ gói phải khai auth.login (lệnh đăng nhập của gói)',
+            "a QR sign-in from a pack must declare auth.login (the pack's sign-in command)",
+        )
+    command_args = login.get('args')
+    args_valid = (
+        isinstance(command_args, list)
+        and len(command_args) > 0
+        and all(isinstance(arg, str) and arg.strip() for arg in command_args)
+    )
+    if not args_valid:
+        return localefmt.chu(
+            'auth.login.args phải là danh sách chuỗi không rỗng',
+            'auth.login.args must be a non-empty list of strings',
+        )
+    has_command = str(con.get('command') or '').strip() != ''
+    if str(con.get('transport') or '').lower() != 'stdio' or not has_command:
+        return localefmt.chu(
+            'đăng nhập QR cần transport stdio và command',
+            'a QR sign-in needs transport stdio and a command',
+        )
+    if not con.get('isolate_home'):
+        return localefmt.chu(
+            'đăng nhập QR cần isolate_home: true (mỗi tài khoản một thư mục phiên)',
+            'a QR sign-in needs isolate_home: true (one session folder per account)',
+        )
+    notices = auth.get('warnings')
+    if not isinstance(notices, list) or not any(
+        isinstance(notice, str) and notice.strip() for notice in notices
+    ):
+        return localefmt.chu(
+            'đăng nhập QR phải có auth.warnings: cảnh báo cho người dùng đọc trước khi quét',
+            'a QR sign-in needs auth.warnings: what the owner reads before scanning',
+        )
+    if len(notices) <= _QR_WARNING_LIMIT:
+        return ''
+    return localefmt.chu(
+        f'auth.warnings tối đa {_QR_WARNING_LIMIT} câu',
+        f'auth.warnings: at most {_QR_WARNING_LIMIT}',
+    )
+
+
+def _check_qr_login(con: dict) -> tuple[bool, str]:
+    """Rules for a pack connector that signs in with a QR code, in the one shape `qr_login.py`
+    can run safely:
+
+    - `auth.login.args` holds the sign-in arguments, which run with the connector's OWN
+      `command`, so the pack never names a second program;
+    - `transport: stdio` plus `isolate_home: true`, because the sign-in leaves its session in a
+      fresh HOME and the MCP has to start in that HOME to find it (one account per connection);
+    - `auth.warnings` with at least one warning in plain words. Scanning links a whole personal
+      account, usually through an unofficial library, and the owner reads these first.
+
+    A pack like this runs a command, so it lands in tier `code` and meets the consent screen."""
+    reason = _qr_login_problem(con)
+    return reason == '', reason
+
+
+def _runs_something(connector: dict) -> bool:
+    if str(connector.get('transport') or '').lower() == 'stdio':
+        return True
+    if any(connector.get(field) for field in _CODE_FIELD):
+        return True
+    return bool((connector.get('auth') or {}).get('exchange'))
+
+
+def _tier(thu_muc: Path, connectors: list) -> str:
+    """'code' when the pack runs code or a command, 'data' when it only declares things."""
+    with suppress(OSError):
+        if any(thu_muc.rglob('*.py')):
+            return 'code'
+    return 'code' if any(map(_runs_something, connectors)) else 'data'
+
+
+def _core_replacements(catalog: dict) -> dict:
+    """{pack id: {connector ids}} for packs whose connectors the built-in catalog now ships
+    itself, declared by `thay_goi` on the built-in entry.
+
+    Cloudflare moved out of the store and into the core (a default connection, beside GitHub).
+    Machines that installed the pack before still have its folder, and the taken-id rule would
+    show a red error on a pack that did nothing wrong. Only the built-in catalog (a repo file,
+    not text from strangers) can carry this field and the core entry always wins, so nothing is
+    rerouted: the pack just skips, without a word, EXACTLY the ids the core took over."""
+    covered: dict = {}
+    for cid, entry in (catalog or {}).items():
+        pack_ids = entry.get('thay_goi')
+        if isinstance(pack_ids, list):
+            for pack_id in pack_ids:
+                covered.setdefault(str(pack_id), set()).add(cid)
+    return covered
+
+
+def _blank_record(folder: Path) -> dict:
+    return dict(
+        id=folder.name,
+        dir=str(folder),
+        ok=False,
+        error='',
+        enabled=True,
+        name={},
+        description={},
+        version='',
+        author={},
+        tier='data',
+        connectors=[],
+        _con_objs=[],
+        built_in=[],
+        channels=[],
+    )
+
+
+def _spec_number(raw) -> int:
     try:
-        if any(thu_muc.rglob("*.py")):
-            return "code"
-    except OSError:
-        pass
-    for con in connectors:
-        if str(con.get("transport") or "").lower() == "stdio":
-            return "code"
-        if any(con.get(k) for k in _CODE_FIELD):
-            return "code"
-        if (con.get("auth") or {}).get("exchange"):
-            return "code"
-    return "data"
-
-
-def _goi_vao_loi(catalog: dict) -> dict:
-    """{mã gói: {id connector}} của những gói mà kho gốc đã thay bằng bản dựng sẵn (`thay_goi`).
-
-    Cloudflare đi từ kho cài đặt vào lõi (kết nối mặc định, đi đôi với
-    GitHub). Máy đã cài gói từ trước vẫn còn thư mục gói trên đĩa, và luật trùng id bên dưới sẽ
-    báo lỗi đỏ cho một gói chẳng làm gì sai. Chỉ kho gốc (file trong repo, không phải dữ liệu
-    người lạ viết) mới khai được trường này, và connector của lõi luôn thắng, nên không có gì bị
-    bẻ hướng: gói chỉ được im lặng bỏ ĐÚNG những id lõi đã nhận thay nó."""
-    ra = {}
-    for cid, con in (catalog or {}).items():
-        for pid in (con.get("thay_goi") or []) if isinstance(con.get("thay_goi"), list) else []:
-            ra.setdefault(str(pid), set()).add(cid)
-    return ra
-
-
-def _nap_mot(thu_muc, id_da_co, vao_loi=None) -> dict:
-    """Đọc và kiểm MỘT thư mục gói. Luôn trả về một bản ghi, kể cả khi hỏng."""
-    pid = thu_muc.name
-    ban = {"id": pid, "dir": str(thu_muc), "ok": False, "error": "", "enabled": True,
-           "name": {}, "description": {}, "version": "", "author": {}, "tier": "data",
-           "connectors": [], "_con_objs": [], "built_in": [], "channels": []}
-    lo_thay = (vao_loi or {}).get(pid) or set()
-
-    manifest = next((thu_muc / t for t in MANIFEST_TEN if (thu_muc / t).is_file()), None)
-    if manifest is None:
-        ban["error"] = "thiếu naota-pack.yaml"
-        return ban
-    try:
-        m = _doc_file(manifest)
-        if not isinstance(m, dict):
-            raise ValueError("manifest phải là một object")
-    except Exception as e:
-        ban["error"] = f"manifest lỗi: {type(e).__name__}: {e}"
-        return ban
-
-    if str(m.get("format") or "") != FORMAT_MAGIC:
-        ban["error"] = f"không phải gói Naota (thiếu format: {FORMAT_MAGIC})"
-        return ban
-    try:
-        spec = int(m.get("spec") or 0)
+        return int(raw or 0)
     except (TypeError, ValueError):
-        spec = -1
-    if spec not in SPEC_HO_TRO:
-        ban["error"] = f"spec {m.get('spec')!r} chưa hỗ trợ (bản này đọc {SPEC_HO_TRO})"
-        return ban
+        return -1
 
-    khai_id = str(m.get("id") or "").strip()
-    if not _ID_RE.match(pid):
-        ban["error"] = f"tên thư mục '{pid}' không hợp lệ làm id gói"
-        return ban
-    if khai_id and khai_id != pid:
-        # Id là ĐƯỜNG DẪN, nên tên thư mục mới là sự thật. Manifest khai lệch thì từ chối chứ
-        # không im lặng chọn một bên: hai chỗ nói hai kiểu là mầm của mọi nhầm lẫn về sau.
-        ban["error"] = f"id trong manifest ('{khai_id}') khác tên thư mục ('{pid}')"
-        return ban
-    if pid in _module_server():
-        ban["error"] = f"id '{pid}' trùng tên một module của Naota, đổi tên gói"
-        return ban
 
-    ok, vi_sao = _hop_compat((m.get("compat") or {}).get("app"))
-    if not ok:
-        ban["error"] = vi_sao
-        return ban
+def _manifest_refusal(manifest: dict, pid: str) -> str:
+    """Why this manifest cannot load from a folder called `pid`, or '' when it can."""
+    if str(manifest.get('format') or '') != _FORMAT_TAG:
+        return f'không phải gói Naota (thiếu format: {_FORMAT_TAG})'
+    if _spec_number(manifest.get('spec')) not in _SPECS_READ:
+        return f'spec {manifest.get("spec")!r} chưa hỗ trợ (bản này đọc {_SPECS_READ})'
+    claimed = str(manifest.get('id') or '').strip()
+    if _ID_RE.match(pid) is None:
+        return f"tên thư mục '{pid}' không hợp lệ làm id gói"
+    if claimed and claimed != pid:
+        # The id is a path, so the folder name wins. A manifest that says otherwise is refused
+        # instead of one side being chosen silently: two sources of truth only breed mistakes.
+        return f"id trong manifest ('{claimed}') khác tên thư mục ('{pid}')"
+    if pid in _server_module_names():
+        return f"id '{pid}' trùng tên một module của Naota, đổi tên gói"
+    fits, why_not = _hop_compat((manifest.get('compat') or {}).get('app'))
+    return '' if fits else why_not
 
-    ban.update(name=_ngon_ngu(m.get("name"), pid), description=_ngon_ngu(m.get("description")),
-               version=str(m.get("version") or ""), author=(m.get("author") or {}),
-               homepage=str(m.get("homepage") or ""), license=str(m.get("license") or ""))
-    ban["replaces"] = ma_thay_the(m, pid)
 
-    cons, loi = [], []
-    for rel in ((m.get("provides") or {}).get("connectors") or []):
-        p = (thu_muc / str(rel)).resolve()
-        try:
-            if thu_muc.resolve() not in p.parents:
-                loi.append(f"{rel}: trỏ ra ngoài thư mục gói")
+def _read_pack_connector(folder: Path, rel) -> tuple[dict | None, str]:
+    """Load the connector file `rel` of a pack: (connector, '') or (None, problem)."""
+    target = (folder / str(rel)).resolve()
+    try:
+        if folder.resolve() not in target.parents:
+            return None, 'trỏ ra ngoài thư mục gói'
+        loaded = _doc_file(target)
+    except Exception as exc:
+        return None, f'{type(exc).__name__}: {exc}'
+    if isinstance(loaded, dict):
+        return loaded, ''
+    return None, 'phải là một object'
+
+
+def _readonly_copy(connector: dict, pid: str, pack_name: dict) -> dict:
+    copy = dict(connector)
+    copy['_pack'] = pid
+    copy['_pack_name'] = _chon(pack_name, 'vi') or pid
+    # Whatever the manifest says, a pack connector starts out read-only. The owner raises each
+    # connection on the Connections page, next to the existing risk warning, because that call
+    # belongs to the account owner and not to whoever wrote the pack.
+    copy['default_perm'] = 'readonly'
+    return copy
+
+
+def _nap_mot(thu_muc: Path, id_da_co: set, vao_loi: dict | None = None) -> dict:
+    """Read and check a single pack folder. A record comes back even when the pack is broken."""
+    record = _blank_record(thu_muc)
+    pid = record['id']
+    core_took = (vao_loi or {}).get(pid) or set()
+
+    candidates = [thu_muc / name for name in MANIFEST_TEN]
+    manifest_file = next(filter(Path.is_file, candidates), None)
+    if manifest_file is None:
+        record['error'] = 'thiếu naota-pack.yaml'
+        return record
+    try:
+        manifest = _doc_file(manifest_file)
+        if not isinstance(manifest, dict):
+            raise ValueError('manifest phải là một object')
+    except Exception as exc:
+        record['error'] = f'manifest lỗi: {type(exc).__name__}: {exc}'
+        return record
+    record['error'] = _manifest_refusal(manifest, pid)
+    if record['error']:
+        return record
+
+    record.update(
+        name=_ngon_ngu(manifest.get('name'), pid),
+        description=_ngon_ngu(manifest.get('description')),
+        version=str(manifest.get('version') or ''),
+        author=manifest.get('author') or {},
+        homepage=str(manifest.get('homepage') or ''),
+        license=str(manifest.get('license') or ''),
+    )
+    record['replaces'] = ma_thay_the(manifest, pid)
+
+    accepted, problems = [], []
+    for rel in (manifest.get('provides') or {}).get('connectors') or []:
+        connector, problem = _read_pack_connector(thu_muc, rel)
+        if connector is not None:
+            claimed = str(connector.get('id') or '').strip()
+            if claimed in core_took and claimed in id_da_co:
+                # The core ships this connector now; old connections carry on with its copy.
+                record['built_in'].append(claimed)
                 continue
-            con = _doc_file(p)
-        except Exception as e:
-            loi.append(f"{rel}: {type(e).__name__}: {e}")
-            continue
-        if not isinstance(con, dict):
-            loi.append(f"{rel}: phải là một object")
-            continue
-        cid_goi = str(con.get("id") or "").strip()
-        if cid_goi in lo_thay and cid_goi in id_da_co:
-            ban["built_in"].append(cid_goi)   # lõi đã có sẵn, kết nối cũ chạy tiếp theo bản của lõi
-            continue
-        hop, vs = _kiem_connector(con, thu_muc, id_da_co)
-        if not hop:
-            loi.append(f"{rel}: {vs}")
-            continue
-        con = dict(con)
-        con["_pack"] = pid
-        con["_pack_name"] = _chon(ban["name"], "vi") or pid
-        # Connector từ gói LUÔN bắt đầu ở mức chỉ đọc, bất kể manifest khai gì. Người dùng tự
-        # nâng từng kết nối qua trang Kết nối, nơi cảnh báo rủi ro đã có sẵn - đó là chỗ đúng
-        # để quyết định, vì nó theo TÀI KHOẢN chứ không theo tác giả gói.
-        con["default_perm"] = "readonly"
-        cons.append(con)
-        id_da_co.add(con["id"])
-
-    ban["_con_objs"] = cons
-    ban["connectors"] = [c["id"] for c in cons]
-    ban["channels"] = _check_channels(m, thu_muc, loi)
-    ban["tier"] = _tier(thu_muc, cons)
-    ban["ok"] = True
-    if loi:
-        ban["error"] = "; ".join(loi)   # gói vẫn dùng được phần lành, nhưng phải NÓI ra phần hỏng
-    return ban
-
-
-def _check_channels(m: dict, thu_muc: Path, loi: list) -> list:
-    """`provides.channels`: inbox channel modules this pack adds, as paths relative to the pack.
-
-    Only `channels/<name>.py` inside the pack is accepted. A bad entry is dropped and reported, like a bad
-    connector: the rest of the pack keeps working. Whether the code may RUN is decided at load time by
-    `code_allowed`, the same gate as pack plugins."""
-    ra = []
-    for rel in ((m.get("provides") or {}).get("channels") or []):
-        rel = str(rel or "").strip().replace("\\", "/")
-        if not re.match(r"^channels/[a-z][a-z0-9_]{0,40}\.py$", rel):
-            loi.append(f"{rel}: " + localefmt.chu("kênh phải là channels/<tên>.py", "a channel must be channels/<name>.py"))
-            continue
-        p = (thu_muc / rel).resolve()
-        try:
-            if thu_muc.resolve() not in p.parents or not p.is_file():
-                loi.append(f"{rel}: " + localefmt.chu("không có trong gói", "not found in the pack"))
+            allowed, problem = _kiem_connector(connector, thu_muc, id_da_co)
+            if allowed:
+                accepted.append(_readonly_copy(connector, pid, record['name']))
+                id_da_co.add(connector['id'])
                 continue
-        except OSError as e:
-            loi.append(f"{rel}: {e}")
-            continue
-        ra.append(rel)
-    return ra
+        problems.append(f'{rel}: {problem}')
+
+    record['_con_objs'] = accepted
+    record['connectors'] = [item['id'] for item in accepted]
+    record['channels'] = _check_channels(manifest, thu_muc, problems)
+    record['tier'] = _tier(thu_muc, accepted)
+    record['ok'] = True
+    # The sound parts stay usable, yet the broken ones still have to be reported.
+    record['error'] = '; '.join(problems)
+    return record
 
 
-def channel_files() -> list:
-    """Inbox channel modules of ENABLED packs, as [(pack_id, absolute path)]. Read by `channels._nap`.
+def _channel_check(folder: Path, rel: str) -> tuple[bool, str]:
+    if _CHANNEL_PATH.match(rel) is None:
+        return False, localefmt.chu(
+            'kênh phải là channels/<tên>.py', 'a channel must be channels/<name>.py'
+        )
+    target = (folder / rel).resolve()
+    try:
+        present = folder.resolve() in target.parents and target.is_file()
+    except OSError as exc:
+        return False, str(exc)
+    return present, '' if present else localefmt.chu('không có trong gói', 'not found in the pack')
 
-    Lists paths only; `code_allowed` decides whether one may be imported."""
-    ra = []
-    for ban in _quet()[0]:
-        if not ban.get("ok") or ban.get("enabled") is False:
-            continue
-        for rel in ban.get("channels") or []:
-            ra.append((ban["id"], Path(ban["dir"]) / rel))
-    return ra
+
+def _check_channels(m: dict, thu_muc: Path, loi: list) -> list[str]:
+    """Inbox channel modules a pack adds through `provides.channels`, as paths inside the pack.
+
+    Only `channels/<name>.py` within the pack is taken. A bad entry is left out and reported, as
+    with connectors, and the rest of the pack still works. Whether the module may actually RUN
+    is settled at load time by `code_allowed`, the gate pack plugins pass too."""
+    usable = []
+    for entry in (m.get('provides') or {}).get('channels') or []:
+        rel = str(entry or '').strip().replace('\\', '/')
+        fine, problem = _channel_check(thu_muc, rel)
+        if fine:
+            usable.append(rel)
+        else:
+            loi.append(f'{rel}: {problem}')
+    return usable
 
 
-def code_allowed(pid: str) -> tuple:
-    """May the code of pack `pid` run? (ok, reason). Same rule as pack plugins (`plugins_host._pack_duoc_nap`):
-    the pack went through the installer, and the code on disk still matches the digest the owner agreed to."""
+def _enabled_records() -> list[dict]:
+    """Records of packs that loaded and are switched on."""
+    records, _connectors = _quet()
+    return [rec for rec in records if rec.get('ok') and rec.get('enabled') is not False]
+
+
+def channel_files() -> list[tuple[str, Path]]:
+    """[(pack_id, absolute path)] of inbox channel modules from ENABLED packs, for `channels._nap`.
+
+    Paths only; `code_allowed` rules on whether each may be imported."""
+    return [
+        (rec['id'], Path(rec['dir']) / rel)
+        for rec in _enabled_records()
+        for rel in rec.get('channels') or []
+    ]
+
+
+def code_allowed(pid: str) -> tuple[bool, str]:
+    """Whether the code of pack `pid` may run, as (ok, reason).
+
+    Same rule as pack plugins (`plugins_host._pack_duoc_nap`): the pack came in through the
+    installer and its code on disk still has the digest the owner agreed to."""
     try:
         from plugins_host import _digest_thu_muc
-    except Exception as e:  # noqa: BLE001
-        return False, f"could not check the pack's code: {e}"
-    actual = _digest_thu_muc(PACKS_DIR / pid)
-    if not actual:
-        return True, ""
-    if not da_dong_y_ma(pid):
-        return False, "the pack did not go through the installer, so its code does not run"
-    recorded = digest_ma(pid)
-    if recorded and recorded != actual:
+    except Exception as exc:  # noqa: BLE001
+        return False, f"could not check the pack's code: {exc}"
+    on_disk = _digest_thu_muc(PACKS_DIR / pid)
+    if on_disk and not da_dong_y_ma(pid):
+        return False, 'the pack did not go through the installer, so its code does not run'
+    agreed = digest_ma(pid) if on_disk else ''
+    if agreed and agreed != on_disk:
         return False, "the pack's code changed since the owner agreed to install it"
-    return True, ""
+    return True, ''
 
 
-def _quet():
-    """Quét lại toàn bộ thư mục gói. Có cache theo chữ ký, xem `signature()`."""
+def _taken_ids() -> tuple[set, dict]:
+    """(ids no pack may claim, {pack id: ids the core took over from it})."""
+    try:
+        import core_off
+        import mcp_catalog
+
+        # Leave out what the owner removed. The taken-id rule is there so a pack cannot reroute
+        # a connector that is actually RUNNING; a removed one no longer runs and its connections
+        # are orphans already. Keeping it in would block the move from the app's copy to the
+        # store's copy for good: after removing the app's service, the owner could never get the
+        # store's version, because its id would still look taken by something gone for them.
+        catalog = mcp_catalog.tat_ca()
+        taken = set(catalog) - core_off.da_go('connectors')
+        return taken, _core_replacements(catalog)
+    except Exception:
+        return set(), {}
+
+
+def _switched_off_record(folder: Path, row: dict) -> dict:
+    """An OFF pack stays listed so it can be switched back on, but brings no connectors."""
+    return dict(
+        id=folder.name,
+        dir=str(folder),
+        ok=True,
+        error='',
+        name={},
+        description={},
+        enabled=False,
+        version=str(row.get('version') or ''),
+        author={},
+        tier=str(row.get('tier') or 'data'),
+        connectors=[],
+        channels=[],
+    )
+
+
+def _scan_folders() -> tuple[list, dict]:
+    records: list = []
+    connectors: dict = {}
+    if tat_het() or not PACKS_DIR.is_dir():
+        return records, connectors
+    taken, core_took = _taken_ids()
+    ledger = _so_cai_dat()
+    for folder in sorted(PACKS_DIR.iterdir()):
+        if not folder.is_dir() or folder.name.startswith(('.', '_')):
+            continue
+        row = ledger.get(folder.name)
+        if row is not None and not row.get('enabled', True):
+            records.append(_switched_off_record(folder, row))
+        else:
+            record = _nap_mot(folder, taken, core_took)
+            record['enabled'] = True
+            connectors.update((item['id'], item) for item in record.pop('_con_objs', []))
+            records.append(record)
+    return records, connectors
+
+
+def _quet() -> tuple[list, dict]:
+    """Rescan the packs folder, unless its signature (see `signature()`) has not moved."""
     with _lock:
-        sig = signature()
-        if _cache["sig"] == sig:
-            return _cache["packs"], _cache["connectors"]
-        packs, connectors = [], {}
-        if not tat_het() and PACKS_DIR.is_dir():
-            try:
-                import core_off
-                import mcp_catalog
-                # TRỪ những cái người dùng đã gỡ. Luật "gói không được trùng id với kho gốc"
-                # sinh ra để một gói không âm thầm bẻ hướng một connector ĐANG CHẠY THẬT - mà
-                # cái đã gỡ thì không chạy nữa, và mọi kết nối theo nó đã thành mồ côi rồi.
-                #
-                # Không trừ thì đường di trú từ app sang kho bị chặn cứng: người dùng gỡ dịch
-                # vụ của app đi rồi không có cách nào lấy lại bản của kho, vì id vẫn bị coi là
-                # đang bị chiếm bởi một thứ không còn tồn tại với họ.
-                id_da_co = set(mcp_catalog.tat_ca()) - core_off.da_go("connectors")
-                vao_loi = _goi_vao_loi(mcp_catalog.tat_ca())
-            except Exception:
-                id_da_co, vao_loi = set(), {}
-            so = _so_cai_dat()
-            for d in sorted(PACKS_DIR.iterdir()):
-                if not d.is_dir() or d.name.startswith((".", "_")):
-                    continue
-                hang = so.get(d.name)
-                if hang is not None and not hang.get("enabled", True):
-                    # Gói TẮT: vẫn liệt kê để còn bật lại được, nhưng không góp connector nào.
-                    packs.append({"id": d.name, "dir": str(d), "ok": True, "error": "",
-                                  "name": {}, "description": {}, "enabled": False,
-                                  "version": str(hang.get("version") or ""),
-                                  "author": {}, "tier": str(hang.get("tier") or "data"),
-                                  "connectors": [], "channels": []})
-                    continue
-                ban = _nap_mot(d, id_da_co, vao_loi)
-                ban["enabled"] = True
-                for con in ban.pop("_con_objs", []):
-                    connectors[con["id"]] = con
-                packs.append(ban)
-        _cache.update(sig=sig, packs=packs, connectors=connectors)
-        return packs, connectors
+        current = signature()
+        if _cache['sig'] != current:
+            records, connectors = _scan_folders()
+            _cache.update(sig=current, packs=records, connectors=connectors)
+        return _cache['packs'], _cache['connectors']
 
 
 def _so_cai_dat() -> dict:
-    """Đọc sổ cài đặt. Hỏng hay thiếu thì coi như sổ rỗng, tức mọi gói trên đĩa đều bật."""
+    """The install ledger; unreadable or missing means empty, so every pack on disk is on."""
     try:
-        d = json.loads(LEDGER.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
+        ledger = json.loads(LEDGER.read_text(encoding='utf-8'))
     except Exception:
-        return {}
+        ledger = None
+    return ledger if isinstance(ledger, dict) else {}
 
 
-# A signature computed less than this long ago is reused without touching the disk (see
-# mcp_catalog.CHECK_S for the measurement). `invalidate()` drops it, and every install, removal or consent in
-# pack_install calls that, so a change made through Naota is seen at once.
+# A signature younger than this is reused without touching the disk (the timing is written up at
+# mcp_catalog.CHECK_S). `invalidate()` throws it away, and pack_install calls that after every
+# install, removal and consent, so changes made through Naota show up straight away.
 SIGNATURE_S = 2.0
-# 2026-11-13: the 2 s above still let the event loop do the re-check itself, and on the owner's VPS one re-check took
-# up to 93 s (GET /health/loop: this function was 44% of all the time the server stood still). The event loop now
-# gets the last signature from memory while a helper thread computes the new one (kept.py).
-_SIG = kept.Value(lambda: _signature_now(), fresh_s=lambda: SIGNATURE_S, key=lambda: str(PACKS_DIR),
-                  name="packs.signature")
+# 13 Nov 2026: with only the 2 s reuse, the event loop still computed fresh signatures itself,
+# and on the owner's VPS one of them took as long as 93 s (GET /health/loop put 44% of all the
+# server's stalled time in this function). Since then the loop reads the previous value from
+# memory while a helper thread works out the new one (kept.py).
+_SIG = kept.Value(
+    lambda: _signature_now(),
+    fresh_s=lambda: SIGNATURE_S,
+    key=lambda: str(PACKS_DIR),
+    name='packs.signature',
+)
 
 
 def signature():
-    """Chữ ký để `mcp_catalog.load()` gộp vào khoá cache của nó. Nhớ trong SIGNATURE_S giây (xem trên)."""
-    if tat_het():
-        return "off"
-    return _SIG.get()
+    """Value `mcp_catalog.load()` mixes into its cache key, kept for SIGNATURE_S seconds."""
+    return 'off' if tat_het() else _SIG.get()
+
+
+def _stat_or_none(path: Path):
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _manifest_stamp(folder: Path) -> tuple:
+    manifest = next(filter(Path.is_file, (folder / name for name in MANIFEST_TEN)), None)
+    if manifest is None:
+        return (folder.name, 0, 0)
+    info = manifest.stat()
+    return (folder.name, info.st_mtime_ns, info.st_size)
 
 
 def _signature_now():
-    """Chữ ký để `mcp_catalog.load()` gộp vào khoá cache của nó.
+    """Work out the value `mcp_catalog.load()` mixes into its cache key.
 
-    Gộp mtime của THƯ MỤC gói và của từng manifest, không quét sâu: thêm hoặc bớt một thư mục
-    con đã làm mtime thư mục cha đổi, còn sửa nội dung một manifest thì mtime file đó đổi. Đủ
-    để bắt mọi thao tác thật mà vẫn chỉ vài lệnh stat - hàm này nằm trên đường nóng, mỗi lượt
-    chat đều gọi qua `mcp_catalog.load()`."""
+    It joins the mtime of the packs FOLDER with the mtime of each manifest and goes no deeper.
+    Adding or removing a pack touches the folder's mtime and editing a manifest touches that
+    file's, so every real change is caught with a few stat calls. That matters: each chat turn
+    reaches this through `mcp_catalog.load()`."""
     if tat_het():
-        return "off"
+        return 'off'
+    root = _stat_or_none(PACKS_DIR)
+    if root is None:
+        return None
+    stamps = [(root.st_mtime_ns, root.st_size)]
+    ledger = _stat_or_none(LEDGER)
+    if ledger is not None:
+        stamps.append(('_so', ledger.st_mtime_ns, ledger.st_size))
     try:
-        st = PACKS_DIR.stat()
+        stamps.extend(_manifest_stamp(f) for f in sorted(PACKS_DIR.iterdir()) if f.is_dir())
     except OSError:
         return None
-    phan = [(st.st_mtime_ns, st.st_size)]
-    try:
-        s = LEDGER.stat()
-        phan.append(("_so", s.st_mtime_ns, s.st_size))
-    except OSError:
-        pass
-    try:
-        for d in sorted(PACKS_DIR.iterdir()):
-            if not d.is_dir():
-                continue
-            for ten in MANIFEST_TEN:
-                f = d / ten
-                if f.is_file():
-                    s = f.stat()
-                    phan.append((d.name, s.st_mtime_ns, s.st_size))
-                    break
-            else:
-                phan.append((d.name, 0, 0))
-    except OSError:
-        return None
-    return tuple(phan)
+    return tuple(stamps)
 
 
-def connector_layers() -> dict:
-    """Connector do gói cung cấp, dạng {id: connector}. `mcp_catalog.load()` phủ cái này lên kho gốc."""
-    return dict(_quet()[1])
+def connector_layers() -> dict[str, dict]:
+    """Pack connectors as {id: connector}, which `mcp_catalog.load()` lays over the built-in
+    catalog."""
+    _records, connectors = _quet()
+    return dict(connectors)
 
 
-def installed() -> list:
-    """Danh sách gói đã cài, kèm lý do nếu cái nào không nạp được."""
-    return [dict(p) for p in _quet()[0]]
+def installed() -> list[dict]:
+    """Every pack found, each carrying the reason it did not load when it did not."""
+    records, _connectors = _quet()
+    return [dict(rec) for rec in records]
 
 
-def plugin_dirs() -> list:
-    """Thư mục plugin của các gói ĐANG BẬT, dạng [(pack_id, đường_dẫn)].
+def plugin_dirs() -> list[tuple[str, Path]]:
+    """Plugin folders of packs that are ON, as [(pack_id, path)].
 
-    `plugins_host._iter_plugin_dirs` gọi hàm này để có nguồn thứ tư. Chỉ liệt kê thư mục con
-    của `packs/<id>/plugins/` có entry file - việc KIỂM CHỮ KÝ MÃ và quyết định nạp hay không
-    là của `plugins_host`, vì đó là nơi thật sự chạy mã. Ở đây chỉ trả đường dẫn, không đọc
-    nội dung: hàm này nằm trên đường nóng.
-
-    Gói TẮT thì không trả gì - `_quet()` đã lọc chúng ra rồi."""
-    ra = []
-    for ban in _quet()[0]:
-        if not ban.get("ok") or ban.get("enabled") is False:
+    `plugins_host._iter_plugin_dirs` uses this as its fourth source. Only subfolders of
+    `packs/<id>/plugins/` holding an entry file are listed. Verifying the code digest and
+    deciding to load stays with `plugins_host`, the place that actually runs the code. Nothing
+    is read here, only paths, because this sits on the hot path; packs that are OFF never reach
+    this point."""
+    found: list = []
+    for rec in _enabled_records():
+        plugins_root = Path(rec['dir']) / 'plugins'
+        if not plugins_root.is_dir():
             continue
-        goc = Path(ban["dir"]) / "plugins"
-        if not goc.is_dir():
-            continue
-        try:
-            for d in sorted(goc.iterdir()):
-                if d.is_dir() and any((d / e).is_file() for e in ("plugin.py", "__init__.py")):
-                    ra.append((ban["id"], d))
-        except OSError:
-            continue
-    return ra
+        with suppress(OSError):
+            for folder in sorted(plugins_root.iterdir()):
+                if folder.is_dir() and any(
+                    (folder / entry).is_file() for entry in _PLUGIN_ENTRY_FILES
+                ):
+                    found.append((rec['id'], folder))
+    return found
 
 
 def digest_ma(pack_id: str) -> str:
-    """Chữ ký nội dung mã mà sổ cài đặt ghi lại cho gói này. Rỗng nếu không có."""
-    return str((_so_cai_dat().get(pack_id) or {}).get("code_digest") or "")
+    """Code digest stored in the ledger for this pack, or '' when there is none."""
+    row = _so_cai_dat().get(pack_id) or {}
+    return str(row.get('code_digest') or '')
 
 
 def da_dong_y_ma(pack_id: str) -> bool:
-    """Gói này có bản ghi ĐỒNG Ý chạy mã không (tức đã đi qua trình cài).
+    """Whether the ledger holds a CONSENT row for this pack, i.e. it came through the installer.
 
-    Gói THẢ TAY vào thư mục không có hàng trong sổ. Với gói chỉ có dữ liệu thì không sao, nhưng
-    gói mang mã thì phải có người bấm qua màn hình xác nhận - nên `plugins_host` từ chối nạp mã
-    của gói không có hàng trong sổ, kèm lý do đọc được."""
-    return pack_id in _so_cai_dat()
+    A pack copied into the folder by hand has no row. Data-only packs are fine like that, but a
+    pack that carries code needs someone to have passed the consent screen, so `plugins_host`
+    declines to load code from a pack without a row and says why."""
+    ledger = _so_cai_dat()
+    return pack_id in ledger
 
 
-def _trong_goi(pid: str, rel: str, thu_muc_con: str):
-    """Đường dẫn tuyệt đối tới một file trong gói, hoặc None nếu trỏ ra ngoài.
+def _pack_file(pid: str, rel: str, subfolder: str) -> Path | None:
+    """Absolute path of a file under `packs/<pid>/<subfolder>/`, or None if it escapes.
 
-    Chốt cùng kiểu `purge._ben_trong`: resolve CẢ HAI vế rồi so, vì chỉ resolve một vế thì một
-    symlink trong gói trỏ ra `.secret_key` vẫn lọt và được phục vụ lại qua HTTP."""
-    if not _ID_RE.match(str(pid or "")):
+    Guarded the way `purge._ben_trong` is: BOTH sides are resolved before they are compared.
+    Resolving only one would let a symlink in the pack aimed at `.secret_key` through, and the
+    file would then be served over HTTP."""
+    if _ID_RE.match(str(pid or '')) is None:
         return None
-    goc = (PACKS_DIR / pid / thu_muc_con)
-    p = (goc / str(rel or "")).resolve()
+    base = PACKS_DIR / pid / subfolder
+    target = (base / str(rel or '')).resolve()
     try:
-        if goc.resolve() not in p.parents and p != goc.resolve():
-            return None
+        real_base = base.resolve()
     except OSError:
         return None
-    return p if p.is_file() else None
+    inside = target == real_base or real_base in target.parents
+    return target if inside and target.is_file() else None
 
 
-def asset_path(pid: str, rel: str):
-    return _trong_goi(pid, rel, "assets")
+def asset_path(pid: str, rel: str) -> Path | None:
+    return _pack_file(pid, rel, 'assets')
 
 
-def page_path(pid: str, rel: str):
-    return _trong_goi(pid, rel, "pages")
+def page_path(pid: str, rel: str) -> Path | None:
+    return _pack_file(pid, rel, 'pages')
 
 
 def invalidate():
     with _lock:
-        _cache.update(sig=None, packs=[], connectors={})
+        _cache.update(_empty_cache())
         _SIG.drop()
-    try:
+    # mcp_catalog re-checks on its own within mcp_catalog.CHECK_S, so a failure here is harmless.
+    with suppress(Exception):
         import mcp_catalog
+
         mcp_catalog.invalidate()
-    except Exception:  # noqa: BLE001 - the catalog re-checks by itself within mcp_catalog.CHECK_S
-        pass

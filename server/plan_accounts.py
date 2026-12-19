@@ -1,24 +1,27 @@
-"""Several accounts on one subscription plan card: ChatGPT (Codex), Grok Build and Claude Code.
+"""More than one account behind a subscription plan card (ChatGPT via Codex, Grok Build, Claude Code, Antigravity).
 
-model-routing-spec 2.2 and 6.3. Account 1 is the login the machine already has (`~/.codex`,
-`~/.grok`, `~/.claude`): nothing about it moves, so a machine with one account behaves exactly as before. Every
-EXTRA account gets its own config folder under `STATE_DIR/accounts/<id>/<kind>/`, and a run on that account points
-the CLI at it (`CODEX_HOME`, `GROK_HOME`, `CLAUDE_CONFIG_DIR`). The CLI keeps and refreshes its own login there.
+Spec: model-routing-spec sections 2.2 and 6.3.
 
-Rotation is sequential: the first account switched on, signed in and not resting runs; one out of quota rests
-(model_routing.mark_rest) and the next takes over; a rested account comes back first once its reset time passes.
-All accounts of a card are used before the next card in the usage order.
-Chat turns, background work, team turns and workflow steps all pick the account this way (team turns and workflow
-steps since 10/11/2026: before, they always ran on account 1, so a team kept answering "You've hit your weekly limit"
-while the card's other account had quota). The ChatGPT model list asks the same account (`current`), so the
-picker shows the models of the account that will answer.
+Account 1 ("main") is simply the login the machine already has in `~/.codex`, `~/.grok` or `~/.claude`. Nothing about
+it is moved, so a machine with a single account runs exactly as it did before this module existed. Every additional
+account gets a private config folder at `STATE_DIR/accounts/<id>/<kind>/`; a run on that account points the CLI there
+through `CODEX_HOME`, `GROK_HOME` or `CLAUDE_CONFIG_DIR`, and the CLI stores and refreshes its own login inside it.
 
-What an extra account does NOT carry (stated plainly in the guide): the plan usage meters, image generation and
-the HTTP-only ChatGPT paths (chat without tools, bots) still read account 1. ChatGPT Live calls DO rotate:
-each account gets its own Codex app-server (codex_realtime) and a call that runs out rests that account. A conversation that switches
-account cannot resume the CLI thread of the other account, so that turn starts a fresh thread with the history
-rebuilt (the existing resume fallback).
+Choosing an account is sequential. The first account that is switched on, signed in and not resting runs. When it
+runs out of quota it rests (model_routing.mark_rest) and the next one takes over; once a rested account's reset time
+has passed it is first in line again. A card uses all of its accounts before the next card in the usage order is
+tried. Chat turns, background work, team turns and workflow steps all choose this way. (Team turns and workflow steps
+only since 10/11/2026: before that they always used account 1, so a team kept replying "You've hit your weekly limit"
+while another account on the same card still had quota.) The ChatGPT model list asks that same account (`current`),
+so the model picker lists what the answering account can actually use.
+
+Limits of an extra account, which the guide also spells out: the plan usage meters, image generation and the ChatGPT
+paths that go over plain HTTP (chat without tools, bots) still use account 1. ChatGPT Live calls do rotate, since each
+account gets its own Codex app-server (codex_realtime) and a call that runs dry rests that account. A conversation that
+changes account cannot resume the other account's CLI thread, so that turn opens a new thread and rebuilds the history
+(the normal resume fallback).
 """
+
 from __future__ import annotations
 
 import json
@@ -26,596 +29,738 @@ import os
 import shutil
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import config as cfgmod
 import model_routing
 import plan_ban
 
-MAIN = "main"
-KIND = {"openai-oauth": "codex", "grok-cli": "grok", "anthropic-cli": "claude", "antigravity-cli": "agy"}
-ENV = {"codex": "CODEX_HOME", "grok": "GROK_HOME", "claude": "CLAUDE_CONFIG_DIR", "agy": "HOME"}
-# Antigravity ("a way to rotate Antigravity"). `agy` keeps ONE Google login per machine in the OS
-# keyring, so an extra account cannot simply get a config folder. On Linux, `GEMINI_FORCE_FILE_STORAGE=true` makes it
-# keep the token in a file under its HOME (~/.gemini/antigravity-cli/), which is what community multi-account tools for
-# agy rely on; so an extra account runs `agy` with its own HOME and that variable. macOS and Windows still hold one
-# keyring login per machine, so the card offers extra Google accounts only on Linux (VPS, Docker). NOT MEASURED on a real
-# `agy` in this repo (no binary at build time): the owner checks it on a VPS before relying on it.
-AGY_FILE_STORAGE = "GEMINI_FORCE_FILE_STORAGE"
-_AGY_TOKEN_DIR = (".gemini", "antigravity-cli")
-# Files copied from account 1's folder into an extra account's folder before each run, so the extra account sees
-# the same settings and MCP servers (Codex `config.toml` and Naota's hub profile, Grok `config.toml`, Claude
-# `settings.json`). Logins and history are never copied.
-_SHARED = {"codex": ("*.toml",), "grok": ("config.toml",), "claude": ("settings.json",),
-           # agy reads its MCP servers (Naota's hub) from HOME, so an extra account's HOME gets the same files.
-           "agy": (".gemini/config/mcp_config.json", ".gemini/antigravity-cli/mcp_config.json")}
-# Claude keeps user-scope MCP servers (added through Claude Code's own MCP, `--scope user`) in `.claude.json` NEXT TO the
-# config folder, together with that login's account data. Only its `mcpServers` list is carried over.
-_MARK = ".naota-signed-in"
-# 2026-11-22 (owner): an extra Claude account signs in with a long-lived token from `claude setup-token`, like account 1
-# (claude_auth.TOKEN), so its sign-in never runs out midway. The token lives in the account's own folder, encrypted, so
-# it goes with the folder when the account is removed.
-_CLAUDE_TOKEN = ".naota-claude-token.json"
+MAIN = 'main'
+# Provider id -> the CLI family whose config folder an account owns.
+KIND = {
+    'openai-oauth': 'codex',
+    'grok-cli': 'grok',
+    'anthropic-cli': 'claude',
+    'antigravity-cli': 'agy',
+}
+# CLI family -> the environment variable that moves its config folder.
+ENV = {'codex': 'CODEX_HOME', 'grok': 'GROK_HOME', 'claude': 'CLAUDE_CONFIG_DIR', 'agy': 'HOME'}
+
+# Antigravity rotation. `agy` normally keeps a single Google login per machine in the OS keyring, so an extra account
+# cannot just be handed its own folder. On Linux, setting GEMINI_FORCE_FILE_STORAGE=true makes it write the token to a
+# file under its HOME instead (~/.gemini/antigravity-cli/); community multi-account tools for agy depend on exactly
+# that. An extra account therefore runs `agy` with its own HOME plus that variable. macOS and Windows still allow one
+# keyring login per machine, so the card only offers extra Google accounts on Linux (VPS, Docker). This has NOT been
+# tried against a real `agy` here (no binary was available when it was built); the owner verifies it on a VPS first.
+AGY_FILE_STORAGE = 'GEMINI_FORCE_FILE_STORAGE'
+_AGY_TOKEN_SUBDIR = ('.gemini', 'antigravity-cli')
+
+# Settings copied from account 1 into an extra account before every run, so both see the same configuration and MCP
+# servers: Codex `config.toml` plus Naota's hub profile, Grok `config.toml`, Claude `settings.json`, and the MCP files
+# agy reads from HOME (Naota's hub). Logins and history are never part of this.
+_COPIED_FROM_MAIN = {
+    'codex': ('*.toml',),
+    'grok': ('config.toml',),
+    'claude': ('settings.json',),
+    'agy': ('.gemini/config/mcp_config.json', '.gemini/antigravity-cli/mcp_config.json'),
+}
+# Credential files that must never be copied between accounts.
+_LOGIN_FILES = ('auth.json', '.credentials.json')
+# Claude Code stores user-scope MCP servers (added with `--scope user`) in `.claude.json`, which sits BESIDE the config
+# folder together with the login's account data; only its `mcpServers` entry is carried across (_share_claude_mcp).
+_SIGNED_IN_MARK = '.naota-signed-in'
+# Since 2026-11-22 (owner's request) an extra Claude account signs in with a long-lived `claude setup-token` token, the
+# same way account 1 can (claude_auth.TOKEN), so its login never lapses in the middle of work. The token is stored
+# encrypted inside the account's own folder and disappears with it when the account is removed.
+_CLAUDE_TOKEN = '.naota-claude-token.json'
+
+
+def _kind(provider: str) -> str:
+    return KIND[provider]
+
+
+def available(provider: str) -> bool:
+    """Whether this machine can hold extra accounts for the card. Only Antigravity is limited (Linux only, see
+    AGY_FILE_STORAGE); every other plan card works everywhere."""
+    if provider == 'antigravity-cli':
+        return sys.platform.startswith('linux')
+    return provider in KIND
 
 
 def supported(provider: str) -> bool:
     return provider in KIND and available(provider)
 
 
-def available(provider: str) -> bool:
-    """Antigravity keeps a file login only on Linux (see AGY_FILE_STORAGE); every other plan card works everywhere."""
-    if provider == "antigravity-cli":
-        return sys.platform.startswith("linux")
-    return provider in KIND
-
-
 def _home_dir() -> Path:
-    h = os.environ.get("USERPROFILE") if os.name == "nt" else os.environ.get("HOME")
-    return Path(h) if h else Path.home()
+    value = os.environ.get('USERPROFILE' if os.name == 'nt' else 'HOME')
+    return Path(value) if value else Path.home()
 
 
 def default_home(provider: str) -> Path:
-    """Account 1's folder, where the CLI keeps the login the machine already has."""
-    kind = KIND[provider]
-    env = (os.environ.get(ENV[kind]) or "").strip()
-    if env:
-        return Path(env).expanduser()
-    if kind == "agy":
+    """Account 1's folder: where the CLI keeps the login the machine already has."""
+    kind = _kind(provider)
+    override = (os.environ.get(ENV[kind]) or '').strip()
+    if override:
+        return Path(override).expanduser()
+    if kind == 'agy':
         return _home_dir()
-    return _home_dir() / (".codex" if kind == "codex" else ".grok" if kind == "grok" else ".claude")
+    folder_name = {'codex': '.codex', 'grok': '.grok'}.get(kind, '.claude')
+    return _home_dir() / folder_name
 
 
 def root() -> Path:
-    return Path(cfgmod.STATE_DIR) / "accounts"
+    return Path(cfgmod.STATE_DIR) / 'accounts'
+
+
+def _safe_id(account_id: str) -> str:
+    return ''.join(ch for ch in str(account_id) if ch.isalnum() or ch in '_-')[:40]
 
 
 def home(provider: str, account_id: str, create: bool = True):
-    """Config folder of an extra account; None for account 1 (the CLI's own default)."""
-    if not supported(provider) or not account_id or account_id == MAIN:
+    """The config folder of an extra account, or None for account 1 (which uses the CLI's own default)."""
+    is_extra = supported(provider) and account_id and account_id != MAIN
+    safe = _safe_id(account_id) if is_extra else ''
+    if safe == '':
         return None
-    safe = "".join(c for c in str(account_id) if c.isalnum() or c in "_-")[:40]
-    if not safe:
+    folder = root() / safe / _kind(provider)
+    if create and not _make_private_folder(folder):
         return None
-    p = root() / safe / KIND[provider]
-    if create:
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return None
-        _owner_only(p)
-    return p
+    return folder
+
+
+def _make_private_folder(folder: Path) -> bool:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    _owner_only(folder)
+    return True
 
 
 def _owner_only(folder: Path) -> None:
-    """Only the user running Naota may open an account's folder: it holds that account's login (a Codex
-    `auth.json`, a Google token file), and `mkdir` leaves it readable by every user of the machine. Also the folders
-    above it, up to `root()`. A no-op on Windows, which has no such bits. Best effort."""
-    if os.name == "nt":
+    """Restrict an account folder, and the folders above it up to `root()`, to the user running Naota.
+
+    The folder holds that account's login (a Codex `auth.json`, a Google token file) and `mkdir` leaves it readable to
+    every user on the machine. Windows has no such permission bits, so this does nothing there. Best effort."""
+    if os.name == 'nt':
         return
     top = root()
-    for d in (folder, folder.parent, top):
-        try:
-            if d == top or top in d.parents:
-                os.chmod(d, 0o700)
-        except OSError:
-            pass
+    for candidate in (folder, folder.parent, top):
+        with suppress(OSError):
+            if candidate == top or top in candidate.parents:
+                os.chmod(candidate, 0o700)
+
+
+def _extra_kind(provider: str, folder):
+    """The CLI family when `folder` is an extra account's folder on a supported card, else None (account 1)."""
+    return _kind(provider) if folder and supported(provider) else None
 
 
 def env_for(provider: str, folder) -> dict:
-    """Variables that point the CLI at an account's folder. {} for account 1."""
-    if not folder or not supported(provider):
+    """Environment variables that send the CLI to an account's folder; {} for account 1."""
+    kind = _extra_kind(provider, folder)
+    if kind is None:
         return {}
-    if KIND[provider] == "agy":
-        return {"HOME": str(folder), AGY_FILE_STORAGE: "true"}
-    return {ENV[KIND[provider]]: str(folder)}
+    if kind == 'agy':
+        return {'HOME': str(folder), AGY_FILE_STORAGE: 'true'}
+    return {ENV[kind]: str(folder)}
+
+
+def _copy_if_newer(source: Path, target: Path) -> None:
+    # A folder that cannot be made raises before any copy, so nothing is copied then.
+    with suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or source.stat().st_mtime > target.stat().st_mtime:
+            shutil.copy2(source, target)
 
 
 def prepare(provider: str, folder) -> None:
-    """Copy account 1's shared settings into an extra account's folder when they are newer. Best effort."""
-    if not folder or not supported(provider):
+    """Bring account 1's shared settings into an extra account's folder whenever they are newer. Best effort."""
+    kind = _extra_kind(provider, folder)
+    if kind is None:
         return
-    src = default_home(provider)
-    for pat in _SHARED[KIND[provider]]:
-        try:
-            files = list(src.glob(pat))
-        except OSError:
-            continue
-        for f in files:
-            if not f.is_file() or f.name in ("auth.json", ".credentials.json"):
+    main_home = default_home(provider)
+    for pattern in _COPIED_FROM_MAIN[kind]:
+        matches = []
+        with suppress(OSError):
+            matches = list(main_home.glob(pattern))
+        for source in matches:
+            if not source.is_file() or source.name in _LOGIN_FILES:
                 continue
-            # agy's files keep their place under HOME; the others sit at the top of the account's folder.
-            dst = Path(folder) / (f.relative_to(src) if KIND[provider] == "agy" else f.name)
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                continue
-            try:
-                if not dst.exists() or f.stat().st_mtime > dst.stat().st_mtime:
-                    shutil.copy2(f, dst)
-            except OSError:
-                pass
-    if KIND[provider] == "claude":
-        _share_claude_mcp(src, Path(folder))
+            # agy's files keep their path under HOME; for the others the folder is flat.
+            relative = source.relative_to(main_home) if kind == 'agy' else source.name
+            _copy_if_newer(source, Path(folder) / relative)
+    if kind == 'claude':
+        _share_claude_mcp(main_home, Path(folder))
+
+
+def _json_dict(path: Path):
+    """The JSON object stored at `path`, or None when the file is missing or unreadable, is not JSON, or holds
+    something other than an object. An empty document (null, 0, "") reads as {}."""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not data:
+        return {}
+    return data if isinstance(data, dict) else None
 
 
 def _share_claude_mcp(src_home: Path, folder: Path) -> None:
-    """Copy account 1's user-scope MCP servers into an extra Claude account's `.claude.json`, keeping everything else
-    that file holds for that account. Best effort."""
-    src = (src_home / ".claude.json") if (src_home / ".claude.json").is_file() else (src_home.parent / ".claude.json")
-    try:
-        servers = (json.loads(src.read_text(encoding="utf-8")) or {}).get("mcpServers")
-    except (OSError, ValueError, AttributeError):
-        return
+    """Put account 1's user-scope MCP servers into an extra Claude account's `.claude.json`, leaving everything else in
+    that file (the account's own data) as it is. Best effort."""
+    inside = src_home / '.claude.json'
+    source = inside if inside.is_file() else src_home.parent / '.claude.json'
+    servers = (_json_dict(source) or {}).get('mcpServers')
     if not isinstance(servers, dict):
         return
-    dst = folder / ".claude.json"
-    try:
-        cur = json.loads(dst.read_text(encoding="utf-8")) if dst.is_file() else {}
-        if not isinstance(cur, dict) or cur.get("mcpServers") == servers:
-            return
-        cur["mcpServers"] = servers
-        dst.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-    except (OSError, ValueError):
-        pass
+    target = folder / '.claude.json'
+    with suppress(OSError, ValueError):
+        data = json.loads(target.read_text(encoding='utf-8')) if target.is_file() else {}
+        if isinstance(data, dict) and data.get('mcpServers') != servers:
+            data['mcpServers'] = servers
+            target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
 def mark_signed_in(provider: str, folder) -> None:
-    """Remember that Naota saw this account finish signing in (Claude on macOS keeps the token in the Keychain,
-    so no file in the folder proves it)."""
+    """Note that Naota watched this account complete its sign-in. Needed for Claude on macOS, where the token lives in
+    the Keychain and nothing in the folder shows the login."""
     if not folder:
         return
-    try:
-        (Path(folder) / _MARK).write_text(json.dumps({"provider": provider, "at": time.time()}), encoding="utf-8")
-    except OSError:
-        pass
+    record = json.dumps({'provider': provider, 'at': time.time()})
+    with suppress(OSError):
+        (Path(folder) / _SIGNED_IN_MARK).write_text(record, encoding='utf-8')
 
 
 def claude_token(folder) -> str:
-    """The long-lived token an extra Claude account signed in with, "" when it has none (or it cannot be read)."""
-    if not folder:
-        return ""
+    """The long-lived token an extra Claude account signed in with; "" when there is none or it cannot be read."""
+    record = _json_dict(Path(folder) / _CLAUDE_TOKEN) if folder else None
+    if record is None:
+        return ''
+    import secrets_store
+
     try:
-        d = json.loads((Path(folder) / _CLAUDE_TOKEN).read_text(encoding="utf-8")) or {}
-        import secrets_store
-        return str(secrets_store.decrypt(d.get("token") or "") or "").strip()
+        return str(secrets_store.decrypt(record.get('token') or '') or '').strip()
     except (OSError, ValueError, AttributeError):
-        return ""
+        return ''
 
 
 def save_claude_token(folder, token: str) -> bool:
-    """Keep an extra Claude account's token in its folder, encrypted, readable by this user only. True when saved."""
+    """Store an extra Claude account's token, encrypted, in its folder and readable only by this user. True on
+    success."""
     if not folder or not token:
         return False
     import secrets_store
-    f = Path(folder) / _CLAUDE_TOKEN
-    tmp = f.with_name(f.name + ".tmp")
+
+    target = Path(folder) / _CLAUDE_TOKEN
+    staging = target.with_name(target.name + '.tmp')
     try:
-        tmp.write_text(json.dumps({"token": secrets_store.encrypt(str(token).strip()), "at": int(time.time())}),
-                       encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, f)
-        return True
+        record = {'token': secrets_store.encrypt(str(token).strip()), 'at': int(time.time())}
+        staging.write_text(json.dumps(record), encoding='utf-8')
+        with suppress(OSError):
+            os.chmod(staging, 0o600)
+        os.replace(staging, target)
     except OSError:
         return False
+    return True
 
 
 def claude_token_info(folder, now: float = None) -> dict:
-    """The card's view of an extra account's token (never the token): set, saved, expires, days left."""
-    tok = claude_token(folder)
-    if not tok:
+    """What the card shows about an extra account's token (never the token itself): whether it is set, and when it
+    expires."""
+    if not claude_token(folder):
         return {}
+    record = _json_dict(Path(folder) / _CLAUDE_TOKEN) or {}
     try:
-        at = float((json.loads((Path(folder) / _CLAUDE_TOKEN).read_text(encoding="utf-8")) or {}).get("at") or 0)
-    except (OSError, ValueError, AttributeError):
-        at = 0.0
+        saved_at = float(record.get('at') or 0)
+    except ValueError:
+        saved_at = 0.0
     import claude_auth
-    out = {"token_set": True}
-    if at:
-        now = time.time() if now is None else now
-        exp = at + claude_auth.TOKEN_DAYS * 86400
-        out.update(token_expires_at=int(exp), token_days_left=claude_auth.token_days_left(exp, now),
-                   token_expired=exp <= now)
-    return out
+
+    info = {'token_set': True}
+    if not saved_at:
+        return info
+    moment = time.time() if now is None else now
+    expires = saved_at + claude_auth.TOKEN_DAYS * 86400
+    info.update(
+        token_expires_at=int(expires),
+        token_days_left=claude_auth.token_days_left(expires, moment),
+        token_expired=expires <= moment,
+    )
+    return info
+
+
+def _codex_signed_in(folder: Path) -> bool:
+    tokens = (_json_dict(folder / 'auth.json') or {}).get('tokens') or {}
+    if not isinstance(tokens, dict):
+        return False
+    return bool(tokens.get('access_token') or tokens.get('refresh_token'))
+
+
+def _grok_signed_in(folder: Path) -> bool:
+    try:
+        import grok_cli
+
+        return bool(grok_cli.auth_status(home=folder).get('connected'))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _claude_signed_in(folder: Path) -> bool:
+    if claude_token(folder) or (folder / '.credentials.json').exists():
+        return True
+    # Only macOS hides the Claude token in the Keychain where no file can show it. Anywhere else a missing credentials
+    # file means the account is signed out, whatever Naota noted earlier.
+    return sys.platform == 'darwin' and (folder / _SIGNED_IN_MARK).exists()
+
+
+def _folder_on_disk(provider: str, account_id: str):
+    """An extra account's folder when it already exists; None for account 1 or a folder never made."""
+    folder = home(provider, account_id, create=False)
+    return folder if folder is not None and folder.exists() else None
+
+
+def _agy_signed_in(folder: Path) -> bool:
+    return bool(agy_token_file(folder))
+
+
+_SIGN_IN_CHECKS = {
+    'codex': _codex_signed_in,
+    'grok': _grok_signed_in,
+    'agy': _agy_signed_in,
+    'claude': _claude_signed_in,
+}
 
 
 def signed_in(provider: str, account_id: str) -> bool:
-    """Whether an account can run. Account 1 counts as signed in: its own card already says when it is not."""
+    """Whether an account is able to run. Account 1 always counts: its own card already reports when it is not."""
     if account_id == MAIN:
         return True
-    folder = home(provider, account_id, create=False)
-    if not folder or not folder.exists():
-        return False
-    kind = KIND[provider]
-    if kind == "codex":
-        try:
-            tok = (json.loads((folder / "auth.json").read_text(encoding="utf-8")) or {}).get("tokens") or {}
-            return bool(tok.get("access_token") or tok.get("refresh_token"))
-        except (OSError, ValueError, AttributeError):
-            return False
-    if kind == "grok":
-        try:
-            import grok_cli
-            return bool(grok_cli.auth_status(home=folder).get("connected"))
-        except Exception:  # noqa: BLE001
-            return False
-    if kind == "agy":
-        return bool(agy_token_file(folder))
-    if claude_token(folder):
-        return True
-    if (folder / ".credentials.json").exists():
-        return True
-    # Only macOS keeps the Claude token in the Keychain, where no file proves it; elsewhere a missing credentials
-    # file means signed out, whatever Naota remembered.
-    return sys.platform == "darwin" and (folder / _MARK).exists()
+    folder = _folder_on_disk(provider, account_id)
+    return folder is not None and _SIGN_IN_CHECKS[_kind(provider)](folder)
 
 
 def agy_token_file(folder):
-    """The file an extra Antigravity account keeps its Google token in (file storage), or None."""
-    d = Path(folder).joinpath(*_AGY_TOKEN_DIR)
+    """The file in which an extra Antigravity account keeps its Google token (file storage), or None."""
+    token_dir = Path(folder).joinpath(*_AGY_TOKEN_SUBDIR)
     try:
-        return next((f for f in d.iterdir() if f.is_file() and "token" in f.name.lower()), None)
+        for entry in token_dir.iterdir():
+            if entry.is_file() and 'token' in entry.name.lower():
+                return entry
     except OSError:
         return None
+    return None
+
+
+def _entry(account: dict, account_id: str) -> dict:
+    return {
+        'id': account_id,
+        'label': str(account.get('label') or '')[:60],
+        'enabled': account.get('enabled') is not False,
+    }
+
+
+def _main_entry() -> dict:
+    return {'id': MAIN, 'label': '', 'enabled': True}
+
+
+def _first_of_each(rows, wanted=lambda account_id: True) -> dict:
+    """Clean entries keyed by id, in order: rows that are not dicts, have no id, repeat an earlier id, or whose id
+    `wanted` turns down are skipped."""
+    kept: dict = {}
+    for row in rows:
+        account_id = str(row.get('id') or '') if isinstance(row, dict) else ''
+        if account_id and account_id not in kept and wanted(account_id):
+            kept[account_id] = _entry(row, account_id)
+    return kept
 
 
 def accounts(m: dict, provider: str) -> list:
-    """[{'id','label','enabled'}] in the owner's order. Account 1 is always there, even before any list is saved."""
-    lst = [dict(a) for a in (((m or {}).get("accounts") or {}).get(provider) or []) if isinstance(a, dict)]
-    out, seen = [], set()
-    for a in lst:
-        aid = str(a.get("id") or "")
-        if not aid or aid in seen:
-            continue
-        seen.add(aid)
-        out.append({"id": aid, "label": str(a.get("label") or "")[:60], "enabled": a.get("enabled") is not False})
-    if MAIN not in seen:
-        out.insert(0, {"id": MAIN, "label": "", "enabled": True})
-    return out
+    """[{'id', 'label', 'enabled'}] in the owner's order. Account 1 is always included, even before a list is saved."""
+    by_id = _first_of_each(((m or {}).get('accounts') or {}).get(provider) or [])
+    listed = list(by_id.values())
+    if MAIN not in by_id:
+        listed.insert(0, _main_entry())
+    return listed
+
+
+def _ready(provider: str, account: dict, now) -> bool:
+    return bool(
+        account['enabled']
+        and not model_routing.resting_until(provider, account['id'], now)
+        and signed_in(provider, account['id'])
+    )
 
 
 def usable(m: dict, provider: str, now: float = None) -> list:
-    if plan_ban.paused(provider):
-        return []           # One account was locked, the card waits for the owner (plan_ban)
-    return [a for a in accounts(m, provider)
-            if a["enabled"] and not model_routing.resting_until(provider, a["id"], now)
-            and signed_in(provider, a["id"])]
+    # While an account of this card is locked by the provider, the whole card waits for the owner (plan_ban).
+    paused = plan_ban.paused(provider)
+    return [] if paused else [a for a in accounts(m, provider) if _ready(provider, a, now)]
 
 
 def has_extra(m: dict, provider: str) -> bool:
-    return any(a["id"] != MAIN for a in accounts(m, provider))
+    return any(account['id'] != MAIN for account in accounts(m, provider))
 
 
 def pick(m: dict, provider: str):
-    """The account a run uses now, or None when none can run (every one off, resting or signed out)."""
-    u = usable(m, provider)
-    return u[0] if u else None
+    """The account a run should use right now, or None when nothing can run (all off, resting or signed out)."""
+    ready = usable(m, provider)
+    return ready[0] if ready else None
 
 
 def fallback(m: dict, provider: str):
-    """The account to run when none is usable: the first switched-on, signed-in one even if resting (the provider then
-    says it is out of quota), never an account the owner switched off. None when every account is off.
+    """What to run when no account is usable: the first account that is switched on and signed in, even while resting
+    (the provider then reports the quota itself). An account the owner switched off is never chosen; None when every
+    account is off.
 
-    While the card is paused because its provider locked an account (plan_ban), the LOCKED account: a
-    caller that runs the card anyway (the only card left for a chat turn, a lone background link, a voice call) is
-    refused by the provider again and never reaches a healthy account of the card, such as the owner's main one."""
-    lock = plan_ban.locked(provider)
-    if lock:
-        return next((a for a in accounts(m, provider) if a["id"] in lock), None)
-    return next((a for a in accounts(m, provider) if a["enabled"] and signed_in(provider, a["id"])), None)
+    While the card is paused because the provider locked one of its accounts (plan_ban), the answer is that LOCKED
+    account. A caller that runs the card regardless (the last card left for a chat turn, a single background link, a
+    voice call) is then turned away by the provider again, instead of reaching a healthy account on the card such as
+    the owner's main one."""
+    locked = plan_ban.locked(provider)
+    for account in accounts(m, provider):
+        if locked:
+            if account['id'] in locked:
+                return account
+        elif account['enabled'] and signed_in(provider, account['id']):
+            return account
+    return None
 
 
 def save(m: dict, provider: str, items: list, removed=None) -> None:
-    """Write the account list (order, label, on/off). Only accounts named in `removed` are deleted (with their login
-    folder); one merely missing from `items`, as from a page drawn before it signed in, stays at the end of the list.
-    Account 1 cannot be removed."""
-    old = accounts(m, provider)
-    before = {a["id"] for a in old}
-    gone_ids = {str(x) for x in (removed or []) if str(x) != MAIN} & before
-    clean, seen = [], set()
-    for a in items or []:
-        if not isinstance(a, dict):
-            continue
-        aid = str(a.get("id") or "")
-        if aid not in before or aid in seen or aid in gone_ids:
-            continue
-        seen.add(aid)
-        clean.append({"id": aid, "label": str(a.get("label") or "")[:60], "enabled": a.get("enabled") is not False})
-    if MAIN not in seen:
-        clean.insert(0, next((dict(a) for a in old if a["id"] == MAIN), {"id": MAIN, "label": "", "enabled": True}))
-        seen.add(MAIN)
-    for a in old:                      # missing from a stale page, not removed: keep it
-        if a["id"] not in seen and a["id"] not in gone_ids:
-            clean.append(dict(a))
-    m.setdefault("accounts", {})[provider] = clean
-    for gone in gone_ids:
-        remove_folder(provider, gone)
-        model_routing.clear_rest(provider, gone)
-    # A locked account the owner turned off or removed no longer holds the card (plan_ban).
-    plan_ban.forget(provider, [a["id"] for a in clean if not a["enabled"]] + sorted(gone_ids))
+    """Store the account list (order, label, on/off).
+
+    Only the accounts named in `removed` are deleted, together with their login folder. An account that is merely
+    absent from `items` (for instance a page drawn before that account signed in) is kept and moved to the end.
+    Account 1 can never be removed."""
+    current_list = accounts(m, provider)
+    known = {account['id'] for account in current_list}
+    deleted = {str(x) for x in (removed or []) if str(x) != MAIN} & known
+    by_id = _first_of_each(items or [], lambda account_id: account_id in known - deleted)
+    ordered, placed = list(by_id.values()), set(by_id)
+    if MAIN not in placed:
+        main_now = next((dict(a) for a in current_list if a['id'] == MAIN), None)
+        ordered.insert(0, main_now or _main_entry())
+        placed.add(MAIN)
+    # Left out by a stale page but not deleted: keep it.
+    ordered.extend(
+        dict(a) for a in current_list if a['id'] not in placed and a['id'] not in deleted
+    )
+    m.setdefault('accounts', {})[provider] = ordered
+    for account_id in deleted:
+        remove_folder(provider, account_id)
+        model_routing.clear_rest(provider, account_id)
+    # A locked account that was switched off or removed no longer holds the card back (plan_ban).
+    switched_off = [a['id'] for a in ordered if not a['enabled']]
+    plan_ban.forget(provider, switched_off + sorted(deleted))
 
 
-def add(m: dict, provider: str, account_id: str, label: str = "") -> None:
-    """Append a freshly signed-in account at the END of the card's list (spec 2.2.6)."""
-    lst = accounts(m, provider)
-    if any(a["id"] == account_id for a in lst):
+def add(m: dict, provider: str, account_id: str, label: str = '') -> None:
+    """Put a newly signed-in account at the END of the card's list (spec 2.2.6)."""
+    listed = accounts(m, provider)
+    if any(account['id'] == account_id for account in listed):
         return
-    lst.append({"id": account_id, "label": str(label or "")[:60], "enabled": True})
-    m.setdefault("accounts", {})[provider] = lst
+    listed.append({'id': account_id, 'label': str(label or '')[:60], 'enabled': True})
+    m.setdefault('accounts', {})[provider] = listed
 
 
 def remove_folder(provider: str, account_id: str) -> None:
     folder = home(provider, account_id, create=False)
     if not folder:
         return
-    try:
-        shutil.rmtree(folder.parent if folder.parent.parent == root() else folder, ignore_errors=True)
-    except OSError:
-        pass
+    # Remove the whole `accounts/<id>` folder when the kind folder sits directly under it.
+    target = folder.parent if folder.parent.parent == root() else folder
+    with suppress(OSError):
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _claude_identity(folder: Path, found: dict, plan_limits) -> None:
+    # `.claude.json` keeps the profile Claude Code fetched for this login (no token inside).
+    for candidate in plan_limits._file_claude_json(folder):
+        stored = _json_dict(candidate)
+        profile = (stored or {}).get('oauthAccount') or {}
+        if stored is not None and isinstance(profile, dict) and profile.get('emailAddress'):
+            found['email'] = str(profile['emailAddress']).strip()[:120]
+            break
+    found['plan'] = plan_limits.ten_goi_claude(folder, found['email'])
+
+
+def _codex_identity(folder: Path, found: dict, plan_limits) -> None:
+    import openai_oauth
+
+    auth = json.loads((folder / 'auth.json').read_text(encoding='utf-8')) or {}
+    tokens = auth.get('tokens') or {}
+    claims = openai_oauth._decode_jwt_claims(str(tokens.get('id_token') or ''))
+    found['email'] = str(claims.get('email') or '').strip()[:120]
+    plan_code = (claims.get('https://api.openai.com/auth') or {}).get('chatgpt_plan_type') or ''
+    found['plan'] = plan_limits.ten_goi(str(plan_code), 'codex')
+
+
+def _grok_identity(folder: Path, found: dict, plan_limits) -> None:
+    import grok_cli
+
+    status = grok_cli.auth_status(home=folder)
+    found['email'] = str(status.get('account') or '').strip()[:120]
+    found['plan'] = plan_limits.ten_goi(str(status.get('plan') or ''), 'grok')
+
+
+_IDENTITY_READERS = {'claude': _claude_identity, 'codex': _codex_identity, 'grok': _grok_identity}
 
 
 def identity(provider: str, account_id: str) -> dict:
-    """{'email', 'plan'} of an EXTRA account, as its own CLI recorded them in its folder; a value is "" when unknown.
+    """{'email', 'plan'} of an EXTRA account, as its own CLI recorded them in its folder ("" where unknown).
 
-    The card's status line names the account a turn runs on now. It used to show account 1's e-mail and plan whatever
-    account was in use, so a card running on a Max account still read "Pro" (owner's video, 10/11/2026). Account 1 is
-    the card's own login, which the card already reads, so it gets {}. No CLI is started and nothing is guessed."""
-    out = {"email": "", "plan": ""}
+    The card's status line names the account that runs now. It used to show account 1's e-mail and plan no matter which
+    account was in use, so a card running on a Max account still said "Pro" (owner's video, 10/11/2026). Account 1 is
+    the card's own login, which the card reads already, so it gets {}. No CLI is started and nothing is guessed."""
     if account_id == MAIN:
         return {}
-    folder = home(provider, account_id, create=False)
-    if not folder or not folder.exists():
-        return out
+    found = {'email': '', 'plan': ''}
+    folder = _folder_on_disk(provider, account_id)
+    if folder is None:
+        return found
     try:
         import plan_limits
-        kind = KIND[provider]
-        if kind == "claude":
-            # `.claude.json` holds the profile Claude Code fetched for this login (no token in it).
-            for f in plan_limits._file_claude_json(folder):
-                try:
-                    acc = (json.loads(f.read_text(encoding="utf-8")) or {}).get("oauthAccount") or {}
-                except (OSError, ValueError, AttributeError):
-                    continue
-                if isinstance(acc, dict) and acc.get("emailAddress"):
-                    out["email"] = str(acc["emailAddress"]).strip()[:120]
-                    break
-            out["plan"] = plan_limits.ten_goi_claude(folder, out["email"])
-        elif kind == "codex":
-            import openai_oauth
-            tok = (json.loads((folder / "auth.json").read_text(encoding="utf-8")) or {}).get("tokens") or {}
-            claims = openai_oauth._decode_jwt_claims(str(tok.get("id_token") or ""))
-            out["email"] = str(claims.get("email") or "").strip()[:120]
-            code = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type") or ""
-            out["plan"] = plan_limits.ten_goi(str(code), "codex")
-        elif kind == "grok":
-            import grok_cli
-            st = grok_cli.auth_status(home=folder)
-            out["email"] = str(st.get("account") or "").strip()[:120]
-            out["plan"] = plan_limits.ten_goi(str(st.get("plan") or ""), "grok")
-    except Exception as e:  # noqa: BLE001 - a missing name only shortens the status line
-        print(f"[plan accounts] identity {provider}: {type(e).__name__}: {e}", file=sys.stderr)
-    return out
+
+        reader = _IDENTITY_READERS.get(_kind(provider))
+        if reader is not None:
+            reader(folder, found, plan_limits)
+    except Exception as e:  # noqa: BLE001 - without a name the status line is just shorter
+        print(f'[plan accounts] identity {provider}: {type(e).__name__}: {e}', file=sys.stderr)
+    return found
+
+
+def _main_claude_token_dates() -> dict:
+    """Token dates for Claude account 1, taken from the card's own long-lived token; {} when it runs otherwise."""
+    try:
+        import claude_auth
+
+        if claude_auth.che_do() != claude_auth.TOKEN:
+            return {}
+        info = claude_auth.token_info()
+        if not (info.get('set') and info.get('expires_at')):
+            return {}
+        return {
+            'token_set': True,
+            'token_expires_at': info['expires_at'],
+            'token_days_left': info.get('days_left', 0),
+            'token_expired': bool(info.get('expired')),
+        }
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def view(m: dict, provider: str) -> list:
-    """What the Models page draws for a plan card's account list. `locked`: the provider locked it (plan_ban)."""
-    out, lock = [], plan_ban.locked(provider)
-    for a in accounts(m, provider):
-        row = {"id": a["id"], "label": a["label"], "enabled": a["enabled"], "main": a["id"] == MAIN,
-               "signed_in": signed_in(provider, a["id"]),
-               "resting_until": model_routing.resting_until(provider, a["id"]),
-               "locked": a["id"] in lock}
-        if row["signed_in"]:
-            row.update(identity(provider, a["id"]))
-        if KIND.get(provider) == "claude":
-            # The token's dates: account 1's from the card's own token, an extra one's from its folder.
-            if a["id"] == MAIN:
-                try:
-                    import claude_auth
-                    if claude_auth.che_do() == claude_auth.TOKEN:
-                        ti = claude_auth.token_info()
-                        if ti.get("set") and ti.get("expires_at"):
-                            row.update(token_set=True, token_expires_at=ti["expires_at"],
-                                       token_days_left=ti.get("days_left", 0), token_expired=bool(ti.get("expired")))
-                except Exception:  # noqa: BLE001
-                    pass
+    """The rows the Models page draws for a plan card's accounts. `locked`: the provider locked it (plan_ban)."""
+    locked = plan_ban.locked(provider)
+    is_claude = KIND.get(provider) == 'claude'
+    rows = []
+    for account in accounts(m, provider):
+        account_id = account['id']
+        row = {
+            'id': account_id,
+            'label': account['label'],
+            'enabled': account['enabled'],
+            'main': account_id == MAIN,
+            'signed_in': signed_in(provider, account_id),
+            'resting_until': model_routing.resting_until(provider, account_id),
+            'locked': account_id in locked,
+        }
+        if row['signed_in']:
+            row.update(identity(provider, account_id))
+        if is_claude:
+            if account_id == MAIN:
+                row.update(_main_claude_token_dates())
             else:
-                row.update(claude_token_info(home(provider, a["id"], create=False)))
-        out.append(row)
-    return out
+                row.update(claude_token_info(home(provider, account_id, create=False)))
+        rows.append(row)
+    return rows
 
 
-# ---------------------------------------------------------------- engines
+# ---------------------------------------------------------------- pointing engines at an account
+
 
 def in_use(provider: str) -> bool:
-    """Whether the plan account list drives this provider now. False for Claude Code running on an Anthropic API
-    key: the key pays, there is no plan account to pick or to move on to."""
+    """Whether the account list decides this provider's runs right now. False for Claude Code on an Anthropic API key:
+    the key pays, so there is no plan account to choose or move on to."""
     if not supported(provider):
         return False
-    if provider == "anthropic-cli":
-        try:
-            import claude_auth
-            if claude_auth.che_do() == claude_auth.API_KEY:
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-    return True
+    if provider != 'anthropic-cli':
+        return True
+    try:
+        import claude_auth
+
+        return claude_auth.che_do() != claude_auth.API_KEY
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def current(m: dict, provider: str) -> str:
-    """The account a run on this provider uses now: MAIN when account 1 runs, when the card has no extra account, or
-    when no account can run (the turn then reports the provider's own error, as before).
+    """Id of the account a run on this provider uses now. MAIN when account 1 runs, when the card has no extra account,
+    or when nothing can run (the turn then shows the provider's own error, as it always did).
 
-    `apply` points engines with it and the ChatGPT model list asks the same account, so the picker always
-    shows the models of the account that will answer. Before, the list always came from account 1: with account 1
-    (Free) switched off and a Plus account on, the picker offered 3 models while the turns ran on the Plus account."""
+    `apply` points engines at this account and the ChatGPT model list queries the same one, so the picker always lists
+    the models of the account that will answer. Earlier the list always came from account 1: with a Free account 1
+    switched off and a Plus account on, the picker offered 3 models while turns were running on Plus."""
     if not in_use(provider) or not has_extra(m, provider):
         return MAIN
-    acc = pick(m, provider) or fallback(m, provider)
-    return acc["id"] if acc else MAIN
+    chosen = pick(m, provider) or fallback(m, provider)
+    return chosen['id'] if chosen else MAIN
+
+
+def _folder_for(provider: str, account_id: str):
+    return home(provider, account_id) if account_id != MAIN else None
 
 
 def run_env(m: dict, provider: str) -> tuple:
-    """(account id, variables) for a direct CLI run, such as a model list, on the account a run uses now (`current`).
-    The variables point the CLI at that account's folder; {} for account 1, which runs as before."""
-    aid = current(m or {}, provider)
-    folder = home(provider, aid) if aid != MAIN else None
+    """(account id, environment) for a CLI started directly (a model list, say) on the account that runs now
+    (`current`). The variables send the CLI to that account's folder; {} for account 1, which runs unchanged."""
+    account_id = current(m or {}, provider)
+    folder = _folder_for(provider, account_id)
     prepare(provider, folder)
-    return aid, env_for(provider, folder)
+    return account_id, env_for(provider, folder)
 
 
 def apply(engine, provider: str, m: dict):
-    """Point one engine at the account that should run now. Returns the account id (see `current`)."""
+    """Point one engine at whichever account should run now and return that account's id (see `current`)."""
     if engine is None or not in_use(provider):
         return MAIN
-    aid = current(m, provider)
-    use(engine, provider, aid)
-    return aid
+    account_id = current(m, provider)
+    use(engine, provider, account_id)
+    return account_id
 
 
 def claude_env(m: dict, base_env: dict) -> dict:
-    """The environment a direct `claude` run (one that builds its own SDK options, such as a voice call) gets for the
-    Claude account that should run now. Account 1: `base_env` as given (it already carries claude_auth.env_cho_cli()).
-    An extra account: its own config folder and long-lived token, never account 1's token (once,
-    with account 1 switched off, a voice call still ran on it)."""
-    aid = current(m or {}, "anthropic-cli")
-    folder = home("anthropic-cli", aid) if aid != MAIN else None
+    """Environment for a `claude` process that builds its own SDK options (a voice call, for example), on the Claude
+    account that should run now.
+
+    For account 1 this is `base_env` untouched (it already carries claude_auth.env_cho_cli()). An extra account gets its
+    own config folder and its own long-lived token, never account 1's: once, with account 1 switched off, a voice call
+    still ran on it."""
+    folder = _folder_for('anthropic-cli', current(m or {}, 'anthropic-cli'))
     if not folder:
         return base_env
-    env = dict(base_env)
-    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-    env["CLAUDE_CONFIG_DIR"] = str(folder)
-    tok = claude_token(folder)
-    if tok:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+    # Account 1's token must not leak into another account's run; the account's own token, if any, replaces it.
+    env = {k: v for k, v in base_env.items() if k != 'CLAUDE_CODE_OAUTH_TOKEN'}
+    env['CLAUDE_CONFIG_DIR'] = str(folder)
+    own_token = claude_token(folder)
+    if own_token:
+        env['CLAUDE_CODE_OAUTH_TOKEN'] = own_token
     return env
 
 
 def use(engine, provider: str, account_id: str):
-    """Point `engine` at one given account. Background work builds one link per account with this."""
+    """Point `engine` at one particular account. Background work builds one link per account through this."""
     folder = home(provider, account_id)
     prepare(provider, folder)
     engine.account_provider = provider
     engine.account_id = account_id
-    kind = KIND[provider]
-    if kind == "codex":
-        engine.codex_home = str(folder) if folder else None
-    elif kind == "grok":
-        engine.grok_home = str(folder) if folder else None
-    elif kind == "agy":
-        engine.agy_home = str(folder) if folder else None
+    where = str(folder) if folder else None
+    kind = _kind(provider)
+    if kind == 'codex':
+        engine.codex_home = where
+    elif kind == 'grok':
+        engine.grok_home = where
+    elif kind == 'agy':
+        engine.agy_home = where
     else:
         _claude_use(engine, folder)
         _claude_drop_foreign_thread(engine, folder)
     return engine
 
 
-_SID_CHARS = set("0123456789abcdefABCDEF-")
+_SESSION_ID_CHARS = frozenset('0123456789abcdefABCDEF-')
 
 
 def _claude_thread_in(folder: Path, session_id: str) -> bool:
-    """Whether a Claude config folder keeps the transcript of `session_id` (projects/<cwd>/<id>.jsonl)."""
+    """Whether a Claude config folder holds the transcript of `session_id` (projects/<cwd>/<id>.jsonl)."""
     try:
-        return any(Path(folder, "projects").glob(f"*/{session_id}.jsonl"))
+        return any(Path(folder, 'projects').glob(f'*/{session_id}.jsonl'))
     except OSError:
         return False
 
 
+def _all_claude_folders() -> list:
+    folders = [default_home('anthropic-cli')]
+    with suppress(OSError):
+        folders += [entry / 'claude' for entry in root().iterdir() if entry.is_dir()]
+    return folders
+
+
 def claude_thread_owner(session_id: str, folder=None):
-    """Which account folder keeps a Claude thread: `folder` itself when it does (None = account 1), another account's
-    folder when only that one does, or "" when no folder has it (left to Claude Code to report)."""
-    sid = str(session_id or "")
-    if not sid or len(sid) > 80 or not set(sid) <= _SID_CHARS:
-        return ""
-    here = Path(folder) if folder else default_home("anthropic-cli")
-    if _claude_thread_in(here, sid):
-        return here
-    others = [default_home("anthropic-cli")]
-    try:
-        others += [d / "claude" for d in root().iterdir() if d.is_dir()]
-    except OSError:
-        pass
-    for f in others:
-        if f != here and _claude_thread_in(f, sid):
-            return f
-    return ""
+    """Which account folder holds a Claude thread: `folder` itself when it does (None meaning account 1), the one other
+    account's folder that does, or "" when none has it (Claude Code then reports it)."""
+    sid = str(session_id or '')
+    if not sid or len(sid) > 80 or not set(sid) <= _SESSION_ID_CHARS:
+        return ''
+    own_folder = Path(folder) if folder else default_home('anthropic-cli')
+    if _claude_thread_in(own_folder, sid):
+        return own_folder
+    for other in _all_claude_folders():
+        if other != own_folder and _claude_thread_in(other, sid):
+            return other
+    return ''
 
 
 def _claude_drop_foreign_thread(engine, folder) -> None:
-    """A chat moving to another Claude account must not resume the thread of the account it ran on before.
+    """Keep a chat that moved to another Claude account from resuming the thread of the account it used before.
 
-    Claude Code keeps a thread in the config folder of the account that wrote it, so `--resume` from another account
-    finds nothing and exits 1 at once (account 1 ran out, the chat moved to account 2 and
-    every turn died with "SDK engine: ProcessError: Command failed with exit code 1"). Dropping the id here sends the
-    turn down the usual "no thread" path, which primes the new thread from the saved history. Only dropped on positive
-    evidence: the transcript sits in another account's folder and not in this one."""
-    sid = getattr(engine, "session_id", None)
+    Claude Code stores a thread in the config folder of the account that wrote it, so `--resume` from a different
+    account finds nothing and exits with code 1 straight away. That happened when account 1 ran out and the chat moved
+    to account 2: every turn died with "SDK engine: ProcessError: Command failed with exit code 1". Clearing the id here
+    sends the turn down the ordinary "no thread" path, which seeds a new thread from the saved history. The id is only
+    cleared on clear evidence: the transcript is in another account's folder and not in this one."""
+    sid = getattr(engine, 'session_id', None)
     if not sid:
         return
     try:
         owner = claude_thread_owner(sid, folder)
-        here = Path(folder) if folder else default_home("anthropic-cli")
-        if owner and owner != here:
-            engine.session_id = None
-            print(f"[plan accounts] claude: thread {str(sid)[:8]} belongs to another account, priming a new one",
-                  file=sys.stderr)
-    except Exception as e:  # noqa: BLE001 - choosing an account must never stop a turn
-        print(f"[plan accounts] claude thread check: {type(e).__name__}: {e}", file=sys.stderr)
+        own_folder = Path(folder) if folder else default_home('anthropic-cli')
+        if not owner or owner == own_folder:
+            return
+        engine.session_id = None
+        print(
+            f'[plan accounts] claude: thread {str(sid)[:8]} belongs to another account, priming a new one',
+            file=sys.stderr,
+        )
+    except Exception as e:  # noqa: BLE001 - picking an account must never block a turn
+        print(f'[plan accounts] claude thread check: {type(e).__name__}: {e}', file=sys.stderr)
 
 
 def _claude_use(engine, folder) -> None:
-    """Claude runs through claude-agent-sdk; its options are built per run, so the account's folder is added to
-    the environment the SDK hands the `claude` process. The engine file itself is pinned (improvement profile),
-    so this wraps the built options instead of editing it. An extra account signed in with a long-lived token
- gets that token, never account 1's."""
-    engine.claude_config_dir = str(folder) if folder else None
-    engine.claude_account_token = claude_token(folder) if folder else ""
-    # Wrapped once PER INSTANCE: background work copies the chat's engine (copy.copy) for a second account, and the
-    # copy must build options from its own attributes, not through the original's closure.
-    if getattr(engine, "_naota_wrap_owner", None) is engine:
-        return
-    cls_opts = getattr(type(engine), "_options", None)
-    if cls_opts is None:
-        return
-    orig = cls_opts.__get__(engine, type(engine))
+    """Point a Claude engine at an account.
 
-    def _options(*a, **k):
-        o = orig(*a, **k)
-        d = getattr(engine, "claude_config_dir", None)
-        if d and hasattr(o, "env"):
-            env = dict(getattr(o, "env", None) or {}) or dict(os.environ)
-            env["CLAUDE_CONFIG_DIR"] = d
-            # The CLI reads CLAUDE_CODE_OAUTH_TOKEN before its config folder, so account 1's long-lived
-            # token (claude_auth.TOKEN) would run every extra account on account 1's plan. An extra account's own
-            # token takes its place.
-            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-            own = getattr(engine, "claude_account_token", "") or ""
-            if own:
-                env["CLAUDE_CODE_OAUTH_TOKEN"] = own
-            o.env = env
-        return o
+    Claude runs through claude-agent-sdk, which builds its options for each run, so the account's folder has to reach
+    the environment the SDK gives the `claude` process. The engine file is pinned (improvement profile) and is not
+    edited; instead the options it builds are wrapped here. An extra account that signed in with a long-lived token
+    gets that token, never account 1's."""
+    engine.claude_config_dir = str(folder) if folder else None
+    engine.claude_account_token = claude_token(folder) if folder else ''
+    # The wrapper is installed once PER INSTANCE. Background work clones the chat's engine (copy.copy) for a second
+    # account, and the clone has to build options from its own attributes rather than through the original's closure.
+    if getattr(engine, '_naota_wrap_owner', None) is engine:
+        return
+    unbound = getattr(type(engine), '_options', None)
+    if unbound is None:
+        return
+    build_options = unbound.__get__(engine, type(engine))
+
+    def _options(*args, **kwargs):
+        options = build_options(*args, **kwargs)
+        config_dir = getattr(engine, 'claude_config_dir', None)
+        if not config_dir or not hasattr(options, 'env'):
+            return options
+        env = dict(getattr(options, 'env', None) or {}) or dict(os.environ)
+        env['CLAUDE_CONFIG_DIR'] = config_dir
+        # The CLI checks CLAUDE_CODE_OAUTH_TOKEN before its config folder, so account 1's long-lived token
+        # (claude_auth.TOKEN) would make every extra account run on account 1's plan. Swap in the account's own.
+        env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
+        own_token = getattr(engine, 'claude_account_token', '') or ''
+        if own_token:
+            env['CLAUDE_CODE_OAUTH_TOKEN'] = own_token
+        options.env = env
+        return options
 
     engine._options = _options
     engine._naota_wrap_owner = engine

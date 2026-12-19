@@ -1,276 +1,313 @@
-"""Việc nền của MỘT khung chat + bắt lời hứa suông.
+"""Background work of one chat, and catching promises nothing will keep.
 
-Vì sao có file này
-==================
-Lỗi đã gặp: Naota đáp "Em đang dò code để xem trong nhóm bot có
-lọc tin nhắn hay không, có kết quả em báo ngay" - rồi im lặng vĩnh viễn. Không có báo cáo nào
-về, và người dùng cũng KHÔNG có cách nào biết là có agent nào đang chạy thật hay không.
+The incident behind this module: Naota answered "I am digging through the code to see whether the
+bot group filters messages, I will tell you as soon as I know" and then never spoke again. No report
+came back, and the user had no way to see whether anything was actually running.
 
-Ba gốc rễ tách bạch, file này lo hai cái đầu:
+Two of the three causes are handled here:
 
-1. **Hứa suông.** Lượt trả lời đóng lại ngay khi model nói xong; không ai đánh thức nó dậy để
-   "báo ngay". Prompt đã cấm kiểu hứa "em sẽ đợi các agent chạy xong rồi tổng hợp", nhưng câu
-   trên KHÔNG rơi vào mẫu đó - nó hứa theo kiểu "đang làm, xong báo". Chặn bằng prompt là trò
-   đuổi bắt chữ, nên ở đây ta kiểm chứng bằng SỰ THẬT: lượt vừa rồi có tạo được việc nền nào
-   không. Không có mà vẫn hứa thì Naota tự nói ra điều đó ngay dưới câu trả lời, thay vì để
-   người dùng ngồi đợi một báo cáo không bao giờ tới.
+1. **Empty promises.** A turn ends the moment the model stops writing, and nothing wakes it later
+   to "tell you as soon as I know". Banning such phrasing in the prompt is an endless word chase,
+   so this module checks the facts instead: did the turn leave any background work behind? If the
+   answer promises a report and nothing is queued, Naota says so right under the answer rather
+   than letting the user wait for a report that will never come.
 
-2. **Không thấy gì đang chạy.** Việc nền có thật thì cũng không hiện ở đâu trong khung chat.
-   `active_view()` gom đúng những thứ SẼ tự nói chuyện lại với khung chat này (việc Kanban,
-   loop, nhắc hẹn) để dashboard vẽ thành một dải trạng thái sống.
+2. **Invisible work.** Real background work did not show anywhere in the chat. `active_view()`
+   collects what will report back to this chat (Kanban tasks, loops, reminders, tracked shell
+   processes) so the dashboard can draw a live status strip.
 
-3. (Ngoài file này) **Điều phối mặc định TẮT** nên việc giao từ chat nằm im mãi - xem
-   `tasks.TaskRunner._dispatch` và plugin `naota-task`.
+3. Elsewhere: Kanban orchestration is OFF by default, so work queued from chat just sits there
+   (see `tasks.TaskRunner._dispatch` and the `naota-task` plugin).
 
-Nguyên tắc: file này KHÔNG chặn, KHÔNG sửa câu trả lời của model. Nó chỉ nói thêm sự thật.
+This module never blocks or edits the model's answer. It only adds facts next to it.
 """
+
 from __future__ import annotations
 
-import lang as lang_mod
-import lang_registry
-import lexicon   # mẫu lời hứa theo ngôn ngữ
-import localefmt
 import re
 import time
 import unicodedata
 
-# Việc Kanban còn "sống" - tức là còn có ngày nó chạy rồi báo về. Khớp với
-# task_store.ACTIVE_STATUS, chép lại ở đây để module này không phải nạp cả tầng task.
-ACTIVE_TASK_STATUS = ("triage", "todo", "ready", "running", "review", "blocked")
+import lang as lang_mod
+import lang_registry
+import lexicon  # promise patterns, one set per language
+import localefmt
 
-# Việc đã nhận nhưng chưa ai nhấc lên chạy.
-QUEUED_TASK_STATUS = ("triage", "todo", "ready")
+# Kanban states that still lead to a run and a report. Mirrors task_store.ACTIVE_STATUS; copied
+# so this module does not have to import the whole task layer.
+ACTIVE_TASK_STATUS = ('triage', 'todo', 'ready', 'running', 'review', 'blocked')
 
-# Trần số mục trả về cho dải trạng thái. Dải chat là chỗ liếc mắt, không phải trang Việc.
+# Accepted but not yet picked up by anyone.
+QUEUED_TASK_STATUS = ('triage', 'todo', 'ready')
+
+# The strip is something to glance at, not the Tasks page, so it lists only this many items.
 MAX_ITEMS = 12
 
-# Việc xếp hàng mà điều phối tắt chỉ đáng báo khi nó VỪA được giao. Một backlog nằm từ tuần
-# trước không phải tin tức: sơn vàng khung chat mãi mãi thì người dùng học cách nhìn xuyên qua
-# nó, và lúc có việc hỏng thật thì dải cũng không còn ai đọc.
-STALLED_FRESH_SEC = 24 * 3600
+# Queued work stuck behind disabled orchestration is news only while it is new. An old backlog
+# that keeps the strip lit forever teaches people to ignore it, and then a real failure goes unread.
+STALLED_FRESH_SEC = 86_400  # one day
+
+# Sort rank of each status in the strip (lower shows first).
+_STATUS_RANK = {
+    name: rank
+    for rank, name in enumerate(
+        ('running', 'review', 'blocked', 'ready', 'todo', 'triage', 'enabled', 'pending')
+    )
+}
+
+_TITLE_MAX = 160
 
 
 def _norm(value: str) -> str:
-    """Bỏ dấu + hạ chữ thường để mẫu regex viết bằng ASCII khớp được tiếng Việt thật.
+    """Lowercase, accent-free, single-spaced text, so ASCII patterns match real Vietnamese.
 
-    NFKD KHÔNG phân rã "đ" (U+0111) nên phải map tay - cùng cái bẫy đã ăn một lần ở
-    `fast_path_runtime._norm`: thiếu dòng này thì mọi mẫu chứa "dang", "do", "doi" im lặng
-    không bao giờ khớp.
+    NFKD leaves "đ" (U+0111) whole, so it is mapped by hand first; without it every pattern
+    containing "dang", "do" or "doi" would silently never match.
     """
-    raw = str(value or "").replace("đ", "d").replace("Đ", "D")
-    raw = unicodedata.normalize("NFKD", raw.casefold())
-    return " ".join("".join(c for c in raw if not unicodedata.combining(c)).split())
+    text = str(value or '')
+    for accented, plain in (('đ', 'd'), ('Đ', 'D')):
+        text = text.replace(accented, plain)
+    decomposed = unicodedata.normalize('NFKD', text.casefold())
+    bare = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return ' '.join(bare.split())
 
 
-# Khối mã và trích dẫn nguyên văn KHÔNG tính: model dán lại code hay dán lại câu của người
-# khác thì đó không phải lời hứa của nó.
-_CODE_FENCE = re.compile(r"```.*?```", re.S)
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
+# Code and verbatim snippets are not the model's own words, so they are blanked before matching.
+_CODE_FENCE = re.compile(r'```.*?```', re.S)
+_INLINE_CODE = re.compile(r'`[^`\n]*`')
 
-# Mẫu lời hứa "sẽ báo lại sau". Cố ý viết hẹp: bắt nhầm một câu vô hại thì Naota tự dán một
-# dòng cảnh báo thừa dưới câu trả lời đúng - phiền, và làm người dùng mất tin vào dòng đó.
-# Mẫu lời hứa ĐÃ DỜI sang server/lexicon/<mã>.py (tập PROMISE), một bộ mỗi ngôn ngữ.
-# Cùng lý do với các cổng khác: một luật an toàn có hai bản thì bản bị quên là bản
-# im lặng cho lọt.
+# The promise patterns themselves live in server/lexicon/<code>.py (the PROMISE set of each
+# language). They are kept narrow on purpose: a false hit pastes a needless warning under a good
+# answer, and people stop trusting that line.
 
 
-def _mau_loi_hua(lang: str = "", _text_goc: str = ""):
-    """Mẫu lời hứa cho ngôn ngữ của CÂU TRẢ LỜI.
+def _promise_patterns(lang: str = '', sample: str = ''):
+    """(name, regex) pairs for the language of the answer.
 
-    Không có bộ từ vựng thì trả HỢP của mọi bộ đang có, chứ không trả rỗng. Đây là cổng BẮT
-    LỖI: bắt nhầm thì Naota tự dán thừa một dòng đính chính (phiền), còn bỏ sót thì luật
-    "KHÔNG hứa em sẽ báo lại" trong CLAUDE.md mất hiệu lực mà không ai biết.
+    Without a lexicon for that language, every known set is merged rather than returning nothing:
+    this is a safety net, and an empty net would quietly switch off the "no report-back promises"
+    rule of CLAUDE.md.
     """
-    lex = lexicon.get(lang_registry.chuan_hoa(lang) or lang_mod.detect(_text_goc or "")[0])
-    if lex is not None:
-        return lex.PROMISE
-    ra = []
-    for ma in lexicon.ma_list():
-        mod = lexicon.get(ma)
-        if mod is not None:
-            ra.extend(mod.PROMISE)
-    return tuple(ra)
+    code = lang_registry.chuan_hoa(lang) or lang_mod.detect(sample or '')[0]
+    chosen = lexicon.get(code)
+    if chosen is not None:
+        return chosen.PROMISE
+    merged = []
+    for other in lexicon.ma_list():
+        module = lexicon.get(other)
+        if module is None:
+            continue
+        merged.extend(module.PROMISE)
+    return tuple(merged)
 
 
-def detect_promise(text: str, lang: str = "") -> str:
-    """Tên mẫu lời hứa "sẽ báo lại sau" trong câu trả lời, hoặc "" nếu không có.
-
-    Trả về TÊN mẫu (không phải bool) để log/trace nói được là bắt bằng mẫu nào - lúc cần nới
-    hay siết mẫu thì có số liệu thật thay vì đoán.
-    """
-    raw = str(text or "")
-    if not raw.strip():
-        return ""
-    raw = _INLINE_CODE.sub(" ", _CODE_FENCE.sub(" ", raw))
-    norm = _norm(raw)
-    for name, pattern in _mau_loi_hua(lang, text):
-        if pattern.search(norm):
+def detect_promise(text: str, lang: str = '') -> str:
+    """Name of the "I will report back" pattern found in an answer, or '' when there is none."""
+    # A name rather than a bool lets logs show which pattern fired, so tuning rests on data.
+    original = str(text or '')
+    if not original.strip():
+        return ''
+    without_code = _INLINE_CODE.sub(' ', _CODE_FENCE.sub(' ', original))
+    haystack = _norm(without_code)
+    for name, regex in _promise_patterns(lang, text):
+        if regex.search(haystack):
             return name
-    return ""
+    return ''
 
 
-def promise_note(orchestration: str = "") -> str:
-    """Dòng sự thật dán dưới câu trả lời có hứa mà KHÔNG có việc nền nào.
+def promise_note(orchestration: str = '') -> str:
+    """The factual line pasted under an answer that promised a report but queued nothing.
 
-    Viết ở ngôi Naota, bằng lời nói, không bảng và không em dash (luật CLAUDE.md).
-
-    NGẮN CÓ CHỦ Ý (người dùng đọc không hiểu thông báo cũ). Bản cũ dài ba đoạn, giải thích cả cơ chế "lượt trả lời đóng lại khi nói xong" -
-    đúng nhưng là chuyện nội bộ, đọc giữa dòng chat thì chỉ thấy rối. Dòng này chỉ cần trả lời
-    hai câu hỏi của người đọc: có báo cáo nào tự về không, và giờ phải làm gì.
+    Spoken prose in Naota's own voice, no table, no em dash. Short on purpose: an earlier
+    three-paragraph version explaining how turns end was accurate but confusing mid-chat. The
+    reader only needs to know whether a report will come and what to do now.
     """
-    lines = [
+    parts = [
         localefmt.chu(
-            "⚠ Câu trả lời trên hẹn sẽ báo lại nhưng KHÔNG đặt việc nền nào, nên sẽ không có báo cáo "
-            "nào tự về đây. Nhắn \"làm luôn\" để làm ngay, hoặc \"giao việc nền\" để đẩy vào hàng "
-            "đợi và kết quả tự rơi về khung chat này.",
-            "⚠ I said I would report back but queued NO background work, so no report will "
-            "arrive here on its own. Reply \"do it now\" and I will do it right away, or \"queue it\" "
-            "and I will queue it so the result lands in this chat by itself."),
+            '⚠ Câu trả lời trên hẹn sẽ báo lại nhưng KHÔNG đặt việc nền nào, nên sẽ '
+            'không có báo cáo nào tự về đây. Nhắn "làm luôn" để làm ngay, hoặc "giao '
+            'việc nền" để đẩy vào hàng đợi và kết quả tự rơi về khung chat này.',
+            '⚠ I said I would report back but queued NO background work, so no '
+            'report will arrive here on its own. Reply "do it now" and I will do it '
+            'right away, or "queue it" and I will queue it so the result lands in this '
+            'chat by itself.',
+        )
     ]
-    if orchestration and orchestration != "auto":
-        lines.append(localefmt.chu(
-            "Lưu ý thêm: việc nền của brain này chưa tự chạy, có giao thì cũng nằm chờ. Bật "
-            "\"AI tự vận hành\" ở trang Nhiệm vụ nếu muốn nó chạy một mình.",
-            "Also note: background work in this brain does not run on its own yet, so queued work "
-            "just waits. Turn on \"AI self-driving\" on the Tasks page to let it run by itself."
-        ))
-    return "\n\n".join(lines)
+    if orchestration and orchestration != 'auto':
+        parts.append(
+            localefmt.chu(
+                'Lưu ý thêm: việc nền của brain này chưa tự chạy, có giao thì cũng nằm '
+                'chờ. Bật "AI tự vận hành" ở trang Nhiệm vụ nếu muốn nó chạy một mình.',
+                'Also note: background work in this brain does not run on its own yet, '
+                'so queued work just waits. Turn on "AI self-driving" on the Tasks page '
+                'to let it run by itself.',
+            )
+        )
+    return '\n\n'.join(parts)
 
 
-def _task_item(task: dict, chat_id: str) -> dict:
-    tid = str(task.get("id") or "")
-    return {
-        "kind": "task",
-        "id": tid,
-        "title": str(task.get("title") or tid)[:160],
-        "status": str(task.get("status") or "triage"),
-        "mine": bool(chat_id) and str(task.get("chat_id") or "") == chat_id,
-        "at": float(task.get("updated_at") or task.get("created_at") or 0),
-    }
+def _belongs(record: dict, field: str, chat_id: str) -> bool:
+    """True when `record[field]` names this chat (never true without a chat id)."""
+    return bool(chat_id) and str(record.get(field) or '') == chat_id
 
 
-def _loop_item(loop: dict, chat_id: str, running_slug: str) -> dict:
-    slug = str(loop.get("slug") or "")
-    return {
-        "kind": "loop",
-        "id": slug,
-        "title": str(loop.get("name") or slug)[:160],
-        "status": "running" if (running_slug and running_slug == slug) else "enabled",
-        "mine": bool(chat_id) and str(loop.get("owner_chat") or "") == chat_id,
-        "at": 0.0,
-    }
+def _entry(kind: str, ident: str, title, status: str, mine: bool, at: float) -> dict:
+    return dict(
+        kind=kind,
+        id=ident,
+        title=str(title)[:_TITLE_MAX],
+        status=status,
+        mine=mine,
+        at=at,
+    )
 
 
-def _reminder_item(rem: dict, chat_id: str) -> dict:
-    rid = str(rem.get("id") or "")
-    return {
-        "kind": "reminder",
-        "id": rid,
-        "title": str(rem.get("label") or rem.get("text") or rid)[:160],
-        "status": "pending",
-        "mine": bool(chat_id) and str(rem.get("chat_id") or "") == chat_id,
-        "at": float(rem.get("due_at") or 0),
-        "due": str(rem.get("due_human") or ""),
-    }
+def _from_task(task: dict, chat_id: str) -> dict:
+    ident = str(task.get('id') or '')
+    stamp = task.get('updated_at') or task.get('created_at') or 0
+    return _entry(
+        'task',
+        ident,
+        task.get('title') or ident,
+        str(task.get('status') or 'triage'),
+        _belongs(task, 'chat_id', chat_id),
+        float(stamp),
+    )
 
 
-def _job_item(job: dict, chat_id: str) -> dict:
-    """Tiến trình chạy nền mà Naota đang theo dõi (tien_trinh_nen). Luôn là "running": chỉ việc
-    còn sống mới được đưa vào đây, và nó chắc chắn sẽ tự báo về khung chat khi xong."""
-    return {
-        "kind": "job",
-        "id": str(job.get("id") or ""),
-        "title": str(job.get("mo_ta") or localefmt.chu("tiến trình nền", "background process"))[:160],
-        "status": "running",
-        "mine": bool(chat_id) and str(job.get("chat_id") or "") == chat_id,
-        "at": float(job.get("bat_dau") or 0),
-    }
+def _from_loop(loop: dict, chat_id: str, active_slug: str) -> dict:
+    slug = str(loop.get('slug') or '')
+    is_running = bool(active_slug) and active_slug == slug
+    return _entry(
+        'loop',
+        slug,
+        loop.get('name') or slug,
+        'running' if is_running else 'enabled',
+        _belongs(loop, 'owner_chat', chat_id),
+        0.0,
+    )
 
 
-def active_view(tasks: list, loops: list, reminders: list, chat_id: str = "",
-                orchestration: str = "off", running_loop: str = "",
-                now: float = 0.0, voice_tasks: list = None, jobs: list = None) -> dict:
-    """Gom việc nền còn sống thành một khung nhìn cho dải trạng thái của khung chat.
+def _from_reminder(reminder: dict, chat_id: str) -> dict:
+    ident = str(reminder.get('id') or '')
+    entry = _entry(
+        'reminder',
+        ident,
+        reminder.get('label') or reminder.get('text') or ident,
+        'pending',
+        _belongs(reminder, 'chat_id', chat_id),
+        float(reminder.get('due_at') or 0),
+    )
+    entry['due'] = str(reminder.get('due_human') or '')
+    return entry
 
-    Nhận dữ liệu THÔ đã đọc sẵn (không tự đi đọc kho) để test được mà không cần dựng cả server.
 
-    `mine` = việc gắn đúng khung chat này (`chat_id` / `owner_chat` khớp). Việc của người khác
-    vẫn hiện, nhưng đếm riêng: người dùng cần phân biệt "máy đang bận" với "việc CỦA TÔI đang
-    chạy" - gộp một cục là quay lại đúng chỗ mù mà bản này đang đi sửa.
+def _from_job(job: dict, chat_id: str) -> dict:
+    """A shell process Naota is watching (tien_trinh_nen). Only live ones are passed in, and each
+    reports back to its chat when it ends, so the status is always "running"."""
+    fallback = localefmt.chu('tiến trình nền', 'background process')
+    return _entry(
+        'job',
+        str(job.get('id') or ''),
+        job.get('mo_ta') or fallback,
+        'running',
+        _belongs(job, 'chat_id', chat_id),
+        float(job.get('bat_dau') or 0),
+    )
 
-    `level` quyết định dải có ĐƯỢC HIỆN hay không, và đây là chỗ bản đầu làm sai. Lỗi đã gặp:
-    mở chat ra là một khối "9 việc nền đang chờ tới giờ"
-    liệt kê đủ 9 cái nhắc hẹn. Chín cái đó không chạy, không hỏng, không cần ai làm gì - chúng
-    chỉ đang đợi tới giờ, và trang Việc định kỳ đã liệt kê sẵn. Dải sinh ra để trả lời "ngay
-    lúc này có cái gì đang chạy cho tôi không"; nhắc hẹn chờ tới giờ trả lời "không", mà câu
-    trả lời "không" thì đúng nghĩa là ẩn đi. Chỉ hai mức đáng cắt ngang khung chat:
 
-      - "run"   có việc đang chạy THẬT
-      - "stall" vừa giao mà điều phối tắt nên nó KHÔNG chạy (người dùng phải bật mới xong)
-      - "idle"  còn lại - dải ẩn hẳn
+def active_view(
+    tasks: list,
+    loops: list,
+    reminders: list,
+    chat_id: str = '',
+    orchestration: str = 'off',
+    running_loop: str = '',
+    now: float = 0.0,
+    voice_tasks: list = None,
+    jobs: list = None,
+) -> dict:
+    """Summarise live background work for the status strip of one chat.
+
+    Takes data already loaded by the caller (it reads no store itself), so tests need no server.
+
+    `mine` marks work bound to this chat (`chat_id` / `owner_chat`). Work of other chats is still
+    listed but counted apart: "the machine is busy" and "MY job is running" are different answers.
+
+    `level` decides whether the strip shows at all. A first version opened every chat with
+    "9 background jobs waiting" that were just reminders waiting for their hour, which the
+    Recurring list already shows. Only two states deserve to interrupt a chat:
+
+      - "run"   something is really running
+      - "stall" freshly queued work that will not run because orchestration is off
+      - "idle"  anything else; the strip stays hidden
     """
-    cid = str(chat_id or "").strip()
-    moc = float(now) or time.time()
-    items = []
-    for t in tasks or []:
-        if str(t.get("status") or "") in ACTIVE_TASK_STATUS:
-            items.append(_task_item(t, cid))
-    for lp in loops or []:
-        if lp.get("enabled"):
-            items.append(_loop_item(lp, cid, str(running_loop or "")))
-    for r in reminders or []:
-        items.append(_reminder_item(r, cid))
-    for j in jobs or []:
-        items.append(_job_item(j, cid))
-    # `voice_tasks` (voice_brain._PENDING) KHÔNG thành mục riêng: Mỗi việc nền của
-    # giọng đã là một THẺ THẬT trên trang Việc, nên thêm mục nữa là đếm đôi cùng một việc.
-    # Danh sách này chỉ dùng để đếm: nó là sự thật về việc CÒN SỐNG trong tiến trình (task
-    # asyncio), còn thẻ Kanban là bản ghi để nhìn và để lưu lại.
+    chat = str(chat_id or '').strip()
+    clock = float(now) or time.time()
+    active_slug = str(running_loop or '')
 
-    # Việc CỦA KHUNG CHAT NÀY lên đầu, rồi tới việc đang chạy thật, rồi mới tới phần còn lại.
-    order = {"running": 0, "review": 1, "blocked": 2, "ready": 3,
-             "todo": 4, "triage": 5, "enabled": 6, "pending": 7}
-    items.sort(key=lambda x: (0 if x["mine"] else 1, order.get(x["status"], 9), x["title"]))
+    entries = [
+        _from_task(t, chat) for t in tasks or [] if str(t.get('status') or '') in ACTIVE_TASK_STATUS
+    ]
+    entries += [_from_loop(lp, chat, active_slug) for lp in loops or [] if lp.get('enabled')]
+    entries += [_from_reminder(r, chat) for r in reminders or []]
+    entries += [_from_job(j, chat) for j in jobs or []]
+    # `voice_tasks` (voice_brain._PENDING) adds no entries: each voice job already has its own
+    # Kanban card, so listing it again would count one job twice. It only feeds `voice_count`.
 
-    # Việc đã giao nhưng đứng im vì điều phối chưa bật. Đây là dòng người dùng cần thấy nhất:
-    # "đã giao" và "đang chạy" là hai chuyện khác nhau. Đánh dấu ngay trên từng mục để dải chỉ
-    # vẽ đúng mấy cái này, khỏi phải tự đoán lại luật cũ ở phía trình duyệt.
-    tat_dieu_phoi = str(orchestration or "off") != "auto"
-    for x in items:
-        moi = (not x["at"]) or (moc - x["at"]) <= STALLED_FRESH_SEC
-        x["stalled"] = bool(tat_dieu_phoi and x["kind"] == "task"
-                            and x["status"] in QUEUED_TASK_STATUS and moi)
+    # This chat's work first, then by status rank, then by title.
+    entries.sort(key=lambda e: (not e['mine'], _STATUS_RANK.get(e['status'], 9), e['title']))
 
-    mine = [x for x in items if x["mine"]]
-    running = [x for x in items if x["status"] == "running"]
-    stalled = [x for x in items if x["stalled"]]
-    level = "run" if running else ("stall" if stalled else "idle")
-    return {
-        "count": len(items),
-        "mine_count": len(mine),
-        "running_count": len(running),
-        "stalled_count": len(stalled),
-        # Đếm riêng việc nền của bộ não giọng: dashboard dùng số này để biết khi nào nên tự hỏi
-        # thăm "em vẫn đang xem" (chỉ hỏi thăm cho việc của chính cuộc nói chuyện này).
-        "voice_count": len(voice_tasks or []),
-        "level": level,
-        "orchestration": str(orchestration or "off"),
-        "items": items[:MAX_ITEMS],
-        "truncated": max(0, len(items) - MAX_ITEMS),
+    # Mark the queued tasks that will sit still because orchestration is off; the strip draws only
+    # these, so the browser does not have to repeat the rule.
+    orchestration_off = str(orchestration or 'off') != 'auto'
+    for entry in entries:
+        recent = not entry['at'] or clock - entry['at'] <= STALLED_FRESH_SEC
+        entry['stalled'] = bool(
+            orchestration_off
+            and entry['kind'] == 'task'
+            and entry['status'] in QUEUED_TASK_STATUS
+            and recent
+        )
+
+    mine_count = sum(1 for e in entries if e['mine'])
+    running_count = sum(1 for e in entries if e['status'] == 'running')
+    stalled_count = sum(1 for e in entries if e['stalled'])
+    if running_count:
+        level = 'run'
+    elif stalled_count:
+        level = 'stall'
+    else:
+        level = 'idle'
+    total = len(entries)
+    view = {
+        'count': total,
+        'mine_count': mine_count,
+        'running_count': running_count,
+        'stalled_count': stalled_count,
+        # Voice-brain jobs counted apart: the dashboard uses it to decide when to check in with
+        # "still looking" during this very conversation.
+        'voice_count': len(voice_tasks or []),
+        'level': level,
+        'orchestration': str(orchestration or 'off'),
+        'items': entries[:MAX_ITEMS],
+        'truncated': max(0, total - MAX_ITEMS),
     }
+    return view
 
 
 def has_pending_work(view: dict) -> bool:
-    """Có thứ gì đó sẽ tự nói chuyện lại với khung chat này không.
+    """Whether anything will speak back to this chat on its own.
 
-    Dùng để quyết định có dán dòng cảnh báo hứa suông hay không. Việc đang XẾP HÀNG mà điều
-    phối tắt thì KHÔNG tính là có: nó sẽ nằm im, và im lặng đúng là thứ người dùng đang than.
+    Decides if the empty-promise warning is needed. Queued tasks with orchestration off do not
+    count: they will sit still, and that silence is exactly the complaint.
     """
     if not isinstance(view, dict):
         return False
-    if view.get("running_count"):
+    if view.get('running_count'):
         return True
-    if str(view.get("orchestration") or "off") == "auto" and view.get("count"):
+    auto = str(view.get('orchestration') or 'off') == 'auto'
+    if auto and view.get('count'):
         return True
-    # Loop và nhắc hẹn tự chạy bằng scheduler riêng, không phụ thuộc điều phối Kanban.
-    return any(x.get("kind") in ("loop", "reminder") for x in (view.get("items") or []))
+    # Loops and reminders have their own scheduler and do not depend on Kanban orchestration.
+    return any(item.get('kind') in ('loop', 'reminder') for item in view.get('items') or [])

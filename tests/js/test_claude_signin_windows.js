@@ -1,67 +1,94 @@
-// Claude Code card: Connect Claude works on every machine.
+// The Claude Code card: Connect Claude has to work on every kind of machine.
 //
 //     node tests/js/test_claude_signin_windows.js
 //
-// The owner's screenshot: "Not signed in", and under Connect Claude "This machine cannot get the token automatically".
-// The card drew Connect Claude from `auth_token_auto`, which /claude/status never sent, so Windows (no pseudo-terminal)
-// got a `setup-token` button that could only fail. Checked here, by pressing the real buttons:
-//   1. Windows: Connect Claude is the full `claude auth login`, Paste a token stays one button away;
-//   2. a Claude Code too old to sign in: an amber row, and the wait says it is being updated;
-//   3. step 1 of Connect Claude failing on Linux: "Use a token instead" instead of a dead end.
+// Where this came from: the owner's screenshot showed "Not signed in" and, under Connect Claude,
+// "This machine cannot get the token automatically". The card decided on Connect Claude from
+// `auth_token_auto`, a field /claude/status never sends, so Windows (which has no pseudo-terminal)
+// got a `setup-token` button that could only fail. These checks press the real buttons:
+//   1. on Windows, Connect Claude is the full `claude auth login`, and Paste a token is one more
+//      button away;
+//   2. a Claude Code too old to sign in shows an amber row, and the wait says it is updating;
+//   3. when step 1 of Connect Claude fails on Linux, "Use a token instead" is offered.
 //
-// Test style: the harness of test_claude_login_then_token.js (the REAL card functions in a vm with a stub DOM).
+// Same harness idea as test_claude_login_then_token.js: the REAL card functions from console.js
+// run inside a vm against a small fake DOM.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'console.js'), 'utf8');
-const VI = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'vi.json'), 'utf8'));
-const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard', 'i18n', 'en.json'), 'utf8'));
+const readDashboard = (...parts) => fs.readFileSync(path.join(ROOT, 'dashboard', ...parts), 'utf8');
+const SRC = readDashboard('console.js');
+const VI = JSON.parse(readDashboard('i18n', 'vi.json'));
+const EN = JSON.parse(readDashboard('i18n', 'en.json'));
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (!cond && extra ? '  [' + extra + ']' : ''));
-  if (!cond) fails.push(name);
+const failures = [];
+function check(label, passed, detail) {
+  const suffix = !passed && detail ? '  [' + detail + ']' : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failures.push(label);
 }
 
-function grab(head) {
-  const i = SRC.indexOf(head);
-  if (i === -1) return '';
-  return SRC.slice(i, SRC.indexOf('\n\t}\n', i) + 4);
+// Cut one tab-indented function out of console.js, from its header to its closing brace.
+function functionSource(header) {
+  const start = SRC.indexOf(header);
+  if (start === -1) return '';
+  return SRC.slice(start, SRC.indexOf('\n\t}\n', start) + 4);
 }
-const fnCard = grab('async function refreshClaudeCard(');
-const fnUpd = grab('function veCapNhatClaude(');
-const fnBox = grab('function claudeTokenBox(');
-const fnBind = grab('function bindClaudeToken(');
-const iFlows = SRC.indexOf('\tconst CLAUDE_FLOWS');
-const fnFlows =
-  iFlows < 0
-    ? ''
-    : SRC.slice(
-        iFlows,
-        SRC.indexOf('\n\t}\n', SRC.indexOf('async function startClaudeToken', iFlows)) + 4,
-      );
-check("the card's functions are in console.js", !!(fnCard && fnUpd && fnBox && fnBind && fnFlows));
 
-// ---- stub DOM: one node per id and per data- attribute, made again on every render ----
-// Redrawing a node drops what was inside it, like the browser: everything a render made after the node's own id (the
-// card's markup nests that way) or made by the node's earlier render.
-function makeDom() {
-  const byId = {},
-    byAttr = {},
-    made = new Map(); // node -> [render html, position]
-  function drop(self) {
-    for (const map of [byId, byAttr]) {
-      for (const [k, n] of Object.entries(map)) {
-        if (!made.has(n)) continue; // the page's own nodes, drawn before the card
-        const [html, at] = made.get(n);
-        const own = html.indexOf('id="' + self.id + '"');
-        if (html === self._html || (own >= 0 && at > own)) delete map[k];
+// CLAUDE_FLOWS and the helpers after it, up to the end of startClaudeToken.
+function flowsSource() {
+  const start = SRC.indexOf('\tconst CLAUDE_FLOWS');
+  if (start < 0) return '';
+  const lastFunction = SRC.indexOf('async function startClaudeToken', start);
+  return SRC.slice(start, SRC.indexOf('\n\t}\n', lastFunction) + 4);
+}
+
+const cardParts = {
+  refresh: functionSource('async function refreshClaudeCard('),
+  update: functionSource('function veCapNhatClaude('),
+  tokenBox: functionSource('function claudeTokenBox('),
+  bindToken: functionSource('function bindClaudeToken('),
+  flows: flowsSource(),
+};
+check(
+  "the card's functions are in console.js",
+  !!(
+    cardParts.refresh &&
+    cardParts.update &&
+    cardParts.tokenBox &&
+    cardParts.bindToken &&
+    cardParts.flows
+  ),
+);
+
+// A fake DOM with one node per id and per data- attribute, recreated on every render.
+// Like a browser, setting innerHTML discards what the node held before: whatever its own earlier
+// render created, and whatever a render created after the node's own id (the card nests its
+// markup that way).
+function buildFakeDom() {
+  const byId = {};
+  const byAttr = {};
+  const origin = new Map(); // node -> [html of the render that made it, offset in that html]
+
+  function forgetChildrenOf(parent) {
+    for (const registry of [byId, byAttr]) {
+      for (const [key, candidate] of Object.entries(registry)) {
+        if (!origin.has(candidate)) continue; // the page's own nodes, there before the card
+        const [html, offset] = origin.get(candidate);
+        const parentAt = html.indexOf('id="' + parent.id + '"');
+        if (html === parent._html || (parentAt >= 0 && offset > parentAt)) delete registry[key];
       }
     }
   }
-  function node(id) {
+
+  function register(registry, key, html, offset) {
+    registry[key] = createNode(key);
+    origin.set(registry[key], [html, offset]);
+  }
+
+  function createNode(id) {
     return {
       id,
       className: '',
@@ -73,59 +100,59 @@ function makeDom() {
       style: {},
       isConnected: true,
       _html: '',
-      set innerHTML(v) {
-        drop(this);
-        this._html = v = String(v);
-        for (const m of v.matchAll(/id="([^"]+)"/g)) {
-          byId[m[1]] = node(m[1]);
-          made.set(byId[m[1]], [v, m.index]);
-        }
-        for (const m of v.matchAll(/(data-[a-z-]+)="/g)) {
-          byAttr[m[1]] = node(m[1]);
-          made.set(byAttr[m[1]], [v, m.index]);
-        }
-      },
       get innerHTML() {
         return this._html;
       },
-      querySelector(sel) {
-        if (sel.startsWith('#')) return byId[sel.slice(1)] || null;
-        const m = /^\[(data-[a-z-]+)\]$/.exec(sel);
-        return m ? byAttr[m[1]] || null : null;
+      set innerHTML(markup) {
+        forgetChildrenOf(this);
+        const html = String(markup);
+        this._html = html;
+        for (const hit of html.matchAll(/id="([^"]+)"/g)) register(byId, hit[1], html, hit.index);
+        for (const hit of html.matchAll(/(data-[a-z-]+)="/g)) {
+          register(byAttr, hit[1], html, hit.index);
+        }
+      },
+      querySelector(selector) {
+        if (selector.startsWith('#')) return byId[selector.slice(1)] || null;
+        const attr = /^\[(data-[a-z-]+)\]$/.exec(selector);
+        return attr ? byAttr[attr[1]] || null : null;
       },
       closest() {
         return null;
       },
       addEventListener() {},
       focus() {},
-      insertAdjacentHTML(where, v) {
-        this.innerHTML = this._html + v;
+      insertAdjacentHTML(where, markup) {
+        this.innerHTML = this._html + markup;
       },
     };
   }
-  const el = node('page');
-  for (const id of ['cliStatus', 'cliAction', 'cliUpd']) byId[id] = node(id);
+
+  const el = createNode('page');
+  for (const id of ['cliStatus', 'cliAction', 'cliUpd']) byId[id] = createNode(id);
   return { el, byId, byAttr };
 }
 
-function load(answers) {
+// Run the card code in a sandbox whose fetch answers from `answers` (keyed by path, no query).
+function bootCard(answers) {
   const calls = { fetch: [], render: 0 };
-  const ctx = {
-    t: (k, v) => k + (v ? JSON.stringify(v) : ''),
-    esc: (s) => String(s == null ? '' : s),
-    SECRET_ATTRS: (SRC.match(/const SECRET_ATTRS = '([^']+)'/) || [])[1], // key boxes are masked text
-    safeHref: (u) => u,
-    Icons: { warn: (s) => 'WARN:' + s },
+  const sandbox = {
+    t: (key, vars) => key + (vars ? JSON.stringify(vars) : ''),
+    esc: (text) => String(text == null ? '' : text),
+    // Key boxes are masked text inputs; take the real attribute string from console.js.
+    SECRET_ATTRS: (SRC.match(/const SECRET_ATTRS = '([^']+)'/) || [])[1],
+    safeHref: (url) => url,
+    Icons: { warn: (text) => 'WARN:' + text },
     CHECK_ICON: '',
     LOC: () => 'en-US',
     infoBtn: () => '<button class="info-i"></button>',
-    infoBody: (h) => '<div class="info-body">' + h + '</div>',
+    infoBody: (html) => '<div class="info-body">' + html + '</div>',
     renderModelsCloudTab: () => {
       calls.render++;
     },
     takeAcctName: () => '',
     savePlanName: async () => {},
-    ic: (n) => '<svg data-ic="' + n + '"></svg>',
+    ic: (name) => '<svg data-ic="' + name + '"></svg>',
     acctNameTag: () => '',
     acctLine: () => '',
     acctNameField: () => '',
@@ -135,76 +162,95 @@ function load(answers) {
     window: { addEventListener() {}, removeEventListener() {} },
     document: { hidden: false, addEventListener() {}, removeEventListener() {} },
     FormData: class {
-      append(k, v) {
-        this[k] = v;
+      append(key, value) {
+        this[key] = value;
       }
     },
-    fetch: async (url, init) => {
+    fetch: async (url) => {
       calls.fetch.push(url);
-      const a = answers[url.split('?')[0]];
-      return { json: async () => (typeof a === 'function' ? a() : a || { ok: true }) };
+      const answer = answers[url.split('?')[0]];
+      const body = () => (typeof answer === 'function' ? answer() : answer || { ok: true });
+      return { json: async () => body() };
     },
   };
-  vm.createContext(ctx);
+  vm.createContext(sandbox);
+  const program = [
+    cardParts.update,
+    cardParts.tokenBox,
+    cardParts.bindToken,
+    cardParts.flows,
+    cardParts.refresh,
+  ].join('\n');
   vm.runInContext(
-    [fnUpd, fnBox, fnBind, fnFlows, fnCard].join('\n') +
-      '\nthis.refreshClaudeCard = refreshClaudeCard; this.CLAUDE_FLOWS = CLAUDE_FLOWS;',
-    ctx,
+    program + '\nthis.refreshClaudeCard = refreshClaudeCard; this.CLAUDE_FLOWS = CLAUDE_FLOWS;',
+    sandbox,
   );
-  return { ctx, calls };
+  return { ctx: sandbox, calls };
 }
 
-const LINK = { ok: true, url: 'https://claude.ai/oauth/authorize?x=1' };
-const tick = () => new Promise((r) => setImmediate(r));
-async function press(btn) {
-  await btn.onclick();
-  for (let i = 0; i < 5; i++) await tick();
+// Boot the card, draw it once into a fresh fake DOM, and return both.
+async function renderCard(answers) {
+  const card = bootCard(answers);
+  const dom = buildFakeDom();
+  await card.ctx.refreshClaudeCard(dom.el);
+  return { ...card, ...dom };
 }
-const WIN = {
+
+const SIGN_IN_LINK = { ok: true, url: 'https://claude.ai/oauth/authorize?x=1' };
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+async function settle() {
+  for (let round = 0; round < 5; round++) await nextTurn();
+}
+async function press(button) {
+  await button.onclick();
+  await settle();
+}
+
+const WINDOWS_STATUS = {
   connected: false,
   auth_mode: 'subscription',
   auth_token_auto: false,
   auth_login_first: false,
   cap_nhat: {},
 };
+const LINUX_STATUS = { ...WINDOWS_STATUS, auth_token_auto: true, auth_login_first: true };
 
-(async () => {
-  // ---- 1. Windows: Connect Claude runs the full sign-in, never setup-token ----
+async function windowsCases() {
   {
-    const { ctx, calls } = load({
-      '/claude/status': WIN,
-      '/claude/login-start': LINK,
+    const { calls, byId, byAttr } = await renderCard({
+      '/claude/status': WINDOWS_STATUS,
+      '/claude/login-start': SIGN_IN_LINK,
       '/claude/login-code': { ok: true },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
-    const h = byId.cliAction.innerHTML;
+    const actionHtml = byId.cliAction.innerHTML;
     check(
       'CANARY: Windows still has Connect Claude',
-      !!byAttr['data-tok-get'] && h.includes('models.tok_connect'),
+      !!byAttr['data-tok-get'] && actionHtml.includes('models.tok_connect'),
     );
     check('and Paste a token as its own button', !!byAttr['data-tok-paste']);
     check(
       'the paste box stays folded until that button is pressed',
-      /id="cliTokPaste" hidden/.test(h),
+      /id="cliTokPaste" hidden/.test(actionHtml),
     );
     check(
       'the (i) gives the steps for this machine',
-      h.includes('models.tok_info_manual') &&
-        !h.includes('models.tok_info_manual_on') &&
-        !h.includes('models.tok_info"'),
+      actionHtml.includes('models.tok_info_manual') &&
+        !actionHtml.includes('models.tok_info_manual_on') &&
+        !actionHtml.includes('models.tok_info"'),
     );
+
     await press(byAttr['data-tok-get']);
     check(
       'CANARY: Connect Claude on Windows starts `claude auth login`, not setup-token',
       calls.fetch.includes('/claude/login-start') && !calls.fetch.includes('/claude/token/start'),
       calls.fetch.join(','),
     );
-    const s = byId.cliTok.innerHTML;
+    const stepHtml = byId.cliTok.innerHTML;
     check(
       'its step names the claude.ai connectors, with no step 1 of 2',
-      s.includes('models.conn_s1_first') && !s.includes('models.tok_step1'),
+      stepHtml.includes('models.conn_s1_first') && !stepHtml.includes('models.tok_step1'),
     );
+
     byId.cliTokCode.value = 'code-1';
     await press(byId.cliTokCodeBtn);
     check(
@@ -215,9 +261,9 @@ const WIN = {
     );
   }
   {
-    const { ctx } = load({ '/claude/status': { ...WIN, connected: true } });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
+    const { byId, byAttr } = await renderCard({
+      '/claude/status': { ...WINDOWS_STATUS, connected: true },
+    });
     check(
       'Windows, signed in, no token: Paste a token, no setup-token button',
       !!byAttr['data-tok-paste'] && !byAttr['data-tok-get'],
@@ -228,103 +274,101 @@ const WIN = {
     );
   }
   {
-    const { ctx } = load({
+    const { byAttr } = await renderCard({
       '/claude/status': {
-        ...WIN,
+        ...WINDOWS_STATUS,
         auth_mode: 'token',
         auth_token: { set: true, tail: 'Q9zK' },
         auth_connectors: false,
       },
     });
-    const { el, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     check(
       'Windows, token saved: a new token is pasted (no Get a new token that cannot run)',
       !!byAttr['data-tok-paste'] && !byAttr['data-tok-get'],
     );
   }
+}
 
-  // ---- 2. A Claude Code too old to sign in: updated in the background, the card asks again every few seconds ----
+// A Claude Code too old to sign in is updated in the background while the card polls.
+async function outdatedCliCases() {
   {
-    let waitMsg = '',
-      n = 0;
-    const box = {};
-    const { ctx, calls } = load({
+    let startCalls = 0;
+    let messageDuringWait = '';
+    const live = {};
+    const card = bootCard({
       '/claude/status': {
-        ...WIN,
+        ...WINDOWS_STATUS,
         auth_token_auto: true,
         auth_login_first: true,
         cli_outdated: true,
         cli_version: '2.1.40',
       },
       '/claude/login-start': () => {
-        n++;
-        if (n < 3) return { ok: false, updating: true, version: '2.1.40', error: 'updating' };
-        waitMsg = box.msg && box.msg.textContent;
-        return { ...LINK, cli_updated: { from: '2.1.40', to: '2.1.332' } };
+        startCalls++;
+        if (startCalls < 3)
+          return { ok: false, updating: true, version: '2.1.40', error: 'updating' };
+        messageDuringWait = live.message && live.message.textContent;
+        return { ...SIGN_IN_LINK, cli_updated: { from: '2.1.40', to: '2.1.332' } };
       },
     });
-    const waits = [];
-    ctx.setTimeout = (fn, ms) => {
+    // Only the 4 s retry timer fires, and it fires straight away.
+    const retryDelays = [];
+    card.ctx.setTimeout = (callback, ms) => {
       if (ms === 4000) {
-        waits.push(ms);
-        fn();
+        retryDelays.push(ms);
+        callback();
       }
       return 1;
     };
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
+    const { el, byId, byAttr } = buildFakeDom();
+    await card.ctx.refreshClaudeCard(el);
     check(
       'CANARY: the gate shows the old version in an amber row',
       /prov-tok-row warn[\s\S]*models\.cc_old\{"v":"2\.1\.40"\}/.test(byId.cliAction.innerHTML),
       byId.cliAction.innerHTML,
     );
-    box.msg = byId.cliTokMsg;
+    live.message = byId.cliTokMsg;
     await press(byAttr['data-tok-get']);
     check(
       'CANARY: while it updates, the card asks again every 4 s instead of holding one long request',
-      n === 3 && waits.length === 2,
-      JSON.stringify({ n, waits }),
+      startCalls === 3 && retryDelays.length === 2,
+      JSON.stringify({ n: startCalls, waits: retryDelays }),
     );
     check(
       'and says Claude Code is being updated first',
-      /models\.cc_upd_first/.test(waitMsg || ''),
-      waitMsg,
+      /models\.cc_upd_first/.test(messageDuringWait || ''),
+      messageDuringWait,
     );
+    const stepHtml = byId.cliTok.innerHTML;
     check(
       'the sign-in step then says the update is done',
-      byId.cliTok.innerHTML.includes('models.cc_upd_signin') &&
-        byId.cliTok.innerHTML.includes('2.1.332') &&
-        calls.fetch.includes('/claude/login-start'),
+      stepHtml.includes('models.cc_upd_signin') &&
+        stepHtml.includes('2.1.332') &&
+        card.calls.fetch.includes('/claude/login-start'),
     );
   }
   {
-    const { ctx } = load({
-      '/claude/status': { ...WIN, auth_token_auto: true, auth_login_first: true },
+    const { byId } = await renderCard({
+      '/claude/status': { ...WINDOWS_STATUS, auth_token_auto: true, auth_login_first: true },
     });
-    const { el, byId } = makeDom();
-    await ctx.refreshClaudeCard(el);
     check(
       'a recent Claude Code: no amber row',
       !byId.cliAction.innerHTML.includes('models.cc_old'),
     );
   }
+}
 
-  // ---- 3. Step 1 failing on Linux: the token is one button away ----
-  const LINUX = { ...WIN, auth_token_auto: true, auth_login_first: true };
+// When step 1 fails on Linux, the token route is offered as the way out.
+async function linuxFallbackCases() {
   {
-    const { ctx, calls } = load({
-      '/claude/status': LINUX,
+    const { calls, byId, byAttr } = await renderCard({
+      '/claude/status': LINUX_STATUS,
       '/claude/login-start': { ok: false, error: 'no link' },
-      '/claude/token/start': LINK,
+      '/claude/token/start': SIGN_IN_LINK,
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
-    check(
-      'a step 1 that cannot start says why',
-      /WARN:no link/.test(byId.cliTokMsg.innerHTML || ''),
-    );
+    const messageHtml = byId.cliTokMsg.innerHTML || '';
+    check('a step 1 that cannot start says why', /WARN:no link/.test(messageHtml));
     check(
       'CANARY: and offers Use a token instead',
       !!byAttr['data-tok-skip'] && byId.cliTokMsg.innerHTML.includes('models.tok_skip'),
@@ -337,12 +381,10 @@ const WIN = {
     );
   }
   {
-    const { ctx } = load({
-      '/claude/status': LINUX,
+    const { byId, byAttr } = await renderCard({
+      '/claude/status': LINUX_STATUS,
       '/claude/login-start': { ok: false, outdated: true, error: 'too old' },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
     check(
       'a CLI too old for `claude auth login` still gets the token detour (setup-token works on it)',
@@ -350,36 +392,38 @@ const WIN = {
     );
   }
   {
-    const { ctx, calls } = load({
-      '/claude/status': LINUX,
-      '/claude/login-start': LINK,
+    const card = bootCard({
+      '/claude/status': LINUX_STATUS,
+      '/claude/login-start': SIGN_IN_LINK,
       '/claude/login-poll': { ended: true, error: 'ended' },
-      '/claude/token/start': LINK,
+      '/claude/token/start': SIGN_IN_LINK,
     });
-    ctx.setTimeout = (fn) => {
-      ctx._next = fn;
+    // Keep the poll timer so the test can fire it by hand.
+    card.ctx.setTimeout = (callback) => {
+      card.ctx._next = callback;
       return 1;
     };
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
+    const { el, byId, byAttr } = buildFakeDom();
+    await card.ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
-    await ctx._next();
-    for (let i = 0; i < 5; i++) await tick();
+    await card.ctx._next();
+    await settle();
     check(
       'a step 1 that ended says why and offers the token',
       /WARN:ended/.test(byId.cliTokMsg2.innerHTML || '') && !!byAttr['data-tok-skip'],
     );
     await press(byAttr['data-tok-skip']);
-    check('Use a token instead starts setup-token', calls.fetch.includes('/claude/token/start'));
+    check(
+      'Use a token instead starts setup-token',
+      card.calls.fetch.includes('/claude/token/start'),
+    );
   }
   {
-    const { ctx } = load({
-      '/claude/status': LINUX,
-      '/claude/login-start': LINK,
+    const { byId, byAttr } = await renderCard({
+      '/claude/status': LINUX_STATUS,
+      '/claude/login-start': SIGN_IN_LINK,
       '/claude/login-code': { ok: false, error: 'bad' },
     });
-    const { el, byId, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
     byId.cliTokCode.value = 'x';
     await press(byId.cliTokCodeBtn);
@@ -389,30 +433,29 @@ const WIN = {
     );
   }
   {
-    const { ctx } = load({
-      '/claude/status': { ...LINUX, auth_login_first: false },
+    const { byAttr } = await renderCard({
+      '/claude/status': { ...LINUX_STATUS, auth_login_first: false },
       '/claude/token/start': { ok: false, error: 'x' },
     });
-    const { el, byAttr } = makeDom();
-    await ctx.refreshClaudeCard(el);
     await press(byAttr['data-tok-get']);
     check("the token's own failure has no token detour", !byAttr['data-tok-skip']);
   }
+}
 
-  // ---- 4. Adding an extra account waits for the update the same way (no 60 s request that times out) ----
-  {
-    const i = SRC.indexOf('async function planLogin(');
-    const body = i < 0 ? '' : SRC.slice(i, SRC.indexOf('\n\t\t}\n', i));
-    check(
-      'the extra-account sheet asks again while Claude Code updates',
-      /for \(;;\) \{[\s\S]*\/plan-accounts\/login-start[\s\S]*r\.updating[\s\S]*setTimeout\(\w+, 4000\)/.test(
-        body,
-      ),
-    );
-  }
+// Signing in an extra account must poll through the update too, not sit on one 60 s request.
+function extraAccountCase() {
+  const start = SRC.indexOf('async function planLogin(');
+  const planLoginBody = start < 0 ? '' : SRC.slice(start, SRC.indexOf('\n\t\t}\n', start));
+  check(
+    'the extra-account sheet asks again while Claude Code updates',
+    /for \(;;\) \{[\s\S]*\/plan-accounts\/login-start[\s\S]*r\.updating[\s\S]*setTimeout\(\w+, 4000\)/.test(
+      planLoginBody,
+    ),
+  );
+}
 
-  // ---- 5. Strings ----
-  const KEYS = [
+function stringCases() {
+  const newKeys = [
     'models.tok_info_manual',
     'models.tok_info_manual_on',
     'models.cc_old',
@@ -420,29 +463,39 @@ const WIN = {
     'models.cc_upd_signin',
     'models.tok_skip',
   ];
-  for (const [lang, tr] of [
-    ['vi', VI],
-    ['en', EN],
-  ]) {
+  const shortKeys = [
+    'models.cc_old',
+    'models.cc_upd_first',
+    'models.cc_upd_signin',
+    'models.tok_skip',
+  ];
+  const catalogs = { vi: VI, en: EN };
+  for (const [lang, strings] of Object.entries(catalogs)) {
     check(
       lang + ': the new lines are translated',
-      KEYS.every((k) => tr[k]),
+      newKeys.every((key) => strings[key]),
     );
     check(
       lang + ': no em or en dash in them',
-      KEYS.every((k) => !/[\u2013\u2014]/.test(tr[k] || '')),
+      newKeys.every((key) => !/[\u2013\u2014]/.test(strings[key] || '')),
     );
     check(
       lang + ': the lines outside (i) stay short',
-      ['models.cc_old', 'models.cc_upd_first', 'models.cc_upd_signin', 'models.tok_skip'].every(
-        (k) => (tr[k] || '').length <= 100,
-      ),
+      shortKeys.every((key) => (strings[key] || '').length <= 100),
     );
   }
+}
+
+(async () => {
+  await windowsCases();
+  await outdatedCliCases();
+  await linuxFallbackCases();
+  extraAccountCase();
+  stringCases();
 
   console.log();
-  if (fails.length) {
-    console.log('FAILED ' + fails.length + ': ' + fails.join(' | '));
+  if (failures.length) {
+    console.log('FAILED ' + failures.length + ': ' + failures.join(' | '));
     process.exit(1);
   }
   console.log('All passed');

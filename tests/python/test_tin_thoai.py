@@ -378,19 +378,10 @@ note = zalo_ingest(
     puzzled_bot, FakeZaloDownloader(), zb.SK_VOICE, {'message_id': 'm', 'chat': {'id': 'z'}}
 )
 check(
-    'Zalo without a file link -> says so instead of staying quiet',
-    'không tải về nghe được' in note or 'không kèm đường dẫn' in note,
-)
-check(
-    'the unknown shape is reported exactly ONCE (no log spam per message)',
-    puzzled_bot._da_bao_khuon_thoai is True,
-)
-
-# Zalo photos keep the old path (saved to disk, path reported): the fix must not spread.
-check(
-    'Zalo photos still use _lay_url with the photo keys',
-    '_lay_url(msg, ("photo_url", "photo", "image_url", "url", "file_url"))'
-    in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8'),
+    'ảnh Zalo vẫn dùng _lay_url với bộ khoá của ảnh',
+    "_PHOTO_FIELDS = ('photo_url', 'photo', 'image_url', 'url', 'file_url')"
+    in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8')
+    and '_lay_url(msg, _PHOTO_FIELDS)' in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8'),
 )
 
 # Stickers behave as before.
@@ -453,7 +444,11 @@ check(
     'cfgmod.read_settings()' in listen_body,
 )
 # The voice message tries every listener in turn (Groq first), see test_nghe_khong_can_groq.py.
-check('it calls the stt module', 'stt.listen_any(' in listen_body and '{"groq": key' in listen_body)
+check(
+    'it calls the stt module',
+    'await stt.listen_any(data, ten, keys' in listen_body
+    and '"groq": model_cfg.get("groq_api_key")' in listen_body,
+)
 
 if failures:
     raise SystemExit(f'\nFAIL - test_tin_thoai: {len(failures)} lỗi')

@@ -1,66 +1,84 @@
-"""Live inbox: tell the open dashboard pages which customer chats changed, as soon as they change.
+"""Push inbox changes to the open dashboard pages the moment they happen.
 
-The inbox page used to reload its whole list and the open chat every 5 seconds, changed or not. The
-conversation store now keeps a change log written by SQLite triggers (`conversations.changes_since`), so every channel
-and every writer is covered without any of them having to remember. This loop reads that log about once a second, a
-local read that costs next to nothing, and sends `{"type": "conversations_changed", "ids": [...], "all": bool}` over
-the dashboard socket. The page reloads only then, plus a slow safety refresh for state that changes with time alone.
+SQLite triggers in the conversation store record every changed chat in a log
+(`conversations.changes_since`), whoever wrote it and from which channel. A background loop
+polls that log roughly every second (a cheap local read) and, when something moved, sends
+`{"type": "conversations_changed", "ids": [...], "all": bool}` over the dashboard socket.
+The Conversations page then reloads just what it needs instead of polling on a timer; a slow
+safety refresh still covers state that only changes with the clock.
 
-The loop reads nothing while no page is connected: it only moves its mark forward, so a page that connects later starts
-from its own full load instead of a burst of stale events.
-"""
-from __future__ import annotations
+With no page connected the loop only advances its mark, so a page that opens later begins
+from its own full load and is not flooded with old events."""
 
 import asyncio
-import sys
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from sys import stderr
 
 import conversations
 
-TICK_S = 1.0          # how often the change log is read
-MAX_IDS = 200         # more changed chats than this in one tick: the event says "reload everything" instead
-EVENT = "conversations_changed"
+POLL_INTERVAL_S = 1.0
+# Above this many changed chats in a single poll the event asks for a full reload.
+ID_LIMIT = 200
+EVENT_TYPE = 'conversations_changed'
+
+Publisher = Callable[[dict], Awaitable[None]]
+ClientCheck = Callable[[], bool]
 
 
-def _nudge_chat(bot_id: str, chat_id: str) -> None:
-    """Hook for state kept outside the store (the bot's reply decisions): mark that chat changed."""
-    if bot_id and chat_id:
-        conversations.touch_chat(bot_id, chat_id)
+def _log_problem(what: str, exc: BaseException) -> None:
+    print(f'[inbox live] {what}: {type(exc).__name__}: {exc}', file=stderr)
 
 
-def install_hooks() -> None:
-    """Connect the stores that live outside the conversation store, so their changes reach the log too."""
+def _latest_rev() -> Awaitable[int]:
+    return asyncio.to_thread(conversations.change_rev)
+
+
+async def _guarded(action: Callable[[], Awaitable[int]], what: str, fallback: int) -> int:
+    """Await `action()`; on any ordinary error log it and hand back `fallback`.
+
+    Cancellation is a BaseException, so it is never swallowed here."""
     try:
-        import chatbot_reply_policy_store as rps
-        rps.on_change = _nudge_chat
-    except Exception as e:      # noqa: BLE001 - without the hook the page still catches up on its safety refresh
-        print(f"[inbox live] reply decision hook not set: {type(e).__name__}: {e}", file=sys.stderr)
+        return await action()
+    except Exception as exc:  # noqa: BLE001
+        _log_problem(what, exc)
+        return fallback
 
 
-async def step(seen: int, publish: Callable[[dict], Awaitable[None]], has_clients: Callable[[], bool]) -> int:
-    """One tick: publish what changed after `seen` and return the new mark."""
-    if not has_clients():
-        return await asyncio.to_thread(conversations.change_rev)
-    d = await asyncio.to_thread(conversations.changes_since, seen, MAX_IDS)
-    if d["all"] or d["ids"]:
-        await publish({"type": EVENT, "ids": d["ids"], "all": bool(d["all"]), "rev": d["rev"]})
-    return int(d["rev"])
+def _nudge_chat(bot: str, chat: str) -> None:
+    """Reply-policy hook: flag one chat as changed so its open pages refresh."""
+    if not (bot and chat):
+        return
+    conversations.touch_chat(bot, chat)
 
 
-async def run(publish: Callable[[dict], Awaitable[None]], has_clients: Callable[[], bool],
-              tick: float = TICK_S) -> None:
-    """The server's loop (started once at start-up). Never ends; a failed tick is logged and the next one tries again."""
+def install_hooks():
+    """Wire stores kept outside the conversation database into the change log."""
+    try:
+        import chatbot_reply_policy_store as policy_store
+
+        policy_store.on_change = _nudge_chat
+    except Exception as exc:  # noqa: BLE001 - the safety refresh still catches the page up
+        _log_problem('reply decision hook not set', exc)
+
+
+async def step(seen: int, publish: Publisher, has_clients: ClientCheck) -> int:
+    """Run a single poll after mark `seen`; return the mark to use next time."""
+    if has_clients():
+        delta = await asyncio.to_thread(conversations.changes_since, seen, ID_LIMIT)
+        whole = bool(delta['all'])
+        if whole or delta['ids']:
+            event = {'type': EVENT_TYPE, 'ids': delta['ids'], 'all': whole, 'rev': delta['rev']}
+            await publish(event)
+        return int(delta['rev'])
+    # Nobody is watching: skip ahead so a later page starts clean.
+    return await _latest_rev()
+
+
+async def run(publish: Publisher, has_clients: ClientCheck, tick: float = POLL_INTERVAL_S) -> None:
+    """Endless server loop started once at boot; a failing poll is logged and retried."""
     install_hooks()
-    try:
-        seen = await asyncio.to_thread(conversations.change_rev)
-    except Exception as e:      # noqa: BLE001
-        print(f"[inbox live] change log not readable: {type(e).__name__}: {e}", file=sys.stderr)
-        seen = 0
+    mark = await _guarded(_latest_rev, 'change log not readable', 0)
     while True:
         await asyncio.sleep(tick)
-        try:
-            seen = await step(seen, publish, has_clients)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:      # noqa: BLE001
-            print(f"[inbox live] tick failed: {type(e).__name__}: {e}", file=sys.stderr)
+        previous = mark
+        mark = await _guarded(lambda: step(previous, publish, has_clients), 'tick failed', previous)

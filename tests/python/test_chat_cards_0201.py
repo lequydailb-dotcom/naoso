@@ -76,7 +76,7 @@ check(
 
 src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
-    'recall wired in front of the engine message', 'chat_recall.block(_hits) + user_message' in src
+    'recall wired in front of the engine message', 'user_message = chat_recall.block(related) + user_message' in src
 )
 check(
     'persist strips the recall block', 'user_message = chat_recall.strip_block(user_message)' in src

@@ -1,35 +1,35 @@
-"""Managed sections inside an agent's files, and the guard that keeps the owner's lines.
+"""Sections Naota manages inside an agent's files, plus the guard that protects the owner's lines.
 
-Self-learning used to lose rules the owner had given an agent (for example: "messages
-sent on Zalo must not use markdown" vanished after a few learning rounds). Two paths did it:
+Self-learning once dropped rules the owner had given an agent ("messages sent on Zalo must not
+use markdown" disappeared after a few learning rounds). Two things caused it:
 
-1. The learn engine updated an agent by replacing its whole body with a fresh system prompt,
-   written by a model that had only ever seen the agent's slug and a 100-character role.
-2. A rule the owner gave in chat could only be stored as a `NAOTA_LESSON`, and the lesson
-   section keeps the 15 newest lines, so the rule was evicted 15 lessons later.
+1. The learn engine rewrote an agent by swapping its whole body for a new system prompt, written
+   by a model that had seen nothing but the agent's slug and a 100-character role.
+2. A rule given in chat could only be saved as a `NAOTA_LESSON`, and the lesson section keeps
+   its 15 newest lines, so the rule fell out 15 lessons later.
 
-This module holds the pieces both paths now share:
+Both paths now share these helpers:
 
-- `merge_bullets`: add bullets to ONE `## ` section, dedupe, optionally keep only the newest N.
-  Everything outside that section is copied through untouched.
-- `extract_rules`: pull `NAOTA_RULE: ...` lines out of an agent's output (the owner-rule twin
-  of `NAOTA_LESSON`). The model proposes, code writes.
-- `missing_owner_lines`: the guard. Every line the owner wrote (anything outside the sections
-  Naota manages itself) must still be present after a write, or the write is refused.
+- `merge_bullets` adds bullets to ONE `## ` section, removes duplicates and can keep just the
+  newest N; everything outside that section is copied through as is.
+- `extract_rules` takes the `NAOTA_RULE: ...` lines (the owner-rule twin of `NAOTA_LESSON`) out
+  of an agent's output. The model proposes, the code writes.
+- `missing_owner_lines` is the guard: each line the owner wrote (anything outside the sections
+  Naota manages) must survive a write, otherwise the write is refused.
 
-Section names stay Vietnamese: they are content inside the user's brain, read by people and
-models, not identifiers.
-"""
+The section titles are Vietnamese on purpose: they are content in the user's brain, read by
+people and models, not identifiers."""
 
 from __future__ import annotations
 
 import re
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from collections import Counter
+from typing import Callable, Iterable, Sequence
 
-# Owner rules: never evicted, never rewritten by self-learning. Lives in the agent's
-# memory file (memory/agents/<slug>/MEMORY.md), which is loaded into every run of the agent.
+# Rules from the owner: self-learning never evicts or rewrites them. They live in the agent's
+# memory file (memory/agents/<slug>/MEMORY.md), which every run of the agent loads.
 OWNER_RULES_HEADER = '## Luật chủ dặn'
-# Additions the learn engine makes to an agent body. Naota-managed, capped.
+# What the learn engine adds to an agent body: managed by Naota and capped.
 LEARNED_ADDITIONS_HEADER = '## Bổ sung (tự học)'
 LEARNED_ADDITIONS_MAX = 20
 
@@ -37,150 +37,150 @@ RULE_MARKER_RE = re.compile(r'^[ \t]*NAOTA_RULE:[ \t]*(.+?)[ \t]*$', re.MULTILIN
 RULES_PER_TURN = 3
 RULE_MAX_CHARS = 300
 
+_BULLET = '- '
+_NON_WORD = re.compile(r'\W+')
+_EXTRA_BLANK_LINES = re.compile(r'\n{3,}')
+
 
 def normalize(line: str) -> str:
-    """Dedupe key: drop punctuation, spacing and bullet marks, ignore case."""
-    return re.sub(r'\W+', '', line or '').casefold()
+    """Key used to spot duplicates: letters and digits only, case folded."""
+    return _NON_WORD.sub('', line or '').casefold()
 
 
-def _section_end(lines: List[str], i0: int) -> int:
-    """Index just past the managed section whose header is `lines[i0]`.
+def _managed_span_end(lines: list[str], header_at: int) -> int:
+    """Index right after the managed section whose header sits at `lines[header_at]`.
 
-    The section is the header, any blank lines right under it, then ONE run of contiguous
-    `- ` bullets: exactly what Naota writes. It ends at the first line that is anything else,
-    including a blank line after the bullets.
+    The section is its header, optional blank lines under it, and then ONE unbroken run of `- `
+    bullets, which is exactly what Naota writes. The first other line ends it, a blank line after
+    the bullets included.
 
-    It used to run to the next `## ` heading and only its bullets were kept, so an owner
-    paragraph, numbered rule or `### ` subsection written after it was deleted on the next
-    rewrite, and the guard (which skipped the same span) never noticed. That once
-    removed four rule sections the owner had added under "## Lịch sử (tự học)" in a Zalo bot.
-    """
-    i, seen_bullet = i0 + 1, False
-    while i < len(lines):
-        s = lines[i].strip()
-        if s.startswith('- '):
-            seen_bullet = True
-        elif s or seen_bullet:
+    It used to stretch to the next `## ` heading and keep only its bullets, so an owner paragraph,
+    numbered rule or `### ` subsection placed after it was wiped on the next rewrite, unseen by
+    the guard (which skipped the same span). Four rule sections the owner had added under
+    "## Lịch sử (tự học)" in a Zalo bot were lost that way."""
+    cursor = header_at + 1
+    bullets_started = False
+    for raw in lines[header_at + 1 :]:
+        stripped = raw.strip()
+        if stripped.startswith(_BULLET):
+            bullets_started = True
+        elif stripped or bullets_started:
             break
-        i += 1
-    return i
+        cursor += 1
+    return cursor
 
 
-def split_section(text: str, header: str) -> Tuple[List[str], List[str], List[str]]:
-    """(lines before the section, bullet lines inside it, lines after it).
+def _drop_leading_blanks(lines: list[str]) -> list[str]:
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    return lines[start:]
 
-    See `_section_end` for where the section stops. Every line after it comes back in the third
-    part untouched (leading blank lines dropped), so nothing the owner wrote there is lost.
-    """
+
+def split_section(text: str, header: str) -> tuple[list[str], list[str], list[str]]:
+    """Split into (lines before the section, its bullet lines, lines after it).
+
+    `_managed_span_end` decides where the section stops. All later lines return untouched in the
+    third part (leading blank lines removed), so nothing the owner wrote there goes missing."""
     lines = (text or '').splitlines()
-    i0 = next((i for i, l in enumerate(lines) if l.strip() == header), None)
-    if i0 is None:
+    position = next((i for i, line in enumerate(lines) if line.strip() == header), -1)
+    if position < 0:
         return lines, [], []
-    i1 = _section_end(lines, i0)
-    bullets = [l.rstrip() for l in lines[i0 + 1 : i1] if l.strip().startswith('- ')]
-    after = lines[i1:]
-    while after and not after[0].strip():
-        after.pop(0)
-    return lines[:i0], bullets, after
+    end = _managed_span_end(lines, position)
+    bullets = [
+        line.rstrip() for line in lines[position + 1 : end] if line.strip().startswith(_BULLET)
+    ]
+    return lines[:position], bullets, _drop_leading_blanks(lines[end:])
 
 
 def merge_bullets(
     text: str,
     header: str,
     items: Iterable[str],
-    cap: Optional[int] = None,
-    key: Optional[Callable[[str], str]] = None,
+    cap: int | None = None,
+    key: Callable[[str], str] | None = None,
     refresh: bool = False,
 ) -> str:
-    """Append `items` as bullets to the `header` section, creating it at the end if absent.
+    """Add `items` as bullets under `header`, creating that section at the end when missing.
 
-    Duplicates (by `normalize`) are skipped. `cap=None` keeps every bullet; a number keeps
-    only the newest that many. Lines outside the section come back exactly as they were.
+    Items that duplicate an existing bullet (compared with `normalize`) are skipped. `cap=None`
+    keeps every bullet, a number keeps only that many of the newest. Lines outside the section
+    are returned exactly as they were.
 
-    `key` maps a bullet's text to what makes two bullets the same (default: the whole text). With
-    `refresh`, an item already there moves to the newest place and takes the new wording instead of
-    being skipped, so a lesson confirmed again by a later run outlives the cap rather than being
-    pushed out by newer, unconfirmed ones.
-    """
-    before, bullets, after = split_section(text, header)
+    `key` turns a bullet's text into what makes two bullets "the same" (the whole text by
+    default). With `refresh`, a repeated item moves to the newest position with its new wording
+    instead of being skipped, so a lesson confirmed again later outlives the cap rather than
+    being pushed out by newer, unconfirmed ones."""
+    head, bullets, tail = split_section(text, header)
 
-    def same(line: str) -> str:
-        body = line[2:] if line.startswith('- ') else line
-        return normalize(key(body) if key else body)
+    def identity(line: str) -> str:
+        body = line[len(_BULLET) :] if line.startswith(_BULLET) else line
+        return normalize(key(body)) if key else normalize(body)
 
-    seen = {same(b) for b in bullets}
-    for item in items:
-        item = (item or '').strip()
-        if not item:
-            continue
-        b = '- ' + item
-        k = same(b)
-        if k in seen:
-            if not refresh:
-                continue
-            bullets = [x for x in bullets if same(x) != k]
-        bullets.append(b)
-        seen.add(k)
-    if cap is not None:
-        bullets = bullets[-cap:]
-    while before and not before[-1].strip():
-        before.pop()
-    out = before + ([''] if before else []) + [header] + bullets
-    if after:
-        out += [''] + after
-    return '\n'.join(out).strip()
+    known = set(map(identity, bullets))
+    for wording in filter(None, ((raw or '').strip() for raw in items)):
+        bullet = _BULLET + wording
+        ident = identity(bullet)
+        if ident in known and refresh:
+            bullets = [old for old in bullets if identity(old) != ident]
+        if ident not in known or refresh:
+            bullets.append(bullet)
+            known.add(ident)
+    kept = bullets if cap is None else bullets[-cap:]
+
+    while head and not head[-1].strip():
+        head.pop()
+    parts = [*head, ''] if head else []
+    parts += [header, *kept]
+    if tail:
+        parts += ['', *tail]
+    return '\n'.join(parts).strip()
 
 
-def extract_rules(out: str) -> Tuple[List[str], str]:
-    """Pull `NAOTA_RULE:` lines out of an agent's output. Returns (rules, cleaned output).
+def extract_rules(out: str) -> tuple[list[str], str]:
+    """Take the `NAOTA_RULE:` lines out of an agent's output: (rules, output without them).
 
-    The marker must leave the output: it flows on into `{{prev}}` of the next workflow step,
-    into the chat bubble and into the voice.
-    """
+    The marker must not stay in the output, which goes on into the next workflow step's
+    `{{prev}}`, into the chat bubble and into the voice."""
     if not out or 'NAOTA_RULE' not in out:
         return [], out
-    rules = [m.group(1).strip()[:RULE_MAX_CHARS] for m in RULE_MARKER_RE.finditer(out)]
-    cleaned = re.sub(r'\n{3,}', '\n\n', RULE_MARKER_RE.sub('', out)).strip()
-    return [r for r in rules if r][:RULES_PER_TURN], cleaned
+    found = (match.group(1).strip()[:RULE_MAX_CHARS] for match in RULE_MARKER_RE.finditer(out))
+    rules = [rule for rule in found if rule][:RULES_PER_TURN]
+    remaining = _EXTRA_BLANK_LINES.sub('\n\n', RULE_MARKER_RE.sub('', out))
+    return rules, remaining.strip()
 
 
-def owner_lines(text: str, managed_headers: Sequence[str]) -> List[str]:
-    """Non-blank lines outside every Naota-managed section, i.e. what the owner wrote.
+def owner_lines(text: str, managed_headers: Sequence[str]) -> list[str]:
+    """Every non-blank line outside the Naota-managed sections, i.e. what the owner wrote.
 
-    A managed section stops where `split_section` stops (see `_section_end`), so anything the
-    owner wrote after its bullets counts as the owner's and the guard notices when it goes.
-    """
-    managed = {h.strip() for h in managed_headers}
+    A managed section ends where `split_section` says (see `_managed_span_end`), so text the owner
+    put after its bullets is theirs and the guard notices if it disappears."""
+    managed = {header.strip() for header in managed_headers}
     lines = (text or '').splitlines()
-    out, i = [], 0
-    while i < len(lines):
-        s = lines[i].strip()
-        if lines[i].startswith('## ') and s in managed:
-            i = _section_end(lines, i)
-            continue
-        if s:
-            out.append(s)
-        i += 1
-    return out
-
-
-def missing_owner_lines(old: str, new: str, managed_headers: Sequence[str]) -> List[str]:
-    """Owner lines of `old` that `new` no longer contains. Empty list = safe to write.
-
-    Compared as a multiset of normalized lines, so moving a line or retouching its
-    punctuation is fine, while dropping one, or one of two identical lines, is not.
-    """
-    remaining = {}
-    for line in owner_lines(new, managed_headers):
-        k = normalize(line)
-        remaining[k] = remaining.get(k, 0) + 1
-    missing = []
-    for line in owner_lines(old, managed_headers):
-        k = normalize(line)
-        if not k:
-            continue
-        if remaining.get(k, 0) > 0:
-            remaining[k] -= 1
+    kept = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith('## ') and line.strip() in managed:
+            index = _managed_span_end(lines, index)
         else:
-            missing.append(line)
-    return missing
+            if line.strip():
+                kept.append(line.strip())
+            index += 1
+    return kept
+
+
+def missing_owner_lines(old: str, new: str, managed_headers: Sequence[str]) -> list[str]:
+    """Owner lines of `old` that `new` lacks; an empty list means the write is safe.
+
+    Lines are compared as a multiset of normalized text: moving a line or touching up its
+    punctuation is fine, losing one (or one of two identical ones) is not."""
+    available = Counter(normalize(line) for line in owner_lines(new, managed_headers))
+    lost = []
+    for written in owner_lines(old, managed_headers):
+        ident = normalize(written)
+        if ident and available[ident] > 0:
+            available[ident] -= 1
+        elif ident:
+            lost.append(written)
+    return lost

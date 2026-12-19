@@ -69,8 +69,10 @@ packs_store.url_kho = lambda: packs_store.STORE_MAC_DINH
 src_pi = Path(SERVER, 'pack_install.py').read_text(encoding='utf-8')
 check(
     '7. both the ledger and the reply use the new rule',
-    src_pi.count('_bat_sau_cai(enable, thay, pid, sha)') == 2
-    and 'or thay["enabled"]' not in src_pi,
+    'enabled = _bat_sau_cai(enable, takeover, pack_id, sha)' in src_pi
+    and src_pi.count("'enabled': enabled,") == 2
+    and 'or thay["enabled"]' not in src_pi
+    and "or takeover['enabled']" not in src_pi,
 )
 js = Path(ROOT, 'dashboard', 'packs.js').read_text(encoding='utf-8')
 check('7. the consent screen names the replaced packs', 'store.inspect.replaces.body' in js)

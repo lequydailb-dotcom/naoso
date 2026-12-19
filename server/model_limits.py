@@ -1,210 +1,241 @@
-"""model_limits.py - Bộ hạn mức GỢI Ý theo provider/model, để khai quota profile cho canary.
+"""Suggested rate limits per provider and model, used to fill in quota profiles for the canary.
 
-Vì sao module này tồn tại: cả adaptive runtime dựng ra để cứu model bị siết TPM, nhưng nó
-fail-closed khi không biết hạn mức - `quota_profiles` mặc định rỗng nên mọi task rơi về
-legacy. Nghĩa là cỗ máy cứu Groq, khi gặp đúng Groq, không làm gì cả vì không ai bảo nó
-Groq bị giới hạn bao nhiêu. Trước module này, cách duy nhất để khai là gõ tay JSON lồng ba
-tầng vào settings.json.
+Why it exists: the adaptive runtime was built to rescue models throttled on tokens per minute, yet
+it refuses to act when it does not know the limit. `quota_profiles` starts empty, so every task fell
+back to the legacy path, and the machinery meant to save Groq did nothing on Groq because nobody had
+told it Groq's numbers. Before this module the only way to declare them was typing three levels of
+nested JSON into settings.json by hand.
 
-RANH GIỚI RÕ RÀNG, đọc trước khi thêm mục:
+Rules to read before adding an entry:
 
-- Đây là GỢI Ý, không phải sự thật. Hạn mức thật phụ thuộc gói cước của TỪNG tài khoản và
-  nhà cung cấp đổi lúc nào cũng được. Mọi mục đều mang `verify: True` và giao diện phải nói
-  rõ là con số cần đối chiếu, không được trình bày như thể đã biết chắc.
-- KHÔNG hardcode vào `_DEFAULT` của config. Thiết kế cố ý bắt người vận hành khai một cách
-  có ý thức; module này chỉ rút ngắn thao tác khai, không khai hộ.
-- Thà THIẾU còn hơn SAI. Không có mục cho provider nào thì trả rỗng, người vận hành tự
-  điền. Một con số bịa cao hơn thực tế còn tệ hơn không có số, vì nó làm admission cho qua
-  đúng cái request lẽ ra phải chặn.
+- These are suggestions, not facts. The real limit depends on each account's plan and the provider
+  can change it at any time. Every entry carries `verify: True`, and the interface must present the
+  numbers as something to check, never as known for sure.
+- Nothing here goes into the config's `_DEFAULT`. The operator is meant to declare limits on
+  purpose; this module only shortens that step, it does not take it for them.
+- Missing beats wrong. A provider without an entry gets an empty answer and the operator fills it
+  in. An invented number higher than reality is worse than none, because admission then lets
+  through exactly the request it should have stopped.
 
-Hình dạng mỗi mục phải khớp thứ `CanaryPolicy.from_settings` đọc được (xem
-`fast_path_runtime.QuotaRule`). Sai một tên trường là rule bị bỏ qua trong IM LẶNG và
-`quota_profiles` tuy có phần tử vẫn sinh ra 0 rule. Có test khoá chuyện đó.
+Each entry must have the shape `CanaryPolicy.from_settings` understands (see
+`fast_path_runtime.QuotaRule`). One misspelt field makes the rule vanish silently, leaving a
+non-empty `quota_profiles` that yields zero rules; a test guards against that.
 """
+
 from __future__ import annotations
 
 import fnmatch
 
-# Nguồn: tài liệu hạn mức công khai của từng nhà cung cấp, ghi lại kèm ngày tra để lần sau
-# còn biết con số cũ tới mức nào.
-#
-# reserved_output_tokens: chỗ chừa cho câu trả lời. Đặt rộng tay vì tính thiếu thì request
-# vượt hạn mức đúng lúc model trả lời dài, mà đó lại là lúc khó tái hiện nhất.
+_GROQ_SOURCE = 'Tài liệu rate limit công khai của Groq, tra ngày 2026-08-02'
+
+
+def _groq_free_tier(entry_id: str, pattern: str, tokens_per_minute: int, note: str = '') -> dict:
+    """One entry for Groq's free on_demand plan; the models differ only in pattern and TPM."""
+    entry = {
+        'id': entry_id,
+        'provider': 'groq',
+        'model_pattern': pattern,
+        'rolling_tpm': tokens_per_minute,
+        'context_window': 131072,
+        # Room kept for the answer. Generous on purpose: when it is too small, the request breaks
+        # the limit exactly when the model answers at length, the hardest moment to reproduce.
+        'reserved_output_tokens': 2000,
+        'window_seconds': 60,
+    }
+    if note:
+        entry['note'] = note
+    entry['source'] = _GROQ_SOURCE
+    entry['verify'] = True
+    return entry
+
+
+# Taken from each provider's public rate limit documentation, with the date it was looked up, so
+# the next reader knows how old a number is.
 KNOWN_LIMITS: tuple[dict, ...] = (
-    {
-        "id": "groq-free-llama-3.3-70b",
-        "provider": "groq",
-        "model_pattern": "llama-3.3-70b*",
-        "rolling_tpm": 12000,
-        "context_window": 131072,
-        "reserved_output_tokens": 2000,
-        "window_seconds": 60,
-        "note": "Groq gói on_demand miễn phí. Chính hạn mức đã chặn Naota ở 21.446 token.",
-        "source": "Tài liệu rate limit công khai của Groq, tra ngày 2026-08-02",
-        "verify": True,
-    },
-    {
-        "id": "groq-free-qwen3-32b",
-        "provider": "groq",
-        "model_pattern": "qwen3-32b*",
-        "rolling_tpm": 6000,
-        "context_window": 131072,
-        "reserved_output_tokens": 2000,
-        "window_seconds": 60,
-        "note": "Model nhỏ hơn KHÔNG có nghĩa hạn mức rộng hơn - TPM và cửa sổ ngữ cảnh là "
-                "hai giới hạn khác nhau.",
-        "source": "Tài liệu rate limit công khai của Groq, tra ngày 2026-08-02",
-        "verify": True,
-    },
-    {
-        "id": "groq-free-gpt-oss-120b",
-        "provider": "groq",
-        "model_pattern": "*gpt-oss-120b*",
-        "rolling_tpm": 8000,
-        "context_window": 131072,
-        "reserved_output_tokens": 2000,
-        "window_seconds": 60,
-        "source": "Tài liệu rate limit công khai của Groq, tra ngày 2026-08-02",
-        "verify": True,
-    },
+    _groq_free_tier(
+        'groq-free-llama-3.3-70b',
+        'llama-3.3-70b*',
+        12000,
+        'Groq gói on_demand miễn phí. Chính hạn mức đã chặn Naota ở 21.446 token.',
+    ),
+    _groq_free_tier(
+        'groq-free-qwen3-32b',
+        'qwen3-32b*',
+        6000,
+        'Model nhỏ hơn KHÔNG có nghĩa hạn mức rộng hơn - TPM và cửa sổ ngữ cảnh là '
+        'hai giới hạn khác nhau.',
+    ),
+    _groq_free_tier('groq-free-gpt-oss-120b', '*gpt-oss-120b*', 8000),
 )
 
+# Fields of an entry that CanaryPolicy reads as numbers.
+_NUMERIC_FIELDS = ('rolling_tpm', 'context_window', 'reserved_output_tokens')
 
-def suggest_profiles(provider: str, model: str = "") -> list[dict]:
-    """Các mục gợi ý khớp provider (và model nếu có nêu). Rỗng nghĩa là chưa biết.
 
-    Rỗng KHÔNG phải lỗi: nó có nghĩa là người vận hành phải tự khai, và đó là trạng thái
-    đúng cho mọi provider chưa được tra hạn mức."""
-    prov = (provider or "").strip().lower()
-    if not prov:
+def _normalized(name) -> str:
+    return (name or '').strip().lower()
+
+
+def suggest_profiles(provider: str, model: str = '') -> list[dict]:
+    """Copies of the entries for this provider, narrowed to the model when one is given.
+
+    An empty list is not an error. It means nobody has looked up this provider's limits yet, so
+    the operator declares them, which is the right state for every unknown provider."""
+    wanted = _normalized(provider)
+    if not wanted:
         return []
-    out = []
-    for item in KNOWN_LIMITS:
-        if item["provider"] != prov:
+    matches = []
+    for entry in KNOWN_LIMITS:
+        if entry['provider'] != wanted:
             continue
-        if model and not fnmatch.fnmatch(str(model).strip().lower(),
-                                         item["model_pattern"].lower()):
-            continue
-        out.append(dict(item))
-    return out
+        if model:
+            model_name = str(model).strip().lower()
+            if not fnmatch.fnmatch(model_name, entry['model_pattern'].lower()):
+                continue
+        matches.append(dict(entry))
+    return matches
 
 
 def as_quota_profile(item: dict) -> dict:
-    """Rút mục gợi ý về đúng các trường `CanaryPolicy.from_settings` đọc.
+    """Keep only the fields `CanaryPolicy.from_settings` reads.
 
-    Bỏ `note`/`source`/`verify` vì chúng là ghi chú cho người, không phải cấu hình. Giữ lại
-    thì chúng đi thẳng vào settings.json và lần sau ai đọc sẽ tưởng là trường có ý nghĩa."""
-    return {
-        "id": item["id"],
-        "provider": item["provider"],
-        "model_pattern": item["model_pattern"],
-        "rolling_tpm": int(item["rolling_tpm"]),
-        "context_window": int(item["context_window"]),
-        "reserved_output_tokens": int(item["reserved_output_tokens"]),
-        "window_seconds": int(item.get("window_seconds") or 60),
-    }
+    `note`, `source` and `verify` are written for people, not for the config. Copied along, they
+    would land in settings.json and later look like settings that do something."""
+    profile = {key: item[key] for key in ('id', 'provider', 'model_pattern')}
+    for key in _NUMERIC_FIELDS:
+        profile[key] = int(item[key])
+    profile['window_seconds'] = int(item.get('window_seconds') or 60)
+    return profile
 
 
 def known_providers() -> list[str]:
-    return sorted({item["provider"] for item in KNOWN_LIMITS})
+    return sorted({entry['provider'] for entry in KNOWN_LIMITS})
+
+
+def _highest_tpm(entries) -> int:
+    return max((int(entry['rolling_tpm']) for entry in entries), default=0)
 
 
 def fits_within(provider: str, model: str, needed_tokens: int) -> bool | None:
-    """Provider/model này có chứa nổi `needed_tokens` trong một cửa sổ TPM không?
+    """Can this provider and model take `needed_tokens` within one TPM window?
 
-    Trả None nghĩa là CHƯA BIẾT (không có mục nào khớp). None khác False: chưa biết thì
-    không được kết luận là chặn, cũng không được kết luận là qua."""
+    None means unknown (no entry matches), which is not the same as False: an unknown limit
+    supports neither blocking nor letting through."""
     matches = suggest_profiles(provider, model)
     if not matches:
         return None
-    # Khớp nhiều mục thì lấy mục rộng rãi nhất - hạn mức thật của tài khoản chỉ có thể
-    # cao hơn hoặc bằng con số công khai của gói thấp nhất.
-    return max(int(m["rolling_tpm"]) for m in matches) >= max(0, int(needed_tokens or 0))
+    # With several matches the most generous one wins: an account's real limit can only be at or
+    # above the public number of the lowest plan.
+    return _highest_tpm(matches) >= max(0, int(needed_tokens or 0))
 
 
-def blocked_hint(provider: str, model: str, needed_tokens: int,
-                 configured_providers=()) -> str:
-    """Câu giải thích cho người dùng khi request bị chặn vì hạn mức, kèm lối ra.
+def blocked_hint(provider: str, model: str, needed_tokens: int, configured_providers=()) -> str:
+    """What to tell the user when a request is stopped by a rate limit, with a way out.
 
-    Chỉ nêu provider mà người dùng ĐÃ cấu hình và ta CHƯA biết là bị siết. Không quảng cáo
-    provider họ không có, và không hứa provider khác chắc chắn chạy được - ta chỉ biết là
-    chưa có bằng chứng nó bị chặn."""
-    matches = suggest_profiles(provider, model)
-    limit = max((int(m["rolling_tpm"]) for m in matches), default=0)
-    parts = []
+    Only providers the user has configured, and that are not known to be throttled at this size,
+    are suggested. Nothing they lack is advertised, and nothing is promised: all we know is that
+    no evidence says the other provider would block."""
+    needed = f'{int(needed_tokens):,}'
+    limit = _highest_tpm(suggest_profiles(provider, model))
     if limit:
-        parts.append(f"Lượt này cần khoảng {int(needed_tokens):,} token, "
-                     f"trong khi {provider} giới hạn {limit:,} token mỗi phút.")
+        first = (
+            f'Lượt này cần khoảng {needed} token, '
+            f'trong khi {provider} giới hạn {limit:,} token mỗi phút.'
+        )
     else:
-        parts.append(f"Lượt này cần khoảng {int(needed_tokens):,} token, "
-                     f"vượt hạn mức đã khai cho {provider}.")
-    others = [p for p in (configured_providers or ())
-              if str(p).strip().lower() != (provider or "").strip().lower()
-              and fits_within(str(p), "", needed_tokens) is not False]
-    if others:
-        parts.append("Có thể đổi sang " + ", ".join(sorted(set(others)))
-                     + " (chưa ghi nhận bị siết ở mức này).")
-    parts.append("Hoặc rút gọn yêu cầu, hoặc chờ hết cửa sổ một phút.")
-    return " ".join(parts)
+        first = f'Lượt này cần khoảng {needed} token, vượt hạn mức đã khai cho {provider}.'
+    sentences = [first]
+    current = _normalized(provider)
+    alternatives = []
+    for candidate in configured_providers or ():
+        if str(candidate).strip().lower() == current:
+            continue
+        if fits_within(str(candidate), '', needed_tokens) is False:
+            continue
+        alternatives.append(candidate)
+    if alternatives:
+        names = ', '.join(sorted(set(alternatives)))
+        sentences.append(f'Có thể đổi sang {names} (chưa ghi nhận bị siết ở mức này).')
+    sentences.append('Hoặc rút gọn yêu cầu, hoặc chờ hết cửa sổ một phút.')
+    return ' '.join(sentences)
 
 
-# Nhãn người-đọc-được cho các engine chạy bằng gói thuê bao.
+# Plain names for the engines that run on a subscription plan.
 SUBSCRIPTION_LABEL = {
-    "claude-code": "gói Claude (Claude Code)",
-    "codex": "gói ChatGPT (Codex)",
-    "antigravity-cli": "gói Google (Antigravity CLI)",
-    "grok-cli": "gói xAI (SuperGrok / X Premium+)",
+    'claude-code': 'gói Claude (Claude Code)',
+    'codex': 'gói ChatGPT (Codex)',
+    'antigravity-cli': 'gói Google (Antigravity CLI)',
+    'grok-cli': 'gói xAI (SuperGrok / X Premium+)',
 }
 
 
+def _reset_sentence(reset: float, now: float, provider_words: str) -> str:
+    """When the plan can be used again, in the owner's time zone, plus the provider's own words."""
+    from datetime import datetime
+
+    import localefmt
+
+    seconds_left = int(reset - now)
+    hours, minutes = seconds_left // 3600, (seconds_left % 3600) // 60
+    wait = f'{hours} giờ {minutes} phút' if hours else f'{minutes} phút'
+    # Settings decide the time zone, not the machine clock: a VPS usually runs on UTC. When the
+    # reset falls on another day the date is shown, so 00:20 is not mistaken for today.
+    zone = localefmt.tz()
+    reset_at = datetime.fromtimestamp(reset, zone)
+    if reset_at.date() == datetime.fromtimestamp(now, zone).date():
+        clock = reset_at.strftime('%H:%M')
+    else:
+        clock = reset_at.strftime('%H:%M ngày %d/%m')
+    # The provider's wording keeps its own time zone ("resets 1:50am (Asia/Bangkok)"), which the
+    # local clock above has converted away, so it is quoted as well.
+    quoted = f', nhà cung cấp nói: {provider_words}' if provider_words else ''
+    return f'Khoảng {wait} nữa mới lại dùng được (tầm {clock}{quoted}).'
+
+
 def subscription_blocked_hint(limit, configured_providers=(), now=None) -> str:
-    """Câu giải thích khi GÓI THUÊ BAO hết lượt, kèm lối ra.
+    """What to tell the user when a subscription plan has run out of uses, with a way out.
 
-    Khác hẳn `blocked_hint` ở trên: đây KHÔNG phải chuyện prompt quá to. Cửa sổ thuê bao đếm
-    lượt dùng theo giờ, nên rút gọn câu hỏi không giúp gì cả - nói "rút gọn yêu cầu" ở đây là
-    chỉ sai đường. Hai lối ra thật chỉ có: chờ tới mốc reset, hoặc đổi sang bộ não khác.
+    This is a different problem from `blocked_hint`: the prompt is not too large. A subscription
+    window counts uses per hour, so a shorter question changes nothing and suggesting one would
+    send the user the wrong way. The only real ways out are waiting for the reset or switching to
+    another brain.
 
-    Không biết mốc reset thì NÓI LÀ KHÔNG BIẾT. Bịa một con giờ ra cho tròn câu là thứ khiến
-    người dùng ngồi đợi nhầm.
+    When the reset time is unknown, say so. A made-up hour that rounds the sentence off leaves the
+    user waiting for the wrong moment.
     """
     import time as _time
 
-    engine = getattr(limit, "engine", "") or ""
-    label = SUBSCRIPTION_LABEL.get(engine, "gói thuê bao đang dùng")
-    scope = getattr(limit, "scope", "") or ""
-    parts = [f"Hết lượt {label}" + (f" trong cửa sổ {scope}." if scope else ".")]
-
-    reset = float(getattr(limit, "reset_epoch", 0) or 0)
-    ts = _time.time() if now is None else float(now)
-    if reset > ts:
-        con = int(reset - ts)
-        gio, phut = con // 3600, (con % 3600) // 60
-        # The owner's time zone from Settings, not the OS clock: a VPS usually runs on UTC.
-        # The date is added when the reset falls on another day, so 00:20 is not read as today.
-        from datetime import datetime
-        import localefmt
-        zone = localefmt.tz()
-        dt_reset = datetime.fromtimestamp(reset, zone)
-        same_day = dt_reset.date() == datetime.fromtimestamp(ts, zone).date()
-        khi_nao = dt_reset.strftime("%H:%M" if same_day else "%H:%M ngày %d/%m")
-        cho = f"{gio} giờ {phut} phút" if gio else f"{phut} phút"
-        # Keep the provider's own words too: they carry its time zone ("resets 1:50am (Asia/Bangkok)"),
-        # which the local HH:MM above has converted away.
-        said = str(getattr(limit, "reset_text", "") or "")
-        parts.append(f"Khoảng {cho} nữa mới lại dùng được (tầm {khi_nao}"
-                     + (f", nhà cung cấp nói: {said}" if said else "") + ").")
-    elif getattr(limit, "reset_text", ""):
-        parts.append(f"Nhà cung cấp nói: {limit.reset_text}.")
+    label = SUBSCRIPTION_LABEL.get(getattr(limit, 'engine', '') or '', 'gói thuê bao đang dùng')
+    scope = getattr(limit, 'scope', '') or ''
+    if scope:
+        sentences = [f'Hết lượt {label} trong cửa sổ {scope}.']
     else:
-        parts.append("Nhà cung cấp không nói lúc nào reset, nên Naota cũng chưa biết.")
+        sentences = [f'Hết lượt {label}.']
 
-    others = sorted({str(p) for p in (configured_providers or ()) if str(p).strip()})
+    reset = float(getattr(limit, 'reset_epoch', 0) or 0)
+    moment = _time.time() if now is None else float(now)
+    if reset > moment:
+        provider_words = str(getattr(limit, 'reset_text', '') or '')
+        sentences.append(_reset_sentence(reset, moment, provider_words))
+    elif getattr(limit, 'reset_text', ''):
+        sentences.append(f'Nhà cung cấp nói: {limit.reset_text}.')
+    else:
+        sentences.append('Nhà cung cấp không nói lúc nào reset, nên Naota cũng chưa biết.')
+
+    others = sorted({str(name) for name in (configured_providers or ()) if str(name).strip()})
     if others:
-        parts.append("Đang chờ thì đổi tạm sang " + ", ".join(others)
-                     + " ở trang Models - hội thoại giữ nguyên.")
+        sentences.append(
+            'Đang chờ thì đổi tạm sang '
+            + ', '.join(others)
+            + ' ở trang Models - hội thoại giữ nguyên.'
+        )
     else:
-        parts.append("Chưa đấu bộ não nào khác để chạy tạm; thêm một API key ở trang Models "
-                     "là những lúc thế này vẫn làm việc được.")
-    parts.append("Rút gọn câu hỏi KHÔNG giúp gì ở đây - hạn mức này đếm lượt dùng theo giờ, "
-                 "không đếm độ dài.")
-    return " ".join(parts)
+        sentences.append(
+            'Chưa đấu bộ não nào khác để chạy tạm; thêm một API key ở trang Models '
+            'là những lúc thế này vẫn làm việc được.'
+        )
+    sentences.append(
+        'Rút gọn câu hỏi KHÔNG giúp gì ở đây - hạn mức này đếm lượt dùng theo giờ, '
+        'không đếm độ dài.'
+    )
+    return ' '.join(sentences)

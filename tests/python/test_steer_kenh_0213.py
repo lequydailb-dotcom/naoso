@@ -252,14 +252,19 @@ check(
     'main: a channel turn hands read messages to its stored session',
     'steer_inbox.INBOX.set_sink(steer_inbox.current_sid()' in main_py,
 )
+fast_start = main_py.index('async def _channel_fast_path(')
+fast_body = main_py[fast_start : main_py.index('\nasync def ', fast_start + 10)]
+mark_after = 'steer_inbox.INBOX.set_live(steer_inbox.current_sid(), False)'
 one_shot_condition = (
-    'if prov in ("grok-cli", "antigravity-cli") or '
-    '(prov == "openai-oauth" and not codex_steer.enabled()):'
+    'one_shot = prov in ("grok-cli", "antigravity-cli")\n'
+    '    if one_shot or (prov == "openai-oauth" and not codex_steer.enabled()):'
 )
 check(
     'main: one-shot engines and the fast path say after on channels (Codex only with its switch off)',
-    engine_body.count('steer_inbox.INBOX.set_live(steer_inbox.current_sid(), False)') == 2
-    and one_shot_condition in engine_body,
+    engine_body.count(mark_after) == 1
+    and one_shot_condition in engine_body
+    and fast_body.count(mark_after) == 1
+    and '_channel_fast_path(' in engine_body,
 )
 gateway_py = (SERVER / 'bot_gateway.py').read_text(encoding='utf-8')
 check('gateway: no long dashes', not any(dash in gateway_py for dash in '\u2013\u2014'))

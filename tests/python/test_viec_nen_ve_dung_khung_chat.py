@@ -69,12 +69,12 @@ rt = MAIN[
 check('run_turn ghi sổ lúc bắt đầu', 'luot_dang_chay.bat_dau(f"{WEB_CHAT_PREFIX}{conv_sid}"' in rt)
 check(
     'run_turn gạch sổ trong finally (mọi đường ra)',
-    rt.index('finally:') < rt.index('luot_dang_chay.ket_thuc(_khoa_luot)'),
+    rt.index('finally:') < rt.index('luot_dang_chay.ket_thuc(running_entry)'),
 )
 bg = MAIN[MAIN.index('async def _voice_bg_task(') : MAIN.index('async def _start_resumed_turn(')]
 check(
     'việc nền giọng cũng ghi và gạch sổ',
-    'luot_dang_chay.bat_dau(' in bg and 'luot_dang_chay.ket_thuc(_khoa_luot)' in bg,
+    'luot_dang_chay.bat_dau(' in bg and 'luot_dang_chay.ket_thuc(running_entry)' in bg,
 )
 
 # ---- 2. Tool naota_task tự điền chat_id ----

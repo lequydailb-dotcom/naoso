@@ -318,7 +318,7 @@ check(
     '_assistant_file_reasoning(row.get("brain") or "brain", who[1])' in src
     and 'meta = _read_md(_agents_dir(brain) / f"{slug}.md")[0]' in src
     and 'return _agent_reasoning(meta)' in src
-    and 'reasoning = _session_reasoning(mcfg,' in src,
+    and 't.reasoning = _session_reasoning(t.mcfg,' in src,
 )
 check("a Naota Core chat turn uses Naota Core's level", 'return _core_reasoning(mcfg or {})' in src)
 

@@ -221,7 +221,7 @@ async def main():
     # bước này thì model giọng viết "công cụ" là trình duyệt trả "trang không tồn tại" (lỗi cũ).
     check(
         'đường tắt giọng nói chuẩn hoá target qua ui_targets',
-        'ui_targets.normalize_target(act, tgt)' in main_src,
+        'ui_targets.normalize_target(action, target)' in main_src,
     )
 
 

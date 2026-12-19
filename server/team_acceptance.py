@@ -1,28 +1,34 @@
-"""Product acceptance (nghiệm thu) for Team jobs.
+"""Acceptance checks (nghiệm thu) that decide when a Team job is really finished.
 
-Design: team-duyet-muc-tieu-nghiem-thu, part 3.
+Design note: team-duyet-muc-tieu-nghiem-thu, part 3.
 
-Before this version a Team job was `done` as soon as one step produced a text: nothing checked that the product the
-job promised exists, has what it should have, or still is what was checked. Now the owner can attach acceptance
-criteria to a job; the runner checks them on the product itself before closing the job.
+A Team job used to count as `done` the moment a step returned some text, with nobody checking
+that the promised product exists, contains what it should, or is still the thing that was
+checked. Now the owner can attach acceptance criteria to a job and the runner checks them
+against the product itself before the job closes.
 
-Criteria (owner-set, bound to the job; every check records the job revision it ran on):
-    file_exists    {"path"}                                     the file is there (path inside the brain)
-    file_contains  {"path", "min_chars", "must_contain": [...]} enough text, the required phrases
-    json_keys      {"path", "keys": [...]}                      valid JSON object with those top-level keys
-    command_ok     {"command"}                                  a check command exits 0 (run_command at `auto`)
-    owner_confirm  {"path"?}                                    the owner confirms; bound to the file's sha256
+Criteria (set by the owner, tied to the job; each check records the job revision it ran on):
 
-Each check gives pass | fail | unknown with evidence (path, sha256, size, mtime, detail). A model's opinion is never a
-verdict here. The job closes `done` only when every criterion passes under the owner's policy:
-- all objective criteria pass and no owner_confirm -> done;
-- any fail -> a bounded fix loop (the member who produced the result gets a fix step with the failed checks), past
-  `fix_rounds` the job stops `acceptance_failed`;
-- unknown, or owner_confirm -> the job waits for the owner (`acceptance_review`), who confirms (binding the product
-  hashes) or sends it back with a note.
-History is kept per round. The reward signal (pulse) is written once per (job, revision), only from a passed objective
-acceptance or the owner's confirmation, never from an agent's words. Editing a checked product afterwards shows the
-acceptance as stale (sha256 no longer matches).
+    file_exists    {"path"}                                    the file exists inside the brain
+    file_contains  {"path", "min_chars", "must_contain": [..]} long enough, has the phrases
+    json_keys      {"path", "keys": [..]}                      a JSON object with those keys
+    command_ok     {"command"}                                 a check command exits with 0
+    owner_confirm  {"path"?}                                   the owner confirms, pinned by sha256
+
+Every check yields pass, fail or unknown plus evidence (path, sha256, size, mtime, detail).
+What a model says is never a verdict. The job closes `done` only when every criterion passes
+under the owner's policy:
+
+* objective criteria all pass and there is no owner_confirm: done;
+* anything fails: a limited fix loop gives the member who produced the result a fix step with
+  the failed checks; after `fix_rounds` the job stops as `acceptance_failed`;
+* unknown, or owner_confirm present: the job waits for the owner (`acceptance_review`), who
+  either confirms (pinning the product hashes) or sends it back with a note.
+
+History is kept per round. The reward signal (pulse) is written once per job and revision, and
+only from a passed objective acceptance or the owner's confirmation, never from an agent's
+words. If a checked product is edited later, its acceptance shows as stale because the sha256
+no longer matches.
 """
 
 from __future__ import annotations
@@ -42,52 +48,149 @@ VERDICTS = ('pass', 'fail', 'unknown')
 DEFAULT_FIX_ROUNDS = 2
 MAX_CRITERIA = 12
 READ_MAX = 2_000_000
-HASH_MAX = 200_000_000  # bigger products are recorded by size and mtime only (no sha256, verdict at most unknown)
+# Products larger than this are recorded by size and mtime only: no sha256, so never more
+# than "unknown".
+HASH_MAX = 200_000_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS team_acceptance(
-  task_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, criteria_json TEXT NOT NULL, fix_rounds INTEGER NOT NULL DEFAULT 2,
-  rounds_used INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', revision INTEGER,
-  confirmed_by TEXT NOT NULL DEFAULT '', confirmed_at REAL, confirmed_hashes_json TEXT NOT NULL DEFAULT '{}',
-  set_by TEXT NOT NULL DEFAULT 'owner', result_msg_id INTEGER, message_id INTEGER, created_at REAL NOT NULL,
-  updated_at REAL NOT NULL);
+  task_id TEXT PRIMARY KEY,
+  team_id TEXT NOT NULL,
+  criteria_json TEXT NOT NULL,
+  fix_rounds INTEGER NOT NULL DEFAULT 2,
+  rounds_used INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  revision INTEGER,
+  confirmed_by TEXT NOT NULL DEFAULT '',
+  confirmed_at REAL,
+  confirmed_hashes_json TEXT NOT NULL DEFAULT '{}',
+  set_by TEXT NOT NULL DEFAULT 'owner',
+  result_msg_id INTEGER,
+  message_id INTEGER,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS team_acceptance_checks(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, revision INTEGER NOT NULL, round INTEGER NOT NULL,
-  idx INTEGER NOT NULL, kind TEXT NOT NULL, verdict TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '{}',
-  at REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS team_acceptance_checks_task ON team_acceptance_checks(task_id, id);
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  round INTEGER NOT NULL,
+  idx INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  verdict TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_acceptance_checks_task
+  ON team_acceptance_checks(task_id, id);
 """
+
+# Columns added after the first release, in the order they were introduced.
+_LATER_ACCEPTANCE_COLUMNS = (
+    ('contract_version', 'INTEGER NOT NULL DEFAULT 1'),
+    ('contract_hash', "TEXT NOT NULL DEFAULT ''"),
+    ('origin', "TEXT NOT NULL DEFAULT 'owner'"),
+    ('template_id', "TEXT NOT NULL DEFAULT ''"),
+    ('template_version', 'INTEGER'),
+    ('job_revision', 'INTEGER NOT NULL DEFAULT 1'),
+    ('expected_outputs_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('source_refs_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('source_snapshot_hash', "TEXT NOT NULL DEFAULT ''"),
+    ('output_manifest_json', "TEXT NOT NULL DEFAULT '[]'"),
+    ('output_manifest_hash', "TEXT NOT NULL DEFAULT ''"),
+)
+_LATER_CHECK_COLUMNS = (
+    ('contract_version', 'INTEGER NOT NULL DEFAULT 1'),
+    ('output_manifest_hash', "TEXT NOT NULL DEFAULT ''"),
+    ('source_snapshot_hash', "TEXT NOT NULL DEFAULT ''"),
+)
+_LATER_TABLES = """
+CREATE TABLE IF NOT EXISTS team_acceptance_versions(
+  task_id TEXT NOT NULL,
+  contract_version INTEGER NOT NULL,
+  snapshot TEXT NOT NULL,
+  PRIMARY KEY(task_id, contract_version)
+);
+CREATE TABLE IF NOT EXISTS team_acceptance_decisions(
+  task_id TEXT NOT NULL,
+  decision_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  result TEXT NOT NULL,
+  PRIMARY KEY(task_id, decision_key)
+);
+CREATE TABLE IF NOT EXISTS team_acceptance_intents(
+  task_id TEXT NOT NULL,
+  decision_key TEXT NOT NULL,
+  payload_hash TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  team_applied INTEGER NOT NULL DEFAULT 0,
+  signal_claimed INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  PRIMARY KEY(task_id, decision_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS team_acceptance_one_intent
+  ON team_acceptance_intents(task_id) WHERE status='pending';
+"""
+
+# JSON-encoded columns of team_acceptance and the empty value each one decodes from.
+_JSON_COLUMNS = (
+    ('criteria', '[]'),
+    ('confirmed_hashes', '{}'),
+    ('expected_outputs', '[]'),
+    ('source_refs', '[]'),
+    ('output_manifest', '[]'),
+)
+_SETTABLE = frozenset(
+    {
+        'status',
+        'rounds_used',
+        'revision',
+        'confirmed_by',
+        'confirmed_at',
+        'confirmed_hashes',
+        'result_msg_id',
+        'message_id',
+        'output_manifest',
+        'output_manifest_hash',
+        'job_revision',
+    }
+)
+_JSON_SETTABLE = ('confirmed_hashes', 'output_manifest')
+
+_CHECKER_CHANGED = ('Bộ kiểm đã thay đổi', 'Checker changed')
+_WAITING_OWNER = 'chờ chủ nhóm xác nhận'
 
 
 class AcceptanceError(ValueError):
     pass
 
 
-def _j(v: Any) -> str:
-    return json.dumps(v, ensure_ascii=False, sort_keys=True)
+def _canon(value: Any) -> str:
+    """Canonical JSON: the same value always gives the same text (and so the same hash)."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _rel_ok(p: str) -> bool:
-    raw = str(p or '').strip()
-    win, posix = PureWindowsPath(raw), PurePosixPath(raw)
-    return (
-        bool(raw)
-        and '\x00' not in raw
-        and not win.drive
-        and not win.root
-        and not posix.root
-        and '..' not in win.parts
-        and '..' not in posix.parts
-    )
+def _stays_inside(path_text) -> bool:
+    """True for a non-empty relative path that cannot climb out, read as Windows and as POSIX."""
+    raw = str(path_text or '').strip()
+    if not raw or '\x00' in raw:
+        return False
+    as_windows = PureWindowsPath(raw)
+    as_posix = PurePosixPath(raw)
+    if as_windows.drive or as_windows.root or as_posix.root:
+        return False
+    return '..' not in as_windows.parts and '..' not in as_posix.parts
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(_j(value).encode('utf-8')).hexdigest()
+    return hashlib.sha256(_canon(value).encode('utf-8')).hexdigest()
 
 
 def clean_fix_rounds(value):
     try:
-        return max(0, min(5, int(DEFAULT_FIX_ROUNDS if value in (None, '') else value)))
+        chosen = DEFAULT_FIX_ROUNDS if value in (None, '') else value
+        return max(0, min(5, int(chosen)))
     except (TypeError, ValueError, OverflowError):
         raise AcceptanceError(localefmt.chu('Số vòng sửa không hợp lệ', 'Invalid fix round count'))
 
@@ -97,235 +200,254 @@ def clean_outputs(value):
         raise AcceptanceError(
             localefmt.chu('Danh sách sản phẩm không hợp lệ', 'Invalid output list')
         )
-    out = []
+    kept_keys = ('target', 'path', 'sha256', 'version', 'required', 'label')
+    cleaned = []
     for item in value:
-        if not isinstance(item, dict) or (
-            item.get('target') != 'message' and not _rel_ok(item.get('path'))
-        ):
+        valid = isinstance(item, dict) and (
+            item.get('target') == 'message' or _stays_inside(item.get('path'))
+        )
+        if not valid:
             raise AcceptanceError(
                 localefmt.chu('Đường dẫn sản phẩm không hợp lệ', 'Invalid product path')
             )
-        out.append(
-            {
-                k: item[k]
-                for k in ('target', 'path', 'sha256', 'version', 'required', 'label')
-                if k in item
-            }
-        )
-    return out
+        cleaned.append({key: item[key] for key in kept_keys if key in item})
+    return cleaned
+
+
+def _non_blank_texts(values, width: int, limit: int) -> list:
+    texts = [str(value)[:width] for value in (values or []) if str(value or '').strip()]
+    return texts[:limit]
+
+
+def _clean_criterion(raw: Any) -> dict:
+    if not isinstance(raw, dict) or raw.get('kind') not in KINDS:
+        raise AcceptanceError(f'tiêu chí không hợp lệ: {str(raw)[:80]}')
+    kind = raw['kind']
+    item = {'kind': kind, 'label': str(raw.get('label') or '').strip()[:200]}
+    if kind == 'owner_confirm':
+        target = raw.get('target') or ('file' if raw.get('path') else 'message')
+        if target not in ('file', 'message') or (target == 'file' and not raw.get('path')):
+            raise AcceptanceError(
+                localefmt.chu('Loại sản phẩm không hợp lệ', 'Invalid confirmation target')
+            )
+        item['target'] = target
+    if kind == 'command_ok':
+        if raw.get('checker_sha256'):
+            item['checker_sha256'] = str(raw['checker_sha256'])
+        if raw.get('requires_isolated_checker'):
+            item['requires_isolated_checker'] = True
+    reads_file = kind in ('file_exists', 'file_contains', 'json_keys')
+    if reads_file or (kind == 'owner_confirm' and raw.get('path')):
+        if not _stays_inside(raw.get('path')):
+            raise AcceptanceError(
+                "đường dẫn sản phẩm phải nằm trong bộ não (tương đối, không '..')"
+            )
+        item['path'] = str(raw['path']).strip()[:400]
+    if kind == 'file_contains':
+        try:
+            item['min_chars'] = max(0, int(raw.get('min_chars') or 0))
+        except (TypeError, ValueError):
+            raise AcceptanceError('min_chars phải là số')
+        item['must_contain'] = _non_blank_texts(raw.get('must_contain'), 200, 10)
+    elif kind == 'json_keys':
+        item['keys'] = _non_blank_texts(raw.get('keys'), 100, 20)
+        if not item['keys']:
+            raise AcceptanceError('json_keys cần danh sách khoá')
+    elif kind == 'command_ok':
+        item['command'] = str(raw.get('command') or '').strip()[:400]
+        if not item['command']:
+            raise AcceptanceError('command_ok cần lệnh')
+    return item
 
 
 def clean_criteria(raw: Any) -> list:
     if not isinstance(raw, list) or not raw:
         raise AcceptanceError('cần ít nhất một tiêu chí')
-    out = []
-    for c in raw[:MAX_CRITERIA]:
-        if not isinstance(c, dict) or c.get('kind') not in KINDS:
-            raise AcceptanceError(f'tiêu chí không hợp lệ: {str(c)[:80]}')
-        k = c['kind']
-        item = {'kind': k, 'label': str(c.get('label') or '').strip()[:200]}
-        if k == 'owner_confirm':
-            target = c.get('target') or ('file' if c.get('path') else 'message')
-            if target not in ('file', 'message') or (target == 'file' and not c.get('path')):
-                raise AcceptanceError(
-                    localefmt.chu('Loại sản phẩm không hợp lệ', 'Invalid confirmation target')
-                )
-            item['target'] = target
-        if k == 'command_ok' and c.get('checker_sha256'):
-            item['checker_sha256'] = str(c['checker_sha256'])
-        if k == 'command_ok' and c.get('requires_isolated_checker'):
-            item['requires_isolated_checker'] = True
-        if k in ('file_exists', 'file_contains', 'json_keys') or (
-            k == 'owner_confirm' and c.get('path')
-        ):
-            if not _rel_ok(c.get('path')):
-                raise AcceptanceError(
-                    "đường dẫn sản phẩm phải nằm trong bộ não (tương đối, không '..')"
-                )
-            item['path'] = str(c['path']).strip()[:400]
-        if k == 'file_contains':
-            try:
-                item['min_chars'] = max(0, int(c.get('min_chars') or 0))
-            except (TypeError, ValueError):
-                raise AcceptanceError('min_chars phải là số')
-            item['must_contain'] = [
-                str(x)[:200] for x in (c.get('must_contain') or []) if str(x or '').strip()
-            ][:10]
-        if k == 'json_keys':
-            item['keys'] = [str(x)[:100] for x in (c.get('keys') or []) if str(x or '').strip()][
-                :20
-            ]
-            if not item['keys']:
-                raise AcceptanceError('json_keys cần danh sách khoá')
-        if k == 'command_ok':
-            item['command'] = str(c.get('command') or '').strip()[:400]
-            if not item['command']:
-                raise AcceptanceError('command_ok cần lệnh')
-        out.append(item)
-    return out
+    return [_clean_criterion(entry) for entry in raw[:MAX_CRITERIA]]
 
 
 def sha256_file(p: Path) -> Optional[str]:
+    hasher = hashlib.sha256()
     try:
-        h = hashlib.sha256()
-        with open(p, 'rb') as f:
-            for chunk in iter(lambda: f.read(1 << 20), b''):
-                h.update(chunk)
-        return h.hexdigest()
+        with open(p, 'rb') as handle:
+            while True:
+                block = handle.read(1 << 20)
+                if not block:
+                    break
+                hasher.update(block)
     except OSError:
         return None
+    return hasher.hexdigest()
 
 
 def resolve_in(root: Path, rel: str) -> Optional[Path]:
-    """The product path inside `root`, symlinks resolved; None when it leaves the root."""
-    if not _rel_ok(rel):
+    """Where `rel` really points (symlinks followed) if that is still inside `root`, else None."""
+    if not _stays_inside(rel):
         return None
     try:
         base = Path(root).resolve()
-        p = (base / rel).resolve()
-        p.relative_to(base)
-        return p
+        target = (base / rel).resolve()
+        target.relative_to(base)
     except (ValueError, OSError):
         return None
+    return target
 
 
 def _file_evidence(root: Path, rel: str, since: float = 0.0) -> tuple:
-    """(evidence, content bytes or None). The bytes are read once and the hash is of those same bytes,
-    so the evidence describes exactly what was checked. Over HASH_MAX only size and mtime are kept."""
-    p = resolve_in(root, rel)
-    if p is None:
+    """(evidence, bytes or None). The file is read once and hashed from those same bytes, so the
+    evidence describes exactly what was checked. Above HASH_MAX only size and mtime are kept."""
+    target = resolve_in(root, rel)
+    if target is None:
         return {'path': rel, 'error': 'ngoài bộ não'}, None
-    if not p.is_file():
+    if not target.is_file():
         return {'path': rel, 'exists': False}, None
     try:
-        st = p.stat()
+        info = target.stat()
     except OSError:
         return {'path': rel, 'error': localefmt.chu('Không đọc được', 'Cannot read product')}, None
-    ev = {'path': rel, 'exists': True, 'size': st.st_size, 'mtime': st.st_mtime}
-    if since and st.st_mtime < since:
-        ev['older_than_job'] = True
-    if st.st_size > HASH_MAX:
-        ev['too_big'] = True
-        return ev, None
+    evidence = {'path': rel, 'exists': True, 'size': info.st_size, 'mtime': info.st_mtime}
+    if since and info.st_mtime < since:
+        evidence['older_than_job'] = True
+    if info.st_size > HASH_MAX:
+        evidence['too_big'] = True
+        return evidence, None
     try:
-        data = p.read_bytes()
+        content = target.read_bytes()
     except OSError:
-        return dict(ev, error='không đọc được'), None
-    ev['sha256'] = hashlib.sha256(data).hexdigest()
-    return ev, data
+        return dict(evidence, error='không đọc được'), None
+    evidence['sha256'] = hashlib.sha256(content).hexdigest()
+    return evidence, content
 
 
 def _script_sha(root: Path, command: str) -> dict:
-    """The hash of a script file a check command runs (python x.py, node y.js...), so the evidence says WHICH checker
-    passed: an agent can write files in the brain, a changed checker is visible."""
+    """Hash of the script a check command runs (`python x.py`, `node y.js`...). Agents can write
+    files in the brain, so the evidence must say WHICH checker passed; a swapped checker shows."""
     import shlex
 
     try:
-        parts = shlex.split(command)
+        words = shlex.split(command)
     except ValueError:
         return {}
-    for a in parts[1:]:
-        p = resolve_in(root, a) if _rel_ok(a) else None
-        if p is not None and p.is_file():
-            return {'script': a, 'script_sha256': sha256_file(p)}
+    for word in words[1:]:
+        script = resolve_in(root, word) if _stays_inside(word) else None
+        if script is not None and script.is_file():
+            return {'script': word, 'script_sha256': sha256_file(script)}
     return {}
+
+
+def _check_command(criterion: dict, root: Path, run_command: Optional[Callable]) -> tuple:
+    command = criterion['command']
+    if criterion.get('requires_isolated_checker'):
+        detail = localefmt.chu(
+            'Chưa có môi trường kiểm độc lập bảo vệ bộ kiểm và dữ liệu mẫu; cần chủ xem kết quả',
+            'An isolated checker and fixture environment is unavailable; owner review is required',
+        )
+        evidence = dict(_script_sha(root, command), command=command)
+        evidence.update(reason='checker_isolation_unavailable', detail=detail)
+        return 'unknown', evidence
+    if run_command is None:
+        return 'unknown', {'command': command, 'detail': 'máy chủ không chạy được lệnh kiểm tra'}
+    pinned = criterion.get('checker_sha256')
+    script = _script_sha(root, command)
+
+    def checker_changed():
+        return 'unknown', dict(script, detail=localefmt.chu(*_CHECKER_CHANGED))
+
+    if pinned and script.get('script_sha256') != pinned:
+        return checker_changed()
+    outcome = run_command(command, root) or {}
+    # The command may have rewritten its own checker while it ran: look again afterwards.
+    if pinned and _script_sha(root, command).get('script_sha256') != pinned:
+        return checker_changed()
+    if not outcome.get('ran'):
+        reason = str(outcome.get('error') or 'lệnh không chạy')[:300]
+        return 'unknown', dict(script, command=command, detail=reason)
+    exit_code = int(outcome.get('exit') or 0)
+    tail = str(outcome.get('output') or '')[-600:]
+    verdict = 'fail' if exit_code else 'pass'
+    return verdict, dict(script, command=command, exit=exit_code, output=tail)
+
+
+def _check_owner_file(criterion: dict, root: Path, since: float) -> tuple:
+    if not criterion.get('path'):
+        return 'unknown', {'detail': _WAITING_OWNER}
+    evidence, _content = _file_evidence(root, criterion['path'], since)
+    if evidence.get('error') or not evidence.get('exists'):
+        return 'fail', dict(evidence, detail='chưa có file để xác nhận')
+    return 'unknown', dict(evidence, detail=_WAITING_OWNER)
+
+
+def _check_text(criterion: dict, evidence: dict, text: str) -> tuple:
+    body = text.strip()
+    lowered = text.lower()
+    missing = [
+        phrase for phrase in criterion.get('must_contain') or [] if phrase.lower() not in lowered
+    ]
+    wanted = int(criterion.get('min_chars') or 0)
+    reasons = []
+    if len(body) < wanted:
+        reasons.append(f"chỉ có {len(body)} ký tự, cần {criterion.get('min_chars')}")
+    if missing:
+        reasons.append('thiếu: ' + ', '.join(missing))
+    if reasons:
+        return 'fail', dict(evidence, detail='; '.join(reasons))
+    return 'pass', dict(evidence, chars=len(body))
+
+
+def _check_json(criterion: dict, evidence: dict, text: str) -> tuple:
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        return 'fail', dict(evidence, detail=f'không phải JSON hợp lệ: {str(exc)[:120]}')
+    if not isinstance(parsed, dict):
+        return 'fail', dict(evidence, detail='JSON không phải object')
+    absent = [key for key in criterion['keys'] if key not in parsed]
+    if absent:
+        return 'fail', dict(evidence, detail='thiếu khoá: ' + ', '.join(absent))
+    return 'pass', evidence
 
 
 def check_one(
     c: dict, root: Path, run_command: Optional[Callable] = None, since: float = 0.0
 ) -> tuple:
-    """(verdict, evidence) for one criterion on the product as it is now. `since`: the job's start; a product file not
-    touched since then did not come from this job, so it is only "unknown" (the owner decides)."""
-    k = c['kind']
-    if k == 'command_ok':
-        if c.get('requires_isolated_checker'):
-            return 'unknown', dict(
-                _script_sha(root, c['command']),
-                command=c['command'],
-                reason='checker_isolation_unavailable',
-                detail=localefmt.chu(
-                    'Chưa có môi trường kiểm độc lập bảo vệ bộ kiểm và dữ liệu mẫu; cần chủ xem kết quả',
-                    'An isolated checker and fixture environment is unavailable; owner review is required',
-                ),
-            )
-        if run_command is None:
-            return 'unknown', {
-                'command': c['command'],
-                'detail': 'máy chủ không chạy được lệnh kiểm tra',
-            }
-        sc = _script_sha(root, c['command'])
-        if c.get('checker_sha256') and sc.get('script_sha256') != c['checker_sha256']:
-            return 'unknown', dict(
-                sc, detail=localefmt.chu('Bộ kiểm đã thay đổi', 'Checker changed')
-            )
-        res = run_command(c['command'], root) or {}
-        if (
-            c.get('checker_sha256')
-            and _script_sha(root, c['command']).get('script_sha256') != c['checker_sha256']
-        ):
-            return 'unknown', dict(
-                sc, detail=localefmt.chu('Bộ kiểm đã thay đổi', 'Checker changed')
-            )
-        if not res.get('ran'):
-            return 'unknown', dict(
-                sc, command=c['command'], detail=str(res.get('error') or 'lệnh không chạy')[:300]
-            )
-        code = int(res.get('exit') or 0)
-        return ('pass' if code == 0 else 'fail'), dict(
-            sc, command=c['command'], exit=code, output=str(res.get('output') or '')[-600:]
-        )
-    if k == 'owner_confirm':
-        if not c.get('path'):
-            return 'unknown', {'detail': 'chờ chủ nhóm xác nhận'}
-        ev, _ = _file_evidence(root, c['path'], since)
-        if ev.get('error') or not ev.get('exists'):
-            return 'fail', dict(ev, detail='chưa có file để xác nhận')
-        return 'unknown', dict(ev, detail='chờ chủ nhóm xác nhận')
-    ev, data = _file_evidence(root, c['path'], since)
-    if ev.get('error'):
-        return 'fail', ev
-    if not ev.get('exists'):
-        return 'fail', dict(ev, detail='chưa có file')
-    if ev.get('older_than_job'):
+    """(verdict, evidence) for one criterion against the product as it is right now.
+
+    `since` is when the job started: a product file untouched since then did not come from this
+    job, so it can only be "unknown" and the owner decides."""
+    kind = c['kind']
+    if kind == 'command_ok':
+        return _check_command(c, root, run_command)
+    if kind == 'owner_confirm':
+        return _check_owner_file(c, root, since)
+    evidence, content = _file_evidence(root, c['path'], since)
+    if evidence.get('error'):
+        return 'fail', evidence
+    if not evidence.get('exists'):
+        return 'fail', dict(evidence, detail='chưa có file')
+    if evidence.get('older_than_job'):
         return 'unknown', dict(
-            ev, detail='file có từ trước khi giao việc, không phải sản phẩm của việc này'
+            evidence, detail='file có từ trước khi giao việc, không phải sản phẩm của việc này'
         )
-    if k == 'file_exists':
-        return (
-            ('unknown', dict(ev, detail='file quá lớn để băm'))
-            if ev.get('too_big')
-            else ('pass', ev)
-        )
-    if data is None or ev['size'] > READ_MAX:
-        return 'unknown', dict(ev, detail='file quá lớn để đọc kiểm')
+    if kind == 'file_exists':
+        if evidence.get('too_big'):
+            return 'unknown', dict(evidence, detail='file quá lớn để băm')
+        return 'pass', evidence
+    if content is None or evidence['size'] > READ_MAX:
+        return 'unknown', dict(evidence, detail='file quá lớn để đọc kiểm')
     try:
-        text = data.decode('utf-8')
+        text = content.decode('utf-8')
     except UnicodeDecodeError:
-        return 'unknown', dict(ev, detail='không đọc được nội dung dạng chữ')
-    if k == 'file_contains':
-        miss = [m for m in c.get('must_contain') or [] if m.lower() not in text.lower()]
-        short = len(text.strip()) < int(c.get('min_chars') or 0)
-        if miss or short:
-            why = []
-            if short:
-                why.append(f"chỉ có {len(text.strip())} ký tự, cần {c.get('min_chars')}")
-            if miss:
-                why.append('thiếu: ' + ', '.join(miss))
-            return 'fail', dict(ev, detail='; '.join(why))
-        return 'pass', dict(ev, chars=len(text.strip()))
-    if k == 'json_keys':
-        try:
-            data = json.loads(text)
-        except ValueError as ex:
-            return 'fail', dict(ev, detail=f'không phải JSON hợp lệ: {str(ex)[:120]}')
-        if not isinstance(data, dict):
-            return 'fail', dict(ev, detail='JSON không phải object')
-        miss = [x for x in c['keys'] if x not in data]
-        return ('fail', dict(ev, detail='thiếu khoá: ' + ', '.join(miss))) if miss else ('pass', ev)
-    return 'unknown', ev
+        return 'unknown', dict(evidence, detail='không đọc được nội dung dạng chữ')
+    if kind == 'file_contains':
+        return _check_text(c, evidence, text)
+    if kind == 'json_keys':
+        return _check_json(c, evidence, text)
+    return 'unknown', evidence
 
 
 class AcceptanceStore:
+    """SQLite store for criteria, check history and owner decisions of Team jobs."""
+
     def __init__(self, path: Path, clock: Callable[[], float] = time.time):
         self.path = Path(path)
         self.clock = clock
@@ -333,100 +455,64 @@ class AcceptanceStore:
         team_migration.snapshot_once(
             self.path, 'team_acceptance', 'contract_version', suffix='.pre-acceptance'
         )
-        with closing(self._conn()) as c:
-            c.executescript(SCHEMA)
-            columns = {r[1] for r in c.execute('PRAGMA table_info(team_acceptance)')}
-            additions = {
-                'contract_version': 'INTEGER NOT NULL DEFAULT 1',
-                'contract_hash': "TEXT NOT NULL DEFAULT ''",
-                'origin': "TEXT NOT NULL DEFAULT 'owner'",
-                'template_id': "TEXT NOT NULL DEFAULT ''",
-                'template_version': 'INTEGER',
-                'job_revision': 'INTEGER NOT NULL DEFAULT 1',
-                'expected_outputs_json': "TEXT NOT NULL DEFAULT '[]'",
-                'source_refs_json': "TEXT NOT NULL DEFAULT '[]'",
-                'source_snapshot_hash': "TEXT NOT NULL DEFAULT ''",
-                'output_manifest_json': "TEXT NOT NULL DEFAULT '[]'",
-                'output_manifest_hash': "TEXT NOT NULL DEFAULT ''",
-            }
-            for name, declaration in additions.items():
-                if name not in columns:
-                    c.execute(f'ALTER TABLE team_acceptance ADD COLUMN {name} {declaration}')
-            check_columns = {r[1] for r in c.execute('PRAGMA table_info(team_acceptance_checks)')}
-            for name, declaration in {
-                'contract_version': 'INTEGER NOT NULL DEFAULT 1',
-                'output_manifest_hash': "TEXT NOT NULL DEFAULT ''",
-                'source_snapshot_hash': "TEXT NOT NULL DEFAULT ''",
-            }.items():
-                if name not in check_columns:
-                    c.execute(f'ALTER TABLE team_acceptance_checks ADD COLUMN {name} {declaration}')
-            c.executescript("""
-                CREATE TABLE IF NOT EXISTS team_acceptance_versions(
-                  task_id TEXT NOT NULL, contract_version INTEGER NOT NULL, snapshot TEXT NOT NULL,
-                  PRIMARY KEY(task_id,contract_version));
-                CREATE TABLE IF NOT EXISTS team_acceptance_decisions(
-                  task_id TEXT NOT NULL, decision_key TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL,
-                  PRIMARY KEY(task_id,decision_key));
-                CREATE TABLE IF NOT EXISTS team_acceptance_intents(
-                  task_id TEXT NOT NULL, decision_key TEXT NOT NULL, payload_hash TEXT NOT NULL, body TEXT NOT NULL,
-                  status TEXT NOT NULL DEFAULT 'pending', team_applied INTEGER NOT NULL DEFAULT 0,
-                  signal_claimed INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
-                  PRIMARY KEY(task_id,decision_key));
-                CREATE UNIQUE INDEX IF NOT EXISTS team_acceptance_one_intent ON team_acceptance_intents(task_id)
-                  WHERE status='pending';
-            """)
-
-    def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
-        c.row_factory = sqlite3.Row
-        c.execute('PRAGMA journal_mode=WAL')
-        return c
+        with closing(self._conn()) as db:
+            db.executescript(SCHEMA)
+            self._add_missing(db, 'team_acceptance', _LATER_ACCEPTANCE_COLUMNS)
+            self._add_missing(db, 'team_acceptance_checks', _LATER_CHECK_COLUMNS)
+            db.executescript(_LATER_TABLES)
 
     @staticmethod
-    def _row(r) -> Optional[dict]:
-        if r is None:
+    def _add_missing(db, table: str, columns) -> None:
+        present = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+        for name, declaration in columns:
+            if name not in present:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {declaration}')
+
+    def _conn(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA journal_mode=WAL')
+        return db
+
+    @staticmethod
+    def _decode(row) -> Optional[dict]:
+        if row is None:
             return None
-        d = dict(r)
-        d['criteria'] = json.loads(d.pop('criteria_json') or '[]')
-        d['confirmed_hashes'] = json.loads(d.pop('confirmed_hashes_json') or '{}')
-        for key in ('expected_outputs', 'source_refs', 'output_manifest'):
-            d[key] = json.loads(d.pop(key + '_json') or '[]')
-        return d
+        record = dict(row)
+        for name, empty in _JSON_COLUMNS:
+            record[name] = json.loads(record.pop(name + '_json') or empty)
+        return record
+
+    @classmethod
+    def _fetch(cls, db, task_id: str) -> Optional[dict]:
+        row = db.execute('SELECT * FROM team_acceptance WHERE task_id=?', (task_id,)).fetchone()
+        return cls._decode(row)
 
     def get(self, task_id: str) -> Optional[dict]:
-        with closing(self._conn()) as c:
-            return self._row(
-                c.execute('SELECT * FROM team_acceptance WHERE task_id=?', (task_id,)).fetchone()
-            )
+        with closing(self._conn()) as db:
+            return self._fetch(db, task_id)
 
     def restore_contract(self, task_id):
-        with closing(self._conn()) as c:
-            c.execute('BEGIN IMMEDIATE')
-            row = c.execute(
-                'SELECT snapshot FROM team_acceptance_versions WHERE task_id=? ORDER BY contract_version DESC LIMIT 1',
+        """Bring back the latest saved contract version when the live row is missing."""
+        with closing(self._conn()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            latest = db.execute(
+                'SELECT snapshot FROM team_acceptance_versions WHERE task_id=? '
+                'ORDER BY contract_version DESC LIMIT 1',
                 (task_id,),
             ).fetchone()
-            if row is None:
+            if latest is None:
                 return None
-            snapshot = json.loads(row['snapshot'])
-            for key in (
-                'criteria',
-                'confirmed_hashes',
-                'expected_outputs',
-                'source_refs',
-                'output_manifest',
-            ):
-                snapshot[key + '_json'] = _j(snapshot.pop(key))
-            columns = list(snapshot)
-            c.execute(
-                'INSERT OR IGNORE INTO team_acceptance('
-                + ','.join(columns)
-                + ') VALUES('
-                + ','.join('?' for _ in columns)
-                + ')',
-                tuple(snapshot.values()),
+            row = json.loads(latest['snapshot'])
+            for name, _empty in _JSON_COLUMNS:
+                row[name + '_json'] = _canon(row.pop(name))
+            names = list(row)
+            placeholders = ','.join('?' * len(names))
+            db.execute(
+                f'INSERT OR IGNORE INTO team_acceptance({",".join(names)}) VALUES({placeholders})',
+                tuple(row.values()),
             )
-            c.commit()
+            db.commit()
         return self.get(task_id)
 
     def put(
@@ -445,373 +531,393 @@ class AcceptanceStore:
         source_refs=None,
         only_if_absent=False,
     ) -> dict:
-        crit = clean_criteria(criteria)
+        checked = clean_criteria(criteria)
         rounds = clean_fix_rounds(fix_rounds)
-        outputs, sources = clean_outputs(expected_outputs or []), clean_outputs(source_refs or [])
-        now = self.clock()
-        with closing(self._conn()) as c:
-            c.execute('BEGIN IMMEDIATE')
-            old = self._row(
-                c.execute('SELECT * FROM team_acceptance WHERE task_id=?', (task_id,)).fetchone()
-            )
-            if old and only_if_absent:
-                return old
-            version = int((old or {}).get('contract_version') or 0) + 1
-            if old:
-                c.execute(
+        outputs = clean_outputs(expected_outputs or [])
+        sources = clean_outputs(source_refs or [])
+        stamp = self.clock()
+        with closing(self._conn()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = self._fetch(db, task_id)
+            if previous and only_if_absent:
+                return previous
+            version = 1
+            if previous:
+                version = int(previous.get('contract_version') or 0) + 1
+                # Keep the contract being replaced, so it can be restored later.
+                db.execute(
                     'INSERT OR IGNORE INTO team_acceptance_versions VALUES(?,?,?)',
-                    (task_id, old['contract_version'], _j(old)),
+                    (task_id, previous['contract_version'], _canon(previous)),
                 )
-            c.execute(
-                'INSERT INTO team_acceptance(task_id, team_id, criteria_json, fix_rounds, status, set_by, created_at,'
-                " updated_at) VALUES(?,?,?,?, 'pending', ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET "
-                "criteria_json=excluded.criteria_json, fix_rounds=excluded.fix_rounds, status='pending', "
-                "rounds_used=0, revision=NULL, confirmed_by='', confirmed_at=NULL, confirmed_hashes_json='{}', "
-                'set_by=excluded.set_by, updated_at=excluded.updated_at',
-                (task_id, team_id, _j(crit), rounds, by, now, now),
+            db.execute(
+                """
+                INSERT INTO team_acceptance(
+                  task_id, team_id, criteria_json, fix_rounds, status, set_by, created_at, updated_at)
+                VALUES(?, ?, ?, ?, 'pending', ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                  criteria_json=excluded.criteria_json,
+                  fix_rounds=excluded.fix_rounds,
+                  status='pending',
+                  rounds_used=0,
+                  revision=NULL,
+                  confirmed_by='',
+                  confirmed_at=NULL,
+                  confirmed_hashes_json='{}',
+                  set_by=excluded.set_by,
+                  updated_at=excluded.updated_at
+                """,
+                (task_id, team_id, _canon(checked), rounds, by, stamp, stamp),
             )
-            c.execute(
-                'UPDATE team_acceptance SET contract_version=?, contract_hash=?, origin=?, template_id=?, '
-                'template_version=?, job_revision=?, expected_outputs_json=?, source_refs_json=?, '
-                "source_snapshot_hash=?, output_manifest_json='[]', output_manifest_hash='', result_msg_id=NULL WHERE task_id=?",
-                (
-                    version,
-                    digest([crit, outputs, sources, rounds]),
-                    origin,
-                    template_id,
-                    template_version,
-                    job_revision,
-                    _j(outputs),
-                    _j(sources),
-                    digest(sources),
-                    task_id,
-                ),
+            contract = {
+                'contract_version': version,
+                'contract_hash': digest([checked, outputs, sources, rounds]),
+                'origin': origin,
+                'template_id': template_id,
+                'template_version': template_version,
+                'job_revision': job_revision,
+                'expected_outputs_json': _canon(outputs),
+                'source_refs_json': _canon(sources),
+                'source_snapshot_hash': digest(sources),
+            }
+            assignments = ', '.join(f'{name}=?' for name in contract)
+            db.execute(
+                f'UPDATE team_acceptance SET {assignments}, '
+                "output_manifest_json='[]', output_manifest_hash='', result_msg_id=NULL "
+                'WHERE task_id=?',
+                (*contract.values(), task_id),
             )
-            snapshot = self._row(
-                c.execute('SELECT * FROM team_acceptance WHERE task_id=?', (task_id,)).fetchone()
-            )
-            c.execute(
+            db.execute(
                 'INSERT OR REPLACE INTO team_acceptance_versions VALUES(?,?,?)',
-                (task_id, version, _j(snapshot)),
+                (task_id, version, _canon(self._fetch(db, task_id))),
             )
-            c.commit()
+            db.commit()
         return self.get(task_id)
 
     def set_state(self, task_id: str, **fields) -> None:
-        allowed = {
-            'status',
-            'rounds_used',
-            'revision',
-            'confirmed_by',
-            'confirmed_at',
-            'confirmed_hashes',
-            'result_msg_id',
-            'message_id',
-            'output_manifest',
-            'output_manifest_hash',
-            'job_revision',
-        }
-        if set(fields) - allowed:
+        if not set(fields) <= _SETTABLE:
             raise AcceptanceError('trường không đổi được')
-        cols = {
-            (k + '_json' if k in ('confirmed_hashes', 'output_manifest') else k): (
-                _j(v) if k in ('confirmed_hashes', 'output_manifest') else v
-            )
-            for k, v in fields.items()
-        }
-        with closing(self._conn()) as c:
-            c.execute(
-                'UPDATE team_acceptance SET '
-                + ', '.join(f'{k}=?' for k in cols)
-                + ', updated_at=? WHERE task_id=?',
-                (*cols.values(), self.clock(), task_id),
+        updates = {}
+        for name, value in fields.items():
+            if name in _JSON_SETTABLE:
+                updates[name + '_json'] = _canon(value)
+            else:
+                updates[name] = value
+        assignments = ', '.join(f'{column}=?' for column in updates)
+        with closing(self._conn()) as db:
+            db.execute(
+                f'UPDATE team_acceptance SET {assignments}, updated_at=? WHERE task_id=?',
+                (*updates.values(), self.clock(), task_id),
             )
 
     def decision(self, task_id, key, payload_hash):
-        with closing(self._conn()) as c:
-            row = c.execute(
-                'SELECT payload_hash,result FROM team_acceptance_decisions WHERE task_id=? AND decision_key=?',
+        """The stored result of an earlier decision with this key, a conflict marker when the
+        key was used for a different payload, or None when it is new."""
+        with closing(self._conn()) as db:
+            row = db.execute(
+                'SELECT payload_hash, result FROM team_acceptance_decisions '
+                'WHERE task_id=? AND decision_key=?',
                 (task_id, key),
             ).fetchone()
-        if row:
-            return (
-                json.loads(row['result'])
-                if row['payload_hash'] == payload_hash
-                else {'ok': False, 'error': 'decision_key_conflict'}
-            )
-        return None
+        if not row:
+            return None
+        if row['payload_hash'] != payload_hash:
+            return {'ok': False, 'error': 'decision_key_conflict'}
+        return json.loads(row['result'])
 
     def save_decision(self, task_id, key, payload_hash, result):
-        with closing(self._conn()) as c:
-            c.execute('BEGIN IMMEDIATE')
-            c.execute(
+        with closing(self._conn()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
                 'INSERT OR IGNORE INTO team_acceptance_decisions VALUES(?,?,?,?)',
-                (task_id, key, payload_hash, _j(result)),
+                (task_id, key, payload_hash, _canon(result)),
             )
-            c.execute(
-                "UPDATE team_acceptance_intents SET status='complete' WHERE task_id=? AND decision_key=? AND payload_hash=?",
+            db.execute(
+                "UPDATE team_acceptance_intents SET status='complete' "
+                'WHERE task_id=? AND decision_key=? AND payload_hash=?',
                 (task_id, key, payload_hash),
             )
-            c.commit()
+            db.commit()
 
     def begin_decision(self, task_id, key, payload_hash, body):
-        with closing(self._conn()) as c:
-            c.execute(
-                'INSERT INTO team_acceptance_intents(task_id,decision_key,payload_hash,body,created_at) VALUES(?,?,?,?,?)',
-                (task_id, key, payload_hash, _j(body), self.clock()),
+        with closing(self._conn()) as db:
+            db.execute(
+                'INSERT INTO team_acceptance_intents'
+                '(task_id, decision_key, payload_hash, body, created_at) VALUES(?,?,?,?,?)',
+                (task_id, key, payload_hash, _canon(body), self.clock()),
             )
 
     def pending_decisions(self, task_id=None):
-        with closing(self._conn()) as c:
-            rows = c.execute(
-                "SELECT * FROM team_acceptance_intents WHERE status='pending'"
-                + (' AND task_id=?' if task_id else '')
-                + ' ORDER BY created_at,task_id',
-                (task_id,) if task_id else (),
-            ).fetchall()
+        query = "SELECT * FROM team_acceptance_intents WHERE status='pending'"
+        params: tuple = ()
+        if task_id:
+            query += ' AND task_id=?'
+            params = (task_id,)
+        query += ' ORDER BY created_at,task_id'
+        with closing(self._conn()) as db:
+            rows = db.execute(query, params).fetchall()
         return [dict(row, body=json.loads(row['body'])) for row in rows]
 
     def claim_decision_signal(self, task_id, key):
-        with closing(self._conn()) as c:
-            return (
-                c.execute(
-                    'UPDATE team_acceptance_intents SET signal_claimed=1 WHERE task_id=? AND decision_key=? '
-                    'AND signal_claimed=0',
-                    (task_id, key),
-                ).rowcount
-                == 1
-            )
+        """True for exactly one caller per decision: the one allowed to write the reward signal."""
+        with closing(self._conn()) as db:
+            claimed = db.execute(
+                'UPDATE team_acceptance_intents SET signal_claimed=1 '
+                'WHERE task_id=? AND decision_key=? AND signal_claimed=0',
+                (task_id, key),
+            ).rowcount
+        return claimed == 1
 
     def apply_rejection(self, intent):
-        """Prepare exactly one repair before the other database may make the job runnable."""
-        body, task_id, key = intent['body'], intent['task_id'], intent['decision_key']
-        with closing(self._conn()) as c:
-            c.execute('BEGIN IMMEDIATE')
-            row = c.execute(
+        """Queue exactly one repair step before the task database may let the job run again."""
+        body = intent['body']
+        task_id = intent['task_id']
+        key = intent['decision_key']
+        with closing(self._conn()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            state = db.execute(
                 'SELECT team_applied FROM team_acceptance_intents WHERE task_id=? AND decision_key=?',
                 (task_id, key),
             ).fetchone()
-            if row['team_applied']:
+            if state['team_applied']:
                 return
             repair = body.get('repair')
             if repair:
-                if body.get('old_step_id'):
-                    c.execute(
-                        "UPDATE team_steps SET status='continued',note='acceptance_rejected',updated_at=? WHERE step_id=?",
-                        (self.clock(), body['old_step_id']),
-                    )
-                if body.get('cap_blocked'):
-                    cap_record = {
-                        'task_id': task_id,
-                        'cap': 'task_steps',
-                        'specs': [repair],
-                        'continues': None,
-                        'decision_key': key,
-                    }
-                    c.execute(
-                        'INSERT INTO team_events(team_id,kind,by,before_json,after_json,created_at) VALUES(?,?,?,?,?,?)',
-                        (
-                            body['team_id'],
-                            'cap_blocked',
-                            'host',
-                            'null',
-                            _j(cap_record),
-                            self.clock(),
-                        ),
-                    )
-                else:
-                    seq = c.execute(
-                        'SELECT COALESCE(MAX(seq),0)+1 FROM team_steps WHERE task_id=?', (task_id,)
-                    ).fetchone()[0]
-                    c.execute(
-                        'INSERT OR IGNORE INTO team_steps(step_id,task_id,team_id,seq,kind,agent_key,job_revision,brief,'
-                        'input_refs_json,parent_step,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (
-                            body['repair_id'],
-                            task_id,
-                            body['team_id'],
-                            seq,
-                            repair['kind'],
-                            repair['agent'],
-                            body['revision'],
-                            repair['brief'][:8000],
-                            _j(repair['inputs']),
-                            repair.get('parent'),
-                            'queued',
-                            self.clock(),
-                            self.clock(),
-                        ),
-                    )
-            c.execute(
-                "UPDATE team_acceptance SET status='fixing',updated_at=? WHERE task_id=?",
+                self._queue_repair(db, task_id, key, body, repair)
+            db.execute(
+                "UPDATE team_acceptance SET status='fixing', updated_at=? WHERE task_id=?",
                 (self.clock(), task_id),
             )
-            c.execute(
+            db.execute(
                 'UPDATE team_acceptance_intents SET team_applied=1 WHERE task_id=? AND decision_key=?',
                 (task_id, key),
             )
-            c.commit()
+            db.commit()
+
+    def _queue_repair(self, db, task_id, key, body, repair) -> None:
+        if body.get('old_step_id'):
+            db.execute(
+                "UPDATE team_steps SET status='continued', note='acceptance_rejected', updated_at=? "
+                'WHERE step_id=?',
+                (self.clock(), body['old_step_id']),
+            )
+        if body.get('cap_blocked'):
+            # The job hit its step cap: record why instead of adding a step.
+            blocked = {
+                'task_id': task_id,
+                'cap': 'task_steps',
+                'specs': [repair],
+                'continues': None,
+                'decision_key': key,
+            }
+            db.execute(
+                'INSERT INTO team_events(team_id, kind, by, before_json, after_json, created_at) '
+                'VALUES(?,?,?,?,?,?)',
+                (body['team_id'], 'cap_blocked', 'host', 'null', _canon(blocked), self.clock()),
+            )
+            return
+        next_seq = db.execute(
+            'SELECT COALESCE(MAX(seq),0)+1 FROM team_steps WHERE task_id=?', (task_id,)
+        ).fetchone()[0]
+        step = {
+            'step_id': body['repair_id'],
+            'task_id': task_id,
+            'team_id': body['team_id'],
+            'seq': next_seq,
+            'kind': repair['kind'],
+            'agent_key': repair['agent'],
+            'job_revision': body['revision'],
+            'brief': repair['brief'][:8000],
+            'input_refs_json': _canon(repair['inputs']),
+            'parent_step': repair.get('parent'),
+            'status': 'queued',
+            'created_at': self.clock(),
+            'updated_at': self.clock(),
+        }
+        marks = ','.join('?' * len(step))
+        db.execute(
+            f'INSERT OR IGNORE INTO team_steps({",".join(step)}) VALUES({marks})',
+            tuple(step.values()),
+        )
 
     def record(self, task_id: str, revision: int, rnd: int, results: list) -> None:
-        now = self.clock()
-        with closing(self._conn()) as c:
-            acc = self.get(task_id) or {}
+        stamp = self.clock()
+        with closing(self._conn()) as db:
+            contract = self.get(task_id) or {}
             manifest_hash = digest(output_manifest(results))
-            for i, (crit, verdict, ev) in enumerate(results):
-                c.execute(
-                    'INSERT INTO team_acceptance_checks(task_id, revision, round, idx, kind, verdict, evidence_json,'
-                    ' at, contract_version, output_manifest_hash, source_snapshot_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                    (
-                        task_id,
-                        int(revision),
-                        int(rnd),
-                        i,
-                        crit['kind'],
-                        verdict,
-                        _j(ev),
-                        now,
-                        acc.get('contract_version', 1),
-                        manifest_hash,
-                        acc.get('source_snapshot_hash', ''),
-                    ),
+            rows = [
+                (
+                    task_id,
+                    int(revision),
+                    int(rnd),
+                    position,
+                    criterion['kind'],
+                    verdict,
+                    _canon(evidence),
+                    stamp,
+                    contract.get('contract_version', 1),
+                    manifest_hash,
+                    contract.get('source_snapshot_hash', ''),
+                )
+                for position, (criterion, verdict, evidence) in enumerate(results)
+            ]
+            for row in rows:
+                db.execute(
+                    'INSERT INTO team_acceptance_checks(task_id, revision, round, idx, kind, '
+                    'verdict, evidence_json, at, contract_version, output_manifest_hash, '
+                    'source_snapshot_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    row,
                 )
 
     def history(self, task_id: str) -> list:
-        with closing(self._conn()) as c:
-            return [
-                dict(r, evidence=json.loads(r['evidence_json']))
-                for r in c.execute(
-                    'SELECT * FROM team_acceptance_checks ' 'WHERE task_id=? ORDER BY id',
-                    (task_id,),
-                ).fetchall()
-            ]
+        with closing(self._conn()) as db:
+            rows = db.execute(
+                'SELECT * FROM team_acceptance_checks WHERE task_id=? ORDER BY id', (task_id,)
+            ).fetchall()
+            return [dict(row, evidence=json.loads(row['evidence_json'])) for row in rows]
+
+
+def _source_result(root: Path, source: dict) -> tuple:
+    """A source the job was given must still be the version it was given."""
+    evidence, _content = _file_evidence(root, source['path'])
+    criterion = {'kind': 'source_snapshot', 'path': source['path']}
+    if evidence.get('sha256') == source['sha256']:
+        return criterion, 'pass', evidence
+    changed = dict(
+        evidence,
+        sha256=source['sha256'],
+        detail=localefmt.chu('Nguồn đã thay đổi', 'Source snapshot changed'),
+    )
+    return criterion, 'unknown', changed
 
 
 def run_checks(
     acc: dict, root: Path, run_command: Optional[Callable] = None, since: float = 0.0, message=None
 ) -> list:
     results = []
-    for c in acc['criteria']:
-        if c['kind'] == 'owner_confirm' and c.get('target') == 'message':
-            ev = message_evidence(message)
-            results.append((c, 'unknown', ev))
-        else:
-            results.append((c,) + check_one(c, root, run_command, since))
-    for output in acc.get('expected_outputs') or []:
-        if output.get('target') == 'message':
-            ev = message_evidence(message)
-            results.append(
-                ({'kind': 'expected_message'}, 'pass' if ev.get('sha256') else 'unknown', ev)
-            )
+    for criterion in acc['criteria']:
+        if criterion['kind'] == 'owner_confirm' and criterion.get('target') == 'message':
+            results.append((criterion, 'unknown', message_evidence(message)))
             continue
-        c = dict(output, kind='file_exists')
-        results.append((c,) + check_one(c, root, run_command, since))
+        results.append((criterion, *check_one(criterion, root, run_command, since)))
+    for output in acc.get('expected_outputs') or []:
+        if output.get('target') != 'message':
+            as_file = dict(output, kind='file_exists')
+            results.append((as_file, *check_one(as_file, root, run_command, since)))
+            continue
+        evidence = message_evidence(message)
+        verdict = 'pass' if evidence.get('sha256') else 'unknown'
+        results.append(({'kind': 'expected_message'}, verdict, evidence))
     for source in acc.get('source_refs') or []:
         if source.get('path') and source.get('sha256'):
-            ev, _ = _file_evidence(root, source['path'])
-            verdict = 'pass' if ev.get('sha256') == source['sha256'] else 'unknown'
-            results.append(
-                (
-                    {'kind': 'source_snapshot', 'path': source['path']},
-                    verdict,
-                    dict(
-                        ev,
-                        sha256=source['sha256'],
-                        detail=localefmt.chu('Nguồn đã thay đổi', 'Source snapshot changed'),
-                    )
-                    if verdict == 'unknown'
-                    else ev,
-                )
-            )
+            results.append(_source_result(root, source))
     return results
 
 
 def message_evidence(message):
     if not message:
-        return {
-            'target': 'message',
-            'error': localefmt.chu('Thiếu tin kết quả đã lưu', 'Stored result message is missing'),
-        }
+        missing = localefmt.chu('Thiếu tin kết quả đã lưu', 'Stored result message is missing')
+        return {'target': 'message', 'error': missing}
+    content = str(message.get('content') or '')
     return {
         'target': 'message',
         'message_id': message['id'],
-        'sha256': hashlib.sha256(str(message.get('content') or '').encode('utf-8')).hexdigest(),
+        'sha256': hashlib.sha256(content.encode('utf-8')).hexdigest(),
     }
 
 
 def output_manifest(results):
-    seen = {}
-    for _c, _v, ev in results:
-        if ev.get('path'):
-            key = 'file:' + ev['path']
-            seen[key] = {'target': 'file', 'path': ev['path'], 'sha256': ev.get('sha256')}
-        elif ev.get('target') == 'message':
-            seen['message'] = {k: ev.get(k) for k in ('target', 'message_id', 'sha256')}
-        if ev.get('script'):
-            seen['checker:' + ev['script']] = {
+    """Everything the verdict rests on (files, the result message, checker scripts), one entry
+    each, in a stable order."""
+    entries = {}
+    for _criterion, _verdict, evidence in results:
+        path = evidence.get('path')
+        if path:
+            entries['file:' + path] = {
                 'target': 'file',
-                'path': ev['script'],
-                'sha256': ev.get('script_sha256'),
+                'path': path,
+                'sha256': evidence.get('sha256'),
             }
-    return [seen[k] for k in sorted(seen)]
+        elif evidence.get('target') == 'message':
+            entries['message'] = {
+                'target': evidence.get('target'),
+                'message_id': evidence.get('message_id'),
+                'sha256': evidence.get('sha256'),
+            }
+        script = evidence.get('script')
+        if script:
+            entries['checker:' + script] = {
+                'target': 'file',
+                'path': script,
+                'sha256': evidence.get('script_sha256'),
+            }
+    return [entries[name] for name in sorted(entries)]
+
+
+def _message_moved(item, message) -> bool:
+    now = message_evidence(message)
+    if not item.get('sha256'):
+        return True
+    return now.get('sha256') != item.get('sha256') or now.get('message_id') != item.get(
+        'message_id'
+    )
+
+
+def _file_moved(item, root) -> bool:
+    if not item.get('sha256'):
+        return True
+    target = resolve_in(root, item.get('path', ''))
+    if target is None or not target.is_file():
+        return True
+    return sha256_file(target) != item['sha256']
 
 
 def manifest_changes(manifest, root, message=None):
-    out = []
+    changed = []
     for item in manifest or []:
         if item.get('target') == 'message':
-            current = message_evidence(message)
-            if (
-                current.get('sha256') != item.get('sha256')
-                or current.get('message_id') != item.get('message_id')
-                or not item.get('sha256')
-            ):
-                out.append('message')
-        else:
-            p = resolve_in(root, item.get('path', ''))
-            if (
-                not item.get('sha256')
-                or p is None
-                or not p.is_file()
-                or sha256_file(p) != item['sha256']
-            ):
-                out.append(item.get('path', ''))
-    return out
+            if _message_moved(item, message):
+                changed.append('message')
+        elif _file_moved(item, root):
+            changed.append(item.get('path', ''))
+    return changed
 
 
 def summarize(results: list) -> str:
-    """'pass' (every criterion), 'fail' (any objective failure), 'review' (unknown or owner_confirm left)."""
-    verdicts = [v for _c, v, _e in results]
-    if 'fail' in verdicts:
-        return 'fail'
-    if 'unknown' in verdicts:
-        return 'review'
+    """'fail' if any objective check failed, else 'review' if anything is still unknown (or
+    waits for the owner), else 'pass'."""
+    verdicts = {verdict for _criterion, verdict, _evidence in results}
+    for outcome, label in (('fail', 'fail'), ('unknown', 'review')):
+        if outcome in verdicts:
+            return label
     return 'pass'
 
 
+def _last_round(history: list) -> int:
+    return max((entry['round'] for entry in history), default=0)
+
+
 def stale(acc: Optional[dict], history: list, root: Path) -> list:
-    """Checked product files that changed since the last passing round or the owner's confirmation (sha256)."""
+    """Product files whose sha256 changed since the last passing round or the owner's
+    confirmation."""
     if not acc or acc.get('status') not in ('passed', 'accepted'):
         return []
-    hashes = dict(acc.get('confirmed_hashes') or {})
-    seen = {}
-    last_round = max([h['round'] for h in history] or [0])
-    for h in history:
-        ev = h['evidence']
-        if h['round'] == last_round and ev.get('path'):
-            seen[ev['path']] = ev
-            if not acc.get('confirmed_hashes') and ev.get('sha256'):
-                hashes[ev['path']] = ev['sha256']
-    out = []
-    for rel, sha in hashes.items():
-        p = resolve_in(root, rel)
-        if p is None or not p.is_file():
-            out.append(rel)
-            continue
-        st = p.stat()
-        if st.st_size > HASH_MAX or sha256_file(p) != sha:
-            out.append(rel)
-    return out
+    confirmed = acc.get('confirmed_hashes')
+    expected = dict(confirmed or {})
+    if not confirmed:
+        # Nothing confirmed by hand: compare against what the last round checked.
+        final_round = _last_round(history)
+        for entry in history:
+            evidence = entry['evidence']
+            if entry['round'] == final_round and evidence.get('path') and evidence.get('sha256'):
+                expected[evidence['path']] = evidence['sha256']
+    changed = []
+    for rel, sha in expected.items():
+        target = resolve_in(root, rel)
+        if target is None or not target.is_file():
+            changed.append(rel)
+        elif target.stat().st_size > HASH_MAX or sha256_file(target) != sha:
+            changed.append(rel)
+    return changed
 
 
 def view(
@@ -819,23 +925,33 @@ def view(
 ) -> Optional[dict]:
     if not acc:
         return None
-    hist = history or []
-    last_round = max([h['round'] for h in hist] or [0])
-    return {
-        'task_id': acc['task_id'],
-        'criteria': acc['criteria'],
-        'fix_rounds': acc['fix_rounds'],
-        'rounds_used': acc['rounds_used'],
-        'status': acc['status'],
-        'revision': acc['revision'],
-        'confirmed_by': acc['confirmed_by'],
-        'confirmed_at': acc['confirmed_at'],
-        'message_id': acc.get('message_id'),
-        'last': [
-            {'idx': h['idx'], 'kind': h['kind'], 'verdict': h['verdict'], 'evidence': h['evidence']}
-            for h in hist
-            if h['round'] == last_round
-        ],
-        'rounds': last_round,
-        'stale': stale(acc, hist, root) if root is not None else [],
+    entries = history or []
+    final_round = _last_round(entries)
+    latest = [
+        {
+            'idx': entry['idx'],
+            'kind': entry['kind'],
+            'verdict': entry['verdict'],
+            'evidence': entry['evidence'],
+        }
+        for entry in entries
+        if entry['round'] == final_round
+    ]
+    summary = {
+        name: acc[name]
+        for name in (
+            'task_id',
+            'criteria',
+            'fix_rounds',
+            'rounds_used',
+            'status',
+            'revision',
+            'confirmed_by',
+            'confirmed_at',
+        )
     }
+    summary['message_id'] = acc.get('message_id')
+    summary['last'] = latest
+    summary['rounds'] = final_round
+    summary['stale'] = stale(acc, entries, root) if root is not None else []
+    return summary

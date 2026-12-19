@@ -1,25 +1,26 @@
+"""Universal "compounding wiki" scaffold seeded into every brain, only when the files are missing.
+
+It writes the vault schema (CLAUDE.md and AGENTS.md at the brain root, which Claude Code and Codex both load on
+their own) and the wiki navigation files (index, log, _open-questions, _session-handoff). These are living
+documents that the owner and the AI keep growing after the seed, so they are created when absent and an app update
+never overwrites them.
+
+Architecture note: the system CAPABILITIES (the naota-builder, ingest-source, query-wiki and lint-wiki skills and
+the self-improvement loop) no longer live here. They belong to the app layer, with their source of truth in
+<project>/.claude/skills and <project>/system/loops, and system_sync.py mirrors them into each brain (with a
+manifest, version-aware updates and respect for owner edits). See server/system_sync.py.
+
+The "clarify the prompt first" rule sits in CLAUDE.md (the system prompt), which is cheap and applies every turn.
 """
-meta_tools.py - Bộ khung "compounding wiki" phổ quát, seed vào mỗi brain (create-if-missing).
 
-Gồm: schema doc (CLAUDE.md + AGENTS.md ở gốc brain, để Claude Code lẫn Codex tự nạp) + file
-điều hướng wiki (index / log / _open-questions / _session-handoff). Đây là tài liệu SỐNG -
-người dùng + AI cùng tiến hoá sau khi seed, nên CHỈ tạo khi thiếu, update app KHÔNG ghi đè.
-
-LƯU Ý KIẾN TRÚC: các NĂNG LỰC hệ thống (skill naota-builder / ingest-source / query-wiki /
-lint-wiki + loop tự-cải-tiến) KHÔNG còn nằm ở đây. Chúng thuộc tầng app - nguồn chuẩn ở
-<project>/.claude/skills và <project>/system/loops, đồng bộ vào brain qua system_sync.py
-(có manifest, update theo phiên bản, tôn trọng bản user đã sửa). Xem server/system_sync.py.
-
-Quy tắc làm-rõ-prompt nằm ở CLAUDE.md (system prompt) - rẻ, áp mọi lượt chat.
-"""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-
-# ── SCHEMA phổ quát cho vault (seed thành CLAUDE.md + AGENTS.md để Claude Code lẫn Codex tự nạp) ──
-# Trung lập ngành: KHÔNG có folder marketing/sales... hay Bullet Journal. Chỉ giữ pattern LLM Wiki
-# (compounding) + 3 kỷ luật chống bịa + 3 phép toán + HANDOFF. Taxonomy mọc dần theo source người dùng.
+# The universal vault schema, seeded as CLAUDE.md and AGENTS.md so Claude Code and Codex load it by themselves.
+# It is industry neutral: no marketing or sales folders, no Bullet Journal. Only the compounding LLM wiki pattern,
+# three anti-fabrication rules, three operations and the hand-off remain; topics grow from the owner's sources.
 _VAULT_SCHEMA = """# Vault Schema (Naota Second Brain)
 
 > AI làm việc trên vault này PHẢI đọc file này trước. Mục tiêu: biến vault thành một **wiki
@@ -117,32 +118,54 @@ Trạng thái phiên hiện hành để chuyển giữa các AI/model mà không
 """
 
 
-def ensure_brain_pattern(root: str, wiki_dir: str = "") -> dict:
-    """Seed bộ khung 'compounding wiki' phổ quát vào brain (create-if-missing):
-    schema doc (CLAUDE.md + AGENTS.md ở gốc, để Claude Code + Codex tự nạp) + file điều hướng
-    wiki (index/log/_open-questions/_session-handoff). wiki_dir: thư mục wiki đã resolve
-    (vd 'wiki' hoặc '07 - Wiki'); rỗng -> mặc định <root>/wiki."""
-    root = Path(root)
-    created = []
-    for fname in ("CLAUDE.md", "AGENTS.md"):
+_SCHEMA_FILES = ('CLAUDE.md', 'AGENTS.md')
+# wiki navigation files and their Vietnamese seed text (brain_seed_i18n.chon picks the brain's language)
+_NAVIGATION = (
+    ('index.md', _WIKI_INDEX),
+    ('log.md', _WIKI_LOG),
+    ('_open-questions.md', _OPEN_QUESTIONS),
+    ('_session-handoff.md', _SESSION_HANDOFF),
+)
+
+
+def _report_seed_error(name: str, exc: Exception) -> None:
+    print(f'[brain pattern {name}] {exc}', file=sys.stderr)
+
+
+def _seed_schema(root: Path, created: list) -> None:
+    for name in _SCHEMA_FILES:
+        target = root / name
         try:
-            fp = root / fname
-            if not fp.exists():
-                fp.write_text(_VAULT_SCHEMA, encoding="utf-8")
-                created.append(f"schema:{fname}")
-        except Exception as e:
-            print(f"[brain pattern {fname}] {e}", file=__import__('sys').stderr)
-    wd = Path(wiki_dir) if wiki_dir else (root / "wiki")
-    nav = {"index.md": _WIKI_INDEX, "log.md": _WIKI_LOG,
-           "_open-questions.md": _OPEN_QUESTIONS, "_session-handoff.md": _SESSION_HANDOFF}
-    for fn, content in nav.items():
+            if target.exists():
+                continue
+            target.write_text(_VAULT_SCHEMA, encoding='utf-8')
+            created.append(f'schema:{name}')
+        except Exception as exc:
+            _report_seed_error(name, exc)
+
+
+def _seed_navigation(wiki: Path, created: list) -> None:
+    for name, content in _NAVIGATION:
+        target = wiki / name
         try:
-            fp = wd / fn
-            if not fp.exists():
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                import brain_seed_i18n   # lazy: tránh vòng import lúc nạp module
-                fp.write_text(brain_seed_i18n.chon(content), encoding="utf-8")
-                created.append(f"wiki:{fn}")
-        except Exception as e:
-            print(f"[brain pattern {fn}] {e}", file=__import__('sys').stderr)
-    return {"created": created}
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # imported lazily so loading this module never closes an import cycle
+            import brain_seed_i18n
+
+            target.write_text(brain_seed_i18n.chon(content), encoding='utf-8')
+            created.append(f'wiki:{name}')
+        except Exception as exc:
+            _report_seed_error(name, exc)
+
+
+def ensure_brain_pattern(root: str, wiki_dir: str = '') -> dict:
+    """Seed the compounding-wiki scaffold into a brain, creating only what is missing: the schema at the root and
+    the wiki navigation files. ``wiki_dir`` is the already resolved wiki folder (for example 'wiki' or
+    '07 - Wiki'); when empty, <root>/wiki is used. Returns {"created": [...]} naming each file written."""
+    base = Path(root)
+    created: list = []
+    _seed_schema(base, created)
+    _seed_navigation(Path(wiki_dir) if wiki_dir else base / 'wiki', created)
+    return {'created': created}

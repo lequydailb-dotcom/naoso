@@ -134,9 +134,9 @@ check(
 );
 check(
   'voice-live.js: progress() + resetProgress(), schedMs cộng theo từng khối, xả thì về 0',
-  /progress: progress, resetProgress: resetProgress/.test(liveJs) &&
-    /schedMs \+= ab\.duration \* 1000;/.test(liveJs) &&
-    /utterStartAt = 0;\s*\n\s*schedMs = 0;/.test(liveJs),
+  /progress: playbackProgress,\s*resetProgress: restartProgress/.test(liveJs) &&
+    /scheduledMs \+= chunkBuffer\.duration \* 1000;/.test(liveJs) &&
+    /utteranceStart = 0;\s*\n\s*scheduledMs = 0;/.test(liveJs),
 );
 check(
   'app.js: stream ở phiên giọng -> batTheoLoi thay vì vẽ cả câu (trừ lượt đã bị cắt lời)',

@@ -1,93 +1,132 @@
-"""A plan card that lost its sign-in: the text detector and the retry window.
+"""Nhận ra một thẻ gói đã mất đăng nhập, và khoảng chờ trước khi thử lại thẻ đó.
 
-Owner's report, 12/11/2026, with a customer's screenshot: a bot whose agent runs on ChatGPT lost the ChatGPT sign-in at
-11:13 and every turn after that failed, while another model was signed in on the same machine. A turn that ran out of
-QUOTA already moved to the next account or the next card (spec 6.4, docs/dev/2026-10-model-routing-spec.md); a turn
-refused because the plan was signed out did not, on any path.
+Anh Vương báo ngày 12/11/2026, kèm ảnh chụp của một khách: bot có agent chạy trên ChatGPT mất đăng
+nhập ChatGPT lúc 11:13, từ đó mọi lượt đều hỏng, dù trên cùng máy vẫn có model khác đang đăng nhập.
+Lượt hết HẠN MỨC thì đã được chuyển sang tài khoản hay thẻ kế tiếp (spec 6.4,
+docs/dev/2026-10-model-routing-spec.md); còn lượt bị từ chối vì gói đã đăng xuất thì chưa đường nào
+chuyển.
 
-This module only answers "is this text a sign-in failure". The mark it leads to lives in main.py (`_SIGNED_OUT`,
-`_note_signin_lost`) next to the out-of-quota mark, because routing reads both the same way.
+Module này chỉ trả lời câu "đoạn chữ này có phải lỗi đăng nhập không". Dấu đánh lên thẻ nằm ở
+main.py (`_SIGNED_OUT`, `_note_signin_lost`), cạnh dấu hết hạn mức, vì bộ định tuyến đọc hai dấu đó
+như nhau. Không import gì của app, để test riêng được, giống danh sách mẫu riêng của aux_engine."""
 
-Kept free of imports from the app so it can be tested alone, like aux_engine's own pattern list.
-"""
 import re
 
-# How long a card stays marked signed out before one turn tries it again. A sign-in does not come back by itself, but
-# a refused turn is not always a lost sign-in (two processes racing for one refresh token, a short outage of the
-# sign-in service), so the mark must lift without the owner. A card that is still signed out refuses before writing a
-# word and the turn moves on at once, so trying again costs one quick refusal per window.
+# Thẻ bị đánh dấu đăng xuất bao lâu thì cho một lượt thử lại. Đăng nhập không tự quay lại, nhưng
+# lượt bị từ chối chưa chắc là mất đăng nhập (hai tiến trình tranh một refresh token, dịch vụ đăng
+# nhập chập chờn), nên dấu phải tự gỡ được mà không cần chủ. Thẻ vẫn còn đăng xuất thì từ chối ngay
+# trước khi viết chữ nào và lượt chuyển đi liền, nên mỗi khoảng chờ chỉ tốn một lần từ chối nhanh.
 RETRY_S = 600.0
 
-# What the plan CLIs and the ChatGPT backend say when the sign-in is gone. Lower case, matched inside one line.
-# The first group mirrors connect_health._ENGINE_AUTH_PATTERNS and aux_engine._AUTH_FINAL_PATTERNS (synced by hand:
-# those modules must stay importable alone); API-key wording is left out, a key is not a sign-in.
-_PATTERNS = (
-    "failed to authenticate", "oauth session expired", "oauth token has expired", "please run /login",
-    "not logged in", "could not be refreshed", "refresh token was already used", "log out and sign in again",
-    # Codex CLI and the ChatGPT backend
-    "401 unauthorized", "token_invalidated", "token has been invalidated", "sign in again", "signing in again",
-    "refresh token has expired", "refresh token was revoked",
-    # Grok Build
-    "not authenticated",
-    # Antigravity CLI (antigravity_cli._la_loi_chua_dang_nhap; with no session it opens its sign-in menu instead)
-    "not signed in", "login required", "unauthenticated", "select login method",
-    # Naota's own sentences for a ChatGPT turn with no usable token (engine.py, the bot paths in main.py)
-    "chưa đăng nhập được chatgpt", "chưa đăng nhập chatgpt", "not signed in to chatgpt",
+# Câu chữ CLI của các gói và backend ChatGPT nói khi mất đăng nhập; chữ thường, so trong từng dòng.
+# Nhóm đầu khớp tay với connect_health._ENGINE_AUTH_PATTERNS và aux_engine._AUTH_FINAL_PATTERNS
+# (các module đó phải import riêng được). Không có chữ về API key: key không phải đăng nhập.
+_SHARED_WORDING = (
+    'failed to authenticate',
+    'oauth session expired',
+    'oauth token has expired',
+    'please run /login',
+    'not logged in',
+    'could not be refreshed',
+    'refresh token was already used',
+    'log out and sign in again',
 )
-# The ChatGPT backend's refusal as engine.ev_loi_http writes it: "ChatGPT 401: ...".
-_HTTP_401 = re.compile(r"^\W*chatgpt 401\b")
-# A line about an MCP server is that server's sign-in, never the plan's: Codex prints the last lines of its log with
-# an error, and a connector answering 401 must not send the whole card to rest.
-_NOT_THE_PLAN = ("mcp",)
+_CODEX_WORDING = (
+    '401 unauthorized',
+    'token_invalidated',
+    'token has been invalidated',
+    'sign in again',
+    'signing in again',
+    'refresh token has expired',
+    'refresh token was revoked',
+)
+_GROK_WORDING = ('not authenticated',)
+# Antigravity CLI (antigravity_cli._la_loi_chua_dang_nhap); không có phiên thì nó mở menu đăng nhập.
+_ANTIGRAVITY_WORDING = (
+    'not signed in',
+    'login required',
+    'unauthenticated',
+    'select login method',
+)
+# Câu của chính Naota cho lượt ChatGPT không có token dùng được (engine.py, đường bot trong main.py).
+_NAOTA_WORDING = (
+    'chưa đăng nhập được chatgpt',
+    'chưa đăng nhập chatgpt',
+    'not signed in to chatgpt',
+)
+_PATTERNS = _SHARED_WORDING + _CODEX_WORDING + _GROK_WORDING + _ANTIGRAVITY_WORDING + _NAOTA_WORDING
 
-ANSWER_MAX_CHARS = 400      # a sign-in refusal printed as the answer is one short line; a long answer is real content
+# Lời từ chối của backend ChatGPT theo cách engine.ev_loi_http ghi: "ChatGPT 401: ...".
+_HTTP_401 = re.compile(r'^\W*chatgpt 401\b')
+# Dòng nói về một máy chủ MCP là chuyện đăng nhập của máy chủ đó, không phải của gói: Codex in kèm
+# mấy dòng cuối log khi lỗi, và một connector trả 401 không được khiến cả thẻ phải nghỉ.
+_NOT_THE_PLAN = ('mcp',)
+
+# Lời từ chối đăng nhập in ra như câu trả lời chỉ là một dòng ngắn; câu trả lời dài là nội dung thật.
+ANSWER_MAX_CHARS = 400
 ERROR_SCAN_CHARS = 2000
 
 
+def _line_says_signed_out(line: str) -> bool:
+    about_mcp = any(marker in line for marker in _NOT_THE_PLAN)
+    worded = _HTTP_401.search(line) is not None or any(phrase in line for phrase in _PATTERNS)
+    return worded and not about_mcp
+
+
+def _short_enough(text: str) -> bool:
+    return len(text) <= ANSWER_MAX_CHARS and text.count('\n') <= 2
+
+
 def is_signin_error(text, answer: bool = False) -> bool:
-    """Whether `text` says the plan's sign-in is gone.
+    """`text` có nói đăng nhập của gói đã mất không.
 
-    `answer=False`: the text is an engine's own error (an `error` event, a failed final), so any line of it may say so.
-    `answer=True`: the text came out as the model's answer (Claude Code prints "Not logged in · Please run /login" that
-    way); it only counts when it is nothing but a short error line, so an answer that quotes these words is left alone.
-    """
-    raw = str(text or "").strip()
-    if not raw:
+    `answer=False`: chữ là lỗi riêng của engine (sự kiện `error`, final hỏng), dòng nào nói cũng tính.
+    `answer=True`: chữ ra như câu trả lời của model (Claude Code in "Not logged in · Please run /login"
+    kiểu đó); chỉ tính khi nó đúng là một dòng lỗi ngắn, để câu trả lời có trích mấy chữ này không bị
+    bắt nhầm."""
+    cleaned = str(text or '').strip()
+    if not cleaned or (answer and not _short_enough(cleaned)):
         return False
-    if answer and (len(raw) > ANSWER_MAX_CHARS or raw.count("\n") > 2):
-        return False
-    for line in raw[:ERROR_SCAN_CHARS].lower().splitlines():
-        if any(skip in line for skip in _NOT_THE_PLAN):
-            continue
-        if _HTTP_401.search(line) or any(p in line for p in _PATTERNS):
-            return True
-    return False
+    scanned = cleaned[:ERROR_SCAN_CHARS].lower()
+    return any(_line_says_signed_out(line) for line in scanned.splitlines())
 
 
-# How a CLI's own sign-in failure starts when it is printed as the answer (lower case). Claude Code 2.1.x said, to a
-# customer's Telegram group: "Failed to authenticate: this login reached its time limit and cannot be
-# renewed. Run claude auth login to sign in again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for
-# unattended jobs".
+# Lỗi đăng nhập của CLI in ra như câu trả lời thì bắt đầu thế nào (chữ thường). Claude Code 2.1.x
+# từng gửi vào nhóm Telegram của một khách: "Failed to authenticate: this login reached its time
+# limit and cannot be renewed. Run claude auth login to sign in again, or use claude setup-token and
+# set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs".
 _ANSWER_START = re.compile(
-    r"^\W*(failed to authenticate|not logged in|please run /login|oauth (?:token|session)\b|not authenticated"
-    r"|not signed in|login required|unauthenticated|your access token could not be refreshed|your refresh token"
-    r"|401 unauthorized|chatgpt 401\b|api error: 401\b)")
-# What only a CLI names when it tells you how to sign in again. A support answer that tells a customer to "log out and
-# sign in again" names none of these, so it is still sent.
-_ANSWER_HINTS = ("/login", "auth login", "setup-token", "oauth", "refresh token", "access token", "codex login",
-                 "grok login")
+    r'^\W*('
+    r'failed to authenticate|not logged in|please run /login|oauth (?:token|session)\b'
+    r'|not authenticated|not signed in|login required|unauthenticated'
+    r'|your access token could not be refreshed|your refresh token'
+    r'|401 unauthorized|chatgpt 401\b|api error: 401\b'
+    r')'
+)
+# Những thứ chỉ CLI mới nhắc khi chỉ cách đăng nhập lại. Bot hỗ trợ khuyên khách "log out and sign
+# in again" không nhắc thứ nào trong đây, nên câu đó vẫn được gửi.
+_ANSWER_HINTS = (
+    '/login',
+    'auth login',
+    'setup-token',
+    'oauth',
+    'refresh token',
+    'access token',
+    'codex login',
+    'grok login',
+)
 
 
 def is_signin_answer(text) -> bool:
-    """Whether a reply is nothing but a plan CLI's sign-in failure, strictly enough for text that may be a real answer
-    to a customer.
+    """Câu trả lời có CHỈ là lỗi đăng nhập của CLI gói không, xét chặt vì đây có thể là câu thật gửi khách.
 
-    `is_signin_error(answer=True)` is right for the owner, who reads the sentence anyway. A customer bot needs more:
-    "Please log out and sign in again" can be a real answer from a support bot. So the short error line must also
-    start the way the CLIs start it, or name something only a CLI names (`/login`, `claude auth login`, an OAuth or
-    refresh token)."""
-    raw = str(text or "").strip()
-    if not is_signin_error(raw, answer=True):
-        return False
-    low = raw.lower()
-    return bool(_ANSWER_START.search(low)) or any(h in low for h in _ANSWER_HINTS)
+    `is_signin_error(answer=True)` đủ cho chủ, người vẫn đọc câu đó. Bot của khách cần chặt hơn:
+    "Please log out and sign in again" có thể là câu trả lời thật của bot hỗ trợ. Nên dòng lỗi ngắn
+    còn phải mở đầu đúng kiểu CLI, hoặc nhắc thứ chỉ CLI mới nhắc (`/login`, `claude auth login`,
+    OAuth hay refresh token)."""
+    cleaned = str(text or '').strip()
+    lowered = cleaned.lower()
+    cli_shaped = _ANSWER_START.search(lowered) is not None or any(
+        hint in lowered for hint in _ANSWER_HINTS
+    )
+    return cli_shaped and is_signin_error(cleaned, answer=True)

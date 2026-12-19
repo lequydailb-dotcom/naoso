@@ -217,7 +217,8 @@ check(
 js = src('dashboard/inbox-stats.js')
 check(
     'Stats tab draws the switch and loads it, the explanation behind (i)',
-    'J.body(esc(t("ib.mr_info"))' in js
+    "esc(t('ib.mr_info'))" in js
+    and 'tip.body(explanation)' in js
     and 'morningHtml' in js
     and 'loadMorning()' in js
     and 'st-mr-box' in js,

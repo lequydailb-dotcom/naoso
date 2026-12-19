@@ -32,7 +32,7 @@ const check = (ten, ok, them) => {
 // 1. Dây nối các khoảnh khắc vui
 check(
   'thả tim/like thành công phát naota:react-positive',
-  /rv === "love" \|\| rv === "like"[\s\S]{0,160}naota:react-positive/.test(CR),
+  /kind === 'love' \|\| kind === 'like'[\s\S]{0,160}naota:react-positive/.test(CR),
 );
 check(
   'star-nudge nghe sự kiện thả tim',
@@ -106,7 +106,7 @@ check(
 
 // 4. Linh vật là linh vật Naota: ô vuông bo góc của pet.js (từ 1.60.0, cùng dáng logo NAOTA; trước đó là ngôi sao)
 const PET = rd('dashboard/pet.js');
-const saoPet = (PET.match(/square:\s+\{ key: "pet\.shape\.square",\s+d: "([^"]+)"/) || [])[1];
+const saoPet = (PET.match(/square: outline\(\s*'pet\.shape\.square',\s*'([^']+)'/) || [])[1];
 const saoThe = (SN.match(/var SAO_NAOTA = ([\s\S]*?);\n/) || [])[1];
 const noiChuoi = saoThe
   ? saoThe

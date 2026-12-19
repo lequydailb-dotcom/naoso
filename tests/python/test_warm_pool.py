@@ -481,11 +481,11 @@ h.lane.close()
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'main: the dashboard Claude turn runs through claude_warm',
-    src.count('claude_warm.query(cli, prompt, conv_sid)') == 1,
+    src.count('claude_warm.query(cli, prompt, t.sid)') == 1,
 )
 check(
     'main: only the web chat Codex engine gets a warm key',
-    src.count('ccli.warm_key = conv_sid') == 1,
+    src.count('codex.warm_key = t.sid') == 1,
 )
 check(
     'main: the first output of a turn is timed',

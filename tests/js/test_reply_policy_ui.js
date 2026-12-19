@@ -97,20 +97,20 @@ check(
 );
 check(
   'an idle panel says so in one short line, with the how-to behind (i) and an Edit button',
-  /if \(!opts\.idle\) return "";/.test(MOD) &&
-    /tt\("rp\.idle"\)\) \+ infoBtn\(\)/.test(MOD) &&
-    /infoBody\(esc\(tt\("rp\.idle_h"\)\)\)/.test(MOD) &&
+  /if \(!opts\.idle\) return '';/.test(MOD) &&
+    /tt\('rp\.idle'\)\) \+ infoBtn\(\)/.test(MOD) &&
+    /infoBody\(esc\(tt\('rp\.idle_h'\)\)\)/.test(MOD) &&
     /class="s-btn-ghost rp-edit"/.test(MOD) &&
     VI['rp.idle'].length <= 100 &&
     EN['rp.idle'].length <= 100,
 );
 check(
   'the Edit button closes the panel before it opens the bot form',
-  /edit\.onclick = function \(\) \{ dong\(\); opts\.onEdit\(\); \}/.test(MOD),
+  /edit\.onclick = function \(\) \{\s*closePanel\(\);\s*opts\.onEdit\(\);\s*\}/.test(MOD),
 );
 check(
   'an idle panel does not promise that posting in the group starts the log',
-  /opts\.idle \? tt\("rp\.empty_idle"\) : tt\("rp\.empty"\)/.test(MOD),
+  /opts\.idle \? tt\('rp\.empty_idle'\) : tt\('rp\.empty'\)/.test(MOD),
 );
 check(
   'the panel opened from the inbox (no opts) draws no idle line',
@@ -135,46 +135,48 @@ check(
 check('panel không còn gọi route soạn hồ sơ bằng tay', MOD.indexOf('draft-guidelines') < 0);
 check(
   "nhấn 'Là chủ' lưu qua /update với reply_policy JSON",
-  /\/update"[\s\S]{0,120}reply_policy: JSON\.stringify\(\{ trainer_ids: ids \}\)/.test(MOD),
+  /var policy = JSON\.stringify\(\{ trainer_ids: ids \}\);\s*await postForm\([^;]*'\/update', \{\s*reply_policy: policy,/.test(
+    MOD,
+  ),
 );
 check(
   'nút Đúng/Sai hiện cho mọi quyết định ứng viên (tự học luôn bật)',
-  /x\.candidate \? ' <button/.test(MOD) && MOD.indexOf('learning_enabled') < 0,
+  /\(row\.candidate \? thumbButtons\(spoke\) : ''\)/.test(MOD) &&
+    /linkButton\('rp-thumb', ' data-t="up"/.test(MOD) &&
+    MOD.indexOf('learning_enabled') < 0,
 );
-check('panel có dòng hướng dẫn thay cho các ô đã bỏ', MOD.indexOf('tt("rp.panel_h")') >= 0);
+check('panel có dòng hướng dẫn thay cho các ô đã bỏ', MOD.indexOf("tt('rp.panel_h')") >= 0);
 
 // ---- 2b. nút Là chủ dễ hiểu hơn: tên rõ nghĩa, nhãn Chủ, bỏ được, Đúng/Sai có chú thích ----
 check(
   "nút đổi tên thành 'Đặt làm chủ bot' (không còn 'Là chủ' khó hiểu), có chú thích khi rê chuột",
   VI['rp.is_owner'] === 'Đặt làm chủ bot' &&
     /Make bot owner/.test(EN['rp.is_owner']) &&
-    /class="cb-rp-lnk rp-owner"[^;]*title="' \+ esc\(tt\("rp\.is_owner_tip"\)\)/.test(MOD),
+    /title="' \+ esc\(tt\('rp\.is_owner_tip'\)\) \+ '"';\s*return ' ' \+ linkButton\('rp-owner'/.test(MOD),
 );
 check(
   "người đã là chủ hiện nhãn 'Chủ' ở tin của họ, và không còn nút đặt chủ ở tin đó",
-  /chuBot\(\)\.indexOf\(x\.sender_id\) >= 0 \? ' ' \+ chip\("ok", tt\("rp\.owner_badge"\)\)/.test(
-    MOD,
-  ) &&
-    /chuBot\(\)\.indexOf\(x\.sender_id\) < 0\s*\? ' <button type="button" class="cb-rp-lnk rp-owner"/.test(
-      MOD,
-    ),
+  /if \(isOwner\(row\.sender_id\)\) return ' ' \+ chip\('ok', tt\('rp\.owner_badge'\)\);/.test(MOD) &&
+    /return owners\(\)\.indexOf\(senderId\) !== -1;/.test(MOD) &&
+    /return ' ' \+ linkButton\('rp-owner', attrs, tt\('rp\.is_owner'\)\);/.test(MOD),
 );
 check(
   "có khối 'Chủ bot' đầu panel: liệt kê người đã đặt kèm nút 'Bỏ chủ', và nói rõ khi chưa có ai thì bot chưa nghe lời dạy của ai",
-  /khoiChu\(\)/.test(MOD) &&
+  /ownersBlock\(\)/.test(MOD) &&
     /rp-unowner/.test(MOD) &&
     VI['rp.owner_remove'] === 'Bỏ chủ' &&
     /chưa nghe lời dạy của ai/.test(VI['rp.owner_none']),
 );
 check(
   'bỏ chủ lọc đúng người đó ra khỏi danh sách rồi lưu qua CÙNG một hàm lưu (chỉ một chỗ gọi /update)',
-  /luuChu\(chuBot\(\)\.filter\(function \(x\) \{ return x !== sid; \}\)\)/.test(MOD) &&
-    /luuChu\(chuBot\(\)\.concat\(\[b\.dataset\.sid\]\)\)/.test(MOD) &&
-    (MOD.match(/\/update"/g) || []).length === 1,
+  /saveOwners\(\s*owners\(\)\.filter\(function \(id\) \{\s*return id !== dropped;\s*\}\),?\s*\)/.test(MOD) &&
+    /saveOwners\(owners\(\)\.concat\(\[button\.dataset\.sid\]\)\)/.test(MOD) &&
+    (MOD.match(/\/update'/g) || []).length === 1,
 );
 check(
   'chủ chưa có tên trong tin gần đây vẫn hiện (để bỏ được), không lộ id thô',
-  /return tt\("rp\.owner_unknown"\)/.test(MOD) && !/chip\("ok", sid\)/.test(MOD),
+  /return match \? match\.sender : tt\('rp\.owner_unknown'\)/.test(MOD) &&
+    !/chip\('ok', senderId\)/.test(MOD),
 );
 const thumbKeys = [
   'rp.thumb_up_reply',
@@ -184,11 +186,11 @@ const thumbKeys = [
 ];
 check(
   'Đúng/Sai có chú thích theo từng dòng (bot nói hay bot im), và có một dòng giải thích chung trên danh sách',
-  /noi \? "rp\.thumb_up_reply" : "rp\.thumb_up_silent"/.test(MOD) &&
-    /noi \? "rp\.thumb_down_reply" : "rp\.thumb_down_silent"/.test(MOD) &&
+  /spoke \? 'rp\.thumb_up_reply' : 'rp\.thumb_up_silent'/.test(MOD) &&
+    /spoke \? 'rp\.thumb_down_reply' : 'rp\.thumb_down_silent'/.test(MOD) &&
     thumbKeys.every((k) => VI[k] && EN[k]) &&
     new Set(thumbKeys.map((k) => VI[k])).size === 4 &&
-    MOD.indexOf('tt("rp.thumb_hint")') >= 0,
+    MOD.indexOf("tt('rp.thumb_hint')") >= 0,
 );
 check(
   'nghĩa Sai khớp với nhãn máy ghi (im mà Sai là Im nhầm, nói mà Sai là Chen nhầm)',
@@ -196,7 +198,7 @@ check(
 );
 
 // ---- 3. từ điển ----
-const keys = new Set([...MOD.matchAll(/"(rp\.[a-z_]+)"/g)].map((m) => m[1]));
+const keys = new Set([...MOD.matchAll(/["'](rp\.[a-z_]+)["']/g)].map((m) => m[1]));
 keys.add('rp.tt_on');
 const thieu = [...keys].filter((k) => !(k in VI) || !(k in EN));
 check(
@@ -230,7 +232,7 @@ const chet = Object.keys(VI).filter(
 check('không còn khoá rp.* mồ côi (của các ô đã bỏ)', chet.length === 0, chet.join(','));
 check('có nhãn sess.bot_badge', VI['sess.bot_badge'] && EN['sess.bot_badge']);
 const codes = [
-  ...(/var CODE_LB = \{([\s\S]*?)\};/.exec(MOD) || [])[1].matchAll(/(\w+):\s*"rp\./g),
+  ...(/var SILENCE_LABELS = \{([\s\S]*?)\};/.exec(MOD) || [])[1].matchAll(/(\w+):\s*["']rp\./g),
 ].map((m) => m[1]);
 check(
   'bảng mã im có đủ mã bộ máy phát ra',

@@ -29,14 +29,16 @@ check(
   'pinned editor: a floating close button that closes the editor',
   /pdf-float-close/.test(pdf) && /\.onclick = closeNote/.test(pdf),
 );
-const rp = (fe.match(/function renderPdf\([\s\S]*?\n  \}/) || [''])[0];
+const rp = (fe.match(/function renderPdf\([\s\S]*?\n\t\}/) || [''])[0];
 check(
   'modal: the PDF iframe sits in its own scrolling box',
-  /class="jvfe-pdf"><iframe class="jvfe-frame"/.test(rp),
+  /['"]<div class="jvfe-pdf">['"] \+ frame/.test(rp) && /frame = ['"]<iframe class="jvfe-frame"/.test(rp),
 );
 check(
   "modal: a floating close button (the modal's own close)",
-  /x = closeBtn\(\)/.test(rp) && /pdf-float-close/.test(rp),
+  /floating = closeBtn\(\)/.test(rp) &&
+    /floating\.className = ['"]pdf-float-close['"]/.test(rp) &&
+    /elBody\.append\(floating\)/.test(rp),
 );
 check(
   'modal CSS: the box scrolls, not the page',

@@ -47,7 +47,7 @@ cases.forEach(([p, mo, sup, note]) => {
 );
 check(
   "the tooltip starts with 'Fast mode' and no on/off text shows on the page",
-  src.indexOf('"Fast mode\\n" + window.t(') !== -1,
+  src.indexOf("'Fast mode\\n' + window.t(") !== -1,
 );
 // Fast mode is wired into the engines, so the "takes effect in the next update" line is gone,
 // and the tooltip shows the last real state the brain reported (GET /model/fast-state).
@@ -57,7 +57,7 @@ check(
 );
 check(
   'the bolt reads the real state from /model/fast-state',
-  src.indexOf('"/model/fast-state"') !== -1,
+  src.indexOf("'/model/fast-state'") !== -1,
 );
 check(
   'cooldown and fallback states have their own tooltip line',
@@ -68,7 +68,7 @@ check(
 );
 const stateLine = (src.match(/\/\/ FAST_STATE_BEGIN[\s\S]*?\/\/ FAST_STATE_END/) || [''])[0];
 check('the state line is a pure function that can be tested', !!stateLine);
-const fastStateKey = new Function(stateLine + '\nreturn fastStateKey;')();
+const fastStateKey = new Function(stateLine + '\nreturn fastStateLine;')();
 check('cooldown maps to its line', fastStateKey({ state: 'cooldown' }) === 'fast.state_cooldown');
 check('fallback maps to its line', fastStateKey({ state: 'fallback' }) === 'fast.state_fallback');
 check(
@@ -97,7 +97,7 @@ check(
 );
 check(
   'clicking the bolt saves settings.model.fast',
-  src.indexOf('saveModel({ fast: state.fast })') !== -1,
+  src.indexOf('postModelSettings({ fast: settings.fast })') !== -1,
 );
 // The bolt moved into the Effort popover's top-right corner; the composer button is the
 // plan usage ring now (plan-limit.js). The particles on the slider only run while Fast mode is on.
@@ -105,7 +105,7 @@ const slider = fs.readFileSync(path.join(ROOT, 'dashboard/effort-slider.js'), 'u
 const html = fs.readFileSync(path.join(ROOT, 'dashboard/index.html'), 'utf8');
 check(
   'the dimmed bolt uses aria-disabled, not disabled',
-  slider.indexOf('setAttribute("aria-disabled"') !== -1 && !/fastBtn\.disabled/.test(slider),
+  /setAttribute\(["']aria-disabled["']/.test(slider) && !/fastBtn\.disabled/.test(slider),
 );
 check(
   'the composer has no bolt button any more',
@@ -117,19 +117,19 @@ check(
 );
 check(
   'the picker hands the popover the Fast state, its tooltip and the save',
-  /fast: \{[\s\S]{0,300}supported: fn\.supported, on: state\.fast, title: fastTitle/.test(src),
+  /fast: \{\s*supported: fast\.supported,\s*on: settings\.fast,\s*title: fastTooltip,/.test(src),
 );
 check(
   'particles are drawn only while Fast mode is on',
-  /if \(fastOn\) parts\.forEach/.test(slider),
+  /if \(fastOn\) \{\s*specks\.forEach/.test(slider),
 );
 check(
   'the animation frame repeats only while Fast mode is on',
-  /if \(fastOn && !still\) raf = requestAnimationFrame\(draw\)/.test(slider),
+  /if \(fastOn && !calm\) frame = requestAnimationFrame\(draw\)/.test(slider),
 );
 check(
   'the Effort chip shows a small bolt while Fast mode is on',
-  html.indexOf('id="effFast"') !== -1 && src.indexOf('$("effFast")') !== -1,
+  html.indexOf('id="effFast"') !== -1 && src.indexOf("byId('effFast')") !== -1,
 );
 
 if (fails.length) {

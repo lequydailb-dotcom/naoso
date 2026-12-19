@@ -329,7 +329,7 @@ const slashSrc = require('fs').readFileSync(
 check(
   'menu: điều hướng phím chỉ đếm dòng lệnh, không đếm tiêu đề nhóm',
   !slashSrc.includes('box.children[active]') &&
-    slashSrc.includes('querySelectorAll(".slash-item")'),
+    slashSrc.includes("querySelectorAll('.slash-item')"),
 );
 const css = require('fs').readFileSync(
   require('path').join(__dirname, '../../dashboard/style.css'),
@@ -461,8 +461,9 @@ check(
 );
 check(
   'gương tự đo lại và bù phần lệch so với chữ của ô nhập',
-  /getBoundingClientRect\(\), b = hl\.getBoundingClientRect\(\)/.test(slashSrc) &&
-    /hl\.style\.left = \(parseFloat\(hl\.style\.left\) \+ dx\)/.test(slashSrc),
+  /inputBox = input\.getBoundingClientRect\(\);\s*var mirrorBox = mirror\.getBoundingClientRect\(\)/.test(
+    slashSrc,
+  ) && /mirror\.style\.left = parseFloat\(mirror\.style\.left\) \+ shiftX/.test(slashSrc),
 );
 
 if (fails.length) {

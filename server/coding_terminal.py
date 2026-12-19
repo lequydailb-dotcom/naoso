@@ -1,41 +1,40 @@
-"""Terminal THẬT cho engine API trong phiên Coding mức Toàn quyền.
+"""A real shell for the API engines, offered only at the Full access level of a Coding session.
 
-Vì sao có file này
-------------------
-`run_command.py` cho engine API chạy MỘT chương trình, không qua shell, không nhớ gì giữa hai
-lệnh, không chạy nền, và chặn cả `rm`, `curl`, `chmod`, `kill` ở mọi mức. Đủ cho mức Tự động
-(chạy test, đọc repo), nhưng không đủ để LẬP TRÌNH: không `cd` được, không pipe được, không
-bật được dev server để thử, không cài được gói. Claude Code, Codex và Hermes Agent đều có
-terminal thật; engine API của Naota thì không, nên cùng một model mà làm kém hẳn.
+Why it exists
+-------------
+`run_command.py` launches one program per call: no shell, no memory between calls, no background
+jobs, and a fixed block on `rm`, `curl`, `chmod`, `kill`. That is fine for the Auto level (run the
+tests, read the repo) but too little to actually program: no `cd`, no pipes, no dev server to try
+things against, no package install. The CLI engines all ship a real terminal, so an API engine
+running the same model used to do visibly worse work. This module closes that gap.
 
-File này cho mức Toàn quyền một terminal thật, học thiết kế từ Hermes Agent
-(github.com/NousResearch/hermes-agent, MIT): `tools/terminal_tool.py`, `tools/environments/
-base.py` (mỗi lệnh một bash mới nhưng nhớ cwd và biến môi trường qua file snapshot),
-`tools/process_registry.py` (chạy nền, xem log, dừng), `tools/approval_detection.py` (rào cứng
-cho lệnh phá cả máy), `tools/tool_output_truncate.py` (cắt 40% đầu, 60% đuôi). Viết lại theo
-kiểu Naota.
+The design borrows ideas from Hermes Agent (github.com/NousResearch/hermes-agent, MIT): one fresh
+bash per command that still remembers cwd and exported variables through a snapshot file, a
+registry for background processes, a hard stop for machine-wrecking commands, and output trimmed
+to its head and tail. The code here is Naota's own.
 
-Ranh giới an toàn, nói thẳng
-----------------------------
-- CHỈ mức Toàn quyền của phiên Coding. Mức Tự động vẫn là `run_command` (allowlist, không
-  shell), mức Plan không chạy gì. Chat thường không bao giờ thấy tool này (mcp_hub lo).
-- KHÔNG giữ danh sách chặn `rm`/`curl`/`chmod` như `run_command.CHAN_CUNG`. Trong một shell
-  thật, danh sách đó không chặn được gì: `python -c "import shutil; shutil.rmtree('x')"` hay
-  `bash -c "r""m -rf x"` đều lách qua. Giữ nó chỉ tạo cảm giác an toàn giả. Rào THẬT là:
-    1. Rào cứng cho đúng những lệnh phá CẢ MÁY (`kiem_rao_cung`): rm -rf nhắm /, thư mục hệ
-       thống hay home, mkfs, dd vào ổ đĩa thô, fork bomb, kill -1, tắt hay khởi động lại máy,
-       sudo/su. Quét cả lớp `bash -c '...'` và `eval`.
-    2. Mốc khôi phục trước lượt có lệnh thay đổi (`coding_checkpoint`), nên lỡ hỏng thì bấm
-       Hoàn tác trên trang Coding là về.
-    3. Môi trường lệnh KHÔNG thừa kế env của máy chủ (trong đó có API key của Naota): dựng từ
-       danh sách trắng, rồi lọc thêm mọi tên trông như bí mật.
-    4. Output che bí mật (`secret_redact`) trước khi đưa model đọc.
-    5. Mọi lệnh ghi nhật ký (mcp_hub ghi vào mcp_audit.jsonl).
-  Trên VPS Naota chạy trong Docker, nên "cả máy" ở đây là container.
+What actually keeps this safe
+-----------------------------
+- Only the Full level of a Coding session gets it. Auto keeps `run_command` (allowlist, no shell),
+  Plan runs nothing, and ordinary chat never sees the tool (mcp_hub decides that).
+- There is deliberately NO list of banned everyday tools here. Inside a real shell such a list is
+  theatre: `python -c "import shutil; shutil.rmtree('x')"` walks straight past it. The real fences:
+    1. `kiem_rao_cung` refuses only what can wreck the whole machine (recursive rm of /, system
+       folders or home, mkfs, dd onto a raw disk, fork bombs, kill -1, power off or reboot,
+       sudo/su), including when hidden inside `bash -c '...'` or `eval`.
+    2. A restore point is taken before a turn that changes things (`coding_checkpoint`), so the
+       Undo button on the Coding page can roll it back.
+    3. The child environment is built from an allowlist instead of inheriting the server's env
+       (which holds Naota's API keys), and anything named like a secret is dropped too.
+    4. Output passes through `secret_redact` before the model reads it.
+    5. mcp_hub writes every command to mcp_audit.jsonl.
+  On the VPS Naota runs in Docker, so "the whole machine" means the container.
 
-Windows: không có bash thì chạy PowerShell, chỉ nhớ được thư mục (không nhớ biến môi trường),
-và việc nền không có thông báo tự động khi xong (tien_trinh_nen chỉ chạy trên POSIX).
+On Windows without bash the shell is PowerShell: only the working folder carries over between
+commands (not variables), and a background job does not announce its own end (the watcher in
+tien_trinh_nen is POSIX only).
 """
+
 from __future__ import annotations
 
 import atexit
@@ -48,6 +47,7 @@ import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -55,845 +55,1180 @@ import secret_redact
 import winproc
 from config import STATE_DIR
 
-POSIX = os.name != "nt"
+POSIX = os.name != 'nt'
 
-THU_MUC = STATE_DIR / "coding-terminal"
+# Per-session state (remembered cwd, env snapshot, logs) lives under here.
+THU_MUC = STATE_DIR / 'coding-terminal'
 
-# Thời gian, giây. 180 đủ cho một lượt build hay test thường; quá 600 thì không ai nên ngồi
-# chờ trong một lượt chat: lệnh tự chuyển sang chạy nền và model xem log sau.
-TIMEOUT_MAC_DINH = 180
-TIEN_CANH_TOI_DA = 600
+# Seconds. Three minutes covers an ordinary build or test run. Past ten minutes nobody should be
+# kept waiting inside one chat turn, so such a request is moved to the background instead.
+DEFAULT_TIMEOUT = 180
+FOREGROUND_LIMIT = 600
 
-# Output đưa model đọc: 50.000 ký tự, 40% đầu và 60% đuôi (lỗi thật gần như luôn ở đuôi).
+# What the model gets to read: at most 50k characters, split 40% head and 60% tail because the
+# real error is almost always near the end.
 OUTPUT_TOI_DA = 50_000
-TY_LE_DAU = 0.4
-# Bản đầy đủ ghi ra file, có trần để một `yes` chạy quên không lấp đầy ổ đĩa.
-FILE_DAY_DU_TOI_DA = 5_000_000
-GIU_FILE_GIAY = 7 * 86400
+HEAD_SHARE = 0.4
+# The untrimmed copy on disk is capped too, so a forgotten `yes` cannot fill the disk.
+FULL_LOG_CAP = 5_000_000
+LOG_KEEP_SECONDS = 7 * 86400
+SCRIPT_KEEP_SECONDS = 86400
+TAIL_KEEP_BYTES = 65_536
 
-# Chạy nền.
+# Background processes.
 NEN_MOI_PHIEN = 16
-NEN_TOAN_HE = 64
-DON_SAU_GIAY = 30 * 60
-LOG_DONG_MAC_DINH = 200
-CHO_TOI_DA = 600
+MACHINE_JOB_CAP = 64
+FINISHED_JOB_TTL = 30 * 60
+DEFAULT_LOG_LINES = 200
+MAX_WAIT_SECONDS = 600
 
-# ---------------------------------------------------------------------------------------
-# Môi trường lệnh
-# ---------------------------------------------------------------------------------------
-# Danh sách TRẮNG, không thừa kế env máy chủ: env đó chứa API key trong .env. Rộng hơn bản của
-# run_command một chút vì đây là terminal để lập trình (công cụ cần biết người dùng, múi giờ,
-# thư mục cài Go/Java/nvm).
-_ENV_TRANG = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME", "SHELL",
-              "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE",
-              "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "WINDIR", "JAVA_HOME", "GOPATH",
-              "GOROOT", "NVM_DIR", "PYENV_ROOT", "CARGO_HOME", "RUSTUP_HOME")
-# Lọc thêm theo tên, phòng khi ai đó đặt một biến trắng trùng tên lạ.
-_TEN_BI_MAT = re.compile(r"(KEY|TOKEN|SECRET|PASSW|CREDENTIAL|COOKIE|PRIVATE)", re.I)
+EMPTY_COMMAND = 'ERROR: lệnh rỗng.'
+NO_ROOTS = 'ERROR: phiên này chưa gắn thư mục làm việc nào.'
+
+
+# --------------------------------------------------------------------------------------------
+# Child environment
+# --------------------------------------------------------------------------------------------
+# Built up from nothing: the server's own env carries the API keys from .env. A little wider than
+# run_command's list because programming tools want the user, the time zone and the install
+# folders of Go, Java, nvm and friends.
+_PASSTHROUGH_VARS = frozenset(
+    'PATH HOME LANG LC_ALL LC_CTYPE TZ USER LOGNAME SHELL TMPDIR TEMP TMP SYSTEMROOT COMSPEC '
+    'PATHEXT USERPROFILE APPDATA LOCALAPPDATA PROGRAMFILES WINDIR JAVA_HOME GOPATH GOROOT '
+    'NVM_DIR PYENV_ROOT CARGO_HOME RUSTUP_HOME'.split()
+)
+# Second filter by name, in case an allowed variable was somehow given a secret-looking value.
+_SECRET_NAME = re.compile(r'(KEY|TOKEN|SECRET|PASSW|CREDENTIAL|COOKIE|PRIVATE)', re.I)
+# Output is for a model: no colours, no pager, and never a password prompt (a git command waiting
+# for a password just hangs until the timeout).
+_QUIET_TERMINAL = {
+    'TERM': 'dumb',
+    'PAGER': 'cat',
+    'GIT_PAGER': 'cat',
+    'NO_COLOR': '1',
+    'GIT_TERMINAL_PROMPT': '0',
+    'PYTHONUNBUFFERED': '1',
+    'NAOTA_TERMINAL': '1',
+}
 
 
 def env_sach() -> Dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k in _ENV_TRANG and not _TEN_BI_MAT.search(k)}
-    env.setdefault("PATH", os.defpath)
-    if POSIX:
-        env.setdefault("HOME", str(Path.home()))
-    # Không màu, không trình phân trang, không hỏi mật khẩu: output là để model đọc, và một lệnh
-    # đứng chờ nhập mật khẩu git là một lệnh treo tới hết giờ.
-    env.update({"TERM": "dumb", "PAGER": "cat", "GIT_PAGER": "cat", "NO_COLOR": "1",
-                "GIT_TERMINAL_PROMPT": "0", "PYTHONUNBUFFERED": "1", "NAOTA_TERMINAL": "1"})
-    return env
+    """The environment every command runs with: allowlisted, secret-free, non-interactive."""
+    result = {}
+    for name, value in os.environ.items():
+        if name in _PASSTHROUGH_VARS and _SECRET_NAME.search(name) is None:
+            result[name] = value
+    if 'PATH' not in result:
+        result['PATH'] = os.defpath
+    if POSIX and 'HOME' not in result:
+        result['HOME'] = str(Path.home())
+    result.update(_QUIET_TERMINAL)
+    return result
 
 
-# ---------------------------------------------------------------------------------------
-# Rào cứng
-# ---------------------------------------------------------------------------------------
-_RAO_CUNG_PROG = {"sudo", "su", "doas", "shutdown", "reboot", "halt", "poweroff"}
-_VO_BOC = {"env", "exec", "nohup", "time", "command", "builtin", "nice", "ionice", "timeout",
-           "xargs", "setsid", "stdbuf", "watch", "strace"}
-_SHELL = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
-_THU_MUC_HE_THONG = {"/", "/*", "~", "~/", "~/*", "$HOME", "${HOME}", "$HOME/*", "${HOME}/*",
-                     "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc",
-                     "/root", "/sbin", "/srv", "/sys", "/usr", "/var", "/usr/local", "/usr/bin",
-                     "/usr/lib", "/var/lib", "/mnt", "/media", "/System", "/Users", "/Library",
-                     "/Applications", "C:\\", "C:/", "C:\\Windows", "C:/Windows"}
-_FORK_BOMB = re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:")
-_O_DIA_THO = r"/dev/(sd[a-z]|hd[a-z]|nvme\d|vd[a-z]|xvd[a-z]|mmcblk\d|disk\d|rdisk\d)"
-_DD_O_DIA = re.compile(r"\bdd\b[^\n]*\bof=" + _O_DIA_THO)
-_GHI_O_DIA = re.compile(r">\s*" + _O_DIA_THO)
+# --------------------------------------------------------------------------------------------
+# Hard stop for machine-wrecking commands
+# --------------------------------------------------------------------------------------------
+_ALWAYS_REFUSED = frozenset({'sudo', 'su', 'doas', 'shutdown', 'reboot', 'halt', 'poweroff'})
+# Programs that only run another program; looked through to find the real one.
+_WRAPPERS = frozenset(
+    {
+        'env',
+        'exec',
+        'nohup',
+        'time',
+        'command',
+        'builtin',
+        'nice',
+        'ionice',
+        'timeout',
+        'xargs',
+        'setsid',
+        'stdbuf',
+        'watch',
+        'strace',
+    }
+)
+_SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'})
+_PROTECTED_DIRS = frozenset(
+    [
+        '/',
+        '/*',
+        '~',
+        '~/',
+        '~/*',
+        '$HOME',
+        '${HOME}',
+        '$HOME/*',
+        '${HOME}/*',
+        '/bin',
+        '/boot',
+        '/dev',
+        '/etc',
+        '/home',
+        '/lib',
+        '/lib64',
+        '/opt',
+        '/proc',
+        '/root',
+        '/sbin',
+        '/srv',
+        '/sys',
+        '/usr',
+        '/var',
+        '/usr/local',
+        '/usr/bin',
+        '/usr/lib',
+        '/var/lib',
+        '/mnt',
+        '/media',
+        '/System',
+        '/Users',
+        '/Library',
+        '/Applications',
+        'C:\\',
+        'C:/',
+        'C:\\Windows',
+        'C:/Windows',
+    ]
+)
+_FORK_BOMB_RE = re.compile(r':\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:')
+_RAW_DISK = '/dev/(sd[a-z]|hd[a-z]|nvme\\d|vd[a-z]|xvd[a-z]|mmcblk\\d|disk\\d|rdisk\\d)'
+_DD_TO_DISK_RE = re.compile('\\bdd\\b[^\\n]*\\bof=' + _RAW_DISK)
+_REDIRECT_TO_DISK_RE = re.compile('>\\s*' + _RAW_DISK)
+_ASSIGNMENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
+_DURATION_RE = re.compile(r'^\d+[smhd]?$')
+_SEGMENT_BREAKS = ';&|\n()`'
+_MAX_NESTING = 4
 
 
-def _doan_lenh(cmd: str) -> List[str]:
-    """Tách thành từng đoạn lệnh tại ; & | xuống dòng ( ) ` $( NẰM NGOÀI dấu nháy.
+def _split_segments(cmd: str) -> List[str]:
+    """Cut a command line into simple commands at ; & | newline ( ) ` and $( outside quotes.
 
-    Tách thô bằng regex thì `echo "a; sudo b"` thành hai lệnh và bị chặn oan; tách theo nháy thì
-    không. `$(...)` và backtick vẫn chạy được trong nháy kép nên cũng tính là ranh giới ở đó.
+    A plain regex split would read `echo "a; sudo b"` as two commands and refuse it for nothing.
+    Command substitution still runs inside double quotes, so ` and $( count as breaks there too.
     """
-    ra, cur, i, n = [], [], 0, len(cmd)
-    nhay = ""                      # "", "'" hoặc '"'
-    while i < n:
-        c = cmd[i]
-        if c == "\\" and nhay != "'" and i + 1 < n:
-            cur.append(cmd[i:i + 2])
-            i += 2
-            continue
-        if nhay:
-            if c == nhay:
-                nhay = ""
-                cur.append(c)
-            elif nhay == '"' and (c == "`" or cmd.startswith("$(", i)):
-                ra.append("".join(cur))
-                cur = []
-                i += 2 if c == "$" else 1
-                continue
+    pieces: List[str] = []
+    current: List[str] = []
+    quote = ''
+    pos = 0
+    size = len(cmd)
+
+    def close_piece() -> None:
+        pieces.append(''.join(current))
+        current.clear()
+
+    while pos < size:
+        ch = cmd[pos]
+        step = 1
+        if ch == '\\' and quote != "'" and pos + 1 < size:
+            current.append(cmd[pos : pos + 2])
+            step = 2
+        elif quote:
+            opens_subst = quote == '"' and (ch == '`' or cmd.startswith('$(', pos))
+            if ch == quote:
+                quote = ''
+                current.append(ch)
+            elif opens_subst:
+                close_piece()
+                step = 2 if ch == '$' else 1
             else:
-                cur.append(c)
-            i += 1
-            continue
-        if c in ("'", '"'):
-            nhay = c
-            cur.append(c)
-        elif cmd.startswith("$(", i):
-            ra.append("".join(cur))
-            cur = []
-            i += 2
-            continue
-        elif c in ";&|\n()`":
-            ra.append("".join(cur))
-            cur = []
+                current.append(ch)
+        elif ch == "'" or ch == '"':
+            quote = ch
+            current.append(ch)
+        elif cmd.startswith('$(', pos):
+            close_piece()
+            step = 2
+        elif ch in _SEGMENT_BREAKS:
+            close_piece()
         else:
-            cur.append(c)
-        i += 1
-    ra.append("".join(cur))
-    return [x.strip() for x in ra if x.strip()]
+            current.append(ch)
+        pos += step
+    close_piece()
+    return [piece.strip() for piece in pieces if piece.strip()]
 
 
-def _tach_tu(doan: str) -> List[str]:
+def _words(segment: str) -> List[str]:
     try:
-        return shlex.split(doan, posix=True)
+        return shlex.split(segment, posix=True)
     except ValueError:
-        return doan.split()
+        # Unbalanced quotes: a rough split is still good enough to spot the program name.
+        return segment.split()
 
 
-def _bo_vo(toks: List[str]) -> List[str]:
-    """Bỏ phép gán biến đầu lệnh và các lệnh vỏ (env, nohup, timeout...) để thấy lệnh thật."""
-    i = 0
-    while i < len(toks):
-        t = toks[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
-            i += 1
-            continue
-        ten = os.path.basename(t)
-        if ten in _VO_BOC:
-            i += 1
-            while i < len(toks) and (toks[i].startswith("-") or re.match(r"^\d+[smhd]?$", toks[i])
-                                     or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[i])):
-                i += 1
-            continue
-        break
-    return toks[i:]
+def _is_wrapper_option(token: str) -> bool:
+    return (
+        token.startswith('-')
+        or _DURATION_RE.match(token) is not None
+        or _ASSIGNMENT_RE.match(token) is not None
+    )
 
 
-def _chuan_dich(t: str) -> str:
-    t = t.strip().strip("'\"")
-    if len(t) > 1 and t.endswith("/") and t not in ("~/",):
-        t = t.rstrip("/") or "/"
-    return t
+def _real_command(tokens: List[str]) -> List[str]:
+    """Skip leading VAR=value pairs and wrapper programs (env, nohup, timeout...)."""
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if _ASSIGNMENT_RE.match(token):
+            idx += 1
+        elif os.path.basename(token) in _WRAPPERS:
+            idx += 1
+            while idx < len(tokens) and _is_wrapper_option(tokens[idx]):
+                idx += 1
+        else:
+            break
+    return tokens[idx:]
 
 
-def _secret_hit(cmd: str) -> str:
-    """Refusal text when a command touches a secret file of Naota (secret_guard.py), at every permission level."""
+def _segment_commands(cmd: str):
+    """Yield (program basename, tokens) for every simple command found in `cmd`."""
+    for segment in _split_segments(cmd):
+        tokens = _real_command(_words(segment))
+        if tokens:
+            yield os.path.basename(tokens[0]), tokens
+
+
+def _normalize_target(token: str) -> str:
+    cleaned = token.strip().strip('\'"')
+    if len(cleaned) > 1 and cleaned.endswith('/') and cleaned != '~/':
+        cleaned = cleaned.rstrip('/') or '/'
+    return cleaned
+
+
+def _secret_refusal(cmd: str) -> str:
+    """Refusal text when the command touches one of Naota's secret files, at every level."""
     try:
         import secret_guard
+
         hit = secret_guard.check_text(cmd)
         if hit:
-            secret_guard.note_blocked("naota_terminal", hit, cmd)
-            return "ERROR: " + secret_guard.refusal(hit)
-    except Exception:  # noqa: BLE001 - the guard failing must not stop ordinary commands
+            secret_guard.note_blocked('naota_terminal', hit, cmd)
+            return 'ERROR: ' + secret_guard.refusal(hit)
+    except Exception:  # noqa: BLE001 - a broken guard must not take ordinary commands down
         pass
-    return ""
+    return ''
+
+
+def _wipes_protected_dir(args: List[str]) -> bool:
+    options = [arg for arg in args if arg.startswith('-') and arg != '--']
+    recursive = False
+    for option in options:
+        if option == '--recursive':
+            recursive = True
+        elif not option.startswith('--') and ('r' in option or 'R' in option):
+            recursive = True
+    if not recursive:
+        return False
+    return any(_normalize_target(arg) in _PROTECTED_DIRS for arg in args if not arg.startswith('-'))
+
+
+def _refusal_for(prog: str, tokens: List[str], depth: int) -> str:
+    args = tokens[1:]
+    if prog in _ALWAYS_REFUSED:
+        return f"lệnh '{prog}'"
+    if prog.startswith('mkfs'):
+        return 'định dạng ổ đĩa (mkfs)'
+    if prog in ('init', 'telinit') and args and args[0] in ('0', '6'):
+        return f"'{prog} {args[0]}' (tắt hoặc khởi động lại máy)"
+    if prog == 'systemctl' and not {'poweroff', 'reboot', 'halt', 'kexec'}.isdisjoint(args):
+        return 'tắt hoặc khởi động lại máy qua systemctl'
+    if prog in ('kill', 'pkill') and tokens[-1] == '-1':
+        return 'kill -1 (giết mọi tiến trình)'
+    if prog == 'rm' and _wipes_protected_dir(args):
+        return 'xoá đệ quy thư mục gốc, thư mục hệ thống hoặc thư mục home'
+    # Look inside `bash -c '...'` and `eval ...` for the same things.
+    inner = ''
+    if prog in _SHELLS and '-c' in args:
+        flag_at = tokens.index('-c', 1)
+        if flag_at + 1 < len(tokens):
+            inner = tokens[flag_at + 1]
+    elif prog == 'eval' and args:
+        inner = ' '.join(args)
+    if inner:
+        return kiem_rao_cung(inner, depth + 1)
+    return ''
 
 
 def kiem_rao_cung(cmd: str, sau: int = 0) -> str:
-    """Lý do chặn nếu lệnh thuộc nhóm phá CẢ MÁY, hoặc "" nếu không. Chặn ở MỌI mức quyền."""
-    if sau > 4:
-        return ""
-    s = str(cmd or "")
-    if _FORK_BOMB.search(s.replace(" ", "")) or _FORK_BOMB.search(s):
-        return "fork bomb"
-    if _DD_O_DIA.search(s) or _GHI_O_DIA.search(s):
-        return "ghi thẳng vào ổ đĩa thô"
-    for doan in _doan_lenh(s):
-        toks = _bo_vo(_tach_tu(doan))
-        if not toks:
-            continue
-        prog = os.path.basename(toks[0])
-        if prog in _RAO_CUNG_PROG:
-            return f"lệnh '{prog}'"
-        if prog.startswith("mkfs"):
-            return "định dạng ổ đĩa (mkfs)"
-        if prog in ("init", "telinit") and len(toks) > 1 and toks[1] in ("0", "6"):
-            return f"'{prog} {toks[1]}' (tắt hoặc khởi động lại máy)"
-        if prog == "systemctl" and any(t in ("poweroff", "reboot", "halt", "kexec") for t in toks[1:]):
-            return "tắt hoặc khởi động lại máy qua systemctl"
-        if prog in ("kill", "pkill") and toks[-1] == "-1":
-            return "kill -1 (giết mọi tiến trình)"
-        if prog == "rm":
-            co = [t for t in toks[1:] if t.startswith("-") and t != "--"]
-            de_quy = any(t == "--recursive" or (not t.startswith("--") and ("r" in t or "R" in t)) for t in co)
-            dich = [_chuan_dich(t) for t in toks[1:] if not t.startswith("-")]
-            if de_quy and any(d in _THU_MUC_HE_THONG for d in dich):
-                return "xoá đệ quy thư mục gốc, thư mục hệ thống hoặc thư mục home"
-        if prog in _SHELL and "-c" in toks[1:]:
-            j = toks.index("-c", 1)
-            if j + 1 < len(toks):
-                ly_do = kiem_rao_cung(toks[j + 1], sau + 1)
-                if ly_do:
-                    return ly_do
-        if prog == "eval" and len(toks) > 1:
-            ly_do = kiem_rao_cung(" ".join(toks[1:]), sau + 1)
-            if ly_do:
-                return ly_do
-    return ""
+    """Why `cmd` is refused as machine-wrecking, or "" when it is not. Applies at every level."""
+    if sau > _MAX_NESTING:
+        return ''
+    text = str(cmd or '')
+    if _FORK_BOMB_RE.search(text.replace(' ', '')) or _FORK_BOMB_RE.search(text):
+        return 'fork bomb'
+    if _DD_TO_DISK_RE.search(text) or _REDIRECT_TO_DISK_RE.search(text):
+        return 'ghi thẳng vào ổ đĩa thô'
+    for prog, tokens in _segment_commands(text):
+        reason = _refusal_for(prog, tokens, sau)
+        if reason:
+            return reason
+    return ''
 
 
-# Nguy hiểm nhưng HỢP LỆ khi lập trình. Ở mức Toàn quyền vẫn chạy, nhưng bắt buộc có mốc khôi
-# phục trước và nhật ký ghi nhãn "nguy hiểm". Học từ DANGEROUS_PATTERNS của Hermes.
-_NGUY_HIEM = [re.compile(p, re.I) for p in (
-    r"\brm\s+(-\S+\s+)*-[a-z]*r", r"\brm\s+.*--recursive",
-    r"\bgit\s+reset\s+--hard", r"\bgit\s+push\b.*(\s-f\b|--force)", r"\bgit\s+clean\s+-\S*f",
-    r"\bgit\s+(checkout|restore)\s+(--\s+)?\.(\s|$)", r"\bgit\s+branch\s+-D\b",
-    r"\bfind\b.*\s-delete\b", r"\bchmod\s+(-\S+\s+)*0?777\b", r"\bchown\s+-R\b",
-    r"\b(curl|wget)\b[^|\n]*\|\s*(ba|z|da)?sh\b",
-    r">\s*\S*\.env\b", r"\.ssh/", r"\b(drop|truncate)\s+(table|database|schema)\b",
-    r"\bdelete\s+from\s+\w+\s*;?\s*(\"|'|$)", r"\bdocker\s+(system|volume)\s+prune\b",
-)]
+# Destructive yet legitimate while programming. They still run at Full, but force a restore point
+# first and are tagged as dangerous in the audit log.
+_DANGEROUS_PATTERNS = tuple(
+    re.compile(source, re.I)
+    for source in (
+        r'\brm\s+(-\S+\s+)*-[a-z]*r',
+        r'\brm\s+.*--recursive',
+        r'\bgit\s+reset\s+--hard',
+        r'\bgit\s+push\b.*(\s-f\b|--force)',
+        r'\bgit\s+clean\s+-\S*f',
+        r'\bgit\s+(checkout|restore)\s+(--\s+)?\.(\s|$)',
+        r'\bgit\s+branch\s+-D\b',
+        r'\bfind\b.*\s-delete\b',
+        r'\bchmod\s+(-\S+\s+)*0?777\b',
+        r'\bchown\s+-R\b',
+        r'\b(curl|wget)\b[^|\n]*\|\s*(ba|z|da)?sh\b',
+        r'>\s*\S*\.env\b',
+        r'\.ssh/',
+        r'\b(drop|truncate)\s+(table|database|schema)\b',
+        r'\bdelete\s+from\s+\w+\s*;?\s*(\"|\'|$)',
+        r'\bdocker\s+(system|volume)\s+prune\b',
+    )
+)
 
 
 def la_nguy_hiem(cmd: str) -> bool:
-    return any(p.search(str(cmd or "")) for p in _NGUY_HIEM)
-
-
-# Lệnh chỉ đọc: không cần mốc khôi phục trước khi chạy. Ngắn có chủ ý; ngoài danh sách thì coi là
-# có thể thay đổi file và tạo mốc (mỗi lượt tối đa một mốc, nên thừa cũng không tốn mấy).
-_CHI_DOC = {"ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "echo", "which", "type",
-            "file", "stat", "du", "df", "tree", "diff", "env", "printenv", "date", "whoami",
-            "uname", "ps", "less", "more", "true", "id", "hostname"}
-_GIT_CHI_DOC = {"status", "log", "diff", "show", "branch", "remote", "ls-files", "rev-parse",
-                "describe", "blame", "shortlog", "grep"}
-
-
-def la_chi_doc(cmd: str) -> bool:
-    if re.search(r"(^|[^>&0-9])>(?![&>]?\s*/dev/null)", cmd):
-        return False
-    for doan in _doan_lenh(cmd):
-        toks = _bo_vo(_tach_tu(doan))
-        if not toks:
-            continue
-        prog = os.path.basename(toks[0])
-        if prog == "git":
-            sub = next((t for t in toks[1:] if not t.startswith("-")), "")
-            if sub not in _GIT_CHI_DOC or (sub == "branch" and any(t in ("-d", "-D", "-m", "-M") for t in toks)):
-                return False
-            continue
-        if prog == "find" and any(t in ("-delete", "-exec", "-execdir") for t in toks):
-            return False
-        if prog not in _CHI_DOC and prog != "find":
-            return False
-    return True
-
-
-# Lệnh không bao giờ tự thoát, hoặc tự đẩy mình xuống nền: chạy tiền cảnh là treo tới hết giờ,
-# hoặc bị giết khi lệnh tiền cảnh kết thúc. Bảo model dùng background=true.
-_CAN_CHAY_NEN = [re.compile(p, re.I) for p in (
-    r"\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|watch)\b", r"\bnext\s+(dev|start)\b",
-    r"\bvite(\s|$)(?!\s*build)", r"\buvicorn\b", r"\bgunicorn\b", r"\bflask\s+run\b",
-    r"\bmanage\.py\s+runserver\b", r"\bpython3?\s+-m\s+http\.server\b", r"\brails\s+s(erver)?\b",
-    r"\bphp\s+artisan\s+serve\b", r"\bstreamlit\s+run\b", r"\bdocker[ -]compose\s+up\b(?!.*\s-d\b)",
-    r"\bnodemon\b", r"\bjupyter\s+(notebook|lab)\b", r"\btail\s+-f\b",
-)]
-
-
-def can_chay_nen(cmd: str) -> str:
-    s = str(cmd or "").strip()
-    if re.search(r"(^|\s)(nohup|setsid|disown)(\s|$)", s) or re.search(r"[^&]&\s*$", s):
-        return ("Lệnh tự đẩy mình xuống nền (&, nohup, setsid). Ở đây tiến trình đó sẽ bị dọn khi "
-                "lệnh kết thúc và không ai thấy log. Gọi lại với background=true (bỏ & và nohup), "
-                "rồi xem log bằng naota_process.")
-    for p in _CAN_CHAY_NEN:
-        if p.search(s):
-            return ("Lệnh này chạy mãi không tự thoát (dev server, watch, tail -f). Chạy tiền cảnh là "
-                    "treo tới hết giờ. Gọi lại với background=true, rồi dùng naota_process "
-                    "action=log để xem nó in gì.")
-    return ""
-
-
-# ---------------------------------------------------------------------------------------
-# Output
-# ---------------------------------------------------------------------------------------
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]")
-
-
-def lam_sach(text: str) -> str:
-    """Bỏ mã màu, gộp dòng thanh tiến trình (\\r), che bí mật."""
-    t = _ANSI.sub("", text or "")
-    if "\r" in t:
-        t = "\n".join((x.rstrip("\r").split("\r")[-1] if "\r" in x else x) for x in t.split("\n"))
-    return secret_redact.redact_secrets(t)
-
-
-def cat_output(text: str, duong_dan_day_du: str = "") -> str:
-    if len(text) <= OUTPUT_TOI_DA:
-        return text
-    dau = int(OUTPUT_TOI_DA * TY_LE_DAU)
-    duoi = OUTPUT_TOI_DA - dau
-    goi_y = (f" Bản đầy đủ: {duong_dan_day_du} (đọc bằng naota_terminal, ví dụ "
-             f"sed -n '1,200p' hoặc grep trên file đó)." if duong_dan_day_du else "")
-    return (text[:dau] + f"\n\n… [đã cắt {len(text) - OUTPUT_TOI_DA:,} trên {len(text):,} ký tự ở "
-            f"giữa.{goi_y}] …\n\n" + text[-duoi:])
-
-
-_Y_NGHIA_MA = {126: "file không chạy được (thiếu quyền thực thi?)",
-               127: "không tìm thấy lệnh (chưa cài, hoặc sai PATH)",
-               130: "bị ngắt (Ctrl-C)", 137: "bị giết (SIGKILL, có thể hết RAM)",
-               143: "bị dừng (SIGTERM)"}
-
-
-# ---------------------------------------------------------------------------------------
-# Trạng thái phiên
-# ---------------------------------------------------------------------------------------
-def _sid_an_toan(sid: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(sid or "khong-phien"))[:80] or "khong-phien"
-
-
-def thu_muc_phien(sid: str) -> Path:
-    d = THU_MUC / _sid_an_toan(sid)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def _trong_goc(p: str, goc: List[str]) -> bool:
-    try:
-        r = Path(p).resolve()
-    except (OSError, ValueError):
-        return False
-    for g in goc:
-        try:
-            gg = Path(g).resolve()
-        except (OSError, ValueError):
-            continue
-        if r == gg or gg in r.parents:
+    text = str(cmd or '')
+    for pattern in _DANGEROUS_PATTERNS:
+        if pattern.search(text):
             return True
     return False
 
 
-def _cwd_phien(sid: str, goc: List[str]) -> Tuple[str, str]:
-    """(cwd hiện tại, câu báo nếu phải đặt lại). cwd thoát khỏi thư mục làm việc thì về gốc."""
-    f = thu_muc_phien(sid) / "cwd"
-    try:
-        cu = f.read_text(encoding="utf-8").strip()
-    except OSError:
-        cu = ""
-    if cu and Path(cu).is_dir() and _trong_goc(cu, goc):
-        return cu, ""
-    bao = (f"(Thư mục đang đứng '{cu}' nằm ngoài thư mục làm việc hoặc không còn, đã đặt lại về "
-           f"{goc[0]}.)" if cu else "")
-    if cu:
-        try:
-            f.write_text(goc[0], encoding="utf-8")      # nói một lần, không nhắc lại mỗi lệnh
-        except OSError:
-            pass
-    return goc[0], bao
+# Commands that only look. Anything not listed is assumed to write and gets a restore point first;
+# that costs little because a turn takes at most one.
+_READ_ONLY_PROGRAMS = frozenset(
+    'ls cat head tail wc grep rg pwd echo which type file stat du df tree diff env printenv '
+    'date whoami uname ps less more true id hostname find'.split()
+)
+_READ_ONLY_GIT = frozenset(
+    'status log diff show branch remote ls-files rev-parse describe blame shortlog grep'.split()
+)
+_BRANCH_EDIT_FLAGS = ('-d', '-D', '-m', '-M')
+_FIND_ACTIONS = ('-delete', '-exec', '-execdir')
+_WRITES_TO_FILE_RE = re.compile(r'(^|[^>&0-9])>(?![&>]?\s*/dev/null)')
 
 
-def _don_file_cu(d: Path) -> None:
-    moc = time.time() - GIU_FILE_GIAY
-    # Kịch bản của lệnh nền không xoá ngay được (bash đọc kịch bản dần dần trong lúc chạy), nên
-    # dọn ở đây sau một ngày.
-    moc_kb = time.time() - 86400
-    for f in list(d.glob("*.log")) + list(d.glob("cmd-*.sh")):
-        try:
-            if f.stat().st_mtime < (moc if f.suffix == ".log" else moc_kb):
-                f.unlink()
-        except OSError:
-            pass
-
-
-def _doc_ong(ong, f_day_du, gioi_han: int, duoi: List[bytes]) -> int:
-    """Đọc hết ống vào file (tới `gioi_han` byte), giữ thêm đuôi 64 KB trong `duoi`. Trả số byte."""
-    tong = 0
-    DUOI_MAX = 65_536
-    while True:
-        chunk = ong.read(65_536)
-        if not chunk:
+def _git_only_reads(tokens: List[str]) -> bool:
+    subcommand = ''
+    for token in tokens[1:]:
+        if not token.startswith('-'):
+            subcommand = token
             break
-        if tong < gioi_han:
-            f_day_du.write(chunk[:gioi_han - tong])
-        tong += len(chunk)
-        duoi.append(chunk)
-        while sum(len(x) for x in duoi) > DUOI_MAX * 2 and len(duoi) > 1:
-            duoi.pop(0)
-    return tong
+    if subcommand not in _READ_ONLY_GIT:
+        return False
+    return not (subcommand == 'branch' and any(t in _BRANCH_EDIT_FLAGS for t in tokens))
+
+
+def la_chi_doc(cmd: str) -> bool:
+    if _WRITES_TO_FILE_RE.search(cmd):
+        return False
+    for prog, tokens in _segment_commands(cmd):
+        if prog == 'git':
+            if not _git_only_reads(tokens):
+                return False
+        elif prog not in _READ_ONLY_PROGRAMS:
+            return False
+        elif prog == 'find' and any(t in _FIND_ACTIONS for t in tokens):
+            return False
+    return True
+
+
+# Commands that never exit on their own, or push themselves into the background. In the
+# foreground they hang until the timeout or die with the shell, so the model is sent to
+# background=true instead.
+_LONG_RUNNING_PATTERNS = tuple(
+    re.compile(source, re.I)
+    for source in (
+        r'\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|watch)\b',
+        r'\bnext\s+(dev|start)\b',
+        r'\bvite(\s|$)(?!\s*build)',
+        r'\buvicorn\b',
+        r'\bgunicorn\b',
+        r'\bflask\s+run\b',
+        r'\bmanage\.py\s+runserver\b',
+        r'\bpython3?\s+-m\s+http\.server\b',
+        r'\brails\s+s(erver)?\b',
+        r'\bphp\s+artisan\s+serve\b',
+        r'\bstreamlit\s+run\b',
+        r'\bdocker[ -]compose\s+up\b(?!.*\s-d\b)',
+        r'\bnodemon\b',
+        r'\bjupyter\s+(notebook|lab)\b',
+        r'\btail\s+-f\b',
+    )
+)
+_SELF_BACKGROUND_RE = re.compile(r'(^|\s)(nohup|setsid|disown)(\s|$)')
+_TRAILING_AMP_RE = re.compile(r'[^&]&\s*$')
+_SELF_BACKGROUND_HINT = (
+    'Lệnh tự đẩy mình xuống nền (&, nohup, setsid). Ở đây tiến trình đó sẽ bị dọn khi lệnh kết '
+    'thúc và không ai thấy log. Gọi lại với background=true (bỏ & và nohup), rồi xem log bằng '
+    'naota_process.'
+)
+_NEVER_EXITS_HINT = (
+    'Lệnh này chạy mãi không tự thoát (dev server, watch, tail -f). Chạy tiền cảnh là treo tới '
+    'hết giờ. Gọi lại với background=true, rồi dùng naota_process action=log để xem nó in gì.'
+)
+
+
+def can_chay_nen(cmd: str) -> str:
+    text = str(cmd or '').strip()
+    if _SELF_BACKGROUND_RE.search(text) or _TRAILING_AMP_RE.search(text):
+        return _SELF_BACKGROUND_HINT
+    if any(pattern.search(text) for pattern in _LONG_RUNNING_PATTERNS):
+        return _NEVER_EXITS_HINT
+    return ''
+
+
+# --------------------------------------------------------------------------------------------
+# Output shaping
+# --------------------------------------------------------------------------------------------
+_ESCAPE_SEQ_RE = re.compile(
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]'
+)
+
+
+def _last_redraw(line: str) -> str:
+    """A progress bar rewrites its line with \\r; keep only what was drawn last."""
+    if '\r' not in line:
+        return line
+    return line.rstrip('\r').split('\r')[-1]
+
+
+def lam_sach(text: str) -> str:
+    """Drop terminal escape codes, collapse \\r redraws, then mask secrets."""
+    plain = _ESCAPE_SEQ_RE.sub('', text or '')
+    if '\r' in plain:
+        plain = '\n'.join(_last_redraw(line) for line in plain.split('\n'))
+    return secret_redact.redact_secrets(plain)
+
+
+def cat_output(text: str, full_path: str = '') -> str:
+    """Trim `text` to OUTPUT_TOI_DA characters, keeping its head and its tail."""
+    total = len(text)
+    if total <= OUTPUT_TOI_DA:
+        return text
+    head_len = int(OUTPUT_TOI_DA * HEAD_SHARE)
+    tail_len = OUTPUT_TOI_DA - head_len
+    hint = ''
+    if full_path:
+        hint = (
+            f' Bản đầy đủ: {full_path} (đọc bằng naota_terminal, ví dụ '
+            f"sed -n '1,200p' hoặc grep trên file đó)."
+        )
+    marker = f'\n\n… [đã cắt {total - OUTPUT_TOI_DA:,} trên {total:,} ký tự ở giữa.{hint}] …\n\n'
+    return text[:head_len] + marker + text[-tail_len:]
+
+
+_EXIT_MEANINGS = {
+    126: 'file không chạy được (thiếu quyền thực thi?)',
+    127: 'không tìm thấy lệnh (chưa cài, hoặc sai PATH)',
+    130: 'bị ngắt (Ctrl-C)',
+    137: 'bị giết (SIGKILL, có thể hết RAM)',
+    143: 'bị dừng (SIGTERM)',
+}
+
+
+# --------------------------------------------------------------------------------------------
+# Session state on disk
+# --------------------------------------------------------------------------------------------
+def _safe_sid(sid: str) -> str:
+    fallback = 'khong-phien'
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', str(sid or fallback))[:80] or fallback
+
+
+def thu_muc_phien(sid: str) -> Path:
+    folder = THU_MUC / _safe_sid(sid)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _inside_roots(path: str, roots: List[str]) -> bool:
+    try:
+        target = Path(path).resolve()
+    except (OSError, ValueError):
+        return False
+    for root in roots:
+        try:
+            base = Path(root).resolve()
+        except (OSError, ValueError):
+            continue
+        if target == base or base in target.parents:
+            return True
+    return False
+
+
+def _session_cwd(sid: str, roots: List[str]) -> Tuple[str, str]:
+    """The remembered cwd plus a notice when it had to be reset to the main root.
+
+    A cwd that wandered outside the session's folders, or that no longer exists, goes back to
+    roots[0]; the reset is written down so the notice appears once, not on every command.
+    """
+    cwd_file = thu_muc_phien(sid) / 'cwd'
+    try:
+        saved = cwd_file.read_text(encoding='utf-8').strip()
+    except OSError:
+        saved = ''
+    if not saved:
+        return roots[0], ''
+    if Path(saved).is_dir() and _inside_roots(saved, roots):
+        return saved, ''
+    try:
+        cwd_file.write_text(roots[0], encoding='utf-8')
+    except OSError:
+        pass
+    notice = (
+        f"(Thư mục đang đứng '{saved}' nằm ngoài thư mục làm việc hoặc không còn, đã đặt lại về "
+        f'{roots[0]}.)'
+    )
+    return roots[0], notice
+
+
+def _prune_old_files(folder: Path) -> None:
+    now = time.time()
+    # Background scripts cannot be removed right away (bash keeps reading the file while it runs),
+    # so they are swept here once they are a day old.
+    for path in [*folder.glob('*.log'), *folder.glob('cmd-*.sh')]:
+        keep_for = LOG_KEEP_SECONDS if path.suffix == '.log' else SCRIPT_KEEP_SECONDS
+        try:
+            if path.stat().st_mtime < now - keep_for:
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _drain_pipe(pipe, sink, cap: int, tail: List[bytes]) -> int:
+    """Copy `pipe` into `sink` up to `cap` bytes, keep roughly the last 64 KB in `tail`.
+
+    Returns how many bytes the pipe produced in total.
+    """
+    seen = 0
+    while True:
+        block = pipe.read(TAIL_KEEP_BYTES)
+        if not block:
+            return seen
+        room = cap - seen
+        if room > 0:
+            sink.write(block[:room])
+        seen += len(block)
+        tail.append(block)
+        while len(tail) > 1 and sum(map(len, tail)) > 2 * TAIL_KEEP_BYTES:
+            del tail[0]
 
 
 def _git_bash() -> Optional[str]:
-    if POSIX:
-        return shutil.which("bash")
+    return shutil.which('bash') if POSIX else None
+
+
+def _find_powershell() -> Optional[str]:
+    for name in ('pwsh', 'powershell'):
+        found = shutil.which(name)
+        if found:
+            return found
     return None
 
 
-def _powershell() -> Optional[str]:
-    return shutil.which("pwsh") or shutil.which("powershell")
+def _creation_flags() -> int:
+    """Windows: no console flash and a process group of its own, so the whole tree can be stopped.
+
+    POSIX uses start_new_session for that and needs no flag.
+    """
+    own_group = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    return 0 if POSIX else own_group | winproc.no_window()
 
 
-def _co_tao_tien_trinh() -> int:
-    """Cờ tạo tiến trình: trên Windows không nháy cửa sổ console và mở nhóm riêng (để dừng được
-    cả cây). POSIX dùng start_new_session thay cho nhóm, cờ này là 0."""
-    if POSIX:
-        return 0
-    return winproc.no_window() | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-
-
-def _dung_nhom(p: subprocess.Popen) -> None:
-    """Dừng cả nhóm tiến trình: TERM, đợi 3 giây, rồi KILL."""
+def _signal_group(pid: int, sig) -> bool:
+    """Send `sig` to the process group; False when the group is already gone."""
     try:
-        if POSIX:
-            try:
-                os.killpg(p.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                return
-            try:
-                p.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        else:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
-                           creationflags=winproc.no_window())
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _stop_group(proc: subprocess.Popen) -> None:
+    """Stop the whole process group: TERM, three seconds of grace, then KILL."""
+    try:
+        if not POSIX:
+            subprocess.run(
+                ['taskkill', '/T', '/F', '/PID', str(proc.pid)],
+                capture_output=True,
+                creationflags=winproc.no_window(),
+            )
+            return
+        if not _signal_group(proc.pid, signal.SIGTERM):
+            return
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc.pid, signal.SIGKILL)
     except Exception:
         try:
-            p.kill()
+            proc.kill()
         except Exception:
             pass
 
 
-def _kich_ban_posix(command: str, sid: str, cwd: str, goc0: str, ghi_trang_thai: bool) -> Path:
-    d = thu_muc_phien(sid)
-    snap = d / "env.sh"
-    q = shlex.quote
-    dong = []
-    if snap.is_file():
-        dong.append(f"source {q(str(snap))} >/dev/null 2>&1")
-    dong.append(f"cd -- {q(cwd)} 2>/dev/null || cd -- {q(goc0)}")
-    dong.append(command)
-    if ghi_trang_thai:
-        dong += ["__naota_rc=$?",
-                 f"pwd -P > {q(str(d / 'cwd'))} 2>/dev/null",
-                 f"export -p > {q(str(d / 'env.sh.tmp'))} 2>/dev/null && "
-                 f"mv -f {q(str(d / 'env.sh.tmp'))} {q(str(snap))}",
-                 "exit $__naota_rc"]
-    f = d / f"cmd-{uuid.uuid4().hex[:8]}.sh"
-    f.write_text("\n".join(dong) + "\n", encoding="utf-8")
-    return f
+def _write_posix_script(command: str, sid: str, cwd: str, main_root: str, save_state: bool) -> Path:
+    """Write the bash script for one command; optionally have it save cwd and exports after."""
+    folder = thu_muc_phien(sid)
+    snapshot = folder / 'env.sh'
+    quoted = shlex.quote
+    snapshot_tmp = quoted(str(folder / 'env.sh.tmp'))
+    body: List[str] = []
+    if snapshot.is_file():
+        body.append(f'source {quoted(str(snapshot))} >/dev/null 2>&1')
+    body.append(f'cd -- {quoted(cwd)} 2>/dev/null || cd -- {quoted(main_root)}')
+    body.append(command)
+    if save_state:
+        body.extend(
+            [
+                '__naota_rc=$?',
+                f'pwd -P > {quoted(str(folder / "cwd"))} 2>/dev/null',
+                f'export -p > {snapshot_tmp} 2>/dev/null && mv -f {snapshot_tmp} '
+                f'{quoted(str(snapshot))}',
+                'exit $__naota_rc',
+            ]
+        )
+    script = folder / f'cmd-{uuid.uuid4().hex[:8]}.sh'
+    script.write_text('\n'.join(body) + '\n', encoding='utf-8')
+    return script
 
 
-def _argv(command: str, sid: str, cwd: str, goc0: str, ghi_trang_thai: bool) -> Tuple[List[str], Optional[Path], str]:
-    """(argv, file kịch bản cần xoá sau, lỗi). Bash trên POSIX, PowerShell trên Windows."""
+def _ps_quote(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _build_argv(
+    command: str, sid: str, cwd: str, main_root: str, save_state: bool
+) -> Tuple[List[str], Optional[Path], str]:
+    """(argv, script file to delete afterwards, error). Bash on POSIX, PowerShell on Windows."""
     bash = _git_bash()
     if bash:
-        f = _kich_ban_posix(command, sid, cwd, goc0, ghi_trang_thai)
-        return [bash, "--noprofile", "--norc", str(f)], f, ""
-    ps = _powershell()
-    if ps:
-        d = thu_muc_phien(sid)
-        q = lambda s: "'" + str(s).replace("'", "''") + "'"
-        kb = f"Set-Location -LiteralPath {q(cwd)}\n{command}\n"
-        if ghi_trang_thai:
-            kb += (f"$__c = $LASTEXITCODE\n(Get-Location).Path | Out-File -Encoding utf8 -LiteralPath "
-                   f"{q(d / 'cwd')}\nexit $__c\n")
-        return [ps, "-NoProfile", "-NonInteractive", "-Command", kb], None, ""
-    return [], None, ("Máy này không có bash lẫn PowerShell nên không có terminal. Dùng "
-                      "naota_run_command (chạy một chương trình, không qua shell).")
+        script = _write_posix_script(command, sid, cwd, main_root, save_state)
+        return [bash, '--noprofile', '--norc', str(script)], script, ''
+    powershell = _find_powershell()
+    if not powershell:
+        return (
+            [],
+            None,
+            'Máy này không có bash lẫn PowerShell nên không có terminal. Dùng '
+            'naota_run_command (chạy một chương trình, không qua shell).',
+        )
+    source = f'Set-Location -LiteralPath {_ps_quote(cwd)}\n{command}\n'
+    if save_state:
+        cwd_file = _ps_quote(thu_muc_phien(sid) / 'cwd')
+        source += (
+            '$__c = $LASTEXITCODE\n'
+            f'(Get-Location).Path | Out-File -Encoding utf8 -LiteralPath {cwd_file}\n'
+            'exit $__c\n'
+        )
+    return [powershell, '-NoProfile', '-NonInteractive', '-Command', source], None, ''
 
 
-# ---------------------------------------------------------------------------------------
-# Chạy tiền cảnh
-# ---------------------------------------------------------------------------------------
-def chay(command: str, sid: str, goc: List[str], timeout: Optional[float] = None,
-         workdir: str = "", brain_root: str = "", chat_id: str = "") -> str:
-    """Chạy một lệnh. Trả chữ cho model đọc, không ném. `goc`: các thư mục làm việc của phiên,
-    đã resolve, thư mục chính đứng đầu."""
-    cmd = str(command or "").strip()
-    if not cmd:
-        return "ERROR: lệnh rỗng."
-    if not goc:
-        return "ERROR: phiên này chưa gắn thư mục làm việc nào."
-    bi_mat = _secret_hit(cmd)
-    if bi_mat:
-        return bi_mat
-    ly_do = kiem_rao_cung(cmd)
-    if ly_do:
-        return (f"ERROR: chặn cứng: {ly_do}. Naota không cho model chạy lệnh có thể phá cả máy, ở "
-                f"mọi mức quyền. Cần thật thì chủ máy tự chạy trong tab Terminal.")
-    nen = can_chay_nen(cmd)
-    if nen:
-        return f"ERROR: {nen}"
+def _resolve_workdir(workdir: str, cwd: str, roots: List[str]) -> Tuple[Optional[str], str]:
+    """(resolved folder or None, the cleaned text the caller gave)."""
+    wanted = str(workdir).strip()
+    candidate = Path(wanted)
+    if not candidate.is_absolute():
+        candidate = Path(cwd) / wanted
+    if _inside_roots(str(candidate), roots) and candidate.is_dir():
+        return str(candidate.resolve()), wanted
+    return None, wanted
+
+
+def _parse_float(value, fallback: float) -> float:
     try:
-        tran = float(timeout) if timeout else TIMEOUT_MAC_DINH
+        return float(value) if value else fallback
     except (TypeError, ValueError):
-        tran = TIMEOUT_MAC_DINH
-    tran = max(1.0, tran)
-    if tran > TIEN_CANH_TOI_DA:
-        kq = chay_nen(cmd, sid, goc, workdir=workdir, brain_root=brain_root, chat_id=chat_id)
-        return (f"Xin chờ {int(tran)} giây là quá {TIEN_CANH_TOI_DA} giây cho một lệnh tiền cảnh, nên "
-                f"đã chuyển sang chạy nền.\n{kq}")
+        return fallback
 
-    cwd, bao = _cwd_phien(sid, goc)
-    rieng = False
-    if str(workdir or "").strip():
-        w = str(workdir).strip()
-        wp = Path(w) if Path(w).is_absolute() else Path(cwd) / w
-        if not _trong_goc(str(wp), goc) or not wp.is_dir():
-            return (f"ERROR: workdir '{w}' không phải thư mục nằm trong thư mục làm việc của phiên "
-                    f"({', '.join(goc)}).")
-        cwd, rieng = str(wp.resolve()), True
 
-    d = thu_muc_phien(sid)
-    _don_file_cu(d)
-    # workdir chỉ cho lệnh này: không ghi đè cwd đã nhớ của phiên.
-    argv, kb, loi = _argv(cmd, sid, cwd, goc[0], ghi_trang_thai=not rieng)
-    if loi:
-        return f"ERROR: {loi}"
-    duong_day_du = d / f"out-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}.log"
-    cwd_truoc = cwd
-    t0 = time.time()
-    het_gio = False
-    duoi: List[bytes] = []
+def _parse_int(value, fallback: int) -> int:
     try:
-        with open(duong_day_du, "wb") as f_day_du:
-            p = subprocess.Popen(argv, cwd=cwd, env=env_sach(), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 start_new_session=POSIX, creationflags=_co_tao_tien_trinh())
-            dem = [0]
-            th = threading.Thread(target=lambda: dem.__setitem__(0, _doc_ong(p.stdout, f_day_du,
-                                                                              FILE_DAY_DU_TOI_DA, duoi)),
-                                  daemon=True)
-            th.start()
-            try:
-                p.wait(timeout=tran)
-            except subprocess.TimeoutExpired:
-                het_gio = True
-                _dung_nhom(p)
-            th.join(timeout=5)
-            rc = p.returncode if p.returncode is not None else -1
-            tong_byte = dem[0]
-    except FileNotFoundError as e:
-        return f"ERROR: không chạy được shell: {e}"
-    except OSError as e:
-        return f"ERROR: không chạy được: {type(e).__name__}: {e}"
-    finally:
-        if kb is not None:
-            try:
-                kb.unlink()
-            except OSError:
-                pass
-    giay = time.time() - t0
+        return int(value or fallback)
+    except (TypeError, ValueError):
+        return fallback
 
+
+def _screen(command, roots: List[str], foreground: bool) -> Tuple[str, str]:
+    """Checks shared by both run modes: (cleaned command, refusal text or "")."""
+    text = str(command or '').strip()
+    if not text:
+        return text, EMPTY_COMMAND
+    if not roots:
+        return text, NO_ROOTS
+    blocked = _secret_refusal(text) or kiem_rao_cung(text)
+    if blocked.startswith('ERROR: '):
+        return text, blocked
+    if blocked:
+        return text, _hard_refusal_text(blocked, foreground)
+    return text, ''
+
+
+def _hard_refusal_text(reason: str, foreground: bool) -> str:
+    text = (
+        f'ERROR: chặn cứng: {reason}. Naota không cho model chạy lệnh có thể phá cả máy, ở '
+        'mọi mức quyền.'
+    )
+    if foreground:
+        text += ' Cần thật thì chủ máy tự chạy trong tab Terminal.'
+    return text
+
+
+def _decode_clean(raw: bytes) -> str:
+    return lam_sach(raw.decode('utf-8', errors='replace'))
+
+
+def _discard(path: Optional[Path]) -> None:
+    if path is None:
+        return
     try:
-        raw = duong_day_du.read_bytes()
+        path.unlink()
     except OSError:
-        raw = b""
-    if tong_byte > FILE_DAY_DU_TOI_DA:
-        raw += (f"\n… [output dài {tong_byte:,} byte, file chỉ giữ {FILE_DAY_DU_TOI_DA:,} byte đầu; "
-                f"đuôi bên dưới]\n").encode() + b"".join(duoi)[-65_536:]
-    text = lam_sach(raw.decode("utf-8", errors="replace"))
-    if len(text) <= OUTPUT_TOI_DA:
+        pass
+
+
+# --------------------------------------------------------------------------------------------
+# Foreground run
+# --------------------------------------------------------------------------------------------
+def _run_and_capture(argv, cwd, log_path, limit):
+    """Run argv, stream its output to `log_path`. Returns (exit code, bytes seen, tail, timed out)."""
+    tail: List[bytes] = []
+    produced = [0]
+    timed_out = False
+    with open(log_path, 'wb') as sink:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env_sach(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=POSIX,
+            creationflags=_creation_flags(),
+        )
+
+        def pump() -> None:
+            produced[0] = _drain_pipe(proc.stdout, sink, FULL_LOG_CAP, tail)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
         try:
-            duong_day_du.unlink()
+            proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _stop_group(proc)
+        reader.join(timeout=5)
+        code = -1 if proc.returncode is None else proc.returncode
+    return code, produced[0], tail, timed_out
+
+
+def _readable_output(log_path: Path, produced: int, tail: List[bytes]) -> str:
+    """Output the model reads; the full copy stays on disk only when it had to be trimmed."""
+    try:
+        raw = log_path.read_bytes()
+    except OSError:
+        raw = b''
+    if produced > FULL_LOG_CAP:
+        note = (
+            f'\n… [output dài {produced:,} byte, file chỉ giữ {FULL_LOG_CAP:,} byte đầu; '
+            'đuôi bên dưới]\n'
+        )
+        raw += note.encode() + b''.join(tail)[-TAIL_KEEP_BYTES:]
+    text = _decode_clean(raw)
+    if len(text) > OUTPUT_TOI_DA:
+        try:
+            log_path.write_text(text, encoding='utf-8')
         except OSError:
             pass
-        than = text
-    else:
-        try:
-            duong_day_du.write_text(text, encoding="utf-8")
-        except OSError:
-            pass
-        than = cat_output(text, str(duong_day_du))
-
-    dau = [f"exit={rc} ({giay:.1f}s)"]
-    if het_gio:
-        dau.append(f"HẾT GIỜ: lệnh chạy quá {int(tran)} giây nên đã bị dừng. Lệnh dài thì chạy nền "
-                   f"(background=true) rồi xem log bằng naota_process.")
-    if bao:
-        dau.append(bao)
-    if not rieng:
-        cwd_sau, bao_sau = _cwd_phien(sid, goc)
-        if bao_sau:
-            dau.append(bao_sau)
-        elif cwd_sau != cwd_truoc:
-            dau.append(f"cwd: {cwd_sau}")
-    y = _Y_NGHIA_MA.get(rc)
-    if y and not het_gio:
-        dau.append(f"(mã {rc}: {y})")
-    return "\n".join(dau) + "\n" + (than.rstrip() if than.strip() else "(không có output)")
+        return cat_output(text, str(log_path))
+    _discard(log_path)
+    return text
 
 
-# ---------------------------------------------------------------------------------------
-# Chạy nền
-# ---------------------------------------------------------------------------------------
-class TienTrinh:
-    def __init__(self, sid: str, command: str, cwd: str, p: subprocess.Popen, log: Path,
-                 job_id: str = ""):
-        self.id = "proc_" + uuid.uuid4().hex[:12]
-        self.sid = sid
-        self.command = command
-        self.cwd = cwd
-        self.p = p
-        self.log = log
-        self.bat_dau = time.time()
-        self.ket_thuc: Optional[float] = None
-        self.rc: Optional[int] = None
-        self.job_id = job_id          # mã việc bên tien_trinh_nen (để báo khi xong)
-        self.bi_dung = False
+def chay(
+    command: str,
+    sid: str,
+    roots: List[str],
+    timeout: Optional[float] = None,
+    workdir: str = '',
+    brain_root: str = '',
+    chat_id: str = '',
+) -> str:
+    """Run one command and return the text the model reads; never raises.
 
-    def cap_nhat(self) -> None:
-        if self.rc is None:
-            rc = self.p.poll()
-            if rc is not None:
-                self.rc = rc
-                self.ket_thuc = time.time()
+    `roots` are the session's resolved working folders, the main one first.
+    """
+    cmd, problem = _screen(command, roots, foreground=True)
+    if problem:
+        return problem
+    background_hint = can_chay_nen(cmd)
+    if background_hint:
+        return 'ERROR: ' + background_hint
+    limit = max(1.0, _parse_float(timeout, DEFAULT_TIMEOUT))
+    if limit > FOREGROUND_LIMIT:
+        started = chay_nen(cmd, sid, roots, workdir=workdir, brain_root=brain_root, chat_id=chat_id)
+        return (
+            f'Xin chờ {int(limit)} giây là quá {FOREGROUND_LIMIT} giây cho một lệnh tiền cảnh, nên '
+            f'đã chuyển sang chạy nền.\n{started}'
+        )
+
+    cwd, reset_notice = _session_cwd(sid, roots)
+    # A workdir applies to this one command and must not overwrite the session's remembered cwd.
+    one_off = bool(str(workdir or '').strip())
+    if one_off:
+        resolved, wanted = _resolve_workdir(workdir, cwd, roots)
+        if resolved is None:
+            return (
+                f"ERROR: workdir '{wanted}' không phải thư mục nằm trong thư mục làm việc của "
+                f'phiên ({", ".join(roots)}).'
+            )
+        cwd = resolved
+
+    folder = thu_muc_phien(sid)
+    _prune_old_files(folder)
+    argv, script, error = _build_argv(cmd, sid, cwd, roots[0], save_state=not one_off)
+    if error:
+        return 'ERROR: ' + error
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    log_path = folder / f'out-{stamp}-{uuid.uuid4().hex[:6]}.log'
+    began = time.time()
+    try:
+        code, produced, tail, timed_out = _run_and_capture(argv, cwd, log_path, limit)
+    except FileNotFoundError as exc:
+        return f'ERROR: không chạy được shell: {exc}'
+    except OSError as exc:
+        return f'ERROR: không chạy được: {type(exc).__name__}: {exc}'
+    finally:
+        _discard(script)
+    elapsed = time.time() - began
+    body = _readable_output(log_path, produced, tail)
+
+    header = [f'exit={code} ({elapsed:.1f}s)']
+    if timed_out:
+        header.append(
+            f'HẾT GIỜ: lệnh chạy quá {int(limit)} giây nên đã bị dừng. Lệnh dài thì chạy nền '
+            '(background=true) rồi xem log bằng naota_process.'
+        )
+    if reset_notice:
+        header.append(reset_notice)
+    if not one_off:
+        cwd_after, notice_after = _session_cwd(sid, roots)
+        if notice_after:
+            header.append(notice_after)
+        elif cwd_after != cwd:
+            header.append(f'cwd: {cwd_after}')
+    meaning = _EXIT_MEANINGS.get(code)
+    if meaning and not timed_out:
+        header.append(f'(mã {code}: {meaning})')
+    shown = body.rstrip() if body.strip() else '(không có output)'
+    return '\n'.join(header) + '\n' + shown
+
+
+# --------------------------------------------------------------------------------------------
+# Background jobs
+# --------------------------------------------------------------------------------------------
+def _new_job_id() -> str:
+    return f'proc_{uuid.uuid4().hex[:12]}'
+
+
+@dataclass(eq=False)
+class BackgroundJob:
+    """One background command of one session. `p` is the Popen of its process group."""
+
+    sid: str
+    command: str
+    cwd: str
+    p: subprocess.Popen
+    log: Path
+    # Handle of the tien_trinh_nen watcher that reports the end to the chat, if any.
+    job_id: str = ''
+    id: str = field(init=False, default_factory=_new_job_id)
+    started: float = field(init=False, default_factory=time.time)
+    ended: Optional[float] = field(init=False, default=None)
+    rc: Optional[int] = field(init=False, default=None)
+    stopped_by_user: bool = field(init=False, default=False)
+
+    def refresh(self) -> None:
+        if self.rc is not None:
+            return
+        code = self.p.poll()
+        if code is not None:
+            self.rc = code
+            self.ended = time.time()
 
     @property
-    def dang_chay(self) -> bool:
-        self.cap_nhat()
+    def running(self) -> bool:
+        self.refresh()
         return self.rc is None
 
 
-_NEN: Dict[str, TienTrinh] = {}
-_NEN_KHOA = threading.Lock()
+_NEN: Dict[str, BackgroundJob] = {}
+_JOBS_LOCK = threading.Lock()
 
 
-def _don_nen() -> None:
-    moc = time.time() - DON_SAU_GIAY
-    with _NEN_KHOA:
-        for k, v in list(_NEN.items()):
-            v.cap_nhat()
-            if v.rc is not None and (v.ket_thuc or 0) < moc:
-                _NEN.pop(k, None)
+def _jobs_of(sid: Optional[str] = None) -> List[BackgroundJob]:
+    with _JOBS_LOCK:
+        return [job for job in _NEN.values() if sid is None or job.sid == sid]
 
 
-def _tim(sid: str, pid: str) -> Optional[TienTrinh]:
-    pid = str(pid or "").strip()
-    if not pid:
+def _forget_finished() -> None:
+    cutoff = time.time() - FINISHED_JOB_TTL
+    with _JOBS_LOCK:
+        for key, job in list(_NEN.items()):
+            job.refresh()
+            if job.rc is not None and (job.ended or 0) < cutoff:
+                del _NEN[key]
+
+
+def _find_job(sid: str, handle: str) -> Optional[BackgroundJob]:
+    """The session's job whose id (with or without "proc_") starts with `handle`, if unique."""
+    handle = str(handle or '').strip()
+    if not handle:
         return None
-    with _NEN_KHOA:
-        ds = [v for v in _NEN.values() if v.sid == sid and (v.id == pid or v.id.startswith(pid)
-                                                             or v.id[5:].startswith(pid))]
-    return ds[0] if len(ds) == 1 else None
+    matches = [
+        job
+        for job in _jobs_of(sid)
+        if job.id == handle or job.id.startswith(handle) or job.id[5:].startswith(handle)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
-def chay_nen(command: str, sid: str, goc: List[str], workdir: str = "", brain_root: str = "",
-             chat_id: str = "") -> str:
-    cmd = str(command or "").strip()
-    if not cmd:
-        return "ERROR: lệnh rỗng."
-    if not goc:
-        return "ERROR: phiên này chưa gắn thư mục làm việc nào."
-    bi_mat = _secret_hit(cmd)
-    if bi_mat:
-        return bi_mat
-    ly_do = kiem_rao_cung(cmd)
-    if ly_do:
-        return (f"ERROR: chặn cứng: {ly_do}. Naota không cho model chạy lệnh có thể phá cả máy, ở "
-                f"mọi mức quyền.")
-    _don_nen()
-    with _NEN_KHOA:
-        cua_phien = [v for v in _NEN.values() if v.sid == sid and v.dang_chay]
-        tong = [v for v in _NEN.values() if v.dang_chay]
-    if len(cua_phien) >= NEN_MOI_PHIEN:
-        return (f"ERROR: phiên này đã có {len(cua_phien)} tiến trình nền đang chạy (trần "
-                f"{NEN_MOI_PHIEN}). Dừng bớt bằng naota_process action=kill.")
-    if len(tong) >= NEN_TOAN_HE:
-        return f"ERROR: cả máy đã có {len(tong)} tiến trình nền của Naota (trần {NEN_TOAN_HE})."
-    cwd, _ = _cwd_phien(sid, goc)
-    if str(workdir or "").strip():
-        w = str(workdir).strip()
-        wp = Path(w) if Path(w).is_absolute() else Path(cwd) / w
-        if not _trong_goc(str(wp), goc) or not wp.is_dir():
-            return f"ERROR: workdir '{w}' không nằm trong thư mục làm việc của phiên."
-        cwd = str(wp.resolve())
-    # Lệnh nền chạy dài: cmd kiểu `cmd &` bên trong vẫn được, nhưng bỏ & cuối để khỏi tách đôi.
-    cmd_chay = re.sub(r"\s*&\s*$", "", re.sub(r"^\s*nohup\s+", "", cmd))
-    argv, _kb, loi = _argv(cmd_chay, sid, cwd, goc[0], ghi_trang_thai=False)
-    if loi:
-        return f"ERROR: {loi}"
-    d = thu_muc_phien(sid)
-    log = d / f"proc-{uuid.uuid4().hex[:12]}.log"
+def _unwatch(job: BackgroundJob) -> None:
+    if not job.job_id:
+        return
     try:
-        f = open(log, "wb")
-        p = subprocess.Popen(argv, cwd=cwd, env=env_sach(), stdin=subprocess.DEVNULL, stdout=f,
-                             stderr=subprocess.STDOUT, start_new_session=POSIX,
-                             creationflags=_co_tao_tien_trinh())
-        f.close()
-    except OSError as e:
-        return f"ERROR: không bật được tiến trình nền: {type(e).__name__}: {e}"
-    job_id = ""
-    if POSIX and chat_id:
-        try:
-            import tien_trinh_nen
-            job_id = tien_trinh_nen.theo_doi_nhom(p.pid, cmd[:200], cwd, brain_root, chat_id) or ""
-        except Exception:
-            job_id = ""
-    tt = TienTrinh(sid, cmd, cwd, p, log, job_id)
-    # File log đặt tên theo id để model đọc được bằng đường dẫn nếu muốn.
+        import tien_trinh_nen
+
+        tien_trinh_nen.ngung_theo_doi(job.job_id)
+    except Exception:
+        pass
+
+
+def _watch_for_end(pid: int, cmd: str, cwd: str, brain_root: str, chat_id: str) -> str:
+    if not (POSIX and chat_id):
+        return ''
     try:
-        moi = d / f"{tt.id}.log"
-        os.replace(log, moi)
-        tt.log = moi
+        import tien_trinh_nen
+
+        return tien_trinh_nen.theo_doi_nhom(pid, cmd[:200], cwd, brain_root, chat_id) or ''
+    except Exception:
+        return ''
+
+
+def chay_nen(
+    command: str,
+    sid: str,
+    roots: List[str],
+    workdir: str = '',
+    brain_root: str = '',
+    chat_id: str = '',
+) -> str:
+    cmd, problem = _screen(command, roots, foreground=False)
+    if problem:
+        return problem
+    _forget_finished()
+    live = [job for job in _jobs_of() if job.running]
+    live_here = [job for job in live if job.sid == sid]
+    if len(live_here) >= NEN_MOI_PHIEN:
+        return (
+            f'ERROR: phiên này đã có {len(live_here)} tiến trình nền đang chạy (trần '
+            f'{NEN_MOI_PHIEN}). Dừng bớt bằng naota_process action=kill.'
+        )
+    if len(live) >= MACHINE_JOB_CAP:
+        return f'ERROR: cả máy đã có {len(live)} tiến trình nền của Naota (trần {MACHINE_JOB_CAP}).'
+    cwd = _session_cwd(sid, roots)[0]
+    if str(workdir or '').strip():
+        resolved, wanted = _resolve_workdir(workdir, cwd, roots)
+        if resolved is None:
+            return f"ERROR: workdir '{wanted}' không nằm trong thư mục làm việc của phiên."
+        cwd = resolved
+    # The job is already going to the background: a leading nohup or a trailing & would only split
+    # it off a second time. `&` inside the command is left alone.
+    runnable = re.sub(r'\s*&\s*$', '', re.sub(r'^\s*nohup\s+', '', cmd))
+    argv, _script, error = _build_argv(runnable, sid, cwd, roots[0], save_state=False)
+    if error:
+        return 'ERROR: ' + error
+    folder = thu_muc_phien(sid)
+    first_log = folder / f'proc-{uuid.uuid4().hex[:12]}.log'
+    try:
+        log_handle = open(first_log, 'wb')
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env_sach(),
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=POSIX,
+            creationflags=_creation_flags(),
+        )
+        log_handle.close()
+    except OSError as exc:
+        return f'ERROR: không bật được tiến trình nền: {type(exc).__name__}: {exc}'
+    watcher = _watch_for_end(proc.pid, cmd, cwd, brain_root, chat_id)
+    job = BackgroundJob(sid, cmd, cwd, proc, first_log, watcher)
+    # Rename the log after the job id so the model can also open it by path.
+    try:
+        named_log = folder / f'{job.id}.log'
+        os.replace(first_log, named_log)
+        job.log = named_log
     except OSError:
         pass
-    with _NEN_KHOA:
-        _NEN[tt.id] = tt
+    with _JOBS_LOCK:
+        _NEN[job.id] = job
     time.sleep(0.3)
-    tt.cap_nhat()
-    trang = "đã thoát ngay" if tt.rc is not None else "đang chạy"
-    them = ("Xong là Naota tự báo vào khung chat này." if job_id else
-            "Naota không tự báo khi nó xong; dùng naota_process action=wait hoặc poll để biết.")
-    out = [f"Đã bật nền: {tt.id} ({trang}, pid {p.pid}). Log: {tt.log}",
-           f"Xem: naota_process action=log process_id={tt.id}. Dừng: action=kill. {them}"]
-    if tt.rc is not None:
-        out.append(f"exit={tt.rc}\n" + _duoi_log(tt, 40))
-    return "\n".join(out)
+    job.refresh()
+    state = 'đang chạy' if job.rc is None else 'đã thoát ngay'
+    if watcher:
+        follow_up = 'Xong là Naota tự báo vào khung chat này.'
+    else:
+        follow_up = (
+            'Naota không tự báo khi nó xong; dùng naota_process action=wait hoặc poll để biết.'
+        )
+    lines = [
+        f'Đã bật nền: {job.id} ({state}, pid {proc.pid}). Log: {job.log}',
+        f'Xem: naota_process action=log process_id={job.id}. Dừng: action=kill. {follow_up}',
+    ]
+    if job.rc is not None:
+        lines.append(f'exit={job.rc}\n' + _log_tail(job, 40))
+    return '\n'.join(lines)
 
 
-def _doc_log(tt: TienTrinh) -> List[str]:
+def _log_lines(job: BackgroundJob) -> List[str]:
+    """The last ~200 KB of the job's log, cleaned, as lines."""
     try:
-        with open(tt.log, "rb") as f:
-            f.seek(0, 2)
-            n = f.tell()
-            f.seek(max(0, n - 200_000))
-            raw = f.read()
+        with open(job.log, 'rb') as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - 200_000))
+            raw = handle.read()
     except OSError:
         return []
-    return lam_sach(raw.decode("utf-8", errors="replace")).split("\n")
+    return _decode_clean(raw).split('\n')
 
 
-def _duoi_log(tt: TienTrinh, so_dong: int) -> str:
-    ds = _doc_log(tt)
-    return "\n".join(ds[-so_dong:]).rstrip() or "(chưa có output)"
+def _log_tail(job: BackgroundJob, count: int) -> str:
+    return '\n'.join(_log_lines(job)[-count:]).rstrip() or '(chưa có output)'
 
 
-def _mo_ta(tt: TienTrinh) -> str:
-    tt.cap_nhat()
-    giay = (tt.ket_thuc or time.time()) - tt.bat_dau
-    trang = "đang chạy" if tt.rc is None else (f"đã dừng (exit={tt.rc})" if tt.bi_dung else f"đã xong (exit={tt.rc})")
-    return f"{tt.id}  {trang}  {int(giay)}s  {tt.command[:120]}"
+def _describe(job: BackgroundJob) -> str:
+    job.refresh()
+    age = (job.ended or time.time()) - job.started
+    if job.rc is None:
+        state = 'đang chạy'
+    elif job.stopped_by_user:
+        state = f'đã dừng (exit={job.rc})'
+    else:
+        state = f'đã xong (exit={job.rc})'
+    return f'{job.id}  {state}  {int(age)}s  {job.command[:120]}'
 
 
-def quan_ly(action: str, sid: str, process_id: str = "", offset: int = 0, limit: int = 0,
-            timeout: float = 0) -> str:
-    """naota_process: list | poll | log | wait | kill."""
-    a = str(action or "list").strip().lower()
-    _don_nen()
-    if a == "list":
-        with _NEN_KHOA:
-            ds = [v for v in _NEN.values() if v.sid == sid]
-        if not ds:
-            return "(phiên này chưa có tiến trình nền nào)"
-        return "\n".join(_mo_ta(v) for v in sorted(ds, key=lambda x: x.bat_dau))
-    tt = _tim(sid, process_id)
-    if tt is None:
-        return (f"ERROR: không thấy tiến trình '{process_id}' của phiên này (hoặc tiền tố khớp nhiều "
-                f"cái). Gọi action=list để xem mã.")
-    if a == "poll":
-        return _mo_ta(tt) + "\n" + _duoi_log(tt, 20)
-    if a == "log":
-        ds = _doc_log(tt)
-        try:
-            lim = int(limit or LOG_DONG_MAC_DINH)
-        except (TypeError, ValueError):
-            lim = LOG_DONG_MAC_DINH
-        lim = max(1, min(lim, 2000))
-        try:
-            off = int(offset or 0)
-        except (TypeError, ValueError):
-            off = 0
-        phan = ds[off:off + lim] if off > 0 else ds[-lim:]
-        return _mo_ta(tt) + "\n" + cat_output("\n".join(phan).rstrip() or "(chưa có output)")
-    if a == "wait":
-        try:
-            t = float(timeout or 60)
-        except (TypeError, ValueError):
-            t = 60.0
-        t = max(1.0, min(t, CHO_TOI_DA))
-        han = time.time() + t
-        while time.time() < han and tt.dang_chay:
-            time.sleep(0.25)
-        dau = "" if not tt.dang_chay else f"(vẫn chạy sau {int(t)} giây chờ)\n"
-        return dau + _mo_ta(tt) + "\n" + _duoi_log(tt, 40)
-    if a == "kill":
-        if not tt.dang_chay:
-            return _mo_ta(tt) + "\n(đã kết thúc từ trước, không cần dừng)"
-        tt.bi_dung = True
-        if tt.job_id:
-            try:
-                import tien_trinh_nen
-                tien_trinh_nen.ngung_theo_doi(tt.job_id)
-            except Exception:
-                pass
-        _dung_nhom(tt.p)
-        try:
-            tt.p.wait(timeout=5)
-        except Exception:
-            pass
-        tt.cap_nhat()
-        return "Đã dừng.\n" + _mo_ta(tt) + "\n" + _duoi_log(tt, 20)
-    return "ERROR: action phải là list, poll, log, wait hoặc kill."
+def _action_log(job: BackgroundJob, offset, limit) -> str:
+    lines = _log_lines(job)
+    count = max(1, min(_parse_int(limit, DEFAULT_LOG_LINES), 2000))
+    start = _parse_int(offset, 0)
+    window = lines[start : start + count] if start > 0 else lines[-count:]
+    shown = '\n'.join(window).rstrip() or '(chưa có output)'
+    return _describe(job) + '\n' + cat_output(shown)
+
+
+def _action_wait(job: BackgroundJob, timeout) -> str:
+    try:
+        budget = float(timeout or 60)
+    except (TypeError, ValueError):
+        budget = 60.0
+    budget = min(max(budget, 1.0), MAX_WAIT_SECONDS)
+    deadline = time.time() + budget
+    while time.time() < deadline and job.running:
+        time.sleep(0.25)
+    prefix = f'(vẫn chạy sau {int(budget)} giây chờ)\n' if job.running else ''
+    return prefix + _describe(job) + '\n' + _log_tail(job, 40)
+
+
+def _action_kill(job: BackgroundJob) -> str:
+    if not job.running:
+        return _describe(job) + '\n(đã kết thúc từ trước, không cần dừng)'
+    job.stopped_by_user = True
+    _unwatch(job)
+    _stop_group(job.p)
+    try:
+        job.p.wait(timeout=5)
+    except Exception:
+        pass
+    job.refresh()
+    return 'Đã dừng.\n' + _describe(job) + '\n' + _log_tail(job, 20)
+
+
+def quan_ly(
+    action: str,
+    sid: str,
+    process_id: str = '',
+    offset: int = 0,
+    limit: int = 0,
+    timeout: float = 0,
+) -> str:
+    """The naota_process tool: list | poll | log | wait | kill."""
+    verb = str(action or 'list').strip().lower()
+    _forget_finished()
+    if verb == 'list':
+        mine = sorted(_jobs_of(sid), key=lambda job: job.started)
+        if not mine:
+            return '(phiên này chưa có tiến trình nền nào)'
+        return '\n'.join(_describe(job) for job in mine)
+    job = _find_job(sid, process_id)
+    if job is None:
+        return (
+            f"ERROR: không thấy tiến trình '{process_id}' của phiên này (hoặc tiền tố khớp nhiều "
+            'cái). Gọi action=list để xem mã.'
+        )
+    if verb == 'poll':
+        return _describe(job) + '\n' + _log_tail(job, 20)
+    if verb == 'log':
+        return _action_log(job, offset, limit)
+    if verb == 'wait':
+        return _action_wait(job, timeout)
+    if verb == 'kill':
+        return _action_kill(job)
+    return 'ERROR: action phải là list, poll, log, wait hoặc kill.'
 
 
 def don_phien(sid: str) -> None:
-    """Phiên Coding bị xoá: dừng mọi tiến trình nền của nó và xoá thư mục trạng thái."""
-    with _NEN_KHOA:
-        ds = [v for v in _NEN.values() if v.sid == sid]
-    for v in ds:
-        if v.dang_chay:
-            v.bi_dung = True
-            if v.job_id:
-                try:
-                    import tien_trinh_nen
-                    tien_trinh_nen.ngung_theo_doi(v.job_id)
-                except Exception:
-                    pass
-            _dung_nhom(v.p)
-        with _NEN_KHOA:
-            _NEN.pop(v.id, None)
+    """A Coding session was deleted: stop its background jobs and remove its state folder."""
+    for job in _jobs_of(sid):
+        if job.running:
+            job.stopped_by_user = True
+            _unwatch(job)
+            _stop_group(job.p)
+        with _JOBS_LOCK:
+            _NEN.pop(job.id, None)
     try:
-        shutil.rmtree(THU_MUC / _sid_an_toan(sid), ignore_errors=True)
+        shutil.rmtree(THU_MUC / _safe_sid(sid), ignore_errors=True)
     except Exception:
         pass
 
 
 def don_neu_ranh(sid: str) -> bool:
-    """Hết một lượt việc nền (aux_engine): dọn thư mục trạng thái của phiên nếu nó KHÔNG
-    còn tiến trình nền nào đang chạy. Còn thì để nguyên: việc dựng video chạy nền phải sống tiếp và
-    vẫn báo khi xong. Trả True khi đã dọn."""
-    with _NEN_KHOA:
-        ds = [v for v in _NEN.values() if v.sid == sid]
-    if any(v.dang_chay for v in ds):
+    """End of a background turn (aux_engine): clean the session up only if nothing still runs.
+
+    A video render left running in the background must survive and still report its end, so a
+    session with a live job is left alone. True when the cleanup happened.
+    """
+    if any(job.running for job in _jobs_of(sid)):
         return False
     don_phien(sid)
     return True
 
 
 @atexit.register
-def _tat_het() -> None:
-    """Naota tắt: tiến trình nền chạy nhóm riêng nên sẽ sống sót nếu không dọn. Dọn."""
-    with _NEN_KHOA:
-        ds = list(_NEN.values())
-    for v in ds:
+def _stop_everything() -> None:
+    """Jobs run in their own process group and would outlive Naota, so stop them on exit."""
+    for job in _jobs_of():
         try:
-            if v.p.poll() is None:
-                _dung_nhom(v.p)
+            if job.p.poll() is None:
+                _stop_group(job.p)
         except Exception:
             pass

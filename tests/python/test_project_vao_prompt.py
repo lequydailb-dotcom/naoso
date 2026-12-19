@@ -159,15 +159,19 @@ main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 SOURCE_CANARIES = [
     (
         'CANARY: đường chat dashboard truyền project_id',
-        'lang=_lang_qd, project_id=_row0.get("project_id") or ""',
+        'lang=self.lang, project_id=project,',
+    ),
+    (
+        'CANARY: đường chat dashboard lấy project từ dòng phiên',
+        'project = self.row.get("project_id") or ""',
     ),
     (
         'CANARY: engine gói thuê bao cũng truyền',
-        'lang=_lang_qd, project_id=_row0.get("project_id") or "",',
+        'self._owner_prompt(stable, include_memory=include_memory, include_skills=include_skills)',
     ),
     (
         'CANARY: kênh Telegram cũng truyền',
-        'build_system_prompt(brain, lang=_lang_qd, project_id=_pid,',
+        'sysprompt = build_system_prompt(brain, lang=lang, project_id=project_id,',
     ),
     (
         'CANARY: hàm ước tính KHÔNG gắn project (nó đo prompt chung)',
@@ -175,7 +179,7 @@ SOURCE_CANARIES = [
     ),
     (
         'CANARY: đường tiết kiệm chỉ lấy phần hướng dẫn',
-        '_project_block(_pid, chi_huong_dan=True)',
+        'prompt += _project_block(project_id, chi_huong_dan=True)',
     ),
 ]
 for label, snippet in SOURCE_CANARIES:

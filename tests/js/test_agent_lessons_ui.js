@@ -196,7 +196,7 @@ check(
   'cột Cài đặt gắn bảng Nhịp ở bản gọn',
   /NaotaPulse\.mount\(pulseBox, \{ slug: entry\.slug, brain: brainKey\(\), compact: true \}\)/.test(
     read('workspace.js'),
-  ) && /o\.compact \? compactHtml\(view, o\) : panelHtml\(view, o\)/.test(read('agent-pulse.js')),
+  ) && /o\.compact \? renderCompact\(view, o\) : renderPanel\(view, o\)/.test(read('agent-pulse.js')),
 );
 
 // Smoke T3: Auto đang bật mà chưa có nhịp thì không khuyên bật Auto.

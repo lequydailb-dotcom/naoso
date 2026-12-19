@@ -131,7 +131,8 @@ ms = open(os.path.join(ROOT, 'server', 'mcp_store.py'), encoding='utf-8').read()
 # `lenh` là lệnh SAU KHI đã đổi lệnh mặc định cũ sang lệnh hiện hành (`lenh_cu`).
 check(
     'mcp_store nhận biết connector Playwright theo LỆNH, không theo id',
-    re.search(r'if "playwright" in \(str\(lenh', ms) is not None,
+    re.search(r"launch = _command_text\(command, args\)\s*\n\s*if 'playwright' in launch:", ms)
+    is not None,
 )
 check(
     'và hỏi optional_tools chứ không tự biết tên biến của một connector',

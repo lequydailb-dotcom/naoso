@@ -230,7 +230,7 @@ check(
 csrc = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check(
     'Claude Code engine sends a list prompt as ONE user message of content blocks',
-    'isinstance(prompt, list)' in csrc and '"content": blocks' in csrc,
+    'isinstance(prompt, list)' in csrc and "'content': blocks" in csrc,
 )
 
 # ---- 3. main: the bot turn ---------------------------------------------------------------------------------------------

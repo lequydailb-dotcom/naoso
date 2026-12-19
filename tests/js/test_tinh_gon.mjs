@@ -149,7 +149,7 @@ check(
 const tg = fs.readFileSync(path.join(ROOT, 'server/tinh_gon.py'), 'utf8');
 check(
   'any minifier error falls back to the original file',
-  /except Exception:[^\n]*\n\s+(data = goc|return goc)/.test(tg),
+  /except Exception:[^\n]*\n\s+return original\b/.test(tg),
 );
 check('NAOTA_MINIFY=0 turns it off', /NAOTA_MINIFY/.test(tg));
 

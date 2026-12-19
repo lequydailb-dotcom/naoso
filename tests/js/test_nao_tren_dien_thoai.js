@@ -46,10 +46,13 @@ check(
   GRAPH_CODE.indexOf('zoomToFit(500, 70)') === -1,
 );
 check('co ham tinh le theo khung', /_fitPad\s*\(\)\s*\{/.test(GRAPH));
-check('le tinh tu ben NHO nhat cua khung', /Math\.min\(w \|\| 800, h \|\| 600\)/.test(GRAPH));
+check(
+  'le tinh tu ben NHO nhat cua khung',
+  /\|\| 800;/.test(GRAPH) && /\|\| 600;/.test(GRAPH) && /Math\.min\(width, height\)/.test(GRAPH),
+);
 check(
   'le co tran duoi/tren (khong bao gio 0, khong vuot 70)',
-  /Math\.max\(10, Math\.min\(70, Math\.round\(nho \* 0\.10\)\)\)/.test(GRAPH),
+  /Math\.min\(70, Math\.max\(10, Math\.round\(Math\.min\(width, height\) \/ 10\)\)\)/.test(GRAPH),
 );
 check('zoomToFit dung le da tinh', /zoomToFit\(ms, this\._fitPad\(\)\)/.test(GRAPH));
 

@@ -284,55 +284,55 @@ check(
   ),
 );
 
-check('wiring: the answer carries its HTTP status', js.includes('j._status = r.status'));
+check('wiring: the answer carries its HTTP status', js.includes('data._status = res.status'));
 check(
   'wiring: save sends the revision edited and stops on 409',
-  js.includes('{ revision: h.revision }') && js.includes('r._status === 409'),
+  js.includes('{ revision: hook.revision }') && js.includes('reply._status === 409'),
 );
 check(
   'wiring: pause uses its own route',
-  js.includes('api("/webhooks/pause", { id: h.id, paused: !h.paused })'),
+  js.includes("api('/webhooks/pause', { id: hook.id, paused: !hook.paused })"),
 );
 check(
   'wiring: test send previews without confirm, then sends with confirm',
-  js.includes('api("/webhooks/test", { id: h.id, payload: body() })') &&
-    js.includes('api("/webhooks/test", { id: h.id, payload: body(), confirm: true })'),
+  js.includes("api('/webhooks/test', { id: hook.id, payload: payload() })") &&
+    js.includes("api('/webhooks/test', { id: hook.id, payload: payload(), confirm: true })"),
 );
 check(
   'wiring: raw view asks first and reads raw=1',
-  js.includes('confirm(tw("wh.raw_confirm"))') && js.includes('"?raw=1"'),
+  js.includes("confirm(tw('wh.raw_confirm'))") && js.includes("'?raw=1'"),
 );
 check(
   'wiring: process again previews, then confirms the previewed revision',
-  js.includes('api("/webhooks/events/replay", { id: b.dataset.ev })') &&
-    js.includes(
-      'api("/webhooks/events/replay", { id: go.dataset.ev, confirm: true, revision: p.revision })',
-    ),
+  js.includes("api('/webhooks/events/replay', { id: btn.dataset.ev })") &&
+    js.includes('var body = { id: go.dataset.ev, confirm: true, revision: preview.revision };') &&
+    js.includes("api('/webhooks/events/replay', body)"),
 );
 check(
   'wiring: event filters by correlation and time range',
-  js.includes('"&q=" + encodeURIComponent(q)') &&
-    js.includes('"&since=" + since') &&
-    js.includes('"&until=" + until'),
+  js.includes("'&q=' + encodeURIComponent(words)") &&
+    js.includes("'&since=' + since") &&
+    js.includes("'&until=' + until"),
 );
 check(
   'wiring: Retry all blocked posts the hook and reports how many were queued',
-  js.includes('api("/webhooks/events/retry_blocked", { hook: h.id })') &&
-    js.includes('tw("wh.retried_n", { n: r.queued })') &&
+  js.includes("'/webhooks/events/retry_blocked',") &&
+    js.includes('var reply = await api(entry[2], { hook: hook.id });') &&
+    js.includes("tw('wh.retried_n', { n: reply.queued })") &&
     !!vi['wh.retry_blocked'] &&
     !!en['wh.retry_blocked'],
 );
 check(
   'wiring: health part reads /webhooks/health',
-  js.includes('api("/webhooks/health?hook=" + encodeURIComponent(h.id))'),
+  js.includes("api('/webhooks/health?hook=' + encodeURIComponent(hook.id))"),
 );
 check(
   'stop receiving asks first and points to pause',
-  js.includes('confirm(tw("wh.turn_off_confirm"))') &&
+  js.includes("confirm(tw('wh.turn_off_confirm'))") &&
     /Tạm dừng xử lý/.test(vi['wh.turn_off_confirm']),
 );
 check('no text under 16px in the webhook section', !/font-size:\s*1[0-5]px/.test(js));
-const keys = new Set((js.match(/"wh\.[a-z0-9_]+"/g) || []).map((k) => k.slice(1, -1)));
+const keys = new Set((js.match(/['"]wh\.[a-z0-9_]+['"]/g) || []).map((k) => k.slice(1, -1)));
 const missing = [...keys].filter((k) => !(k in vi) || !(k in en));
 check('every wh.* key has vi and en text', missing.length === 0);
 if (missing.length) console.log('  missing:', missing.join(', '));

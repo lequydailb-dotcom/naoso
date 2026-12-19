@@ -1,125 +1,155 @@
-/* Performance: switching chats, the Tasks page and the Teams page draw at once from what was already seen.
+/* Speed of moving around the dashboard: chats, the Tasks page and the Teams page should paint
+   right away from data already on hand.
 
-   What is pinned here:
-   - nap-cham.js asks for every file of a page group at once (order is kept by async=false), not one after another;
-   - app.js keeps the last chats opened: opening one again draws from memory, a server answer that is the same
-     redraws nothing, a hover prefetch is shared with the click that follows;
-   - workspace.js opens a partner's remembered chat in parallel with asking which chat is newest;
-   - the Tasks page draws its last state on return, the Teams page keeps opened teams and does not refetch the open
-     team on a "read" event.
+   First round of guarantees:
+   - nap-cham.js starts every file of a page group in one go (async=false keeps them in order),
+     instead of chaining them;
+   - app.js remembers recently opened chats: reopening paints from memory, an identical server
+     reply causes no repaint, and a hover prefetch is reused by the click that follows it;
+   - workspace.js opens a partner's last known chat while it is still asking which chat is newest;
+   - the Tasks page paints its previous state when you come back, the Teams page keeps teams it
+     has opened and skips a refetch of the open team on a "read" event.
 
-   Second pass, same day (owner: "New conversation and switching history on the Partners page are slow"):
-   - a chat just made by New conversation opens empty, with no request for its (zero) messages, and the old chat leaves
-     the screen at the click;
-   - the right column (settings form, history list) is not rebuilt for the same partner;
-   - a plain switch (event reason "open") only re-lights the history row: no list, unread, job or inbox round trip;
-   - the model bar and the project chip share one /sessions/<id>/meta request.
+   Second round, same day (owner complaint: New conversation and history switching on Partners
+   feel slow):
+   - a chat New conversation just created opens blank and never asks for its empty message list,
+     and the previous chat disappears on the click itself;
+   - the right column (settings form, history list) is left alone when the partner is the same;
+   - an ordinary switch (event reason "open") only moves the highlight in history, with no list,
+     unread, job or inbox request;
+   - the model bar and the project chip reuse one /sessions/<id>/meta call.
 
-   Third pass (owner: "opening an old chat takes a few seconds", Chat, Workflow and Teams pages too), traced on a 4x
-   slowed CPU: bubbles drawn from history no longer play the fade-in (each became its own compositor layer, ~660 ms
-   of layer work per switch), Alpine no longer walks chat nodes, the chat view stops downloading stored tool calls
-   it never shows, and the Teams page asks the server before it draws instead of after. */
+   Third round (owner: an old chat takes seconds to open, on Chat, Workflow and Teams as well),
+   measured with the CPU slowed 4x: history bubbles skip the fade-in (every bubble had become its
+   own compositor layer, roughly 660 ms per switch), Alpine stops observing chat nodes, the chat
+   view no longer downloads stored tool calls it never renders, and Teams sends its requests
+   before painting rather than after. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.join(__dirname, '..', '..');
-const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
+}
+const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-// ───────── nap-cham.js: one group's files are requested together ─────────
-async function napCham() {
-  const appended = [];
-  const pending = [];
-  const doc = {
+/* Slice one top-level `function name(` out of a source text, up to its closing brace at column 0. */
+function topLevelFunction(source, name) {
+  const at = source.indexOf('function ' + name + '(');
+  if (at < 0) throw new Error('missing ' + name);
+  const lineStart = source.lastIndexOf('\n', at) + 1;
+  return source.slice(lineStart, source.indexOf('\n}', at) + 2);
+}
+
+/* Text between two markers, used to lift one inner function out of an IIFE module. */
+const between = (source, from, to) => source.slice(source.indexOf(from), source.indexOf(to));
+
+// nap-cham.js: all files of one group go out together.
+async function groupLoader() {
+  const inserted = [];
+  const fakeTag = (tag) => ({ tag });
+  const collect = (node) => inserted.push(node);
+  const fakeDocument = {
     readyState: 'loading',
     getElementById: () => ({
       textContent: JSON.stringify({
         a: ['/static/x.css?v=1', '/static/x.js?v=1', '/static/y.js?v=1'],
       }),
     }),
-    createElement: (tag) => ({ tag }),
-    head: {
-      appendChild: (el) => {
-        appended.push(el);
-        pending.push(el);
-      },
-    },
-    body: {
-      appendChild: (el) => {
-        appended.push(el);
-        pending.push(el);
-      },
-    },
+    createElement: fakeTag,
+    head: { appendChild: collect },
+    body: { appendChild: collect },
   };
-  const win = { addEventListener() {}, requestIdleCallback: null };
-  const ctx = vm.createContext({ window: win, document: doc, setTimeout, Promise, JSON, Array });
-  vm.runInContext(read('dashboard/nap-cham.js'), ctx);
-  const done = win.NaotaNapCham.cho('a');
-  await tick();
+  const fakeWindow = { addEventListener() {}, requestIdleCallback: null };
+  const sandbox = vm.createContext({
+    window: fakeWindow,
+    document: fakeDocument,
+    setTimeout,
+    Promise,
+    JSON,
+    Array,
+  });
+  vm.runInContext(read('dashboard/nap-cham.js'), sandbox);
+  const loader = fakeWindow.NaotaNapCham;
+  const groupReady = loader.cho('a');
+  await nextTurn();
   check(
     'every file of the group is requested before the first one has loaded',
-    appended.length === 3,
+    inserted.length === 3,
   );
+  const urls = inserted.map((node) => node.href || node.src);
   check(
     'CSS first, then the scripts in the declared order',
-    appended.map((e) => e.href || e.src).join(',') ===
-      '/static/x.css?v=1,/static/x.js?v=1,/static/y.js?v=1',
+    urls.join(',') === '/static/x.css?v=1,/static/x.js?v=1,/static/y.js?v=1',
   );
+  const scripts = inserted.filter((node) => node.src);
   check(
     'scripts keep their run order (async = false)',
-    appended.filter((e) => e.src).every((e) => e.async === false),
+    scripts.every((node) => node.async === false),
   );
-  let finished = false;
-  done.then(() => {
-    finished = true;
+
+  let resolved = false;
+  groupReady.then(() => {
+    resolved = true;
   });
-  pending[0].onload();
-  pending[1].onload();
-  await tick();
-  check(
-    'the group is not done while one file is still loading',
-    !finished && !win.NaotaNapCham.daXong('a'),
-  );
-  pending[2].onload();
-  await done;
-  check('the group is done once every file has loaded', win.NaotaNapCham.daXong('a'));
-  const src = read('dashboard/nap-cham.js');
+  inserted[0].onload();
+  inserted[1].onload();
+  await nextTurn();
+  check('the group is not done while one file is still loading', !resolved && !loader.daXong('a'));
+  inserted[2].onload();
+  await groupReady;
+  check('the group is done once every file has loaded', loader.daXong('a'));
+
   check(
     'the Tasks page is among the first groups of the background load',
-    /UU_TIEN = \["congviec", "teams", "nhiemvu"/.test(src),
+    /UU_TIEN = \["congviec", "teams", "nhiemvu"/.test(read('dashboard/nap-cham.js')),
   );
-  const con = read('dashboard/console.js');
   check(
     "pointing at a rail item starts loading that page's code",
-    /closest\(['"]\.rail-item\[data-page\]['"]\)/.test(con) &&
+    /closest\(['"]\.rail-item\[data-page\]['"]\)/.test(read('dashboard/console.js')) &&
       /:data-page="it\.id"/.test(read('dashboard/index.html')),
   );
 }
 
-// ───────── app.js: chat cache ─────────
+// app.js: the per-chat cache.
 const APP = read('dashboard/app.js');
-function fnSrc(name) {
-  const start = APP.indexOf('function ' + name + '(');
-  if (start < 0) throw new Error('missing ' + name);
-  const head = APP.lastIndexOf('\n', start) + 1;
-  return APP.slice(head, APP.indexOf('\n}', start) + 2);
+
+/* `const NAME = ...` from app.js as a `var`, so it can be run again inside a sandbox. */
+function appConstAsVar(name) {
+  const found = new RegExp('^const ' + name + ' = [^\\n]*$', 'm').exec(APP);
+  if (!found) throw new Error('missing const ' + name);
+  return found[0].replace(/^const /, 'var ');
 }
-function constLine(name) {
-  const m = new RegExp('^const ' + name + ' = [^\\n]*$', 'm').exec(APP);
-  if (!m) throw new Error('missing const ' + name);
-  return m[0].replace(/^const /, 'var ');
-}
+
+const CACHE_CONSTS = [
+  'SESSION_CACHE_LIMIT',
+  'SESSION_CACHE_AGE',
+  'PREFETCH_FRESH_MS',
+  'sessionCache',
+  'sessionLoads',
+];
+const CACHE_FUNCTIONS = [
+  'sessionUrl',
+  'writeSessionCache',
+  'readSessionCache',
+  'sessionFingerprint',
+  'fetchSession',
+  'warmSession',
+  'forgetSessionIfChanged',
+  'loadSession',
+];
+
+const message = (id, sha) => ({ id, role: 'assistant', content: 'x', content_sha: sha, ts: id });
+
 async function chatCache() {
-  let fetches = 0;
-  const answers = {};
-  const drawn = [];
-  const ctx = {
+  let requestCount = 0;
+  const serverChats = {};
+  const paints = [];
+  const sandbox = {
     MSGS_PER_PAGE: 30,
     activeSid: null,
     chatLog: [],
@@ -129,6 +159,7 @@ async function chatCache() {
     stopHandsFree() {},
     dropOldSessionWork() {},
     ignoreError() {},
+    window: {},
     Date,
     Map,
     JSON,
@@ -138,108 +169,98 @@ async function chatCache() {
     clearTimeout,
     OPEN_SLOW_MS: 8000,
     clearOpenNotice() {},
-    showOpenNoticeLine() {}, // the slow/failed line: test_chat_open_notice.js
-    fetch: (url) => {
-      fetches++;
-      const id = decodeURIComponent(url.split('/')[2].split('?')[0]);
-      return Promise.resolve({
-        json: () => Promise.resolve(JSON.parse(JSON.stringify(answers[id]))),
-      });
+    showOpenNoticeLine() {}, // slow or failed open line, covered by test_chat_open_notice.js
+    fetch(url) {
+      requestCount += 1;
+      const chatId = decodeURIComponent(url.split('/')[2].split('?')[0]);
+      // Copy at read time, so later edits to serverChats never leak into an earlier reply.
+      const snapshot = () => JSON.parse(JSON.stringify(serverChats[chatId]));
+      return Promise.resolve({ json: () => Promise.resolve(snapshot()) });
     },
   };
-  vm.createContext(ctx);
-  [
-    'SESSION_CACHE_LIMIT',
-    'SESSION_CACHE_AGE',
-    'PREFETCH_FRESH_MS',
-    'sessionCache',
-    'sessionLoads',
-  ].forEach((n) => vm.runInContext(constLine(n), ctx));
-  vm.runInContext('var openedSnapshot = null; var keptChatsPromise = null;', ctx);
-  [
-    'sessionUrl',
-    'writeSessionCache',
-    'readSessionCache',
-    'sessionFingerprint',
-    'fetchSession',
-    'warmSession',
-    'forgetSessionIfChanged',
-    'loadSession',
-  ].forEach((n) => vm.runInContext(fnSrc(n), ctx));
-  // The real drawing is the DOM; here it records what was drawn and plays its bookkeeping.
-  ctx.repaintSession = (id, sess, ticket, capNhat) => {
-    drawn.push({ id, n: sess.messages.length, capNhat });
-    ctx.activeSid = id;
-    ctx.chatLog = sess.messages.slice();
-    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', ctx);
+  vm.createContext(sandbox);
+  for (const name of CACHE_CONSTS) vm.runInContext(appConstAsVar(name), sandbox);
+  vm.runInContext('var openedSnapshot = null; var keptChatsPromise = null;', sandbox);
+  for (const name of CACHE_FUNCTIONS) vm.runInContext(topLevelFunction(APP, name), sandbox);
+  // Painting really touches the DOM; this stand-in logs each paint and keeps the same bookkeeping.
+  sandbox.repaintSession = (id, sess, ticket, capNhat) => {
+    paints.push({ id, n: sess.messages.length, capNhat });
+    sandbox.activeSid = id;
+    sandbox.chatLog = sess.messages.slice();
+    vm.runInContext('openedSnapshot = { id: activeSid, len: chatLog.length };', sandbox);
   };
-  const msg = (id, sha) => ({ id, role: 'assistant', content: 'x', content_sha: sha, ts: id });
-  answers.A = { brain: 'b', has_more: false, messages: [msg(1, 'a'), msg(2, 'b')] };
-  answers.B = { brain: 'b', has_more: false, messages: [msg(3, 'c')] };
+  const open = (...args) => sandbox.loadSession(...args);
 
-  await ctx.loadSession('A');
+  serverChats.A = { brain: 'b', has_more: false, messages: [message(1, 'a'), message(2, 'b')] };
+  serverChats.B = { brain: 'b', has_more: false, messages: [message(3, 'c')] };
+
+  await open('A');
   check(
     'first open of a chat draws once, from the server',
-    drawn.length === 1 && drawn[0].id === 'A' && fetches === 1,
+    paints.length === 1 && paints[0].id === 'A' && requestCount === 1,
   );
-  await ctx.loadSession('B');
-  drawn.length = 0;
-  const p = ctx.loadSession('A');
+  await open('B');
+  paints.length = 0;
+  const reopen = open('A');
   check(
     'opening a chat seen before draws it at once, before the server answers',
-    drawn.length === 1 && drawn[0].id === 'A',
+    paints.length === 1 && paints[0].id === 'A',
   );
-  await p;
-  check('a server answer equal to what is on screen redraws nothing', drawn.length === 1);
-  answers.B.messages.push(msg(4, 'd'));
-  drawn.length = 0;
-  await ctx.loadSession('B');
+  await reopen;
+  check('a server answer equal to what is on screen redraws nothing', paints.length === 1);
+
+  serverChats.B.messages.push(message(4, 'd'));
+  paints.length = 0;
+  await open('B');
   check(
     'a newer server answer redraws the chat once more',
-    drawn.length === 2 && drawn[1].n === 2 && drawn[1].capNhat === true,
+    paints.length === 2 && paints[1].n === 2 && paints[1].capNhat === true,
   );
-  // Leaving a chat that grew (the owner sent a message) asks for its new copy at once (it used to be
-  // dropped, so going back to the chat being taught always waited for the server).
-  ctx.chatLog.push(msg(5, 'e'));
-  answers.B.messages.push(msg(5, 'e'));
-  fetches = 0;
-  await ctx.loadSession('A');
-  await tick();
-  await tick();
+
+  // The owner just typed into B, so it grew. Leaving it must refresh its cached copy right away
+  // (it used to be thrown away, and returning to that chat always waited on the server).
+  sandbox.chatLog.push(message(5, 'e'));
+  serverChats.B.messages.push(message(5, 'e'));
+  requestCount = 0;
+  await open('A');
+  await nextTurn();
+  await nextTurn();
+  const cachedB = sandbox.sessionCache.get('B');
   check(
     'a chat that grew while open is fetched again when left, and its copy kept',
-    fetches === 2 &&
-      ctx.sessionCache.has('B') &&
-      ctx.sessionCache.get('B').sess.messages.length === 3,
+    requestCount === 2 && sandbox.sessionCache.has('B') && cachedB.sess.messages.length === 3,
   );
-  // Prefetch: one request, shared by the click that follows.
-  answers.C = { brain: 'b', has_more: false, messages: [msg(6, 'f')] };
-  fetches = 0;
-  ctx.warmSession('C');
-  ctx.warmSession('C');
-  await ctx.loadSession('C');
-  check('a hover prefetch and the click after it make one request', fetches === 1);
+
+  // Two hover prefetches and a click share a single request.
+  serverChats.C = { brain: 'b', has_more: false, messages: [message(6, 'f')] };
+  requestCount = 0;
+  sandbox.warmSession('C');
+  sandbox.warmSession('C');
+  await open('C');
+  check('a hover prefetch and the click after it make one request', requestCount === 1);
   check('NaotaSessions exposes prefetch', /prefetch: warmSession/.test(APP));
-  // A chat made a moment ago: drawn empty at once, nothing asked.
-  fetches = 0;
-  drawn.length = 0;
-  await ctx.loadSession('NEW', null, { empty: true });
+
+  // A chat created a moment ago paints empty and asks nothing.
+  requestCount = 0;
+  paints.length = 0;
+  await open('NEW', null, { empty: true });
   check(
     'a just-created chat opens empty without a request',
-    fetches === 0 && drawn.length === 1 && drawn[0].id === 'NEW' && drawn[0].n === 0,
+    requestCount === 0 && paints.length === 1 && paints[0].id === 'NEW' && paints[0].n === 0,
   );
   check(
     'NaotaSessions exposes blank (clear the view at the click)',
-    /blank: clearChat/.test(APP) && /function clearChat\(\)/.test(APP),
+    /blank: clearChat,/.test(APP) && /function clearChat\(\)/.test(APP),
   );
   check(
     'a switch tells listeners its reason',
-    /announceSessions\('open'\)/.test(APP) && /detail: \{ reason: why2 \|\| '' \}/.test(APP),
+    /announceSessions\('open'\)/.test(APP) &&
+      /detail: \{ reason: why2 \|\| '' \}/.test(APP),
   );
 }
 
-// ───────── workspace.js: remembered chat opens in parallel ─────────
-async function workspace() {
+// workspace.js: the remembered chat is opened alongside the "which is newest" request.
+async function partnerChat() {
   const src = read('dashboard/workspace.js');
   const section = src.slice(
     src.indexOf('\tasync function openChat('),
@@ -341,54 +362,63 @@ async function workspace() {
   await p4;
 }
 
-// ───────── a plain switch costs no extra round trips ─────────
-function switchListeners() {
-  const side = read('dashboard/sessions-ui.js');
+// An ordinary switch must not trigger extra requests.
+function plainSwitch() {
+  const historySide = read('dashboard/sessions-ui.js');
   check(
     'the history list only re-lights its row on a switch',
     /const justOpened = !!\(evt && evt\.detail && evt\.detail\.reason === 'open'\);\s*if \(!justOpened \|\| !highlightOpenRow\(\)\) scheduleRefresh\(\);/.test(
-      side,
-    ) && /function highlightOpenRow\(\)/.test(side),
+      historySide,
+    ) && /function highlightOpenRow\(\)/.test(historySide),
   );
-  const ws = read('dashboard/workspace.js');
+  const workspaceSrc = read('dashboard/workspace.js');
   check(
     'job and unread counts are not reread on a switch',
-    /if \(!isPlainSwitch\(evt\)\) scheduleJobCounts\(\);/.test(ws) &&
-      /if \(!isPlainSwitch\(evt\)\) scheduleUnread\(\);/.test(ws),
+    /if \(!isPlainSwitch\(evt\)\) scheduleJobCounts\(\);/.test(workspaceSrc) &&
+      /if \(!isPlainSwitch\(evt\)\) scheduleUnread\(\);/.test(workspaceSrc),
   );
   check(
     'the Jobs tab does not reload on a switch',
-    /e\.detail\.reason === "open"\) return; schedule\(\);/.test(read('dashboard/agent-jobs.js')),
+    /var justOpened = event && event\.detail && event\.detail\.reason === 'open';\s*if \(!justOpened\) schedule\(\);/.test(
+      read('dashboard/agent-jobs.js'),
+    ),
   );
-  // Inbox: no read POST and no reload when nothing of this chat is unread.
-  const noti = read('dashboard/notifications.js');
-  const fn = noti.slice(
-    noti.indexOf('  function coThuChuaDocCua('),
-    noti.indexOf('  async function docThu('),
+
+  // Inbox: skip the read POST and the reload when this chat has nothing unread.
+  const notifications = read('dashboard/notifications.js');
+  const inboxCheck = between(
+    notifications,
+    '\tfunction mayHaveUnreadFor(',
+    '\tasync function sendInboxRead(',
   );
-  const ctx = vm.createContext({ state: { thuTai: false, thuChuaDoc: 0, thu: [] } });
-  vm.runInContext(fn, ctx);
-  const has = (sid) => vm.runInContext('coThuChuaDocCua(' + JSON.stringify(sid) + ')', ctx);
-  check('inbox not loaded yet: mark read to be safe', has('x') === true);
-  ctx.state.thuTai = true;
-  check('nothing unread: no inbox round trip', has('x') === false);
-  ctx.state.thuChuaDoc = 1;
-  ctx.state.thu = [{ session_id: 'y', read: false }];
-  check('unread for another chat only: no round trip', has('x') === false);
-  check('unread for this chat: marked read', has('y') === true);
-  ctx.state.thuChuaDoc = 5;
-  check('more unread than the list holds: marked read to be safe', has('x') === true);
-  check('docPhien goes through that check', /if \(!coThuChuaDocCua\(sid\)\) return;/.test(noti));
-  const gop = require(path.join(ROOT, 'dashboard', 'fetch-gop.js'));
+  const sandbox = vm.createContext({ state: { thuTai: false, thuChuaDoc: 0, thu: [] } });
+  vm.runInContext(inboxCheck, sandbox);
+  const needsRead = (sid) =>
+    vm.runInContext('mayHaveUnreadFor(' + JSON.stringify(sid) + ')', sandbox);
+  check('inbox not loaded yet: mark read to be safe', needsRead('x') === true);
+  sandbox.state.thuTai = true;
+  check('nothing unread: no inbox round trip', needsRead('x') === false);
+  sandbox.state.thuChuaDoc = 1;
+  sandbox.state.thu = [{ session_id: 'y', read: false }];
+  check('unread for another chat only: no round trip', needsRead('x') === false);
+  check('unread for this chat: marked read', needsRead('y') === true);
+  sandbox.state.thuChuaDoc = 5;
+  check('more unread than the list holds: marked read to be safe', needsRead('x') === true);
+  check(
+    'docPhien goes through that check',
+    /docPhien\(sid\) \{\s*if \(!sid\) return;\s*if \(!mayHaveUnreadFor\(sid\)\) return;/.test(notifications),
+  );
+
+  const merger = require(path.join(ROOT, 'dashboard', 'fetch-gop.js'));
   check(
     'the model bar and the project chip share one meta request',
-    gop.gopDuoc('/sessions/abc123/meta', undefined, 'http://x') &&
-      !gop.gopDuoc('/sessions/abc123?limit=30', undefined, 'http://x'),
+    merger.gopDuoc('/sessions/abc123/meta', undefined, 'http://x') &&
+      !merger.gopDuoc('/sessions/abc123?limit=30', undefined, 'http://x'),
   );
 }
 
-// ───────── Tasks and Teams pages ─────────
-function pages() {
+// Tasks and Teams pages.
+function tasksAndTeams() {
   const tasks = read('dashboard/tasks.js');
   check(
     'the Tasks page keeps what it showed when it closes',
@@ -396,7 +426,8 @@ function pages() {
   );
   check(
     'the Tasks page draws that at once on return, then refreshes',
-    /if \(restoreView\(\)\) \{\s*try \{\s*fixView\(\);\s*draw\(\);/.test(tasks) && /await refreshData\(\);/.test(tasks),
+    /if \(restoreView\(\)\) \{\s*try \{\s*fixView\(\);\s*draw\(\);/.test(tasks) &&
+      /await refreshData\(\);/.test(tasks),
   );
   check(
     'a load that lands after the page closed writes nothing',
@@ -413,14 +444,14 @@ function pages() {
   );
 }
 
-// ───────── third pass: drawing a chat from history is light (Chat, Partners, Workflow, Teams) ─────────
-function historyDraw() {
+// Third round: painting a chat from history stays cheap.
+function lightHistoryPaint() {
   const css = read('dashboard/style.css');
+  const staticBubble =
+    /if \(\(buildingBatch \|\| insertingOlder\) && elm && elm\.classList\) elm\.classList\.add\('msg-tinh'\);/;
   check(
     'bubbles drawn from history skip the fade-in',
-    /if \(\(buildingBatch \|\| insertingOlder\) && elm && elm\.classList\) elm\.classList\.add\('msg-tinh'\);/.test(
-      APP,
-    ) && /\.msg\.msg-tinh \{ animation: none; \}/.test(css),
+    staticBubble.test(APP) && /\.msg\.msg-tinh \{ animation: none; \}/.test(css),
   );
   check(
     'a message arriving live still fades in',
@@ -434,59 +465,58 @@ function historyDraw() {
     "building a chat or a page of older messages runs outside Alpine's watcher",
     (APP.match(/outsideAlpine\(\(\) =>\s*list\.forEach/g) || []).length === 2,
   );
-  // outsideAlpine falls back to a plain call when Alpine is missing, and uses mutateDom when it is there.
-  const fn = APP.slice(
-    APP.indexOf('function outsideAlpine('),
-    APP.indexOf('\n}', APP.indexOf('function outsideAlpine(')) + 2,
+
+  // outsideAlpine: a plain call without Alpine, wrapped in mutateDom when Alpine is loaded.
+  const helperStart = APP.indexOf('function outsideAlpine(');
+  const helperSrc = APP.slice(helperStart, APP.indexOf('\n}', helperStart) + 2);
+  const wrapped = [];
+  const sandbox = vm.createContext({ window: {} });
+  vm.runInContext(helperSrc, sandbox);
+  check(
+    'without Alpine the build still runs',
+    vm.runInContext('outsideAlpine(() => 7)', sandbox) === 7,
   );
-  const seen = [];
-  const ctx = vm.createContext({ window: {} });
-  vm.runInContext(fn, ctx);
-  check('without Alpine the build still runs', vm.runInContext('outsideAlpine(() => 7)', ctx) === 7);
-  ctx.window.Alpine = {
-    mutateDom: (f) => {
-      seen.push('paused');
-      return f();
+  sandbox.window.Alpine = {
+    mutateDom: (callback) => {
+      wrapped.push('paused');
+      return callback();
     },
   };
   check(
     'with Alpine the build runs inside mutateDom',
-    vm.runInContext('outsideAlpine(() => 8)', ctx) === 8 && seen.length === 1,
+    vm.runInContext('outsideAlpine(() => 8)', sandbox) === 8 && wrapped.length === 1,
   );
   check(
     'the chat view asks for messages without tool calls',
     /\?limit=\$\{MSGS_PER_PAGE\}&tools=0`/.test(APP) &&
       /\/messages\?limit=\$\{MSGS_PER_PAGE\}&tools=0`/.test(APP),
   );
+
   const teams = read('dashboard/teams.js');
-  check(
-    'Teams: the three requests leave before the page is drawn',
-    /var loadCount = Promise\.all\(\[fetchTeam\(\), fetchQueue\(\), fetchMessages\(false\)\]\);\s*\n\s*renderAll\(true\);\s*\n\s*loadCount\.then\(/.test(
-      teams,
-    ),
-  );
+  const requestsFirst =
+    /var loadCount = Promise\.all\(\[fetchTeam\(\), fetchQueue\(\), fetchMessages\(false\)\]\);\s*\n\s*renderAll\(true\);\s*\n\s*loadCount\.then\(/;
+  check('Teams: the three requests leave before the page is drawn', requestsFirst.test(teams));
   check(
     "Teams: the message list is kept out of Alpine's watcher",
     /boxEl\._x_ignoreMutationObserver = true;/.test(teams) && /alpine\.mutateDom\(syncFn\)/.test(teams),
   );
 }
 
-napCham()
-  .then(chatCache)
-  .then(workspace)
-  .then(switchListeners)
-  .then(historyDraw)
-  .then(pages)
-  .then(
-    () => {
-      if (fails.length) {
-        console.log('\nFAIL - test_hieu_nang_chuyen_trang: ' + fails.length);
-        process.exit(1);
-      }
-      console.log('\nOK - test_hieu_nang_chuyen_trang: all pass');
-    },
-    (e) => {
-      console.log('FAIL crashed: ' + ((e && e.stack) || e));
-      process.exit(1);
-    },
-  );
+async function main() {
+  await groupLoader();
+  await chatCache();
+  await partnerChat();
+  plainSwitch();
+  lightHistoryPaint();
+  tasksAndTeams();
+  if (failures.length) {
+    console.log('\nFAIL - test_hieu_nang_chuyen_trang: ' + failures.length);
+    process.exit(1);
+  }
+  console.log('\nOK - test_hieu_nang_chuyen_trang: all pass');
+}
+
+main().catch((err) => {
+  console.log('FAIL crashed: ' + ((err && err.stack) || err));
+  process.exit(1);
+});

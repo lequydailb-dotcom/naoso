@@ -466,7 +466,7 @@ function fakeTimers() {
   );
   check(
     'bảng Nhịp: nút đề xuất gọi proposals/<id>/accept|reject',
-    read('agent-pulse.js').includes('"proposals/" + encodeURIComponent(pid)'),
+    read('agent-pulse.js').includes('`proposals/${encodeURIComponent(pid)}/${verdict}`'),
   );
 
   // ═════ chỗ nối ═════
@@ -504,7 +504,7 @@ function fakeTimers() {
   );
   const pulseSrc = read('agent-pulse.js') + read('pulse-seen.js');
   const used = Array.from(
-    new Set((pulseSrc.match(/tw\("([a-z_.0-9]+)"/g) || []).map((s) => s.slice(4, -1))),
+    new Set((pulseSrc.match(/tw\((["'])([a-z_.0-9]+)\1/g) || []).map((s) => s.slice(4, -1))),
   ).filter((k) => !/[._]$/.test(k)); // tiền tố ghép động (pulse.tier_ + n) kiểm bằng danh sách `dyn`
   const dyn = [
     'pulse.state.active',

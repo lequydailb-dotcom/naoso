@@ -1,45 +1,55 @@
-"""Routes of GitHub inside chat (spec github-trong-chat-spec).
+"""HTTP routes for GitHub in chat (spec github-trong-chat-spec).
 
-    GET  /github/status                        the built-in connection (no token ever leaves the server)
-    POST /github/connect                       token=...  or  use_backup=1 (reuse the brain-backup token after a check)
-    POST /github/disconnect
-    GET  /github/git                           is git on this machine, and how its install (if any) is going
-    POST /github/git/install                   install git when it is missing ("Connect" runs this first)
-    POST /github/oauth/start                   "Sign in with GitHub": a device code to type at github.com/login/device
-    POST /github/oauth/poll                    one poll; on success the token is stored and status comes back
-    POST /github/oauth/cancel                  drop a pending sign-in
-    GET  /github/repos?q=&brain=               the account's repos, marking the ones this brain has cloned
-    GET  /github/branches?full_name=           a repo's branches, the default one first (the branch picker)
-    GET  /github/local?brain=                  repos cloned in this brain
-    POST /github/local/remove                  brain, full_name: delete the local clone (GitHub untouched)
-    GET  /github/local/checks                  the repo's local check commands (saved, or suggested from its CI)
-    POST /github/local/checks                  brain, full_name, commands (one per line) or reset=1
-    POST /github/local/automerge               brain, full_name, on: the per-repo auto-merge switch (default on)
-    POST /github/local/review                  brain, full_name, on, provider: the per-repo cross-review switch (default
-                                               off) and its pinned reviewer ("" = the chat's own engine)
-    GET  /github/reviewers                     engines that can review now (text-only, ready), labelled with their model
-    GET  /github/local/metrics?full_name=      per engine and model: first-push green, fix rounds, review findings
-    GET  /github/icons?sids=a,b                status icon per conversation for the chat list
-    POST /github/session/{sid}/merge           full_name: a person merges a ready PR
-    POST /github/session/{sid}/push            full_name: push again a commit whose push or PR failed
-    POST /github/session/{sid}/review          full_name, provider: a person asks for a cross review now
-    POST /github/session/{sid}/review/fix      full_name: send the open findings to the author as a fix round
-    POST /github/session/{sid}/review/skip     full_name: drop the open findings and merge when CI is green
-    POST /github/session/{sid}/next            text: a job to start once this chat's PRs are merged; cancel=<id>
-    GET  /github/session/{sid}?brain=          repos attached to a conversation, with its branch and worktree
-    POST /github/session/{sid}/repos           brain, repos (comma separated full names): set the chat's repos;
-                                               or brain, add (one full name): attach one more and keep the rest
-    POST /github/session/{sid}/detach          brain, full_name, force: remove one repo from this chat only. Refused
-                                               with code "work_at_risk" (risk, count) while work would be lost
-    POST /github/session/{sid}/base            brain, full_name, branch: the base branch this chat works from
+Connection
+    GET  /github/status                        state of the built-in connection; the token stays on the server
+    POST /github/connect                       token=..., or use_backup=1 to reuse the brain backup token once checked
+    POST /github/disconnect                    sign out and forget the stored token
+    GET  /github/git                           whether git exists here, and the progress of an install if one runs
+    POST /github/git/install                   install git when it is missing ("Connect" calls this first)
+    POST /github/oauth/start                   "Sign in with GitHub": a device code for github.com/login/device
+    POST /github/oauth/poll                    poll once; when it succeeds the token is saved and status returned
+    POST /github/oauth/cancel                  forget a sign-in that is still pending
 
-Every handler runs its git and HTTP work in a worker thread: a clone can take minutes and must not block the loop.
-Errors from github_repos are already localized and safe to show (no token in them).
+Repositories
+    GET  /github/repos?q=&brain=               repos of the account, flagging those this brain has cloned
+    GET  /github/branches?full_name=           branches of a repo with the default first (branch picker)
+    GET  /github/local?brain=                  repos cloned into this brain
+    POST /github/local/remove                  brain, full_name: delete the local clone only (GitHub is untouched)
+    GET  /github/local/checks                  local check commands of a repo (saved ones, or guessed from CI)
+    POST /github/local/checks                  brain, full_name, commands (one per line), or reset=1
+    POST /github/local/automerge               brain, full_name, on: auto-merge switch per repo (on by default)
+    POST /github/local/review                  brain, full_name, on, provider: cross review switch per repo (off by
+                                               default) and the reviewer pinned to it ("" = the chat's engine)
+    GET  /github/reviewers                     engines able to review right now (text-only, ready), with their model
+    GET  /github/local/metrics?full_name=      per engine and model: green on first push, fix rounds, findings
+    GET  /github/icons?sids=a,b                one status icon per conversation for the chat list
+
+Per conversation
+    POST /github/session/{sid}/merge           full_name: a person merges a PR that is ready
+    POST /github/session/{sid}/push            full_name: push once more after a push or PR failed
+    POST /github/session/{sid}/review          full_name, provider: a cross review requested by a person
+    POST /github/session/{sid}/review/fix      full_name: hand the open findings to the author as a fix round
+    POST /github/session/{sid}/review/skip     full_name: drop the open findings, merge once CI is green
+    POST /github/session/{sid}/next            text: work to start after this chat's PRs merge; cancel=<id>
+    GET  /github/session/{sid}?brain=          repos of a conversation with branch and worktree
+    POST /github/session/{sid}/repos           brain, repos (comma separated full names) replaces the list;
+                                               brain, add (one full name) attaches one more and keeps the others
+    POST /github/session/{sid}/detach          brain, full_name, force: take one repo off this chat. Answers code
+                                               "work_at_risk" (risk, count) while unsaved work would be lost
+    POST /github/session/{sid}/base            brain, full_name, branch: the branch this chat starts from
+
+git and network work happens in a worker thread, since a clone may take minutes and the event loop
+must stay free. github_repos raises errors that are already translated and hold no token, so they go
+to the browser as they are. The handler names are pinned by tests/python/route_table.json.
 """
+
 from __future__ import annotations
 
+import contextlib
+import importlib
+import inspect
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from collections.abc import Callable
 
 from fastapi import APIRouter, Form, Query, Request
 from fastapi.responses import JSONResponse
@@ -51,278 +61,337 @@ import github_repos
 @dataclass
 class GitHubDeps:
     brain_root: Callable[[str], str]
-    # Names of jobs still running on a repo (phase G3 fills this in); removal refuses while any is listed.
-    busy_jobs: Optional[Callable[[str, str], List[str]]] = None
+    # Running jobs on a repo (filled in by phase G3); a local clone is not removed while this lists any.
+    busy_jobs: Callable[[str, str], list[str]] | None = None
 
 
-_DEPS: Optional[GitHubDeps] = None
+_DEPS: GitHubDeps | None = None
+
+_YES_ON = ('1', 'true', 'on')
+_YES = ('1', 'true')
 
 
-def _err(msg: str, status: int = 400, code: str = "", data: Optional[dict] = None):
-    body = {"ok": False, "error": msg}
-    if code:
-        # A failure the dashboard answers itself (github_repos.RepoError.code), with what it needs for that.
-        body.update(data or {})
-        body["code"] = code
-    return JSONResponse(body, status_code=status)
+def _late(name: str):
+    """Modules loaded on first use rather than when the router is built."""
+    return importlib.import_module(name)
 
 
-async def _call(fn, *args, **kw):
+def _is_set(value, accepted=_YES_ON) -> bool:
+    return str(value).strip() in accepted
+
+
+def _err(msg: str, status: int = 400, code: str = '', data: dict | None = None):
+    payload = {'ok': False, 'error': msg}
+    if not code:
+        return JSONResponse(payload, status_code=status)
+    # A coded failure (github_repos.RepoError.code) is one the dashboard resolves on its own, with `data`.
+    payload.update(data or {})
+    payload['code'] = code
+    return JSONResponse(payload, status_code=status)
+
+
+async def _threaded(fn, *args, **kw):
+    """Run a github_repos call in a thread; a dict merges into the reply, anything else goes under "items"."""
     try:
-        out = await run_in_threadpool(fn, *args, **kw)
-    except github_repos.RepoError as e:
-        return _err(str(e), code=getattr(e, "code", ""), data=getattr(e, "data", None))
-    if isinstance(out, dict):
-        return {"ok": True, **out}
-    return {"ok": True, "items": out}
+        result = await run_in_threadpool(fn, *args, **kw)
+    except github_repos.RepoError as exc:
+        return _err(str(exc), code=getattr(exc, 'code', ''), data=getattr(exc, 'data', None))
+    if not isinstance(result, dict):
+        return {'ok': True, 'items': result}
+    return {'ok': True, **result}
 
 
-def _connected(res):
-    """A successful (re)connect pushes, right away, what failed earlier for want of a working sign-in."""
-    if isinstance(res, dict) and res.get("connected"):
-        import github_work
-        github_work.on_connected()
-    return res
+async def _by_person(step, *also_catch):
+    """A button press handled by github_work: `step()` gives a dict or an awaitable of one.
+
+    RepoError (and any extra error types given) become a plain 400 with the message."""
+    try:
+        outcome = step()
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+    except (github_repos.RepoError, *also_catch) as exc:
+        return _err(str(exc))
+    return {'ok': True, **outcome}
 
 
-def _who(request: Request) -> dict:
-    """Who asked, for the security log: the real IP, the device and the Naota account. A caller
-    with an API token is named by its token id; anyone else got past the sign-in as the one owner account."""
-    import security_log
-    ip, ua = security_log.request_meta(request)
-    tid = str(getattr(request.state, "api_token_id", "") or "")
-    if tid:
-        user = f"api token {tid}"
-    else:
-        try:
-            import config as cfgmod
-            user = str(((cfgmod.read_settings().get("auth") or {}).get("username")) or "")
-        except Exception:  # noqa: BLE001
-            user = ""
-    return {"ip": ip, "ua": ua, "user": user}
+def _after_connect(reply):
+    """After a successful connect, retry at once whatever failed earlier for lack of a valid sign-in."""
+    if isinstance(reply, dict) and reply.get('connected'):
+        _late('github_work').on_connected()
+    return reply
 
 
-def _root(brain: str) -> str:
-    return _DEPS.brain_root(brain) if _DEPS else brain
+def _account_name(request: Request) -> str:
+    token_id = str(getattr(request.state, 'api_token_id', '') or '')
+    if token_id:
+        return f'api token {token_id}'
+    # No API token: the caller passed the sign-in, so it is the single owner account.
+    with contextlib.suppress(Exception):
+        auth = _late('config').read_settings().get('auth') or {}
+        return str(auth.get('username') or '')
+    return ''
 
 
-def _make_router() -> APIRouter:
-    r = APIRouter()
+def _caller(request: Request) -> dict:
+    """Caller details for the security log: real IP, device and the Naota account (or API token id)."""
+    ip, ua = _late('security_log').request_meta(request)
+    return {'ip': ip, 'ua': ua, 'user': _account_name(request)}
 
-    @r.get("/github/status")
+
+def _brain_path(brain: str) -> str:
+    if _DEPS is None:
+        return brain
+    return _DEPS.brain_root(brain)
+
+
+def _busy(brain: str, full_name: str) -> list:
+    if _DEPS is not None and _DEPS.busy_jobs:
+        return _DEPS.busy_jobs(brain, full_name)
+    return []
+
+
+def _check_commands(text) -> list:
+    """Split the textarea into [{"run": command}]; a line ending in a backslash carries on to the next."""
+    commands, pending = [], []
+    for line in str(text or '').splitlines():
+        pending.append(line)
+        if line.rstrip().endswith('\\'):
+            continue
+        joined = '\n'.join(pending).strip()
+        pending = []
+        if joined:
+            commands.append({'run': joined})
+    rest = '\n'.join(pending).strip()
+    if rest:
+        commands.append({'run': rest})
+    return commands
+
+
+def _split_names(text, sep: str = ',') -> list:
+    return [part.strip() for part in str(text or '').split(sep) if part.strip()]
+
+
+def _build_router() -> APIRouter:
+    api = APIRouter()
+
+    @api.get('/github/status')
     async def gh_status():
-        # status() may ask api.github.com (installs, up to its 20 s timeout): off the event loop.
-        return {"ok": True, **(await run_in_threadpool(github_repos.status))}
+        # status() can call api.github.com (installs, 20 s timeout), so it runs off the loop.
+        state = await run_in_threadpool(github_repos.status)
+        return {'ok': True, **state}
 
-    @r.get("/github/git")
+    @api.get('/github/git')
     async def gh_git():
-        import git_setup
-        return {"ok": True, **(await run_in_threadpool(git_setup.state))}
+        state = await run_in_threadpool(_late('git_setup').state)
+        return {'ok': True, **state}
 
-    @r.post("/github/git/install")
+    @api.post('/github/git/install')
     async def gh_git_install():
-        """Cloning a repo needs git, so the card checks it before connecting and installs it when it is missing. The
-        install runs in its own thread (minutes); the dashboard polls GET /github/git."""
-        import git_setup
-        return {"ok": True, **(await run_in_threadpool(git_setup.start))}
+        """Cloning needs git: the card checks for it before connecting and installs it if absent.
 
-    @r.post("/github/connect")
-    async def gh_connect(request: Request, token: str = Form(""), use_backup: str = Form("")):
-        if str(use_backup).strip() in ("1", "true", "on"):
-            return _connected(await _call(github_repos.connect_backup, _who(request)))
-        return _connected(await _call(github_repos.connect, token, _who(request)))
+        The install has its own thread and takes minutes; the dashboard keeps polling GET /github/git."""
+        started = await run_in_threadpool(_late('git_setup').start)
+        return {'ok': True, **started}
 
-    @r.post("/github/oauth/start")
+    @api.post('/github/connect')
+    async def gh_connect(request: Request, token: str = Form(''), use_backup: str = Form('')):
+        who = _caller(request)
+        backup = _is_set(use_backup)
+        call = (github_repos.connect_backup, who) if backup else (github_repos.connect, token, who)
+        return _after_connect(await _threaded(*call))
+
+    @api.post('/github/oauth/start')
     async def gh_oauth_start():
-        import github_oauth
+        oauth = _late('github_oauth')
         try:
-            return {"ok": True, **(await run_in_threadpool(github_oauth.start))}
-        except github_oauth.OAuthError as e:
-            return _err(str(e))
+            code = await run_in_threadpool(oauth.start)
+        except oauth.OAuthError as exc:
+            return _err(str(exc))
+        return {'ok': True, **code}
 
-    @r.post("/github/oauth/poll")
+    @api.post('/github/oauth/poll')
     async def gh_oauth_poll(request: Request):
-        """The token never leaves the server: on success it is checked, stored encrypted, and status is returned."""
-        import github_oauth
-        out = await run_in_threadpool(github_oauth.poll)
-        if out.get("status") != "done":
-            return {"ok": out.get("status") != "error", **out}
-        res = await _call(github_repos.connect_app, out["token"], _who(request))
-        if isinstance(res, dict):
-            res["status"] = "connected"
-        return _connected(res)
+        """Once GitHub says done, the token is verified and stored encrypted here; only status goes back."""
+        polled = await run_in_threadpool(_late('github_oauth').poll)
+        state = polled.get('status')
+        if state != 'done':
+            return {'ok': state != 'error', **polled}
+        reply = await _threaded(github_repos.connect_app, polled['token'], _caller(request))
+        if isinstance(reply, dict):
+            reply['status'] = 'connected'
+        return _after_connect(reply)
 
-    @r.post("/github/oauth/cancel")
+    @api.post('/github/oauth/cancel')
     async def gh_oauth_cancel():
-        import github_oauth
-        github_oauth.cancel()
-        return {"ok": True}
+        _late('github_oauth').cancel()
+        return {'ok': True}
 
-    @r.post("/github/disconnect")
+    @api.post('/github/disconnect')
     async def gh_disconnect(request: Request):
-        return await _call(github_repos.disconnect, _who(request))
+        return await _threaded(github_repos.disconnect, _caller(request))
 
-    @r.get("/github/repos")
-    async def gh_repos(q: str = Query(""), brain: str = Query("")):
-        return await _call(github_repos.remote_repos, q, brain)
+    @api.get('/github/repos')
+    async def gh_repos(q: str = Query(''), brain: str = Query('')):
+        return await _threaded(github_repos.remote_repos, q, brain)
 
-    @r.get("/github/local")
-    async def gh_local(brain: str = Query("")):
-        return await _call(github_repos.local_view, brain)
+    @api.get('/github/local')
+    async def gh_local(brain: str = Query('')):
+        return await _threaded(github_repos.local_view, brain)
 
-    @r.post("/github/local/remove")
-    async def gh_local_remove(brain: str = Form(""), full_name: str = Form(...)):
-        busy = _DEPS.busy_jobs(brain, full_name) if (_DEPS and _DEPS.busy_jobs) else []
-        return await _call(github_repos.remove_from_brain, brain, full_name, busy)
+    @api.post('/github/local/remove')
+    async def gh_local_remove(brain: str = Form(''), full_name: str = Form(...)):
+        running = _busy(brain, full_name)
+        return await _threaded(github_repos.remove_from_brain, brain, full_name, running)
 
-    @r.get("/github/local/checks")
-    async def gh_checks(brain: str = Query(""), full_name: str = Query(...)):
-        return await _call(github_repos.get_checks, brain, full_name)
+    @api.get('/github/local/checks')
+    async def gh_checks(brain: str = Query(''), full_name: str = Query(...)):
+        return await _threaded(github_repos.get_checks, brain, full_name)
 
-    @r.post("/github/local/checks")
-    async def gh_checks_set(brain: str = Form(""), full_name: str = Form(...), commands: str = Form(""),
-                            reset: str = Form("")):
-        """`commands`: one command per line (a line ending in a backslash continues). `reset=1` goes back to the
-        commands Naota suggests from the repo's CI."""
-        if str(reset).strip() in ("1", "true"):
-            return await _call(github_repos.set_checks, brain, full_name, None)
-        lines, buf = [], ""
-        for raw in str(commands or "").splitlines():
-            buf = (buf + "\n" + raw) if buf else raw
-            if raw.rstrip().endswith("\\"):
-                continue
-            if buf.strip():
-                lines.append({"run": buf.strip()})
-            buf = ""
-        if buf.strip():
-            lines.append({"run": buf.strip()})
-        return await _call(github_repos.set_checks, brain, full_name, lines)
+    @api.post('/github/local/checks')
+    async def gh_checks_set(
+        brain: str = Form(''),
+        full_name: str = Form(...),
+        commands: str = Form(''),
+        reset: str = Form(''),
+    ):
+        """`commands` holds one command per line (a trailing backslash joins the next line).
 
-    @r.post("/github/local/automerge")
-    async def gh_automerge(brain: str = Form(""), full_name: str = Form(...), on: str = Form("1")):
-        return await _call(github_repos.set_auto_merge, brain, full_name, str(on).strip() in ("1", "true", "on"))
+        `reset=1` returns to the commands Naota derives from the repo's CI."""
+        wanted = None if _is_set(reset, _YES) else _check_commands(commands)
+        return await _threaded(github_repos.set_checks, brain, full_name, wanted)
 
-    @r.post("/github/local/review")
-    async def gh_review_setting(brain: str = Form(""), full_name: str = Form(...), on: str = Form("0"),
-                                provider: str = Form("")):
-        return await _call(github_repos.set_review, brain, full_name, str(on).strip() in ("1", "true", "on"), provider)
+    @api.post('/github/local/automerge')
+    async def gh_automerge(brain: str = Form(''), full_name: str = Form(...), on: str = Form('1')):
+        return await _threaded(github_repos.set_auto_merge, brain, full_name, _is_set(on))
 
-    @r.get("/github/reviewers")
+    @api.post('/github/local/review')
+    async def gh_review_setting(
+        brain: str = Form(''),
+        full_name: str = Form(...),
+        on: str = Form('0'),
+        provider: str = Form(''),
+    ):
+        return await _threaded(github_repos.set_review, brain, full_name, _is_set(on), provider)
+
+    @api.get('/github/reviewers')
     async def gh_reviewers():
-        import github_work
-        return await _call(lambda: {"items": github_work.reviewer_options()})
+        work = _late('github_work')
+        return await _threaded(lambda: {'items': work.reviewer_options()})
 
-    @r.get("/github/local/metrics")
-    async def gh_metrics(full_name: str = Query("")):
-        """Per engine and model: jobs merged, share green on the first push, fix rounds, review findings (spec 13.2)."""
-        import github_work
-        return await _call(lambda: {"rows": github_work.metrics_summary(full_name)})
+    @api.get('/github/local/metrics')
+    async def gh_metrics(full_name: str = Query('')):
+        """Jobs merged, share green at first push, fix rounds and findings, per engine and model (spec 13.2)."""
+        work = _late('github_work')
+        return await _threaded(lambda: {'rows': work.metrics_summary(full_name)})
 
-    @r.get("/github/icons")
-    async def gh_icons(sids: str = Query("")):
-        """Status icon per conversation for the chat list (spec 12.1). Only chats with GitHub work are returned."""
-        def icons():
-            import github_store
-            rows = github_store.store().sessions([s.strip() for s in str(sids or "").split(",") if s.strip()])
-            return {"icons": {sid: github_store.icon(rs) for sid, rs in rows.items()}}
-        return await _call(icons)
+    @api.get('/github/icons')
+    async def gh_icons(sids: str = Query('')):
+        """One icon per conversation for the chat list (spec 12.1); chats without GitHub work are left out."""
 
-    @r.post("/github/session/{sid}/merge")
+        def collect():
+            store_mod = _late('github_store')
+            per_session = store_mod.store().sessions(_split_names(sids))
+            return {'icons': {sid: store_mod.icon(rows) for sid, rows in per_session.items()}}
+
+        return await _threaded(collect)
+
+    @api.post('/github/session/{sid}/merge')
     async def gh_merge(sid: str, full_name: str = Form(...)):
-        """A person presses Merge (auto-merge off, no CI, or a change Naota would not merge alone).
+        """Merge pressed by a person (auto-merge off, no CI, or a change Naota will not merge alone).
 
-        The merge runs as its own task: if this request is dropped (panel or tab closed), it still finishes."""
-        import github_work
-        try:
-            return {"ok": True, **(await github_work.merge_by_person(sid, full_name))}
-        except github_repos.RepoError as e:
-            return _err(str(e))
+        The merge is its own task, so it completes even if this request goes away (panel or tab closed)."""
+        work = _late('github_work')
+        return await _by_person(lambda: work.merge_by_person(sid, full_name))
 
-    @r.post("/github/session/{sid}/push")
+    @api.post('/github/session/{sid}/push')
     async def gh_push(sid: str, full_name: str = Form(...)):
-        """A person presses "Push again" after a failed push. Naota also retries on its own; this is the shortcut."""
-        import github_work
-        try:
-            row = await github_work.retry_ship(sid, full_name, by_person=True)
-            return {"ok": True, "row": github_work._row_view(row)}
-        except github_repos.RepoError as e:
-            return _err(str(e))
+        """The "Push again" button after a failed push. Naota retries by itself too; this is the shortcut."""
+        work = _late('github_work')
 
-    @r.post("/github/session/{sid}/review")
-    async def gh_review_now(sid: str, full_name: str = Form(...), provider: str = Form("")):
-        """Review now: starts in the background and returns at once; the findings reach the chat."""
-        import github_work
-        try:
-            return {"ok": True, **github_work.review_now(sid, full_name, provider)}
-        except github_repos.RepoError as e:
-            return _err(str(e))
+        async def again():
+            shipped = await work.retry_ship(sid, full_name, by_person=True)
+            return {'row': work._row_view(shipped)}
 
-    @r.post("/github/session/{sid}/review/fix")
+        return await _by_person(again)
+
+    @api.post('/github/session/{sid}/review')
+    async def gh_review_now(sid: str, full_name: str = Form(...), provider: str = Form('')):
+        """Start a review in the background and answer at once; findings arrive in the chat later."""
+        work = _late('github_work')
+        return await _by_person(lambda: work.review_now(sid, full_name, provider))
+
+    @api.post('/github/session/{sid}/review/fix')
     async def gh_review_fix(sid: str, full_name: str = Form(...)):
-        import github_work
-        try:
-            return {"ok": True, **(await github_work.review_fix(sid, full_name))}
-        except github_repos.RepoError as e:
-            return _err(str(e))
+        work = _late('github_work')
+        return await _by_person(lambda: work.review_fix(sid, full_name))
 
-    @r.post("/github/session/{sid}/review/skip")
+    @api.post('/github/session/{sid}/review/skip')
     async def gh_review_skip(sid: str, full_name: str = Form(...)):
-        import github_work
-        try:
-            return {"ok": True, **(await github_work.review_skip(sid, full_name))}
-        except github_repos.RepoError as e:
-            return _err(str(e))
+        work = _late('github_work')
+        return await _by_person(lambda: work.review_skip(sid, full_name))
 
-    @r.post("/github/session/{sid}/next")
-    async def gh_next(sid: str, text: str = Form(""), cancel: str = Form("")):
-        """Queue a next job for after this chat's PRs are merged, or cancel one (`cancel`=<id>)."""
-        import github_work
-        try:
-            if str(cancel).strip():
-                return {"ok": True, **github_work.cancel_next(sid, int(cancel))}
-            return {"ok": True, **github_work.queue_next(sid, text)}
-        except (github_repos.RepoError, ValueError) as e:
-            return _err(str(e))
+    @api.post('/github/session/{sid}/next')
+    async def gh_next(sid: str, text: str = Form(''), cancel: str = Form('')):
+        """Queue work for after this chat's PRs merge, or drop a queued item with `cancel`=<id>."""
+        work = _late('github_work')
 
-    @r.get("/github/session/{sid}")
-    async def gh_session(sid: str, brain: str = Query("")):
-        def view():
-            import github_work
-            v = github_repos.session_view(sid, brain)
-            state = github_work.session_state(sid)
-            v["icon"], v["work"] = state["icon"], state["repos"]
-            return v
-        return await _call(view)
+        def act():
+            queued_id = str(cancel).strip()
+            if not queued_id:
+                return work.queue_next(sid, text)
+            return work.cancel_next(sid, int(queued_id))
 
-    @r.post("/github/session/{sid}/repos")
-    async def gh_session_repos(sid: str, brain: str = Form(""), repos: str = Form(""), add: str = Form("")):
-        """`add`: one full name to attach next to what the chat has (the picker's "+"). Without it `repos` sets the
-        whole list, which detaches what is left out."""
-        if str(add or "").strip():
-            return await _call(github_repos.add, sid, brain, _root(brain), str(add).strip())
-        names = [x.strip() for x in str(repos or "").split(",") if x.strip()]
-        return await _call(github_repos.attach, sid, brain, _root(brain), names)
+        return await _by_person(act, ValueError)
 
-    @r.get("/github/branches")
+    @api.get('/github/session/{sid}')
+    async def gh_session(sid: str, brain: str = Query('')):
+        def describe():
+            view = github_repos.session_view(sid, brain)
+            live = _late('github_work').session_state(sid)
+            view['icon'] = live['icon']
+            view['work'] = live['repos']
+            return view
+
+        return await _threaded(describe)
+
+    @api.post('/github/session/{sid}/repos')
+    async def gh_session_repos(
+        sid: str, brain: str = Form(''), repos: str = Form(''), add: str = Form('')
+    ):
+        """`add` attaches one more full name beside the chat's current repos (the picker's "+").
+
+        Without `add`, `repos` is the complete list and anything missing from it is detached."""
+        extra = str(add or '').strip()
+        if extra:
+            return await _threaded(github_repos.add, sid, brain, _brain_path(brain), extra)
+        return await _threaded(
+            github_repos.attach, sid, brain, _brain_path(brain), _split_names(repos)
+        )
+
+    @api.get('/github/branches')
     async def gh_branches(full_name: str = Query(...)):
-        return await _call(github_repos.branches, full_name)
+        return await _threaded(github_repos.branches, full_name)
 
-    @r.post("/github/session/{sid}/base")
-    async def gh_session_base(sid: str, brain: str = Form(""), full_name: str = Form(...), branch: str = Form(...)):
-        return await _call(github_repos.set_base, sid, brain, full_name, branch)
+    @api.post('/github/session/{sid}/base')
+    async def gh_session_base(
+        sid: str, brain: str = Form(''), full_name: str = Form(...), branch: str = Form(...)
+    ):
+        return await _threaded(github_repos.set_base, sid, brain, full_name, branch)
 
-    @r.post("/github/session/{sid}/detach")
-    async def gh_session_detach(sid: str, brain: str = Form(""), full_name: str = Form(...),
-                                force: str = Form("")):
-        return await _call(github_repos.detach, sid, full_name, brain, str(force).strip() in ("1", "true"))
+    @api.post('/github/session/{sid}/detach')
+    async def gh_session_detach(
+        sid: str, brain: str = Form(''), full_name: str = Form(...), force: str = Form('')
+    ):
+        forced = _is_set(force, _YES)
+        return await _threaded(github_repos.detach, sid, full_name, brain, forced)
 
-    return r
+    return api
 
 
-def register(app, deps: GitHubDeps):
-    """Attach the router. main.py calls this right after the Coding routes (route_table.json locks the order)."""
+def register(app, deps: GitHubDeps) -> APIRouter:
+    """Mount the routes. main.py calls this just after the Coding routes; route_table.json pins the order."""
     global _DEPS
     _DEPS = deps
-    router = _make_router()
-    app.include_router(router)
-    return router
+    built = _build_router()
+    app.include_router(built)
+    return built

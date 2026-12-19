@@ -115,17 +115,15 @@ def test_an_early_splash_never_uncovers_bare_keys():
     # not arrived, arrived, no i18n module, no window, a broken module: only the first keeps the splash.
     assert got == [False, True, True, True, True]
     splash = _read('boot-splash.js')
-    assert (
-        'if (loaderVisible(document.querySelectorAll(".pg-loading")) || !wordsReady(window)) quietSince = 0;'
-        in splash
-    )
+    assert "return loaderVisible(document.querySelectorAll('.pg-loading')) || !wordsReady(window);" in splash
+    assert 'if (busy()) calmSince = 0;' in splash
     strip = _read('background-strip.js')
     assert (
-        'window.addEventListener("naota:i18n", function () { if (lastData) render(lastData); });'
+        "window.addEventListener('naota:i18n', () => {\n\t\tif (lastData) draw(lastData);\n\t});"
         in strip
     )
     assert re.search(
-        r'function render\(d\) \{\n\s*var e = el\(\);\n\s*if \(!e\) return;\n\s*lastData = d;',
+        r'function draw\(answer\) \{\n\s*const box = host\(\);\n\s*if \(!box\) return;\n\s*lastData = answer;',
         strip,
     )
 
@@ -155,7 +153,7 @@ def test_endless_chat_list_line_does_not_hold_the_splash():
     full MAX_MS on every reload. It is marked to be skipped."""
     js = _read('sessions-ui.js')
     assert '<div class="cside-more pg-loading" data-boot-skip>' in js
-    assert 'n.closest("[data-boot-skip]")' in _read('boot-splash.js')
+    assert "n.closest('[data-boot-skip]')" in _read('boot-splash.js')
 
 
 def test_waiting_screens_share_the_loading_look():
@@ -248,15 +246,15 @@ def test_brain_picker_counts_nodes_and_links_only_when_opened(tmp_path, monkeypa
     )
     assert G.graph_counts([str(b)], max_files=2)['capped'] is True
     js = _read('brain-picker.js')
-    show = js.split('function show() {', 1)[1].split('\n  function close()', 1)[0]
-    assert 'askCounts(sel.value);' in show  # asked when the picker opens...
-    init = js.split('function show() {', 1)[0]
-    assert (
-        'askCounts(' not in init.split('function askCounts(', 1)[0]
-    )  # ...and nowhere at page load
-    assert '"/graph/counts?"' in js
+    show = js.split('function openPanel() {', 1)[1].split('\n\tfunction closePanel()', 1)[0]
+    assert 'requestCounts(select.value);' in show  # asked when the picker opens...
+    before = js.split('function openPanel() {', 1)[0]
+    # ...and nowhere at page load: outside its own body, only the panel's handlers call it
+    assert before.count('requestCounts(') == 1
+    assert "'/graph/counts?'" in js
     route = (SERVER / 'routes' / 'graph.py').read_text(encoding='utf-8')
-    assert '@router.get("/graph/counts")' in route and 'await asyncio.to_thread(_counts' in route
+    assert "@routes.get('/graph/counts')" in route
+    assert 'await asyncio.to_thread(graph_builder.graph_counts, roots)' in route
     for lang, word in (('vi', 'node'), ('en', 'nodes')):
         d = json.loads((DASH / 'i18n' / ('%s.json' % lang)).read_text(encoding='utf-8'))
         assert (

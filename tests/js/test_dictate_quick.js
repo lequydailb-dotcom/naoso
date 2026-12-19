@@ -232,7 +232,7 @@ function reset(nav) {
   const comp = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
   check(
     'composer: passes onHeard to dictate.js and draws waveLevel without an analyser',
-    /onHeard:\s*function/.test(comp) && /waveLevel\(S\.voice/.test(comp),
+    /onHeard:\s*\(kind\) =>/.test(comp) && /waveLevel\(state\.voice/.test(comp),
   );
 
   // 6. The "nothing heard" note.

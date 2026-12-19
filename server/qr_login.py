@@ -1,23 +1,25 @@
-"""QR sign-in for a catalog connector that declares its own sign-in command (`auth.login`), so a Store pack can add a
-QR-linked account the way personal Zalo works, without a core module per service.
+"""QR sign-in for catalog connectors that bring their own sign-in command (`auth.login`).
 
-Zalo keeps its own path (`zalo_login.py`): its connector has no `auth.login`, and its duplicate check reads the CLI's
-own files. Everything else with `auth.type: qr` goes through here.
+This lets a Store pack link an account by QR code, the way personal Zalo does, without a core
+module for each service. Zalo itself keeps its own path (`zalo_login.py`): its connector has no
+`auth.login` and its duplicate check reads the CLI's own files. Every other connector with
+`auth.type: qr` comes through here.
 
-The connector contract (checked by `packs._check_qr_login` when it comes from a pack):
+What the connector declares (a pack's copy is validated by `packs._check_qr_login`): transport
+stdio, command npx, isolate_home true, and an `auth` block of type qr whose `login` holds `args`
+(a list of strings) and an optional `timeout_s` (300 by default), plus a list of `warnings`.
 
-    "transport": "stdio", "command": "npx", "isolate_home": true,
-    "auth": {"type": "qr", "login": {"args": [...], "timeout_s": 300}, "warnings": ["...", ...]}
+`login.args` is run with the connector's own `command` inside a fresh HOME. That HOME becomes the
+connection's `home_dir`, and the MCP later runs in the same HOME, so it reads the session the
+sign-in saved. The helper reports progress as one JSON object per stdout line, keyed by `event`:
 
-`login.args` runs with the connector's own `command`, in a fresh HOME that becomes the connection's `home_dir` (the
-MCP later runs in that same HOME, so the session it saved is the one it reads). The process prints JSON lines:
+    qr        carries `text` (the payload) or `dataUrl` (a base64 PNG data URL)
+    scanned   optional; the phone has scanned and is syncing
+    login     carries `id` (account id) and `name` (display name)
+    error     carries `message`
 
-    {"event": "qr", "text": "<payload>"} or {"event": "qr", "dataUrl": "data:image/png;base64,..."}
-    {"event": "scanned"}                                   optional: the phone scanned, syncing
-    {"event": "login", "id": "<account id>", "name": "<display name>"}
-    {"event": "error", "message": "..."}
-
-Anything else on stdout is ignored. A QR given as text is drawn here with segno, so the helper needs no image library.
+Other stdout lines are ignored. A QR sent as text is rendered here with segno, so the helper
+does not need an image library.
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import suppress
+from pathlib import Path
 
 import localefmt
 import mcp_catalog
@@ -39,345 +43,398 @@ import mcp_store
 import winproc
 from config import STATE_DIR
 
-DEFAULT_TIMEOUT_S = 300  # first run includes the package download, so longer than Zalo's 180
-MIN_TIMEOUT_S, MAX_TIMEOUT_S = 60, 600
-SESSION_TTL_S = 900
-_sessions: dict = {}  # sid -> {state, qr, label, conn_id, error, proc, home, connector_id, ts}
-_lock = threading.Lock()
+# The first run also downloads the package, hence more time than Zalo's 180 seconds.
+DEFAULT_TIMEOUT_S = 300
+MIN_TIMEOUT_S = 60
+MAX_TIMEOUT_S = 600
+SESSION_TTL_S = 15 * 60
+# sid -> {state, qr, label, conn_id, error, proc, home, connector_id, ts}
+_sessions: dict = {}
+_sessions_lock = threading.Lock()
 
-
-def login_spec(con) -> dict:
-    """The connector's `auth.login` when it is usable, else {}."""
-    auth = (con or {}).get('auth') or {}
-    spec = auth.get('login') if str(auth.get('type') or '') == 'qr' else None
-    if not isinstance(spec, dict):
-        return {}
-    args = spec.get('args')
-    if not isinstance(args, list) or not args or not all(isinstance(a, str) and a for a in args):
-        return {}
-    return spec
-
-
-def _timeout(spec) -> int:
-    try:
-        t = int(spec.get('timeout_s') or DEFAULT_TIMEOUT_S)
-    except (TypeError, ValueError, OverflowError):  # OverflowError: a JSON 1e999 reads as infinity
-        t = DEFAULT_TIMEOUT_S
-    return max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, t))
-
-
-def _argv(con, spec):
-    """Command line for the sign-in: the connector's own command, resolved on PATH, with `login.args`."""
-    cmd = str(con.get('command') or '').strip()
-    exe = shutil.which(cmd) if cmd else None
-    if not exe:
-        return None
-    argv = [exe] + list(spec['args'])
-    if exe.lower().endswith(('.cmd', '.bat')):
-        argv = ['cmd.exe', '/c'] + argv
-    return argv
-
-
-def qr_png(text: str) -> str:
-    """A QR payload as a PNG data URL, or "" if segno is missing or the text is not encodable."""
-    try:
-        import segno
-
-        buf = io.BytesIO()
-        segno.make(text, error='l', micro=False).save(buf, kind='png', scale=6, border=2)
-        return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
-    except Exception:  # noqa: BLE001 - no picture is better than a crashed sign-in
-        return ''
-
-
-# A picture the helper drew itself. Anything else is refused: the value lands in an <img src="..."> on the dashboard.
+_FINAL_STATES = ('done', 'error')
+_WAITING_STATES = ('starting', 'qr', 'scanned')
+# Only a picture the helper drew itself is accepted: the value ends up in <img src="..."> on the page.
 _DATA_URL = re.compile(r'^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]{1,400000}$')
 
 
-def _qr_of(obj) -> str:
-    for k in ('dataUrl', 'data_url'):
-        v = obj.get(k)
-        if isinstance(v, str) and _DATA_URL.match(v):
-            return v
-    text = obj.get('text') or obj.get('qr')
-    return qr_png(text) if isinstance(text, str) and text else ''
+def _finished(session) -> bool:
+    return session.get('state') in _FINAL_STATES
 
 
-def _same_account(connector_id: str, account_id: str):
-    """A saved connection of this connector already signed in as `account_id`, or None."""
-    if not account_id:
-        return None
+def _failed(message: str) -> dict:
+    return {'ok': False, 'error': message}
+
+
+def _discard_home(folder) -> None:
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _valid_args(args) -> bool:
+    if not isinstance(args, list) or not args:
+        return False
+    return all(isinstance(arg, str) and arg for arg in args)
+
+
+def login_spec(connector) -> dict:
+    """The connector's usable `auth.login` block, or {}."""
+    auth = (connector or {}).get('auth') or {}
+    login = auth.get('login')
+    usable = (
+        str(auth.get('type') or '') == 'qr'
+        and isinstance(login, dict)
+        and _valid_args(login.get('args'))
+    )
+    return login if usable else {}
+
+
+def _timeout(login) -> int:
     try:
-        conns = mcp_store.resolved(enabled_only=False)
-    except Exception:  # noqa: BLE001 - unsure means do not block a sign-in
+        seconds = int(login.get('timeout_s') or DEFAULT_TIMEOUT_S)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers a JSON 1e999, which loads as infinity.
+        seconds = DEFAULT_TIMEOUT_S
+    if seconds < MIN_TIMEOUT_S:
+        return MIN_TIMEOUT_S
+    return min(seconds, MAX_TIMEOUT_S)
+
+
+def _command_line(connector, login):
+    """The sign-in command line: the connector's command found on PATH, then `login.args`."""
+    command = str(connector.get('command') or '').strip()
+    executable = shutil.which(command) if command else None
+    if not executable:
         return None
-    for c in conns:
-        if (
-            c.get('connector_id') == connector_id
-            and str((c.get('config') or {}).get('account_id') or '') == account_id
-        ):
-            return c
+    prefix = ['cmd.exe', '/c'] if executable.lower().endswith(('.cmd', '.bat')) else []
+    return prefix + [executable, *login['args']]
+
+
+def qr_png(payload: str) -> str:
+    """Render a QR payload as a PNG data URL; "" when segno is absent or the text cannot be encoded."""
+    data_url = ''
+    # Any failure just means no picture, which beats crashing the sign-in.
+    with suppress(Exception):
+        import segno
+
+        image = io.BytesIO()
+        segno.make(payload, error='l', micro=False).save(image, kind='png', scale=6, border=2)
+        data_url = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode('ascii')
+    return data_url
+
+
+def _qr_from_event(event: dict) -> str:
+    for field in ('dataUrl', 'data_url'):
+        candidate = event.get(field)
+        if isinstance(candidate, str) and _DATA_URL.match(candidate):
+            return candidate
+    qr_text = event.get('text') or event.get('qr')
+    if isinstance(qr_text, str) and qr_text:
+        return qr_png(qr_text)
+    return ''
+
+
+def _saved_connections() -> list:
+    # When the store cannot be read, act as if nothing is saved: a sign-in is never blocked on doubt.
+    with suppress(Exception):
+        return mcp_store.resolved(enabled_only=False)
+    return []
+
+
+def _connection_for_account(connector_id: str, account_id: str):
+    """An existing connection of this connector already signed in as account_id, else None."""
+    if account_id:
+        for conn in _saved_connections():
+            same_connector = conn.get('connector_id') == connector_id
+            signed_in_as = str((conn.get('config') or {}).get('account_id') or '')
+            if same_connector and signed_in_as == account_id:
+                return conn
     return None
 
 
-def _finish_ok(sess, obj):
-    account = str(obj.get('id') or '').strip()[:80]
-    dup = _same_account(sess['connector_id'], account)
-    if dup:
-        name = str(dup.get('label') or account)
-        sess.update(
-            state='error',
-            duplicate=True,
-            error=localefmt.chu(
-                f'Tài khoản vừa quét đã kết nối sẵn ở "{name}", nên Naota không thêm lần nữa. Nếu kết nối đó đã bị '
-                'đăng xuất (không còn chạy), xoá nó ở trang Kết nối rồi quét lại.',
-                f'The account you scanned is already connected as "{name}", so Naota did not add it again. If that '
-                'connection was logged out (it no longer works), delete it on the Connections page and scan again.',
-            ),
-        )
-        return
-    label = str(obj.get('name') or account or sess['label'] or sess['connector_id']).strip()[:60]
-    if sess['label']:
-        label = sess['label'][:60]
-    cid, err = mcp_store.add_connection(
-        sess['connector_id'],
-        {
-            'label': label,
-            'config': {'home_dir': sess['home'], 'account_id': account},
-        },
-    )
-    if err:
-        sess.update(
-            state='error',
-            error=localefmt.chu(
-                f'Đăng nhập được nhưng không lưu được kết nối: {err}',
-                f'Signed in, but the connection could not be saved: {err}',
-            ),
-        )
-        return
-    sess.update(state='done', label=label, conn_id=cid)
-    try:
+def _refresh_hub() -> None:
+    with suppress(Exception):
         import mcp_hub
 
         mcp_hub.invalidate_cache()
-    except Exception:  # noqa: BLE001
-        pass
 
 
-def _reader(sid):
-    sess = _sessions.get(sid)
-    if not sess:
+def _complete_login(session, event):
+    account_id = str(event.get('id') or '').strip()[:80]
+    existing = _connection_for_account(session['connector_id'], account_id)
+    if existing:
+        shown = str(existing.get('label') or account_id)
+        message = localefmt.chu(
+            f'Tài khoản vừa quét đã kết nối sẵn ở "{shown}", nên Naota không thêm lần nữa. '
+            'Nếu kết nối đó đã bị đăng xuất (không còn chạy), xoá nó ở trang Kết nối rồi quét lại.',
+            f'The account you scanned is already connected as "{shown}", so Naota did not add it '
+            'again. If that connection was logged out (it no longer works), delete it on the '
+            'Connections page and scan again.',
+        )
+        session.update(state='error', duplicate=True, error=message)
         return
-    proc = sess['proc']
+    if session['label']:
+        label = session['label'][:60]
+    else:
+        label = str(event.get('name') or account_id or session['connector_id']).strip()[:60]
+    settings = {
+        'label': label,
+        'config': {'home_dir': session['home'], 'account_id': account_id},
+    }
+    conn_id, problem = mcp_store.add_connection(session['connector_id'], settings)
+    if problem:
+        message = localefmt.chu(
+            f'Đăng nhập được nhưng không lưu được kết nối: {problem}',
+            f'Signed in, but the connection could not be saved: {problem}',
+        )
+        session.update(state='error', error=message)
+        return
+    session.update(state='done', label=label, conn_id=conn_id)
+    _refresh_hub()
+
+
+def _parse_line(line: str):
+    """The JSON object on a stdout line, or None for npx progress and other noise."""
+    text = (line or '').strip()
+    parsed = None
+    if text.startswith('{'):
+        with suppress(json.JSONDecodeError):
+            parsed = json.loads(text)
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _handle_event(session, event) -> bool:
+    """Apply one helper event to the session; True when reading should stop."""
+    kind = str(event.get('event') or '').lower()
+    if kind == 'qr':
+        picture = _qr_from_event(event)
+        if picture:
+            session.update(state='qr', qr=picture)
+    elif kind == 'scanned':
+        session.update(state='scanned', qr='')
+    elif kind == 'login':
+        _complete_login(session, event)
+        return True
+    elif kind == 'error':
+        reason = str(event.get('message') or '')[:500]
+        session.update(
+            state='error', error=reason or localefmt.chu('Đăng nhập thất bại', 'Sign-in failed')
+        )
+        return True
+    return False
+
+
+def _stderr_tail(proc) -> str:
+    with suppress(Exception):
+        return (proc.stderr.read() or '')[-300:].strip()
+    return ''
+
+
+def _wind_up(session_id, session, proc):
+    """After stdout closes: reap the process, explain an unfinished sign-in, drop unused folders."""
     try:
-        for raw in iter(proc.stdout.readline, ''):
-            if sess.get('state') in ('done', 'error'):
+        exit_code = proc.wait(timeout=15)
+    except Exception:  # noqa: BLE001
+        # Still running after 15 seconds (or unwaitable): stop it but keep the session's state.
+        cancel(session_id, keep=True)
+        exit_code = None
+    if not _finished(session):
+        tail = _stderr_tail(proc)
+        message = localefmt.chu('Đăng nhập chưa xong', 'Sign-in did not complete')
+        if exit_code:
+            message += f' (exit {exit_code})'
+        if tail:
+            message += f': {tail}'
+        session.update(state='error', error=message)
+    if session.get('state') != 'done':
+        # A half-linked or duplicate session folder keeps credentials nobody will use or close.
+        _discard_home(session['home'])
+
+
+def _read_helper_output(session_id):
+    session = _sessions.get(session_id)
+    if session is None:
+        return
+    proc = session['proc']
+    try:
+        for line in iter(proc.stdout.readline, ''):
+            if _finished(session):
                 break
-            raw = (raw or '').strip()
-            if not raw.startswith('{'):
-                continue  # npx progress and other noise
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            ev = str(obj.get('event') or '').lower()
-            if ev == 'qr':
-                qr = _qr_of(obj)
-                if qr:
-                    sess.update(state='qr', qr=qr)
-            elif ev == 'scanned':
-                sess.update(state='scanned', qr='')
-            elif ev == 'login':
-                _finish_ok(sess, obj)
+            event = _parse_line(line)
+            if event is not None and _handle_event(session, event):
                 break
-            elif ev == 'error':
-                sess.update(
-                    state='error',
-                    error=str(obj.get('message') or '')[:500]
-                    or localefmt.chu('Đăng nhập thất bại', 'Sign-in failed'),
-                )
-                break
-    except Exception as e:  # noqa: BLE001
-        if sess.get('state') not in ('done', 'error'):
-            sess.update(state='error', error=f'{type(e).__name__}: {e}')
+    except Exception as exc:  # noqa: BLE001
+        if not _finished(session):
+            session.update(state='error', error=f'{type(exc).__name__}: {exc}')
     finally:
-        try:
-            rc = proc.wait(timeout=15)
-        except Exception:  # noqa: BLE001
-            cancel(sid, keep=True)
-            rc = None
-        if sess.get('state') not in ('done', 'error'):
-            tail = ''
-            try:
-                tail = (proc.stderr.read() or '')[-300:].strip()
-            except Exception:  # noqa: BLE001
-                pass
-            sess.update(
-                state='error',
-                error=localefmt.chu('Đăng nhập chưa xong', 'Sign-in did not complete')
-                + (f' (exit {rc})' if rc else '')
-                + (f': {tail}' if tail else ''),
-            )
-        if sess.get('state') != 'done':
-            # A half-linked or duplicate session folder holds credentials nobody would ever use or close.
-            shutil.rmtree(sess['home'], ignore_errors=True)
+        _wind_up(session_id, session, proc)
 
 
-def _watchdog(sid, seconds):
-    time.sleep(seconds)
-    sess = _sessions.get(sid)
-    if sess and sess.get('state') in ('starting', 'qr', 'scanned'):
-        sess.update(
+def _expire_after(session_id, delay):
+    time.sleep(delay)
+    session = _sessions.get(session_id)
+    if session and session.get('state') in _WAITING_STATES:
+        session.update(
             state='error',
             error=localefmt.chu(
                 'Hết giờ đăng nhập, bấm thử lại', 'The sign-in timed out, press try again'
             ),
         )
-        cancel(sid, keep=True)
+        cancel(session_id, keep=True)
 
 
-def _sweep():
-    now = time.time()
-    for sid in [k for k, v in list(_sessions.items()) if now - v['ts'] > SESSION_TTL_S]:
-        cancel(sid)
-        _sessions.pop(sid, None)
+def _drop_stale_sessions():
+    cutoff = time.time() - SESSION_TTL_S
+    stale = [key for key, entry in list(_sessions.items()) if entry['ts'] < cutoff]
+    for stale_id in stale:
+        cancel(stale_id)
+        _sessions.pop(stale_id, None)
+
+
+def _pack_refusal(pack: str):
+    """Why a pack connector may not run its sign-in command, or '' when it may.
+
+    The command belongs to the pack, so the pack must have passed the installer's consent screen
+    (a ledger row), even without Python of its own, and its code must still match what was agreed.
+    """
+    try:
+        import packs as store_packs
+
+        agreed = store_packs.da_dong_y_ma(pack)
+        code_ok, reason = store_packs.code_allowed(pack) if agreed else (False, '')
+    except Exception as exc:  # noqa: BLE001
+        agreed, code_ok, reason = True, False, str(exc)
+    if not agreed:
+        return localefmt.chu(
+            f'Gói {pack} chưa được cài qua Kho (chưa ai đồng ý cho nó chạy lệnh), '
+            'nên chưa đăng nhập được.',
+            f'The pack {pack} was not installed through the store (nobody agreed to let it run '
+            'commands), so it cannot sign in.',
+        )
+    if code_ok:
+        return ''
+    return localefmt.chu(
+        f'Mã của gói {pack} đã đổi sau khi bạn đồng ý cài, hoặc không kiểm được ({reason}). '
+        'Cài lại gói rồi thử.',
+        f'The code of the pack {pack} changed after you agreed to install it, or could not be '
+        f'checked ({reason}). Reinstall the pack and try again.',
+    )
+
+
+def _session_home(connector_id: str, label, session_id: str) -> Path:
+    folder = f'{connector_id}-{mcp_store._slugify(label or connector_id)}-{session_id[:6]}'
+    return STATE_DIR / 'connector-home' / folder
+
+
+def _launch(command_line, home: str):
+    environment = dict(os.environ)
+    environment['HOME'] = home
+    environment['USERPROFILE'] = home
+    # No console window on Windows. Elsewhere a separate process group, so `winproc.kill_tree`
+    # reaches both npx and the node helper beneath it. Without that, cancelling killed only npx;
+    # the helper held the pipe open, could still link the device into a folder being deleted,
+    # and every retry left one more of them running.
+    return subprocess.Popen(
+        command_line,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        env=environment,
+        creationflags=winproc.no_window(),
+        start_new_session=os.name != 'nt',
+    )
 
 
 def start(connector_id: str, label: str | None = None) -> dict:
-    """Start one QR sign-in. {ok, sid} or {ok: False, error}."""
-    _sweep()
-    con = mcp_catalog.get(connector_id)
-    spec = login_spec(con)
-    if not con or not spec:
-        return {
-            'ok': False,
-            'error': localefmt.chu(
+    """Begin one QR sign-in. Returns {ok, sid} or {ok: False, error}."""
+    _drop_stale_sessions()
+    connector = mcp_catalog.get(connector_id)
+    login = login_spec(connector)
+    if not (connector and login):
+        return _failed(
+            localefmt.chu(
                 'Kết nối này không đăng nhập bằng QR', 'This connector does not sign in by QR code'
-            ),
-        }
-    pack = str(con.get('_pack') or '')
-    if pack:
-        # The sign-in runs the pack's command, so the pack must have gone through the installer's consent screen
-        # (a ledger row), even when it ships no Python of its own, and its code must still be what was agreed to.
-        try:
-            import packs
-
-            consented = packs.da_dong_y_ma(pack)
-            allowed, why = packs.code_allowed(pack) if consented else (False, '')
-        except Exception as e:  # noqa: BLE001
-            consented, allowed, why = True, False, str(e)
-        if not consented:
-            return {
-                'ok': False,
-                'error': localefmt.chu(
-                    f'Gói {pack} chưa được cài qua Kho (chưa ai đồng ý cho nó chạy lệnh), nên chưa đăng nhập được.',
-                    f'The pack {pack} was not installed through the store (nobody agreed to let it run commands), '
-                    'so it cannot sign in.',
-                ),
-            }
-        if not allowed:
-            return {
-                'ok': False,
-                'error': localefmt.chu(
-                    f'Mã của gói {pack} đã đổi sau khi bạn đồng ý cài, hoặc không kiểm được ({why}). Cài lại gói rồi thử.',
-                    f'The code of the pack {pack} changed after you agreed to install it, or could not be checked '
-                    f'({why}). Reinstall the pack and try again.',
-                ),
-            }
-    argv = _argv(con, spec)
-    if not argv:
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Cần cài Node.js 20+ (lệnh npx) trên máy chạy Naota, tải tại nodejs.org',
-                'Node.js 20+ (the npx command) must be installed on the machine running Naota, from nodejs.org',
-            ),
-        }
-    sid = uuid.uuid4().hex[:10]
-    home = str(
-        STATE_DIR
-        / 'connector-home'
-        / f'{connector_id}-{mcp_store._slugify(label or connector_id)}-{sid[:6]}'
-    )
-    os.makedirs(home, exist_ok=True)
-    env = dict(os.environ)
-    env['HOME'] = home
-    env['USERPROFILE'] = home
-    timeout_s = _timeout(spec)
-    try:
-        # No console window on Windows. Elsewhere its own process group, so `winproc.kill_tree` takes npx AND the
-        # node helper under it: without it a cancel only killed npx, the helper kept the pipe open, could still
-        # finish linking the device into a folder being deleted, and every retry left one more running.
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            env=env,
-            creationflags=winproc.no_window(),
-            start_new_session=os.name != 'nt',
+            )
         )
-    except OSError as e:
-        shutil.rmtree(home, ignore_errors=True)
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                f'Không chạy được lệnh đăng nhập: {e}', f'Could not run the sign-in command: {e}'
-            ),
-        }
-    with _lock:
-        _sessions[sid] = {
-            'state': 'starting',
-            'qr': '',
-            'label': (label or '').strip(),
-            'conn_id': '',
-            'error': '',
-            'proc': proc,
-            'home': home,
-            'connector_id': connector_id,
-            'ts': time.time(),
-        }
-    threading.Thread(target=_reader, args=(sid,), daemon=True).start()
-    threading.Thread(target=_watchdog, args=(sid, timeout_s), daemon=True).start()
-    return {'ok': True, 'sid': sid}
+    pack = str(connector.get('_pack') or '')
+    refusal = _pack_refusal(pack) if pack else ''
+    if refusal:
+        return _failed(refusal)
+    command_line = _command_line(connector, login)
+    if not command_line:
+        return _failed(
+            localefmt.chu(
+                'Cần cài Node.js 20+ (lệnh npx) trên máy chạy Naota, tải tại nodejs.org',
+                'Node.js 20+ (the npx command) must be installed on the machine running Naota, '
+                'from nodejs.org',
+            )
+        )
+    session_id = uuid.uuid4().hex[:10]
+    home_path = _session_home(connector_id, label, session_id)
+    home_path.mkdir(parents=True, exist_ok=True)
+    home = str(home_path)
+    deadline_s = _timeout(login)
+    try:
+        proc = _launch(command_line, home)
+    except OSError as exc:
+        _discard_home(home)
+        return _failed(
+            localefmt.chu(
+                f'Không chạy được lệnh đăng nhập: {exc}',
+                f'Could not run the sign-in command: {exc}',
+            )
+        )
+    session = {
+        'state': 'starting',
+        'qr': '',
+        'label': (label or '').strip(),
+        'conn_id': '',
+        'error': '',
+        'proc': proc,
+        'home': home,
+        'connector_id': connector_id,
+        'ts': time.time(),
+    }
+    with _sessions_lock:
+        _sessions[session_id] = session
+    workers = ((_read_helper_output, (session_id,)), (_expire_after, (session_id, deadline_s)))
+    for target, args in workers:
+        threading.Thread(target=target, args=args, daemon=True).start()
+    return {'ok': True, 'sid': session_id}
 
 
 def status(sid: str) -> dict:
-    sess = _sessions.get(sid)
-    if not sess:
+    session = _sessions.get(sid)
+    if session is None:
         return {
             'state': 'error',
             'error': localefmt.chu(
                 'Phiên đăng nhập không còn (hết hạn?)', 'The sign-in session is gone (expired?)'
             ),
         }
-    return {
-        'state': sess['state'],
-        'qr': sess.get('qr', ''),
-        'label': sess.get('label', ''),
-        'conn_id': sess.get('conn_id', ''),
-        'error': sess.get('error', ''),
-    }
+    view = {'state': session['state']}
+    for field in ('qr', 'label', 'conn_id', 'error'):
+        view[field] = session.get(field, '')
+    return view
+
+
+def _stop_process(proc) -> None:
+    with suppress(Exception):
+        if proc.poll() is not None:
+            return
+        # Kill the whole tree: on Windows npx runs under `cmd.exe /c`, and the node grandchild
+        # would otherwise keep the session folder locked.
+        if not winproc.kill_tree(proc.pid):
+            proc.kill()
 
 
 def cancel(sid: str, keep: bool = False) -> dict:
-    sess = _sessions.get(sid)
-    if not sess:
-        return {'ok': True}
-    try:
-        if sess['proc'].poll() is None:
-            # The whole tree: on Windows npx runs under `cmd.exe /c`, and the node grandchild would keep the session
-            # folder locked.
-            if not winproc.kill_tree(sess['proc'].pid):
-                sess['proc'].kill()
-    except Exception:  # noqa: BLE001
-        pass
-    if not keep and sess.get('state') != 'done':
-        sess['state'] = 'error'
-        sess['error'] = sess.get('error') or localefmt.chu('Đã huỷ', 'Cancelled')
+    session = _sessions.get(sid)
+    if session:
+        _stop_process(session['proc'])
+        if not keep and session.get('state') != 'done':
+            session['state'] = 'error'
+            session['error'] = session.get('error') or localefmt.chu('Đã huỷ', 'Cancelled')
     return {'ok': True}

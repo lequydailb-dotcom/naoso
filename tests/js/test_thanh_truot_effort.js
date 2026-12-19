@@ -61,7 +61,7 @@ Object.keys(labels).forEach((k) =>
 check(
   'model-picker.js keeps all 6 quoted values',
   ['off', 'low', 'medium', 'high', 'xhigh', 'ultra'].every(
-    (v) => picker.indexOf('"' + v + '"') !== -1,
+    (v) => picker.indexOf("'" + v + "'") !== -1,
   ),
 );
 check(
@@ -75,7 +75,7 @@ check(
 const srcSlider = fs.readFileSync(path.join(ROOT, 'dashboard/effort-slider.js'), 'utf8');
 check(
   'the slider has role=slider and arrow keys',
-  srcSlider.indexOf('"slider"') !== -1 && srcSlider.indexOf('ArrowRight') !== -1,
+  /["']slider["']/.test(srcSlider) && srcSlider.indexOf('ArrowRight') !== -1,
 );
 check('respects reduced motion', srcSlider.indexOf('prefers-reduced-motion') !== -1);
 check(
@@ -96,9 +96,14 @@ check(
 );
 check(
   'a locked model shows its own level on the chip and in the popover, not the global one',
-  (picker.match(/NaotaEffortSlider\.lockedLevel\(/g) || []).length >= 2,
+  /const slider = window\.NaotaEffortSlider;[\s\S]{0,200}slider\.lockedLevel\(target\.model\)/.test(
+    picker,
+  ) &&
+    /const api = window\.NaotaEffortSlider;[\s\S]*?lockedValue: locked \? api\.lockedLevel\(target\.model\)/.test(
+      picker,
+    ),
 );
-const drawBody = (srcSlider.match(/function draw\(t\) \{[\s\S]*?\n    \}\n/) || [''])[0];
+const drawBody = (srcSlider.match(/function draw\(t\) \{[\s\S]*?\n\t\t\}\n/) || [''])[0];
 check(
   'the animation frame does not re-read styles or media queries',
   drawBody && !/getComputedStyle|matchMedia|reduced\(\)/.test(drawBody),
@@ -106,7 +111,7 @@ check(
 );
 check(
   'the canvas is only resized when the track size changes',
-  /if \(cv\.width !== W \|\| cv\.height !== H\)/.test(srcSlider),
+  /if \(canvas\.width !== pxW \|\| canvas\.height !== pxH\)/.test(srcSlider),
 );
 check(
   'a cancelled touch drag stops dragging',
@@ -114,9 +119,12 @@ check(
 );
 check(
   'the effort popover is kept inside the card',
-  /function effOpen\(\)[\s\S]{0,1500}pop\.offsetWidth[\s\S]{0,200}Math\.min\(btn\.offsetLeft, maxLeft\)/.test(
+  /function openEffort\(\)[\s\S]{0,400}alignOverChip\(byId\('effPop'\), byId\('effBtn'\)\)/.test(
     picker,
-  ),
+  ) &&
+    /function alignOverChip\(pop, chipButton\)[\s\S]{0,200}pop\.offsetWidth[\s\S]{0,200}Math\.min\(chipButton\.offsetLeft, maxLeft\)/.test(
+      picker,
+    ),
 );
 check('the unused effortLabel export is gone', picker.indexOf('effortLabel') === -1);
 

@@ -1,39 +1,39 @@
-"""Recipes: a recurring job stops rediscovering every morning what it already knows how to read.
+"""Recipes: a recurring job should not have to rediscover each morning how to read its own data.
 
-A reminder such as "7 am: yesterday's sales" runs the same chain every day: search for the tool,
-read how to call it, call it, call the next one. Only the dates change. This module watches the
-READ calls of a recurring job, and once it has seen the same chain on different days it runs that
-chain itself before the model starts and hands the model the results. The model then goes straight
-to judging and writing; everything that acts (send, post, order) is still decided by the model, in
-that run, every time.
+Take a reminder like "7 am: yesterday's sales". Every day it walks the same path: find the tool,
+read how to call it, call it, call the next one. Only the dates move. This module records the READ
+calls of a recurring job; once the same path has been seen on different days, Naota walks it itself
+before the model starts and gives the model the results. The model goes straight to judging and
+writing. Anything that acts on the world (sending, posting, ordering) remains the model's decision,
+made in that run, every time.
 
-What makes it safe to do unattended:
+Why this is safe to leave running alone:
 
-  Evidence, not guessing. A recipe is used only after two runs on different days produced the same
-  chain. Each date in an argument keeps the set of ALL explanations still consistent with every
-  run seen ("yesterday", "start of this week", "a fixed date", ...). The recipe is replayed on a
-  given day only if every remaining explanation gives the SAME date that day. When they disagree
-  (the first Monday, the first of a month), the job runs the normal way, and that run is the new
-  evidence that removes the wrong explanations.
+  Proof instead of guesses. A recipe is only used after two runs on different days produced the
+  same path. For every date found in the arguments, Naota keeps ALL explanations that still fit
+  every observed run ("yesterday", "this week's Monday", "a fixed date", ...). On a given day the
+  recipe is replayed only if all surviving explanations agree on one date. If they disagree (the
+  first Monday, the first of a month) the job runs normally, and that run becomes new evidence that
+  rules the wrong explanations out.
 
-  Read only, and plainly so. Only calls that are DECLARED reads are recorded (the catalogue lists
-  them, or the tool's own name says get/list/search/report...), and each is checked again at replay
-  time; anything else stops the replay. A tool nobody described is never repeated by Naota.
+  Reads only, and declared ones. Only calls that are DECLARED reads get recorded (listed as such in
+  the catalogue, or named get/list/search/report... by the tool itself), and each one is checked
+  again before replay; anything else stops the replay. A tool nobody described is never repeated.
 
-  Only what it understands. Dates are understood in the form YYYY-MM-DD. A chain whose arguments
-  carry a period in any other form (a month "2026-11", a week number, "01/11/2026", a timestamp) is
-  never learned, because Naota could not move it to the next day.
+  Only what can be moved. Dates are understood as YYYY-MM-DD. A path whose arguments carry a
+  period written any other way (a month "2026-11", a week number, "01/11/2026", a timestamp) is not
+  learned, because Naota would not know how to shift it to the next day.
 
-  Self-correcting. If the model calls one of the recipe's own tools again after a replay, the
-  prefetch was not what the job needed: that counts against the recipe like a failed replay.
+  It corrects itself. If, after a replay, the model calls one of the recipe's tools again, the
+  prefetch missed what the job needed; that counts against the recipe like a failed replay.
 
-  Fail open. A replayed step that errors, a changed task text, a tool that is gone: the job runs
-  exactly as it did before recipes existed. Two failed replays in a row delete the recipe.
+  Failures fall back. An erroring step, an edited task text, a vanished tool: the job runs exactly
+  as it did before recipes existed. Two failed replays in a row delete the recipe.
 
-  Visible. One JSON file per job in <brain>/Naota/recipes/. Delete the file to forget the recipe.
+  Out in the open. One JSON file per job under <brain>/Naota/recipes/; deleting the file forgets it.
 
-The model is told which arguments were used for every prefetched call, so a wrong period is
-visible to it, and it is told it may call any tool again.
+The model sees the arguments of every prefetched call, so a wrong period is visible to it, and it
+is told it may call any tool again.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 VERSION = 1
 MAX_STEPS = 12
@@ -57,525 +57,600 @@ PREFETCH_STEP_CHARS = 8_000
 MIN_OBSERVATIONS = 2
 MAX_FAILS = 2
 QUERY_TOOL = 'naota_query'
-_DATE_RE = re.compile(r'(?<!\d)(20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)')
-_SLOT_RE = re.compile(r'\{\{d(\d+)\}\}')
-_REF_RE = re.compile(r'tr_[0-9a-f]{24}')
-# Calls that teach the model how to call a tool. Replaying them would only spend characters.
-_SKIP_TOOL_RE = re.compile(r'(describe|schema|introspect|help|usage_guide|list_actions)', re.I)
+
+# An ISO date (20xx-MM-DD) that is not part of a longer number.
+_ISO_DATE = re.compile(r'(?<!\d)(20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)')
+_DATE_SLOT = re.compile(r'\{\{d(\d+)\}\}')
+_RESULT_REF = re.compile(r'tr_[0-9a-f]{24}')
+_REF_SLOT = r'\{\{ref(\d+)\}\}'
+# Calls whose only job is to explain how another tool is called; replaying them wastes characters.
+_HELP_TOOL = re.compile(r'(describe|schema|introspect|help|usage_guide|list_actions)', re.I)
 
 _lock = threading.RLock()
-_live: dict = {}  # job -> {"steps": [...], "refs": {ref: step index}, "replayed": bool, "bad": bool}
+# Recording of the run in progress, per job: steps, refs (result ref -> step index), and flags.
+_live: dict = {}
+
+_TRUTHY = ('1', 'true', 'on', 'yes')
+_FALSY = ('0', 'false', 'off', 'no')
 
 
 def enabled() -> bool:
-    """`mcp.recipes`: true (default) | false. NAOTA_RECIPES=0|1 wins."""
-    v = (os.getenv('NAOTA_RECIPES') or '').strip().lower()
-    if v in ('0', 'false', 'off', 'no'):
+    """Setting `mcp.recipes` (true by default); the env var NAOTA_RECIPES=0|1 overrides it."""
+    override = (os.getenv('NAOTA_RECIPES') or '').strip().lower()
+    if override in _FALSY:
         return False
-    if v in ('1', 'true', 'on', 'yes'):
+    if override in _TRUTHY:
         return True
     try:
         import config
 
-        return (config.read_settings().get('mcp') or {}).get('recipes', True) is not False
+        mcp_settings = config.read_settings().get('mcp') or {}
+        return mcp_settings.get('recipes', True) is not False
     except Exception:  # noqa: BLE001
         return True
 
 
 def base_job(job: str) -> str:
-    """'reminder:<id>:<slot>' -> 'reminder:<id>': every firing of one reminder shares one recipe."""
-    parts = str(job or '').split(':')
-    return ':'.join(parts[:2]) if len(parts) >= 2 and parts[0] == 'reminder' and parts[1] else ''
+    """Map 'reminder:<id>:<slot>' to 'reminder:<id>', so all firings of a reminder share a recipe."""
+    pieces = str(job or '').split(':')
+    if len(pieces) < 2 or pieces[0] != 'reminder' or not pieces[1]:
+        return ''
+    return f'{pieces[0]}:{pieces[1]}'
 
 
 def today(tz=None) -> date:
     try:
-        if tz is None:
+        zone = tz
+        if zone is None:
             import localefmt
 
-            tz = localefmt.tz()
-        return datetime.now(tz).date()
+            zone = localefmt.tz()
+        return datetime.now(zone).date()
     except Exception:  # noqa: BLE001
         return date.today()
 
 
-# ---------------------------------------------------------------- dates as explanations
+# ---- dates and the explanations behind them ---------------------------------------------------
 
 
-def _add_months(d: date, k: int) -> date:
-    m = d.year * 12 + (d.month - 1) + k
-    return date(m // 12, m % 12 + 1, 1)
+def _month_first(anchor: date, offset: int) -> date:
+    """First day of the month `offset` months away from `anchor`'s month."""
+    index = anchor.year * 12 + anchor.month - 1 + offset
+    year, month = divmod(index, 12)
+    return date(year, month + 1, 1)
 
 
-def explain(found: date, run_day: date) -> list:
-    """Every explanation of why `found` appears in a call made on `run_day`."""
-    out = [['literal', found.isoformat()]]
-    n = (found - run_day).days
-    if -400 <= n <= 400:
-        out.append(['day', n])
-    monday = run_day - timedelta(days=run_day.weekday())
-    for k in range(-8, 2):
-        if found == monday + timedelta(days=7 * k):
-            out.append(['week_start', k])
-        if found == monday + timedelta(days=7 * k + 6):
-            out.append(['week_end', k])
-    first = run_day.replace(day=1)
-    for k in range(-13, 2):
-        start = _add_months(first, k)
-        if found == start:
-            out.append(['month_start', k])
-        if found == start.replace(day=calendar.monthrange(start.year, start.month)[1]):
-            out.append(['month_end', k])
-    for k in (-1, 0):
-        if found == date(run_day.year + k, 1, 1):
-            out.append(['year_start', k])
-        if found == date(run_day.year + k, 12, 31):
-            out.append(['year_end', k])
-    for name, ks in (
-        ('quarter_start', range(-5, 2)),
-        ('quarter_end', range(-5, 2)),
-        ('month_same_day', range(-12, 0)),
-        ('prev_business_day', (0,)),
-    ):
-        for k in ks:
-            if evaluate([name, k], run_day) == found:
-                out.append([name, k])
-    return out
+def _month_last(first: date) -> date:
+    return first.replace(day=calendar.monthrange(first.year, first.month)[1])
 
 
-def evaluate(explanation: list, run_day: date) -> Optional[date]:
-    kind, k = explanation[0], explanation[1]
-    try:
-        if kind == 'literal':
-            return date.fromisoformat(k)
-        if kind == 'day':
-            return run_day + timedelta(days=int(k))
-        monday = run_day - timedelta(days=run_day.weekday())
-        if kind == 'week_start':
-            return monday + timedelta(days=7 * int(k))
-        if kind == 'week_end':
-            return monday + timedelta(days=7 * int(k) + 6)
-        first = run_day.replace(day=1)
-        if kind == 'month_start':
-            return _add_months(first, int(k))
-        if kind == 'month_end':
-            start = _add_months(first, int(k))
-            return start.replace(day=calendar.monthrange(start.year, start.month)[1])
-        if kind == 'year_start':
-            return date(run_day.year + int(k), 1, 1)
-        if kind == 'year_end':
-            return date(run_day.year + int(k), 12, 31)
-        if kind in ('quarter_start', 'quarter_end'):
-            q_first = date(run_day.year, 3 * ((run_day.month - 1) // 3) + 1, 1)
-            start = _add_months(q_first, 3 * int(k))
-            if kind == 'quarter_start':
-                return start
-            last = _add_months(start, 2)
-            return last.replace(day=calendar.monthrange(last.year, last.month)[1])
-        if (
-            kind == 'month_same_day'
-        ):  # the same day of an earlier month, held to that month's last day
-            start = _add_months(first, int(k))
-            return start.replace(
-                day=min(run_day.day, calendar.monthrange(start.year, start.month)[1])
-            )
-        if kind == 'prev_business_day':  # the last Monday-to-Friday day before the run day
-            d = run_day - timedelta(days=1)
-            while d.weekday() >= 5:
-                d -= timedelta(days=1)
-            return d
-    except (ValueError, TypeError, OverflowError):
-        return None
+def _compute(kind, k, run_day: date):
+    """The date an explanation stands for on `run_day`; None for an unknown kind. May raise."""
+    if kind == 'literal':
+        return date.fromisoformat(k)
+    if kind == 'day':
+        return run_day + timedelta(days=int(k))
+    this_monday = run_day - timedelta(days=run_day.weekday())
+    if kind in ('week_start', 'week_end'):
+        shift = 7 * int(k) + (6 if kind == 'week_end' else 0)
+        return this_monday + timedelta(days=shift)
+    this_month = run_day.replace(day=1)
+    if kind == 'month_start':
+        return _month_first(this_month, int(k))
+    if kind == 'month_end':
+        return _month_last(_month_first(this_month, int(k)))
+    if kind == 'year_start':
+        return date(run_day.year + int(k), 1, 1)
+    if kind == 'year_end':
+        return date(run_day.year + int(k), 12, 31)
+    if kind in ('quarter_start', 'quarter_end'):
+        quarter_month = (run_day.month - 1) // 3 * 3 + 1
+        quarter_first = _month_first(date(run_day.year, quarter_month, 1), 3 * int(k))
+        if kind == 'quarter_start':
+            return quarter_first
+        return _month_last(_month_first(quarter_first, 2))
+    if kind == 'month_same_day':
+        # The run day's day-of-month in an earlier month, capped at that month's last day.
+        target_month = _month_first(this_month, int(k))
+        last_day = calendar.monthrange(target_month.year, target_month.month)[1]
+        return target_month.replace(day=min(run_day.day, last_day))
+    if kind == 'prev_business_day':
+        # Nearest Monday-to-Friday day strictly before the run day.
+        candidate = run_day - timedelta(days=1)
+        while candidate.weekday() > 4:
+            candidate -= timedelta(days=1)
+        return candidate
     return None
 
 
+# Explanations tried for every date, in the order they are listed in a recipe file. Within a group
+# the kinds alternate per offset (week_start -8, week_end -8, week_start -7, ...).
+_DIRECT_GROUPS = (
+    (('week_start', 'week_end'), range(-8, 2)),
+    (('month_start', 'month_end'), range(-13, 2)),
+    (('year_start', 'year_end'), (-1, 0)),
+)
+_GUARDED_GROUPS = (
+    (('quarter_start',), range(-5, 2)),
+    (('quarter_end',), range(-5, 2)),
+    (('month_same_day',), range(-12, 0)),
+    (('prev_business_day',), (0,)),
+)
+
+
+def explain(found: date, run_day: date) -> list:
+    """Every explanation for `found` turning up in a call made on `run_day`."""
+    reasons = [['literal', found.isoformat()]]
+    distance = (found - run_day).days
+    if abs(distance) <= 400:
+        reasons.append(['day', distance])
+    for kinds, offsets in _DIRECT_GROUPS:
+        for k in offsets:
+            reasons.extend([kind, k] for kind in kinds if _compute(kind, k, run_day) == found)
+    for kinds, offsets in _GUARDED_GROUPS:
+        for k in offsets:
+            reasons.extend([kind, k] for kind in kinds if evaluate([kind, k], run_day) == found)
+    return reasons
+
+
+def evaluate(explanation: list, run_day: date) -> date | None:
+    kind, k = explanation[0], explanation[1]
+    try:
+        return _compute(kind, k, run_day)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def skeleton(steps: list) -> tuple:
-    """(steps with every date replaced by a slot, the dates found in slot order)."""
-    text = json.dumps(steps, ensure_ascii=False, sort_keys=True)
-    found = []
+    """Return (the steps as JSON with each date swapped for a numbered slot, the dates in slot
+    order)."""
+    serialized = json.dumps(steps, ensure_ascii=False, sort_keys=True)
+    dates = []
 
-    def sub(m):
-        found.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
-        return '{{d%d}}' % (len(found) - 1)
+    def to_slot(match):
+        year, month, day = (int(match.group(n)) for n in (1, 2, 3))
+        dates.append(date(year, month, day))
+        return '{{d%d}}' % (len(dates) - 1)
 
-    return _DATE_RE.sub(sub, text), found
+    return _ISO_DATE.sub(to_slot, serialized), dates
 
 
+# An argument name that suggests it holds a period (English and Vietnamese words).
 _PERIOD_KEY_RE = re.compile(
     r'(^|_)(month|year|week|quarter|day|date|period|thang|nam|tuan|quy|ngay|ky|since|until|from|to|start|end|'
     r'after|before)(_|$)',
     re.I,
 )
+# Period spellings Naota cannot shift to another day. The Unix-time pattern must stay at index 4.
 _PERIOD_TEXT_RES = (
-    re.compile(r'(?<![\d-])20\d\d[-/.](0?[1-9]|1[0-2])(?![\d-])'),  # 2026-11, 2026/11
-    re.compile(r'(?<!\d)\d{1,2}[/.]\d{1,2}[/.](20)?\d\d(?!\d)'),  # 01/11/2026, 1.11.26
-    re.compile(r'(?<!\d)20\d\d[/.]\d{1,2}[/.]\d{1,2}(?!\d)'),  # 2026/11/01
-    re.compile(r'(?<!\d)20\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)'),  # 20261110
-    re.compile(r'(?<!\d)1[6-9]\d{8}(\d{3})?(?!\d)'),  # a Unix time, seconds or ms
-    re.compile(r'(?<![\w-])W?(0?[1-9]|[1-4]\d|5[0-3])[-/]20\d\d(?![\w-])'),  # 46/2026
+    # year and month only: 2026-11, 2026/11
+    re.compile(r'(?<![\d-])20\d\d[-/.](0?[1-9]|1[0-2])(?![\d-])'),
+    # day first: 01/11/2026, 1.11.26
+    re.compile(r'(?<!\d)\d{1,2}[/.]\d{1,2}[/.](20)?\d\d(?!\d)'),
+    # year first with slashes or dots: 2026/11/01
+    re.compile(r'(?<!\d)20\d\d[/.]\d{1,2}[/.]\d{1,2}(?!\d)'),
+    # compact: 20261110
+    re.compile(r'(?<!\d)20\d\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)'),
+    # Unix time in seconds or milliseconds
+    re.compile(r'(?<!\d)1[6-9]\d{8}(\d{3})?(?!\d)'),
+    # week of a year: 46/2026, W46-2026
+    re.compile(r'(?<![\w-])W?(0?[1-9]|[1-4]\d|5[0-3])[-/]20\d\d(?![\w-])'),
 )
+_UNIX_TIME = _PERIOD_TEXT_RES[4]
+
+
+def _period_in(node, key: str) -> str:
+    """First unmovable period inside `node` (found under argument name `key`), or ''."""
+    if isinstance(node, dict):
+        children = ((value, str(name)) for name, value in node.items())
+    elif isinstance(node, list):
+        children = ((value, key) for value in node)
+    else:
+        return _period_in_scalar(node, key)
+    for child, child_key in children:
+        hit = _period_in(child, child_key)
+        if hit:
+            return hit
+    return ''
+
+
+def _period_in_scalar(node, key: str) -> str:
+    if node is None or isinstance(node, bool):
+        return ''
+    period_name = bool(key) and bool(_PERIOD_KEY_RE.search(key))
+    if isinstance(node, (int, float)):
+        # A bare number under a period-ish name (month 11, year 2026, week 46), or a timestamp.
+        if period_name or _UNIX_TIME.fullmatch(str(int(node))):
+            return f'{key}={node}'
+        return ''
+    without_dates = _ISO_DATE.sub('', str(node))
+    if any(pattern.search(without_dates) for pattern in _PERIOD_TEXT_RES):
+        return f'{key}={str(node)[:40]}'
+    if period_name and re.fullmatch(r'\s*\d{1,4}\s*', without_dates):
+        return f'{key}={without_dates.strip()}'
+    return ''
 
 
 def unmovable_period(steps: list) -> str:
-    """ "" when every period in the arguments is a YYYY-MM-DD date. Otherwise what was found: a period Naota
-    cannot recompute for another day, so the chain must not become a recipe."""
-
-    def walk(node, key=''):
-        if isinstance(node, dict):
-            for k, v in node.items():
-                found = walk(v, str(k))
-                if found:
-                    return found
-            return ''
-        if isinstance(node, list):
-            for v in node:
-                found = walk(v, key)
-                if found:
-                    return found
-            return ''
-        if isinstance(node, bool) or node is None:
-            return ''
-        if isinstance(node, (int, float)):
-            # a bare number under a period-like key: month 11, year 2026, week 46, a timestamp
-            if key and _PERIOD_KEY_RE.search(key):
-                return f'{key}={node}'
-            return f'{key}={node}' if _PERIOD_TEXT_RES[4].fullmatch(str(int(node))) else ''
-        text = _DATE_RE.sub('', str(node))
-        for rx in _PERIOD_TEXT_RES:
-            if rx.search(text):
-                return f'{key}={str(node)[:40]}'
-        if key and _PERIOD_KEY_RE.search(key) and re.fullmatch(r'\s*\d{1,4}\s*', text):
-            return f'{key}={text.strip()}'
-        return ''
-
-    return walk([s.get('args') for s in steps if isinstance(s, dict)])
+    """'' when every period in the arguments is a YYYY-MM-DD date. Otherwise a short description of
+    the first period Naota could not recompute for another day; such a path never becomes a
+    recipe."""
+    arguments = [step.get('args') for step in steps if isinstance(step, dict)]
+    return _period_in(arguments, '')
 
 
 def fill(skel: str, dates: list) -> list:
-    return json.loads(_SLOT_RE.sub(lambda m: dates[int(m.group(1))].isoformat(), skel))
+    def to_date(match):
+        return dates[int(match.group(1))].isoformat()
+
+    return json.loads(_DATE_SLOT.sub(to_date, skel))
 
 
-# ---------------------------------------------------------------- recording a live run
+# ---- recording a run --------------------------------------------------------------------------
 
 
-def begin(job: str, run_day: Optional[date] = None) -> None:
-    """Start recording one run. The run day is fixed HERE: a job that starts at 23:58 and ends after midnight
-    asked for its dates on the day it started."""
+def begin(job: str, run_day: date | None = None) -> None:
+    """Open the recording of one run. The run day is pinned now: a job starting at 23:58 that ends
+    after midnight wanted the dates of the day it started."""
     key = base_job(job)
-    if key and enabled():
-        with _lock:
-            _live[key] = {
-                'steps': [],
-                'refs': {},
-                'replayed': False,
-                'bad': False,
-                'paused': False,
-                'replay_failed': False,
-                'recalled': False,
-                'recipe_tools': set(),
-                'run_day': run_day or today(),
-            }
+    if not key or not enabled():
+        return
+    recording = {
+        'steps': [],
+        'refs': {},
+        'replayed': False,
+        'bad': False,
+        'paused': False,
+        'replay_failed': False,
+        'recalled': False,
+        'recipe_tools': set(),
+        'run_day': run_day or today(),
+    }
+    with _lock:
+        _live[key] = recording
 
 
 def _swap_refs(args: Any, refs: dict, state: dict) -> Any:
-    """Replace a stored-result reference by the step that produced it. An unknown reference (from
-    another run, or made up) cannot be replayed: the recording is marked unusable."""
-    text = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+    """Point stored-result references at the step that produced them. A reference this run did not
+    produce (another run's, or invented) cannot be replayed, so the recording is marked bad."""
+    serialized = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
 
-    def sub(m):
-        if m.group(0) not in refs:
-            state['bad'] = True
-            return m.group(0)
-        return '{{ref%d}}' % refs[m.group(0)]
+    def to_slot(match):
+        ref = match.group(0)
+        if ref in refs:
+            return '{{ref%d}}' % refs[ref]
+        state['bad'] = True
+        return ref
 
-    return json.loads(_REF_RE.sub(sub, text))
+    return json.loads(_RESULT_REF.sub(to_slot, serialized))
+
+
+def _called_tool(tool: str, args: Any):
+    if tool == QUERY_TOOL and isinstance(args, dict):
+        return (args or {}).get('tool')
+    return tool
 
 
 def note_call(job: str, tool: str, args: Any, *, ok: bool, ref: str = '') -> None:
-    """One read call a model made during a recurring job (called by the hub)."""
+    """Record one read call the model made during a recurring job (the hub calls this)."""
     key = base_job(job)
     if not key:
         return
     with _lock:
-        st = _live.get(key)
-        if st is None or st['paused']:
+        rec = _live.get(key)
+        if rec is None or rec['paused']:
             return
-        if st['replayed']:
-            # The data was prefetched, and the model still called one of those sources itself: the prefetch
-            # was not what this run needed (a wrong period, a missing page).
-            called = (
-                (args or {}).get('tool') if tool == QUERY_TOOL and isinstance(args, dict) else tool
-            )
-            if called and called in st['recipe_tools']:
-                st['recalled'] = True
+        if rec['replayed']:
+            # The model went back to a source that had already been prefetched, so the prefetch
+            # was not what this run needed (wrong period, missing page).
+            called = _called_tool(tool, args)
+            if called and called in rec['recipe_tools']:
+                rec['recalled'] = True
             return
-        if not ok:
-            return  # a failed attempt is not part of what worked
-        if _SKIP_TOOL_RE.search(str(tool or '')):
+        # Failed attempts are not part of the path that worked; help calls are not worth replaying.
+        if not ok or _HELP_TOOL.search(str(tool or '')):
             return
-        if len(st['steps']) >= MAX_STEPS:
-            st['bad'] = True
+        if len(rec['steps']) >= MAX_STEPS:
+            rec['bad'] = True
             return
-        clean = _swap_refs(args if isinstance(args, dict) else {}, st['refs'], st)
-        if len(json.dumps(clean, ensure_ascii=False, default=str)) > MAX_ARGS_CHARS:
-            st['bad'] = True
+        cleaned = _swap_refs(args if isinstance(args, dict) else {}, rec['refs'], rec)
+        if len(json.dumps(cleaned, ensure_ascii=False, default=str)) > MAX_ARGS_CHARS:
+            rec['bad'] = True
             return
-        st['steps'].append({'tool': str(tool), 'args': clean})
-        if ref and ref not in st['refs']:
-            st['refs'][ref] = len(st['steps']) - 1
+        rec['steps'].append({'tool': str(tool), 'args': cleaned})
+        if ref and ref not in rec['refs']:
+            rec['refs'][ref] = len(rec['steps']) - 1
 
 
 def pause(job: str) -> None:
-    """Stop recording while the recipe's own calls run (they must not record themselves)."""
+    """Suspend recording while the recipe's own calls run, so they do not record themselves."""
     key = base_job(job)
     with _lock:
-        if key in _live:
-            _live[key]['paused'] = True
+        rec = _live.get(key)
+        if rec is not None:
+            rec['paused'] = True
+
+
+def _tools_of(steps) -> set:
+    names = set()
+    for step in steps or []:
+        outer = step.get('tool')
+        names.add(str(outer or ''))
+        inner = (step.get('args') or {}).get('tool') if outer == QUERY_TOOL else None
+        if inner:
+            names.add(str(inner))
+    names.discard(QUERY_TOOL)
+    return names
 
 
 def replay_done(
-    vault_root: str, job: str, ok: bool, reason: str = '', steps: Optional[list] = None
+    vault_root: str, job: str, ok: bool, reason: str = '', steps: list | None = None
 ) -> None:
-    """After a replay attempt: a good one makes this a replayed run; a failed one counts against the recipe and the
-    run goes on the normal way, recorded from scratch. reason="too_big": the data does not fit in a prompt, which
-    is not a failure and will not change tomorrow, so the recipe is switched off instead of retried."""
+    """Report how a replay went. Success turns this into a replayed run. Failure counts against the
+    recipe and the run continues the normal way, recorded afresh. reason="too_big" means the data
+    cannot fit in a prompt: not a failure, and tomorrow will be no different, so the recipe is
+    switched off rather than retried."""
     key = base_job(job)
     with _lock:
-        st = _live.get(key)
-        if st is None:
+        rec = _live.get(key)
+        if rec is None:
             return
-        st['paused'] = False
+        rec['paused'] = False
         if ok:
-            st['replayed'] = True
-            for step in steps or []:
-                st['recipe_tools'].add(str(step.get('tool') or ''))
-                inner = (
-                    (step.get('args') or {}).get('tool') if step.get('tool') == QUERY_TOOL else None
-                )
-                if inner:
-                    st['recipe_tools'].add(str(inner))
-            st['recipe_tools'].discard(QUERY_TOOL)
+            rec['replayed'] = True
+            rec['recipe_tools'] |= _tools_of(steps)
             return
-        st.update(steps=[], refs={}, bad=False, replay_failed=reason != 'too_big')
-    old = load(vault_root, job)
-    if old is not None:
-        if reason == 'too_big':
-            old['disabled'] = 'too_big'
-            _save(vault_root, key, old)
-            return
-        old['fails'] = int(old.get('fails') or 0) + 1
-        if old['fails'] >= MAX_FAILS:
-            forget(vault_root, job)
-        else:
-            _save(vault_root, key, old)
+        rec.update(steps=[], refs={}, bad=False, replay_failed=reason != 'too_big')
+    recipe = load(vault_root, job)
+    if recipe is None:
+        return
+    if reason == 'too_big':
+        recipe['disabled'] = 'too_big'
+        _save(vault_root, key, recipe)
+        return
+    recipe['fails'] = int(recipe.get('fails') or 0) + 1
+    if recipe['fails'] < MAX_FAILS:
+        _save(vault_root, key, recipe)
+    else:
+        forget(vault_root, job)
 
 
 def _path(vault_root: str, key: str) -> Path:
-    safe = re.sub(r'[^A-Za-z0-9_.-]', '_', key)[:120]
-    return Path(vault_root) / 'Naota' / 'recipes' / f'{safe}.json'
+    file_stem = re.sub(r'[^A-Za-z0-9_.-]', '_', key)[:120]
+    return Path(vault_root, 'Naota', 'recipes', file_stem + '.json')
 
 
-def load(vault_root: str, job: str) -> Optional[dict]:
+def load(vault_root: str, job: str) -> dict | None:
     key = base_job(job)
     if not key or not vault_root:
         return None
     try:
-        data = json.loads(_path(vault_root, key).read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) and data.get('version') == VERSION else None
+        stored = json.loads(_path(vault_root, key).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
+    if not isinstance(stored, dict) or stored.get('version') != VERSION:
+        return None
+    return stored
 
 
 def _save(vault_root: str, key: str, data: dict) -> None:
-    p = _path(vault_root, key)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix('.json.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
-    os.replace(tmp, p)
+    target = _path(vault_root, key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_suffix('.json.tmp')
+    staging.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(staging, target)
 
 
 def forget(vault_root: str, job: str) -> None:
     key = base_job(job)
-    if key and vault_root:
-        try:
-            _path(vault_root, key).unlink()
-        except OSError:
-            pass
+    if not key or not vault_root:
+        return
+    try:
+        _path(vault_root, key).unlink()
+    except OSError:
+        pass
 
 
 def task_sha(text: str, mode: str) -> str:
-    return hashlib.sha256(
-        (str(mode or '') + '\n' + ' '.join(str(text or '').split())).encode('utf-8')
-    ).hexdigest()[:24]
+    normalized = ' '.join(str(text or '').split())
+    fingerprint = str(mode or '') + '\n' + normalized
+    return hashlib.sha256(fingerprint.encode('utf-8')).hexdigest()[:24]
+
+
+def _after_replay(vault_root, job, key, recipe, rec, ok, run_day) -> str:
+    if recipe is not None:
+        recipe['replays'] = int(recipe.get('replays') or 0) + 1
+        recipe['last_replay'] = run_day.isoformat()
+        clean = ok and not rec['recalled']
+        recipe['fails'] = 0 if clean else int(recipe.get('fails') or 0) + 1
+        if recipe['fails'] >= MAX_FAILS:
+            forget(vault_root, job)
+            return 'dropped'
+        _save(vault_root, key, recipe)
+    return 'recalled' if rec['recalled'] else 'replayed'
+
+
+def _narrow(previous: list, current: list):
+    """Intersect each date's explanations with today's; None as soon as one date has none left."""
+    narrowed = []
+    for before, now in zip(previous, current):
+        surviving = [reason for reason in before if reason in now]
+        if not surviving:
+            return None
+        narrowed.append(surviving)
+    return narrowed
 
 
 def finish(
-    vault_root: str, job: str, *, ok: bool, task: str, mode: str, run_day: Optional[date] = None
+    vault_root: str, job: str, *, ok: bool, task: str, mode: str, run_day: date | None = None
 ) -> str:
-    """Close the recording of one run. Returns what happened, for logs and tests:
-    "" | replayed | learned | confirmed | narrowed | reset | dropped."""
+    """Close the recording of one run and report the outcome for logs and tests: "" | replayed |
+    recalled | dropped | skipped | learned | confirmed | narrowed | reset."""
     key = base_job(job)
-    with _lock:
-        st = _live.pop(key, None) if key else None
-    if not key or st is None or not vault_root or not enabled():
+    rec = None
+    if key:
+        with _lock:
+            rec = _live.pop(key, None)
+    if not key or rec is None or not vault_root or not enabled():
         return ''
-    run_day = run_day or st.get('run_day') or today()
-    sha = task_sha(task, mode)
-    old = load(vault_root, job)
-    if st['replayed']:
-        if old is not None:
-            old['replays'] = int(old.get('replays') or 0) + 1
-            old['last_replay'] = run_day.isoformat()
-            good = ok and not st['recalled']
-            old['fails'] = 0 if good else int(old.get('fails') or 0) + 1
-            if old['fails'] >= MAX_FAILS:
-                forget(vault_root, job)
-                return 'dropped'
-            _save(vault_root, key, old)
-        return 'replayed' if not st['recalled'] else 'recalled'
-    if not ok or st['bad'] or not st['steps']:
+    run_day = run_day or rec.get('run_day') or today()
+    fingerprint = task_sha(task, mode)
+    recipe = load(vault_root, job)
+    if rec['replayed']:
+        return _after_replay(vault_root, job, key, recipe, rec, ok, run_day)
+    if not ok or rec['bad'] or not rec['steps']:
         return ''
-    why = unmovable_period(st['steps'])
-    if why:
-        forget(vault_root, job)  # an older recipe of this job must not outlive what was just seen
+    if unmovable_period(rec['steps']):
+        # Whatever older recipe this job had must not outlive what this run showed.
+        forget(vault_root, job)
         return 'skipped'
-    skel, dates = skeleton(st['steps'])
-    slots = [explain(d, run_day) for d in dates]
-    if (
-        old is not None
-        and old.get('task_sha') == sha
-        and old.get('skeleton') == skel
-        and len(old.get('slots') or []) == len(slots)
-    ):
-        if old.get('disabled'):
-            return ''  # same chain, still too big to hand over
-        if run_day.isoformat() in (old.get('days') or []):
-            return ''  # a second run on the same day proves nothing
-        merged = []
-        for prev, now in zip(old['slots'], slots):
-            keep = [e for e in prev if e in now]
-            if not keep:
-                old = None  # no explanation survives: start over
-                break
-            merged.append(keep)
-        if old is not None:
-            old['slots'] = merged
-            old['days'] = (old.get('days') or [])[-9:] + [run_day.isoformat()]
-            old['observations'] = int(old.get('observations') or 1) + 1
-            if not st.get('replay_failed'):
-                old['fails'] = 0
-            _save(vault_root, key, old)
-            return 'confirmed' if old['observations'] == MIN_OBSERVATIONS else 'narrowed'
-    _save(
-        vault_root,
-        key,
-        {
-            'version': VERSION,
-            'job': key,
-            'task_sha': sha,
-            'mode': str(mode or ''),
-            'skeleton': skel,
-            'slots': slots,
-            'days': [run_day.isoformat()],
-            'observations': 1,
-            'replays': 0,
-            'fails': 0,
-            'recorded_at': int(time.time()),
-            'note': 'Read calls Naota repeats for this recurring job before the model starts. Delete this file to '
-            'forget it.',
-        },
+    skel, dates = skeleton(rec['steps'])
+    slots = [explain(found, run_day) for found in dates]
+    day_text = run_day.isoformat()
+    same_path = (
+        recipe is not None
+        and recipe.get('task_sha') == fingerprint
+        and recipe.get('skeleton') == skel
+        and len(recipe.get('slots') or []) == len(slots)
     )
-    return 'learned' if old is None else 'reset'
+    if same_path:
+        if recipe.get('disabled'):
+            # Same path, and its data is still too big to hand over.
+            return ''
+        if day_text in (recipe.get('days') or []):
+            # A second run on the same day proves nothing new.
+            return ''
+        narrowed = _narrow(recipe['slots'], slots)
+        if narrowed is None:
+            # No explanation survived for some date: start the recipe over.
+            recipe = None
+        else:
+            recipe['slots'] = narrowed
+            recipe['days'] = (recipe.get('days') or [])[-9:] + [day_text]
+            recipe['observations'] = int(recipe.get('observations') or 1) + 1
+            if not rec.get('replay_failed'):
+                recipe['fails'] = 0
+            _save(vault_root, key, recipe)
+            if recipe['observations'] == MIN_OBSERVATIONS:
+                return 'confirmed'
+            return 'narrowed'
+    fresh = {
+        'version': VERSION,
+        'job': key,
+        'task_sha': fingerprint,
+        'mode': str(mode or ''),
+        'skeleton': skel,
+        'slots': slots,
+        'days': [day_text],
+        'observations': 1,
+        'replays': 0,
+        'fails': 0,
+        'recorded_at': int(time.time()),
+        'note': (
+            'Read calls Naota repeats for this recurring job before the model starts. '
+            'Delete this file to forget it.'
+        ),
+    }
+    _save(vault_root, key, fresh)
+    return 'reset' if recipe is not None else 'learned'
 
 
-# ---------------------------------------------------------------- replay
+# ---- replaying --------------------------------------------------------------------------------
 
 
-def plan(
-    recipe: Optional[dict], task: str, mode: str, run_day: Optional[date] = None
-) -> Optional[list]:
-    """The concrete steps for `run_day`, or None when the recipe must not be used today."""
-    if not recipe or not enabled():
+def _usable(recipe, task: str, mode: str) -> bool:
+    if recipe.get('task_sha') != task_sha(task, mode):
+        return False
+    if int(recipe.get('observations') or 0) < MIN_OBSERVATIONS:
+        return False
+    return int(recipe.get('fails') or 0) < MAX_FAILS and not recipe.get('disabled')
+
+
+def plan(recipe: dict | None, task: str, mode: str, run_day: date | None = None) -> list | None:
+    """Concrete steps for `run_day`, or None when the recipe should not be used today."""
+    if not recipe or not enabled() or not _usable(recipe, task, mode):
         return None
-    if (
-        recipe.get('task_sha') != task_sha(task, mode)
-        or int(recipe.get('observations') or 0) < MIN_OBSERVATIONS
-    ):
-        return None
-    if int(recipe.get('fails') or 0) >= MAX_FAILS or recipe.get('disabled'):
-        return None
-    run_day = run_day or today()
+    day = run_day or today()
     dates = []
-    for slot in recipe.get('slots') or []:
-        values = {evaluate(e, run_day) for e in slot}
-        if len(values) != 1 or None in values:
-            return None  # the explanations disagree today: do not guess
-        dates.append(values.pop())
+    for reasons in recipe.get('slots') or []:
+        candidates = set(evaluate(reason, day) for reason in reasons)
+        # Explanations that disagree today (or cannot be computed) mean: do not guess.
+        if None in candidates or len(candidates) != 1:
+            return None
+        dates.append(next(iter(candidates)))
     try:
         steps = fill(recipe['skeleton'], dates)
     except (ValueError, KeyError, IndexError, TypeError):
         return None
-    return steps if isinstance(steps, list) and steps else None
+    if isinstance(steps, list) and steps:
+        return steps
+    return None
 
 
 def _is_read(route: dict, tool: str, args: dict) -> bool:
     if tool == QUERY_TOOL:
-        return True  # naota_query checks its own source
+        # naota_query vets its own source.
+        return True
     try:
         import tool_result_tools
 
         return tool_result_tools.is_plain_read(route.get(tool) or {}, args)
-    except Exception:  # noqa: BLE001 - cannot prove it is a read: do not run it
+    except Exception:  # noqa: BLE001 - unproven read, so it does not run
         return False
 
 
 async def replay(steps: list, route: dict) -> tuple:
-    """Run the steps through the guarded route. ([(tool, args, result)], "") on success, else (None, reason)
-    with reason "failed" (a step is gone, is not a plain read, or errored) or "too_big" (the results do not fit
-    in a prompt: no failure, and no point retrying tomorrow)."""
+    """Run the steps through the guarded route. Returns ([(tool, args, result)], '') on success, or
+    (None, reason): "failed" when a step is missing, is not a plain read, or errors; "too_big" when
+    the results would not fit a prompt (not a failure, and retrying tomorrow will not help)."""
     import mcp_client
     import tool_result_shaper
 
-    # the tool search may hide a recorded tool: naota_query's entry carries every route of this tool list
-    route = (route.get(QUERY_TOOL) or {}).get('full_route') or route
-    out, refs, used = [], {}, 0
-    for i, step in enumerate(steps):
+    # The tool search may hide a recorded tool; naota_query's entry carries the full route list.
+    full_route = (route.get(QUERY_TOOL) or {}).get('full_route') or route
+    gathered = []
+    produced_refs = {}
+    total_chars = 0
+    for index, step in enumerate(steps):
         tool = str(step.get('tool') or '')
-        text = json.dumps(step.get('args') or {}, ensure_ascii=False)
-        missing = [m for m in re.findall(r'\{\{ref(\d+)\}\}', text) if int(m) not in refs]
-        if missing:
+        args_text = json.dumps(step.get('args') or {}, ensure_ascii=False)
+        needed = [int(n) for n in re.findall(_REF_SLOT, args_text)]
+        if any(n not in produced_refs for n in needed):
             return None, 'failed'
-        args = json.loads(re.sub(r'\{\{ref(\d+)\}\}', lambda m: refs[int(m.group(1))], text))
-        if tool not in route or not _is_read(route, tool, args):
+        args = json.loads(re.sub(_REF_SLOT, lambda m: produced_refs[int(m.group(1))], args_text))
+        if tool not in full_route or not _is_read(full_route, tool, args):
             return None, 'failed'
         try:
             with tool_result_shaper.for_model():
-                result = str(await mcp_client.call_route(route, tool, args))
+                result = str(await mcp_client.call_route(full_route, tool, args))
         except Exception:  # noqa: BLE001
             return None, 'failed'
         if result.lstrip().startswith('ERROR:'):
             return None, 'failed'
-        found = _REF_RE.search(result[:600])
-        if found:
-            refs[i] = found.group(0)
-        used += len(result)
-        if len(result) > PREFETCH_STEP_CHARS or used > PREFETCH_TOTAL_CHARS:
-            return None, 'too_big'  # never hand over a result cut in the middle
-        out.append((tool, args, result))
-    return out, ''
+        ref_match = _RESULT_REF.search(result[:600])
+        if ref_match:
+            produced_refs[index] = ref_match.group(0)
+        total_chars += len(result)
+        if len(result) > PREFETCH_STEP_CHARS or total_chars > PREFETCH_TOTAL_CHARS:
+            # A result cut in half is never handed over.
+            return None, 'too_big'
+        gathered.append((tool, args, result))
+    return gathered, ''
 
 
-def prompt_block(results: list, run_day: Optional[date] = None) -> str:
-    """What the model reads about the prefetched data (model-facing, Vietnamese like the job prompt)."""
-    run_day = run_day or today()
-    lines = [
-        '',
-        '',
-        f'DỮ LIỆU NAOTA ĐÃ LẤY SẴN ({run_day.isoformat()}): đây là các lệnh ĐỌC mà việc này đã tự gọi ở những lần chạy '
-        'trước, Naota vừa chạy lại cho kỳ hiện tại. Dùng luôn, không cần tìm tool hay gọi lại. KIỂM TRA tham số '
-        '(nhất là ngày) của từng lệnh có khớp việc được giao không; sai kỳ hoặc thiếu dữ liệu thì cứ gọi tool như '
-        'bình thường. Mọi hành động ra ngoài (gửi, đăng, tạo) vẫn do bạn quyết định và tự làm.',
-    ]
-    for i, (tool, args, result) in enumerate(results, 1):
-        lines.append(f'\n[{i}] {tool} {json.dumps(args, ensure_ascii=False)}\n{result}')
-    return '\n'.join(lines)
+_PREFETCH_INTRO = (
+    'DỮ LIỆU NAOTA ĐÃ LẤY SẴN ({day}): đây là các lệnh ĐỌC mà việc này đã tự gọi ở những lần '
+    'chạy trước, Naota vừa chạy lại cho kỳ hiện tại. Dùng luôn, không cần tìm tool hay gọi lại. '
+    'KIỂM TRA tham số (nhất là ngày) của từng lệnh có khớp việc được giao không; sai kỳ hoặc thiếu '
+    'dữ liệu thì cứ gọi tool như bình thường. Mọi hành động ra ngoài (gửi, đăng, tạo) vẫn do bạn '
+    'quyết định và tự làm.'
+)
+
+
+def prompt_block(results: list, run_day: date | None = None) -> str:
+    """The prefetched data as the model reads it (in Vietnamese, matching the job prompt)."""
+    day = (run_day or today()).isoformat()
+    parts = ['', '', _PREFETCH_INTRO.format(day=day)]
+    for number, (tool, args, result) in enumerate(results, start=1):
+        parts.append(f'\n[{number}] {tool} {json.dumps(args, ensure_ascii=False)}\n{result}')
+    return '\n'.join(parts)

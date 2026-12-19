@@ -1,22 +1,29 @@
-"""Which brain is the default one.
+"""Which brain counts as the default one.
 
-The default brain used to be the folder `<BRAINS_DIR>/Brain Default`, fixed in the code, so it could never be deleted:
-every record that says "brain" (the dashboard's short name for the default brain), every chat turn whose brain folder is
-gone, and the GitHub backup's "always restore the default brain" rule all lead there. The owner asked to be able to delete
-it. Deleting it alone would not stick: the folder is
-created again on the next call and the backup restores it. So the default became a CHOICE: the owner picks another
-brain as the default in the brain picker, and the old one turns into an ordinary brain that can be deleted.
+It used to be the folder `<BRAINS_DIR>/Brain Default`, hard-coded and so
+impossible to delete: records saying "brain" (the dashboard's short name for the
+default), chat turns whose brain folder had vanished, and the GitHub backup's
+rule of always restoring the default brain all pointed there. The owner wanted
+to delete it, but deleting the folder alone would not last: the next call made
+it again and the backup brought it back. The default is therefore a CHOICE now.
+The owner marks another brain as default in the brain picker, and the old one
+becomes an ordinary brain that can be deleted.
 
-Where the choice lives. A small file at the top of BRAINS_DIR, `.naota-default-brain.json`, not settings.json:
-- the GitHub backup syncs everything under BRAINS_DIR (tombstones live there too), so every machine sharing the repo
-  agrees on which brain is the default. With a per-machine setting, a machine still pointing at the old brain would
-  keep restoring it and push it back to the others after it was deleted;
-- processes that never import main (the MCP hub, plugins) read the same file;
-- the name starts with a dot, so the brain list never shows it as a brain.
+The choice is kept in `.naota-default-brain.json` at the top of BRAINS_DIR, not
+in settings.json, because:
+- the GitHub backup syncs all of BRAINS_DIR (tombstones included), so every
+  machine on the same repo agrees on the default. A per-machine setting would
+  leave a machine still pointing at the old brain, which would keep restoring
+  it and push it back to the others after deletion;
+- the MCP hub, plugins and other processes that never import main can
+  read the same file;
+- the leading dot keeps it out of the brain list.
 
-No file, an unreadable file or a bad name: the default is `Brain Default`, exactly as before this module existed.
-The chosen folder is NOT required to exist: like `Brain Default` before, the default brain's folder is created again
-when it is missing (main._default_brain_dir), instead of silently falling back to the old folder and bringing it back.
+With no file, an unreadable file or an invalid name, the default stays
+`Brain Default`, exactly as before this module. The chosen folder need not
+exist: just as `Brain Default` used to be, it is recreated when missing
+(main._default_brain_dir) rather than quietly falling back to the old folder
+and resurrecting it.
 """
 
 from __future__ import annotations
@@ -32,91 +39,99 @@ from typing import Optional, Tuple
 FALLBACK_FOLDER = 'Brain Default'
 POINTER_FILE = '.naota-default-brain.json'
 
-_BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_FORBIDDEN = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_MAX_NAME = 200
 
-_lock = threading.Lock()
-# path of the pointer file -> (mtime_ns, size, folder). `_default_brain_dir` is called on hot paths (every chat turn,
-# every filter), so the file is read again only when it changed.
-_cache: dict = {}
+# `_default_brain_dir` runs on hot paths (each chat turn, each filter), so the
+# pointer is parsed again only when its file changes. Maps the pointer path to
+# ((mtime_ns, size), folder or None).
+_memo_lock = threading.Lock()
+_memo: dict = {}
 
 
 def valid_folder(name) -> bool:
-    """A folder name that can be the default brain: one plain path segment, not hidden, no path tricks."""
-    n = str(name or '')
-    if not n or n != n.strip() or n in ('.', '..') or n.startswith('.'):
-        return False
-    if len(n) > 200 or _BAD_CHARS.search(n):
-        return False
-    return True
+    """True for a name usable as the default brain: a single visible path
+    segment with no surrounding spaces and no forbidden characters."""
+    text = str(name or '')
+    plain = bool(text) and not text.startswith('.') and text == text.strip()
+    return plain and len(text) <= _MAX_NAME and _FORBIDDEN.search(text) is None
 
 
 def pointer_path(brains_dir) -> Path:
-    return Path(brains_dir) / POINTER_FILE
+    return Path(brains_dir).joinpath(POINTER_FILE)
 
 
-def _read_pointer(p: Path) -> Optional[str]:
+def _parse_pointer(file: Path) -> Optional[str]:
     try:
-        st = p.stat()
+        content = json.loads(file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if isinstance(content, dict) and valid_folder(content.get('folder')):
+        return str(content['folder'])
+    return None
+
+
+def _read_pointer(file: Path) -> Optional[str]:
+    try:
+        info = file.stat()
     except OSError:
         return None
-    key = str(p)
-    sig = (st.st_mtime_ns, st.st_size)
-    with _lock:
-        hit = _cache.get(key)
-        if hit and hit[0] == sig:
-            return hit[1]
-    folder = None
-    try:
-        data = json.loads(p.read_text(encoding='utf-8'))
-        if isinstance(data, dict) and valid_folder(data.get('folder')):
-            folder = str(data['folder'])
-    except (OSError, ValueError):
-        folder = None
-    with _lock:
-        _cache[key] = (sig, folder)
-    return folder
+    slot = str(file)
+    stamp = (info.st_mtime_ns, info.st_size)
+    with _memo_lock:
+        remembered = _memo.get(slot)
+    if remembered and remembered[0] == stamp:
+        return remembered[1]
+    chosen = _parse_pointer(file)
+    with _memo_lock:
+        _memo[slot] = (stamp, chosen)
+    return chosen
 
 
 def folder(brains_dir) -> str:
-    """The folder name of the default brain inside `brains_dir`."""
-    return _read_pointer(pointer_path(brains_dir)) or FALLBACK_FOLDER
+    """Name of the default brain's folder inside `brains_dir`."""
+    chosen = _read_pointer(pointer_path(brains_dir))
+    return chosen if chosen else FALLBACK_FOLDER
 
 
 def path(brains_dir) -> Path:
-    """The default brain's folder. Never creates anything (main._default_brain_dir does that)."""
-    return Path(brains_dir) / folder(brains_dir)
+    """Folder of the default brain. Creates nothing (main._default_brain_dir does)."""
+    return Path(brains_dir).joinpath(folder(brains_dir))
 
 
 def brains_dir_from_env() -> Path:
-    """BRAINS_DIR the way main.py derives it, for modules that must not import main."""
-    return Path(os.getenv('BRAINS_DIR', str(Path(__file__).resolve().parent.parent / 'brains')))
+    """BRAINS_DIR as main.py works it out, for modules that cannot import main."""
+    repo_root = Path(__file__).resolve().parent.parent
+    return Path(os.getenv('BRAINS_DIR', str(repo_root / 'brains')))
 
 
 def set_folder(brains_dir, name: str) -> Tuple[bool, str]:
-    """Make `<brains_dir>/<name>` the default brain. Returns (ok, reason); reason is "invalid" or "missing" on failure.
+    """Make `<brains_dir>/<name>` the default brain.
 
-    Choosing `Brain Default` again still writes the file (rather than removing it): a removal would not reach the
-    other synced machines as clearly as a new value does."""
-    n = str(name or '')
-    if not valid_folder(n):
+    Returns (ok, reason), the reason being "invalid" or "missing" on failure.
+    Picking `Brain Default` again still writes the file instead of deleting
+    it: a new value reaches the other synced machines more clearly than a
+    removal would.
+    """
+    chosen = str(name or '')
+    if not valid_folder(chosen):
         return False, 'invalid'
-    base = Path(brains_dir)
-    if not (base / n).is_dir():
+    root = Path(brains_dir)
+    if not root.joinpath(chosen).is_dir():
         return False, 'missing'
-    p = pointer_path(base)
-    data = {'folder': n, 'set_at': int(time.time()), 'v': 1}
-    tmp = p.with_name(
-        p.name + '.tmp'
-    )  # ".tmp" is skipped by the backup, so a half-written file never syncs
+    target = pointer_path(root)
+    record = {'folder': chosen, 'set_at': int(time.time()), 'v': 1}
+    # The backup skips ".tmp" files, so a half-written pointer never syncs.
+    staging = target.with_name(target.name + '.tmp')
     try:
-        base.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-        os.replace(str(tmp), str(p))
+        root.mkdir(parents=True, exist_ok=True)
+        staging.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        os.replace(str(staging), str(target))
     finally:
         try:
-            tmp.unlink()
+            staging.unlink()
         except OSError:
             pass
-    with _lock:
-        _cache.pop(str(p), None)
+    with _memo_lock:
+        _memo.pop(str(target), None)
     return True, ''

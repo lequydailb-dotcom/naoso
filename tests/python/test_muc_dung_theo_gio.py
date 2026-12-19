@@ -129,14 +129,16 @@ expect(
 
 # ---- Route: the reference mark is the declared cap, else the highest peak, and says which ----
 main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-route_match = re.search(r'@app\.get\("/usage/theo-gio"\)[\s\S]{0,1400}?return d\n', main_src)
+route_match = re.search(r'@app\.get\("/usage/theo-gio"\)[\s\S]{0,1400}?return view\n', main_src)
 expect('route /usage/theo-gio có', bool(route_match))
 route_src = route_match.group(0) if route_match else ''
 expect(
     'mốc: trần khai trước, đỉnh sau, có cờ loại',
     'tran_5h' in route_src
     and 'dinh_cua_so' in route_src
-    and '"loai": "tran" if tran else "dinh"' in route_src,
+    and re.search(r'if ceiling:\s*\n\s*view\["moc"\] = \{[^}]*"loai": "tran"[^}]*\}\s*\n\s*else:', route_src) is not None
+    and '"loai": "dinh"' in route_src
+    and route_src.find('"loai": "tran"') < route_src.find('dinh_cua_so'),
 )
 expect(
     'route đăng ký sau star_nudge (bảng route chỉ dài thêm ở đuôi)',

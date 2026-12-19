@@ -1,327 +1,328 @@
-/* editor-dictate.js - a mic in the file editors: speak, the words land where the cursor is.
+/* editor-dictate.js: a microphone button for the file editors; what you say appears at the cursor.
 
-   The need: rewriting an email draft by hand is slow, the editor should have the
-   same "speak instead of type" mic as the chat box. This is that mic, not a new recognizer: the speech work is
-   dictate.js (Web Speech live text, the server ear on stop, then POST /stt/fix rewrites the sentence in context), and
-   this file only places the words in an editor.
+   Why: retyping an email draft by hand is slow, so the editor gets the same "talk instead of type" mic the chat box
+   already has. No second recognizer lives here. The speech side is dictate.js (Web Speech for the live text, the
+   server ear once recording stops, then POST /stt/fix rewrites the sentence with its context); this file only puts
+   the resulting words into an editor.
 
-   - Rendered (WYSIWYG) editor: the words go in at the caret, inside a marked span while speaking (a computer shows
-     them live; a phone gets them at the end, as in the chat). The span becomes plain text when the recording ends.
-   - Plain textarea (source view, .txt and other text files): the same, by selection offsets.
-   - The editor is read-only while recording, so typing cannot land inside the words being written.
-   - X is not needed: pressing the button again stops and keeps the words. Five minutes is the limit, as in the chat.
+   - Rendered (WYSIWYG) editor: the words are inserted at the caret inside a marked span while you speak (live on a
+     computer, all at the end on a phone, the same as the chat). When recording ends the span turns into plain text.
+   - Plain textarea (source view, .txt and other text files): the same thing, using the selection offsets.
+   - While recording the editor is read-only, so nothing typed can land in the middle of the dictated words.
+   - No X button: pressing the mic a second time stops and keeps what was said. Recording is capped at five
+     minutes, like the chat.
 
-   insertPlain is pure so node tests can run it. */
+   insertPlain has no side effects, which lets the node tests call it. */
 (function () {
 	'use strict';
 
-	var MAX_MS = 300000;
+	var RECORD_LIMIT_MS = 300000;
+	var NOTE_MS = 2500;
+	var ERROR_NOTE_MS = 6000;
+	var CONTEXT_LINES = 4;
+	var CONTEXT_LINE_CHARS = 300;
+	var hasWindow = typeof window !== 'undefined';
 
-	function tw(k) {
-		return typeof window !== 'undefined' && window.t ? window.t(k) : k;
+	function label(key) {
+		return hasWindow && window.t ? window.t(key) : key;
 	}
-	function ic(n) {
-		return typeof window !== 'undefined' && window.ic ? window.ic(n) : '';
+	function iconHtml(name) {
+		return hasWindow && window.ic ? window.ic(name) : '';
+	}
+	function asText(value) {
+		return String(value == null ? '' : value);
 	}
 
-	// The textarea value with `spoken` placed between `before` and `after`, one space on each side where the words
-	// would otherwise touch. Returns {value, caret}.
+	// The textarea text once `spoken` sits between `before` and `after`, with a single space added on whichever side
+	// the words would otherwise run together. Gives {value, caret}.
 	function insertPlain(before, spoken, after) {
-		before = String(before == null ? '' : before);
-		after = String(after == null ? '' : after);
-		spoken = String(spoken == null ? '' : spoken).trim();
-		if (!spoken) return { value: before + after, caret: before.length };
-		var head = before && !/\s$/.test(before) ? before + ' ' : before;
-		var mid = head + spoken;
-		var tail = after && !/^[\s.,!?;:)]/.test(after) ? ' ' + after : after;
-		return { value: mid + tail, caret: mid.length };
+		var left = asText(before);
+		var right = asText(after);
+		var words = asText(spoken).trim();
+		if (words === '') return { value: left + right, caret: left.length };
+		var needsGapBefore = left !== '' && !/\s$/.test(left);
+		var upToCaret = (needsGapBefore ? left + ' ' : left) + words;
+		var needsGapAfter = right !== '' && !/^[\s.,!?;:)]/.test(right);
+		return { value: upToCaret + (needsGapAfter ? ' ' + right : right), caret: upToCaret.length };
 	}
 
-	// The last few lines of text before the cursor, for the rewrite's context.
+	// The last few non-empty lines before the cursor, handed to the rewrite as context.
 	function contextLines(text) {
-		return String(text || '')
+		var lines = [];
+		String(text || '')
 			.split(/\n+/)
-			.map(function (s) {
-				return s.trim();
-			})
-			.filter(Boolean)
-			.slice(-4)
-			.map(function (s) {
-				return s.length > 300 ? s.slice(-300) : s;
+			.forEach(function (line) {
+				var trimmed = line.trim();
+				if (trimmed) lines.push(trimmed);
 			});
+		return lines.slice(-CONTEXT_LINES).map(function (line) {
+			return line.length > CONTEXT_LINE_CHARS ? line.slice(-CONTEXT_LINE_CHARS) : line;
+		});
 	}
 
-	var toast = null,
-		toastTimer = 0;
-	function note(text, isError) {
+	var noteBox = null;
+	var noteTimer = 0;
+	// A small status bubble at the bottom of the page.
+	function note(message, isError) {
 		if (typeof document === 'undefined') return;
-		if (!toast) {
-			toast = document.createElement('div');
-			toast.className = 'ni-status';
-			document.body.appendChild(toast);
+		if (noteBox === null) {
+			noteBox = document.createElement('div');
+			noteBox.className = 'ni-status';
+			document.body.appendChild(noteBox);
 		}
-		toast.textContent = text;
-		toast.className = 'ni-status show' + (isError ? ' ni-err' : '');
-		clearTimeout(toastTimer);
-		toastTimer = setTimeout(
-			function () {
-				if (toast) toast.className = 'ni-status';
-			},
-			isError ? 6000 : 2500,
-		);
+		noteBox.textContent = message;
+		noteBox.className = isError ? 'ni-status show ni-err' : 'ni-status show';
+		clearTimeout(noteTimer);
+		noteTimer = setTimeout(hideNote, isError ? ERROR_NOTE_MS : NOTE_MS);
+	}
+	function hideNote() {
+		if (noteBox) noteBox.className = 'ni-status';
 	}
 
-	// o: host (where the button goes; placed before .ne-count when there is one), target() -> {kind: "wys"|"ta", el}
-	// for the box in use now, onChange() after the words land (autosave, word count). Returns {button, stop, destroy}.
-	function attach(o) {
-		var D = typeof window !== 'undefined' && window.NaotaDictate;
-		var btn = document.createElement('button');
-		btn.type = 'button';
-		btn.className = 'ne-mic';
-		var st = 'idle',
-			dict = null,
-			heard = '',
-			spot = null,
-			limit = 0;
+	// A space before the dictated words when the text before them does not end in whitespace.
+	function spokenText(before, text) {
+		if (!text) return '';
+		var gap = before && !/\s$/.test(before) ? ' ' : '';
+		return gap + String(text).trim();
+	}
 
-		function paint() {
-			btn.classList.toggle('is-rec', st === 'listening');
-			btn.disabled = st === 'transcribing';
-			btn.innerHTML = ic(st === 'idle' ? 'mic' : st === 'transcribing' ? 'loader' : 'square');
-			var title = tw(
-				st === 'idle' ? 'dict.btn' : st === 'transcribing' ? 'dict.busy' : 'dict.stop',
-			);
-			btn.title = title;
-			btn.setAttribute('aria-label', title);
-			btn.setAttribute('aria-pressed', st === 'idle' ? 'false' : 'true');
+	// Fires an input event so autosave and the word count notice the change.
+	function announceInput(node) {
+		try {
+			node.dispatchEvent(new Event('input', { bubbles: true }));
+		} catch (err) {
+			/* very old browser */
+		}
+	}
+
+	var ICON_FOR = { idle: 'mic', transcribing: 'loader' };
+	var TITLE_FOR = { idle: 'dict.btn', transcribing: 'dict.busy' };
+
+	// opts: host (the button goes here, in front of .ne-count when present), target() -> {kind: "wys"|"ta", el} for
+	// the box in use right now, onChange() once the words are in (autosave, word count). Gives {button, stop, destroy}.
+	function attach(opts) {
+		var speech = hasWindow && window.NaotaDictate;
+		var button = document.createElement('button');
+		button.type = 'button';
+		button.className = 'ne-mic';
+		var phase = 'idle';
+		var session = null;
+		var transcript = '';
+		var place = null;
+		var capTimer = 0;
+
+		function render() {
+			var title = label(TITLE_FOR[phase] || 'dict.stop');
+			button.classList.toggle('is-rec', phase === 'listening');
+			button.disabled = phase === 'transcribing';
+			button.innerHTML = iconHtml(ICON_FOR[phase] || 'square');
+			button.title = title;
+			button.setAttribute('aria-label', title);
+			button.setAttribute('aria-pressed', String(phase !== 'idle'));
 		}
 
-		// Where the words go, fixed at the press.
-		function markSpot() {
-			var t = o.target && o.target();
-			if (!t || !t.el) return null;
-			if (t.kind === 'ta') {
-				var ta = t.el,
-					a = ta.selectionStart,
-					b = ta.selectionEnd;
-				if (a == null) {
-					a = b = ta.value.length;
-				}
-				return {
-					kind: 'ta',
-					el: ta,
-					before: ta.value.slice(0, a),
-					after: ta.value.slice(b),
-					ro: ta.readOnly,
-				};
+		function textareaPlace(area) {
+			var from = area.selectionStart;
+			var to = area.selectionEnd;
+			if (from == null) {
+				from = area.value.length;
+				to = from;
 			}
-			var el = t.el,
-				sel = window.getSelection && window.getSelection();
-			var range = null;
-			if (sel && sel.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer))
-				range = sel.getRangeAt(0).cloneRange();
-			if (!range) {
-				// No caret in the note: the words start a new paragraph at the end.
-				var p = document.createElement('p');
-				el.appendChild(p);
-				range = document.createRange();
-				range.setStart(p, 0);
-				range.collapse(true);
-			}
+			var spot = { kind: 'ta', el: area, ro: area.readOnly };
+			spot.before = area.value.slice(0, from);
+			spot.after = area.value.slice(to);
+			return spot;
+		}
+
+		// The caret range inside `box`, or a fresh empty paragraph at its end when the caret is elsewhere.
+		function caretRange(box) {
+			var selection = window.getSelection && window.getSelection();
+			var inside =
+				selection &&
+				selection.rangeCount &&
+				box.contains(selection.getRangeAt(0).commonAncestorContainer);
+			if (inside) return selection.getRangeAt(0).cloneRange();
+			var para = document.createElement('p');
+			box.appendChild(para);
+			var fresh = document.createRange();
+			fresh.setStart(para, 0);
+			fresh.collapse(true);
+			return fresh;
+		}
+
+		function richPlace(box) {
+			var range = caretRange(box);
 			range.deleteContents();
-			var span = document.createElement('span');
-			span.className = 'ne-dict-live';
-			range.insertNode(span);
-			var pre = document.createRange();
-			pre.setStart(el, 0);
-			pre.setEndBefore(span);
-			var before = pre.toString();
-			return {
-				kind: 'wys',
-				el: el,
-				span: span,
-				before: before,
-				ce: el.getAttribute('contenteditable'),
-			};
+			var marker = document.createElement('span');
+			marker.className = 'ne-dict-live';
+			range.insertNode(marker);
+			var leading = document.createRange();
+			leading.setStart(box, 0);
+			leading.setEndBefore(marker);
+			var spot = { kind: 'wys', el: box, span: marker };
+			spot.before = leading.toString();
+			spot.ce = box.getAttribute('contenteditable');
+			return spot;
 		}
 
-		function show(text) {
-			if (!spot) return;
-			if (spot.kind === 'ta') {
-				var r = insertPlain(spot.before, text, spot.after);
-				spot.el.value = r.value;
-				return r;
-			}
-			if (spot.span.isConnected) {
-				var lead = spot.before && !/\s$/.test(spot.before) && text ? ' ' : '';
-				spot.span.textContent = text ? lead + String(text).trim() : '';
-			}
-			return null;
+		// The spot the words will go to, decided when the button is pressed.
+		function pickPlace() {
+			var where = opts.target && opts.target();
+			if (!where || !where.el) return null;
+			return where.kind === 'ta' ? textareaPlace(where.el) : richPlace(where.el);
 		}
 
-		// The recording ended: the final words become ordinary text, the editor takes typing again.
-		function commit(text) {
-			var s = spot;
-			spot = null;
-			if (!s) return;
-			if (s.kind === 'ta') {
-				s.el.readOnly = s.ro;
-				var r = insertPlain(s.before, text, s.after);
-				s.el.value = r.value;
-				try {
-					s.el.focus();
-					s.el.setSelectionRange(r.caret, r.caret);
-				} catch (e) {
-					/* ignore */
-				}
-				try {
-					s.el.dispatchEvent(new Event('input', { bubbles: true }));
-				} catch (e) {
-					/* old browser */
-				}
-			} else {
-				if (s.ce == null) s.el.removeAttribute('contenteditable');
-				else s.el.setAttribute('contenteditable', s.ce);
-				var span = s.span;
-				if (span.isConnected) {
-					var lead = s.before && !/\s$/.test(s.before) && text ? ' ' : '';
-					var node = document.createTextNode(text ? lead + String(text).trim() : '');
-					span.parentNode.replaceChild(node, span);
-					try {
-						var sel = window.getSelection(),
-							rg = document.createRange();
-						rg.setStartAfter(node);
-						rg.collapse(true);
-						sel.removeAllRanges();
-						sel.addRange(rg);
-						s.el.focus();
-					} catch (e) {
-						/* ignore */
-					}
-					try {
-						s.el.dispatchEvent(new Event('input', { bubbles: true }));
-					} catch (e) {
-						/* old browser */
-					}
-				}
-			}
-			if (o.onChange) {
-				try {
-					o.onChange();
-				} catch (e) {
-					/* ignore */
-				}
+		// Live preview of what has been heard so far.
+		function preview(text) {
+			if (place && place.kind === 'ta') {
+				place.el.value = insertPlain(place.before, text, place.after).value;
+			} else if (place && place.span.isConnected) {
+				place.span.textContent = spokenText(place.before, text);
 			}
 		}
 
-		function errorText(code) {
-			var ios = D && D.isIOS && D.isIOS();
-			return tw(
-				code === 'denied'
-					? ios
-						? 'dict.denied_ios'
-						: 'dict.denied'
-					: code === 'service'
-						? ios
-							? 'dict.service_ios'
-							: 'dict.service'
-						: code === 'unsupported'
-							? 'dict.unsupported'
-							: code === 'nothing'
-								? D && D.nothingKey
-									? D.nothingKey()
-									: 'dict.nothing'
-								: 'dict.failed',
-			);
+		function settleTextarea(spot, text) {
+			var area = spot.el;
+			area.readOnly = spot.ro;
+			var merged = insertPlain(spot.before, text, spot.after);
+			area.value = merged.value;
+			try {
+				area.focus();
+				area.setSelectionRange(merged.caret, merged.caret);
+			} catch (err) {
+				/* focus is a nicety */
+			}
+			announceInput(area);
 		}
 
-		function start() {
-			if (!D) {
-				note(tw('dict.unsupported'), true);
-				return;
+		function settleRich(spot, text) {
+			var box = spot.el;
+			if (spot.ce == null) box.removeAttribute('contenteditable');
+			else box.setAttribute('contenteditable', spot.ce);
+			var marker = spot.span;
+			if (!marker.isConnected) return;
+			var plain = document.createTextNode(spokenText(spot.before, text));
+			marker.parentNode.replaceChild(plain, marker);
+			try {
+				var after = document.createRange();
+				after.setStartAfter(plain);
+				after.collapse(true);
+				var selection = window.getSelection();
+				selection.removeAllRanges();
+				selection.addRange(after);
+				box.focus();
+			} catch (err) {
+				/* caret placement is a nicety */
 			}
-			spot = markSpot();
-			if (!spot) return;
+			announceInput(box);
+		}
+
+		// Recording is over: the final words become normal text and the editor accepts typing again.
+		function finish(text) {
+			var spot = place;
+			place = null;
+			if (spot === null) return;
+			if (spot.kind === 'ta') settleTextarea(spot, text);
+			else settleRich(spot, text);
+			if (!opts.onChange) return;
+			try {
+				opts.onChange();
+			} catch (err) {
+				/* the words are already in */
+			}
+		}
+
+		function failureKey(code) {
+			var onIOS = !!(speech && speech.isIOS && speech.isIOS());
+			if (code === 'denied') return onIOS ? 'dict.denied_ios' : 'dict.denied';
+			if (code === 'service') return onIOS ? 'dict.service_ios' : 'dict.service';
+			if (code === 'unsupported') return 'dict.unsupported';
+			if (code !== 'nothing') return 'dict.failed';
+			return speech && speech.nothingKey ? speech.nothingKey() : 'dict.nothing';
+		}
+
+		function lock(spot) {
 			if (spot.kind === 'ta') spot.el.readOnly = true;
 			else spot.el.setAttribute('contenteditable', 'false');
-			heard = '';
-			var live = !(D.isPhoneUA && D.isPhoneUA());
-			var run = D.create({
-				context: function () {
-					return contextLines(spot ? spot.before : '');
-				},
-				onText: function (text, final) {
-					if (dict !== run) return;
-					heard = String(text || '');
-					if (!final && live && st === 'listening') show(heard);
-				},
-				onState: function (s) {
-					if (dict !== run) return;
-					var was = st;
-					st = s;
-					paint();
-					if (s !== 'idle') return;
-					clearTimeout(limit);
-					dict = null;
-					if (was !== 'idle') commit(heard);
-					heard = '';
-				},
-				onError: function (code) {
-					note(errorText(code), true);
-				},
-			});
-			dict = run;
-			clearTimeout(limit);
-			limit = setTimeout(function () {
-				if (dict === run) run.stop();
-			}, MAX_MS);
-			run.start();
 		}
 
-		btn.onmousedown = function (e) {
-			e.preventDefault();
-		}; // keep the caret where it is
-		btn.onclick = function () {
-			if (dict && st === 'listening') {
-				dict.stop();
+		function begin() {
+			if (!speech) {
+				note(label('dict.unsupported'), true);
 				return;
 			}
-			if (dict) return;
-			start();
-		};
-		paint();
-
-		var host = o.host;
-		if (host) {
-			var count = host.querySelector('.ne-count');
-			if (count) host.insertBefore(btn, count);
-			else host.appendChild(btn);
+			place = pickPlace();
+			if (!place) return;
+			lock(place);
+			transcript = '';
+			var showLive = !(speech.isPhoneUA && speech.isPhoneUA());
+			var current = speech.create({
+				context: function () {
+					return contextLines(place ? place.before : '');
+				},
+				onText: function (text, isFinal) {
+					if (session !== current) return;
+					transcript = String(text || '');
+					if (showLive && !isFinal && phase === 'listening') preview(transcript);
+				},
+				onState: function (next) {
+					if (session !== current) return;
+					var previous = phase;
+					phase = next;
+					render();
+					if (next !== 'idle') return;
+					clearTimeout(capTimer);
+					session = null;
+					if (previous !== 'idle') finish(transcript);
+					transcript = '';
+				},
+				onError: function (code) {
+					note(label(failureKey(code)), true);
+				},
+			});
+			session = current;
+			clearTimeout(capTimer);
+			capTimer = setTimeout(function () {
+				if (session === current) current.stop();
+			}, RECORD_LIMIT_MS);
+			current.start();
 		}
 
-		return {
-			button: btn,
-			stop: function () {
-				if (dict) dict.stop();
-			},
-			// The editor is going away: stop listening and keep what was heard.
-			destroy: function () {
-				clearTimeout(limit);
-				var run = dict;
-				dict = null;
-				if (run) {
-					try {
-						run.cancel();
-					} catch (e) {
-						/* ignore */
-					}
-				}
-				if (spot) commit(heard);
-				st = 'idle';
-			},
+		// Pressing the button must not move the caret out of the editor.
+		button.onmousedown = function (event) {
+			event.preventDefault();
 		};
+		button.onclick = function () {
+			if (!session) begin();
+			else if (phase === 'listening') session.stop();
+		};
+		render();
+
+		var counter = opts.host ? opts.host.querySelector('.ne-count') : null;
+		if (counter) opts.host.insertBefore(button, counter);
+		else if (opts.host) opts.host.appendChild(button);
+
+		function stop() {
+			if (session) session.stop();
+		}
+		// The editor is closing: stop listening but keep whatever was heard.
+		function destroy() {
+			clearTimeout(capTimer);
+			var active = session;
+			session = null;
+			try {
+				if (active) active.cancel();
+			} catch (err) {
+				/* already stopped */
+			}
+			if (place) finish(transcript);
+			phase = 'idle';
+		}
+
+		return { button: button, stop: stop, destroy: destroy };
 	}
 
-	var api = { attach: attach, insertPlain: insertPlain, contextLines: contextLines };
-	if (typeof window !== 'undefined') window.NaotaEditorDictate = api;
-	if (typeof module !== 'undefined' && module.exports) module.exports = api;
+	var exported = { attach: attach, insertPlain: insertPlain, contextLines: contextLines };
+	if (hasWindow) window.NaotaEditorDictate = exported;
+	if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })();

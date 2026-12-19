@@ -1,18 +1,20 @@
-"""Naota Core as the notification commander.
+"""Which notices ring: Naota Core acting as the owner's notification commander.
 
-Spec: naota-core-chi-huy-thong-bao sections 3 to 6.
+Spec: naota-core-chi-huy-thong-bao, sections 3 to 6.
 
-Every notice that reaches the bell has a GROUP (what it is about) and a LEVEL (info, important, urgent). Each group has
-a MODE, the lowest level that still rings (all, important, urgent, off). The owner's default is "urgent": only urgent
-notices ring, the rest are kept in the bell as already read and marked `filtered`. Naota Core's judge tunes the modes
-and the per-kind rules from the owner's emoji feedback (the Resonance set, `reaction_values.REACTION_EMOJI`) and stops
-a notice that repeats itself. Naota Core never silences an urgent notice; only the owner can (mode "off", or "Not
-needed" on that very kind).
+A notice in the bell belongs to a GROUP (its topic) and has a LEVEL (info, important, urgent).
+Every group has a MODE naming the lowest level that still rings: all, important, urgent or off.
+Out of the box the owner hears urgent notices only; the others still land in the bell, already
+read and marked `filtered`. Naota Core's judge adjusts modes and per-kind rules from the owner's
+emoji reactions (the Resonance set, `reaction_values.REACTION_EMOJI`) and quiets a notice that
+keeps repeating. Core never silences an urgent notice; only the owner can, with mode "off" or by
+pressing "Not needed" on that kind.
 
-`decide` is the one place that turns (group, level, title) into loud / quiet / drop. The host (main.py) calls it from
-`_notify_owner` and `_bo_vao_hom_thu` and does the delivery; this module only keeps the rules and the history, in
-`STATE_DIR/notify_policy.json`, under one lock.
+`decide` is the single place where (group, level, title) becomes loud, quiet or drop. main.py
+calls it from `_notify_owner` and `_bo_vao_hom_thu` and does the delivery itself; this module
+only holds the rules and their history, in `STATE_DIR/notify_policy.json`, behind one lock.
 """
+
 from __future__ import annotations
 
 import json
@@ -21,164 +23,223 @@ import sys
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from config import STATE_DIR
 
-STORE = STATE_DIR / "notify_policy.json"
-_LOCK = threading.RLock()
+STORE = STATE_DIR / 'notify_policy.json'
+_STORE_LOCK = threading.RLock()
 
-GROUPS = ("job", "reminder", "question", "agent", "suggest", "team", "incident", "connection", "chatbot", "cost", "update",
-          "answer", "other")
-LEVELS = ("info", "important", "urgent")
-RANK = {"info": 0, "important": 1, "urgent": 2}
-MODES = ("all", "important", "urgent", "off")
-THRESHOLD = {"all": 0, "important": 1, "urgent": 2}
-DEFAULT_MODE = "urgent"            # mặc định chỉ tin khẩn
-# Owner, 2026-11-14: what an assistant finds on its own with Auto on "is not a notification any more, it is a suggestion or
-# a reminder". Its reminders go to "reminder" (urgent); its suggestions get their own group that rings from "important"
-# by default, so they reach the owner the way a person's message would. Every other group keeps DEFAULT_MODE.
-# "answer" is the push of a dashboard chat answer (push_policy.py). It rings as before by default
-# ("all"); the owner can lower it or turn it off here, and Naota Core mutes it when the owner keeps ignoring it.
-# A Store update is an "info"
-# notice of the group "update", so under the global "urgent" default it was filed under Filtered, already read, and
-# nobody saw it. The group rings on everything by default; it only gets one notice per new version (pack_updates).
-GROUP_DEFAULT_MODE = {"suggest": "important", "answer": "all", "update": "all"}
+GROUPS = (
+    'job',
+    'reminder',
+    'question',
+    'agent',
+    'suggest',
+    'team',
+    'incident',
+    'connection',
+    'chatbot',
+    'cost',
+    'update',
+    'answer',
+    'other',
+)
+LEVELS = ('info', 'important', 'urgent')
+RANK = {level: rank for rank, level in enumerate(LEVELS)}
+MODES = ('all', 'important', 'urgent', 'off')
+# Lowest level rank each mode lets ring ("off" is handled apart).
+THRESHOLD = {'all': 0, 'important': 1, 'urgent': 2}
+DEFAULT_MODE = 'urgent'  # by default only urgent notices ring
+# Groups whose default is not DEFAULT_MODE:
+#   - suggest: the owner said (2026-11-14) that what an assistant finds by itself under Auto is a
+#     suggestion or a reminder, not a notification. Its reminders join "reminder" (urgent); its
+#     suggestions ring from "important" up, the way a message from a person would.
+#   - answer: the push of a dashboard chat answer (push_policy.py). It keeps ringing for
+#     everything as before; the owner can lower or switch it off here, and Core mutes it when the
+#     owner keeps ignoring it.
+#   - update: a Store update is an "info" notice and under the "urgent" default used to be filed
+#     away unread, so nobody saw it. It rings for everything, and only once per new version
+#     (pack_updates).
+GROUP_DEFAULT_MODE = {'suggest': 'important', 'answer': 'all', 'update': 'all'}
 
-# Group names as shown (vi, en). The dashboard has its own i18n keys; these are for the chat tool and Core's messages.
+# Display names (Vietnamese, English) for the chat tool and Core's messages; the dashboard uses
+# its own i18n keys.
 GROUP_NAMES = {
-    "job": ("Kết quả việc", "Job results"), "reminder": ("Nhắc lịch", "Reminders"),
-    "question": ("Câu hỏi chờ bạn", "Questions for you"), "agent": ("Trợ lý chủ động", "Assistants reaching out"),
-    "suggest": ("Gợi ý của trợ lý", "Assistant suggestions"),
-    "team": ("Nhóm làm việc", "Teams"), "incident": ("Sự cố", "Incidents"),
-    "connection": ("Kết nối và đăng nhập", "Connections and sign-in"), "chatbot": ("Chatbot và khách", "Chatbot and customers"),
-    "cost": ("Chi phí", "Costs"), "update": ("Cập nhật", "Updates"), "answer": ("Câu trả lời chat", "Chat answers"),
-    "other": ("Khác", "Other"),
+    'job': ('Kết quả việc', 'Job results'),
+    'reminder': ('Nhắc lịch', 'Reminders'),
+    'question': ('Câu hỏi chờ bạn', 'Questions for you'),
+    'agent': ('Trợ lý chủ động', 'Assistants reaching out'),
+    'suggest': ('Gợi ý của trợ lý', 'Assistant suggestions'),
+    'team': ('Nhóm làm việc', 'Teams'),
+    'incident': ('Sự cố', 'Incidents'),
+    'connection': ('Kết nối và đăng nhập', 'Connections and sign-in'),
+    'chatbot': ('Chatbot và khách', 'Chatbot and customers'),
+    'cost': ('Chi phí', 'Costs'),
+    'update': ('Cập nhật', 'Updates'),
+    'answer': ('Câu trả lời chat', 'Chat answers'),
+    'other': ('Khác', 'Other'),
 }
-MODE_NAMES = {"all": ("Tất cả", "Everything"), "important": ("Đáng chú ý trở lên", "Important and up"),
-              "urgent": ("Chỉ tin khẩn", "Urgent only"), "off": ("Tắt", "Off")}
-
-# `source` of a notice -> its group (when the producer passes no group).
-SOURCE_GROUP = {
-    "reminder": "reminder", "mytask": "reminder", "job": "job", "webhook": "job", "github": "job", "goal": "job", "loop": "job",
-    "watch": "connection", "engine": "connection", "connections": "connection", "zalo": "connection",
-    "pulse": "agent", "team": "team", "resonance": "agent", "incident": "incident",
-    "chatbot": "chatbot", "reply-policy": "chatbot", "zalo-group": "chatbot",
-    "cost": "cost", "store": "update",
+MODE_NAMES = {
+    'all': ('Tất cả', 'Everything'),
+    'important': ('Đáng chú ý trở lên', 'Important and up'),
+    'urgent': ('Chỉ tin khẩn', 'Urgent only'),
+    'off': ('Tắt', 'Off'),
 }
 
-REPEAT_N = 3                  # the same kind rings this many times ...
-REPEAT_WINDOW_S = 6 * 3600    # ... within this window, then is filtered for the rest of it (never an urgent one)
+
+def _sources_by_group(table: dict) -> dict:
+    return {source: group for group, sources in table.items() for source in sources}
+
+
+# The group a notice falls in from its `source`, when the producer gives no group.
+SOURCE_GROUP = _sources_by_group(
+    {
+        'reminder': ('reminder', 'mytask'),
+        'job': ('job', 'webhook', 'github', 'goal', 'loop'),
+        'connection': ('watch', 'engine', 'connections', 'zalo'),
+        'agent': ('pulse', 'resonance'),
+        'team': ('team',),
+        'incident': ('incident',),
+        'chatbot': ('chatbot', 'reply-policy', 'zalo-group'),
+        'cost': ('cost',),
+        'update': ('store',),
+    }
+)
+
+REPEAT_N = 3  # one kind may ring this many times...
+REPEAT_WINDOW_S = 6 * 3600  # ...per window; after that it is filtered (urgent ones never are)
 SCORE_WINDOW_S = 30 * 86400
-GROUP_STEP = 4                # group score at which Core moves a group one notch
+GROUP_STEP = 4  # feedback score that moves a group's mode by one step
 FEEDBACK_KEEP = 500
 CHANGES_KEEP = 100
 LOUD_KEEP = 20
+_LOUD_KINDS_MAX = 1000  # kinds tracked for the repeat rule before the stalest half is dropped
 
-# Points of one reaction (Resonance emoji set) and of the two axis buttons ("Nên báo" / "Không cần báo").
-EMOJI_SCORE = {"like": 1, "love": 1, "wow": 1, "haha": 0, "sad": -1, "angry": -1}
-AXES = {"needed": 2, "not_needed": -2}
+# Points per reaction (Resonance emoji) and per axis button ("Nên báo" / "Không cần báo").
+EMOJI_SCORE = {'like': 1, 'love': 1, 'wow': 1, 'haha': 0, 'sad': -1, 'angry': -1}
+AXES = {'needed': 2, 'not_needed': -2}
 
 
 def _now() -> float:
     return time.time()
 
 
-def _blank() -> dict:
-    return {"version": 1, "groups": {}, "signatures": {}, "feedback": [], "loud": {}, "changes": [], "dropped": {}}
+def _empty_state() -> dict:
+    return {
+        'version': 1,
+        'groups': {},
+        'signatures': {},
+        'feedback': [],
+        'loud': {},
+        'changes': [],
+        'dropped': {},
+    }
 
 
-def _load() -> dict:
+def _read_state() -> dict:
+    """The stored policy, repaired: any section missing or of the wrong type starts empty."""
     try:
-        d = json.loads(STORE.read_text(encoding="utf-8"))
+        stored = json.loads(STORE.read_text(encoding='utf-8'))
     except OSError:
-        return _blank()
-    except ValueError as e:
-        print(f"[notify policy] broken {STORE.name}: {e}", file=sys.stderr)
-        return _blank()
-    if not isinstance(d, dict):
-        return _blank()
-    for k, v in _blank().items():
-        if not isinstance(d.get(k), type(v)):
-            d[k] = v
-    return d
+        return _empty_state()
+    except ValueError as exc:
+        print(f'[notify policy] broken {STORE.name}: {exc}', file=sys.stderr)
+        return _empty_state()
+    if not isinstance(stored, dict):
+        return _empty_state()
+    for section, empty in _empty_state().items():
+        if not isinstance(stored.get(section), type(empty)):
+            stored[section] = empty
+    return stored
 
 
-def _save(d: dict) -> None:
+def _write_state(state: dict) -> None:
     try:
         STORE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = STORE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(STORE)
-    except OSError as e:
-        print(f"[notify policy] cannot save: {e}", file=sys.stderr)
+        staging = STORE.with_suffix('.json.tmp')
+        staging.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf-8')
+        staging.replace(STORE)
+    except OSError as exc:
+        print(f'[notify policy] cannot save: {exc}', file=sys.stderr)
 
 
-def _vi() -> bool:
+def _speaks_vietnamese() -> bool:
     try:
         import localefmt
-        return localefmt.chu("vi", "en") == "vi"
+
+        return localefmt.chu('vi', 'en') == 'vi'
     except Exception:
         return True
 
 
+def _localized(pair) -> str:
+    vietnamese, english = pair
+    return vietnamese if _speaks_vietnamese() else english
+
+
 def group_name(g: str) -> str:
-    vi, en = GROUP_NAMES.get(g, GROUP_NAMES["other"])
-    return vi if _vi() else en
+    return _localized(GROUP_NAMES.get(g, GROUP_NAMES['other']))
 
 
 def mode_name(m: str) -> str:
-    vi, en = MODE_NAMES.get(m, MODE_NAMES[DEFAULT_MODE])
-    return vi if _vi() else en
+    return _localized(MODE_NAMES.get(m, MODE_NAMES[DEFAULT_MODE]))
 
 
-# ── classification ──────────────────────────────────────────────────────────────────────────────────────────────────
-def group_of(source: str = "", kind: str = "", viec: Optional[dict] = None, dedup: str = "", group: str = "") -> str:
-    """The group of a notice. An explicit `group` wins; a job asking the owner something is a question; else the source."""
-    g = str(group or "").strip()
-    if g in GROUPS:
-        return g
-    v = viec if isinstance(viec, dict) else {}
-    if str(v.get("status") or "") == "hoi" or str(dedup or "").startswith("ask:"):
-        return "question"
-    s = str(source or "").strip()
-    if s in SOURCE_GROUP:
-        return SOURCE_GROUP[s]
-    if v.get("kind") == "task" or str(kind or "") in ("answer", "report"):
-        return "job"
-    return "other"
+# ---- Classifying a notice --------------------------------------------------------------------
+def group_of(
+    source: str = '', kind: str = '', viec: Optional[dict] = None, dedup: str = '', group: str = ''
+) -> str:
+    """Group of a notice: a valid explicit `group` first, then "question" for a job waiting on the
+    owner, then whatever its source maps to."""
+    explicit = str(group or '').strip()
+    if explicit in GROUPS:
+        return explicit
+    job = viec if isinstance(viec, dict) else {}
+    if str(job.get('status') or '') == 'hoi' or str(dedup or '').startswith('ask:'):
+        return 'question'
+    origin = str(source or '').strip()
+    if origin in SOURCE_GROUP:
+        return SOURCE_GROUP[origin]
+    if job.get('kind') == 'task' or str(kind or '') in ('answer', 'report'):
+        return 'job'
+    return 'other'
 
 
-def level_of(level: str = "", quiet: bool = False, group: str = "") -> str:
-    """The level of a notice. An explicit `level` wins; a reminder or a question is urgent (the owner set it up, or
-    someone waits on them); a quiet notice is info; anything else is important."""
-    lv = str(level or "").strip()
-    if lv in LEVELS:
-        return lv
-    if group in ("reminder", "question"):
-        return "urgent"
-    return "info" if quiet else "important"
+def level_of(level: str = '', quiet: bool = False, group: str = '') -> str:
+    """Level of a notice: a valid explicit `level` first. Reminders and questions are urgent (the
+    owner set them up, or someone is waiting on them), quiet notices are info, the rest important."""
+    explicit = str(level or '').strip()
+    if explicit in LEVELS:
+        return explicit
+    if group in ('reminder', 'question'):
+        return 'urgent'
+    if quiet:
+        return 'info'
+    return 'important'
 
 
-_URL = re.compile(r"https?://\S+")
-_NUM = re.compile(r"\d+")
-_HEX = re.compile(r"\b[0-9a-f]{6,}\b")
-_PUNCT = re.compile(r"[^\w#' ]+")
+# Applied in this order: links, long hex ids, numbers, then anything that is not a word character.
+_SIGNATURE_STEPS = (
+    (re.compile(r'https?://\S+'), ' '),
+    (re.compile(r'\b[0-9a-f]{6,}\b'), '#'),
+    (re.compile(r'\d+'), '#'),
+    (re.compile(r"[^\w#' ]+"), ' '),
+)
 
 
 def signature(title: str) -> str:
-    """What makes two notices "the same kind": the title without numbers, ids, times and links, so "Job 'X' failed,
-    try 3" and "try 4" match while two different jobs (their quoted names) do not."""
-    t = str(title or "").lower()
-    t = _URL.sub(" ", t)
-    t = _HEX.sub("#", t)
-    t = _NUM.sub("#", t)
-    t = _PUNCT.sub(" ", t)
-    return " ".join(t.split())[:100]
+    """Which notices count as "the same kind": the title with numbers, ids, times and links
+    removed. "Job 'X' failed, try 3" and "try 4" match; two different jobs, whose quoted names
+    differ, do not."""
+    text = str(title or '').lower()
+    for pattern, stand_in in _SIGNATURE_STEPS:
+        text = pattern.sub(stand_in, text)
+    return ' '.join(text.split())[:100]
 
 
-def _key(group: str, sig: str) -> str:
-    return f"{group}|{sig}"
+def _kind_key(group: str, sig: str) -> str:
+    return f'{group}|{sig}'
 
 
 def default_mode(group: str) -> str:
@@ -186,220 +247,379 @@ def default_mode(group: str) -> str:
 
 
 def mode_of(group: str, d: Optional[dict] = None) -> dict:
-    d = d if d is not None else _load()
-    m = d["groups"].get(group) or {}
-    mode = m.get("mode") if m.get("mode") in MODES else default_mode(group)
-    return {"mode": mode, "set_by": m.get("set_by") or "default", "since": float(m.get("since") or 0)}
+    state = _read_state() if d is None else d
+    entry = state['groups'].get(group) or {}
+    chosen = entry.get('mode')
+    return {
+        'mode': chosen if chosen in MODES else default_mode(group),
+        'set_by': entry.get('set_by') or 'default',
+        'since': float(entry.get('since') or 0),
+    }
 
 
-# ── the decision ────────────────────────────────────────────────────────────────────────────────────────────────────
-def decide(group: str, level: str, title: str, now: Optional[float] = None, record: bool = True) -> dict:
-    """{"group", "level", "sig", "verdict": "loud"|"quiet"|"drop", "why"} for one notice.
+# ---- The decision ------------------------------------------------------------------------------
+def _below_mode(level: str, mode: str) -> bool:
+    """Is `level` under what `mode` lets ring? An "off" set by Core still lets urgent through."""
+    floor = 2 if mode == 'off' else THRESHOLD.get(mode, 2)
+    return RANK[level] < floor
 
-    `why`: "mode" (below the group's mode), "off" (group off by the owner: dropped), "muted" / "always" (a per-kind rule),
-    "repeat" (the same kind rang REPEAT_N times in REPEAT_WINDOW_S), "" (loud on its level). `record` keeps the time of a
-    loud one for the repeat rule."""
-    now = _now() if now is None else float(now)
-    g = group if group in GROUPS else "other"
-    lv = level if level in LEVELS else "important"
+
+def _trim_loud(loud: dict) -> None:
+    if len(loud) <= _LOUD_KINDS_MAX:
+        return
+    stalest = sorted(loud, key=lambda kind: max(loud[kind] or [0]))[:500]
+    for kind in stalest:
+        loud.pop(kind, None)
+
+
+def decide(
+    group: str, level: str, title: str, now: Optional[float] = None, record: bool = True
+) -> dict:
+    """Judge one notice: {"group", "level", "sig", "verdict", "why"}, verdict loud, quiet or drop.
+
+    `why` is "off" (the owner switched the group off; dropped), "mode" (below the group's mode),
+    "muted" or "always" (a rule for this kind), "repeat" (this kind already rang REPEAT_N times
+    within REPEAT_WINDOW_S) or "" (loud for its level). With `record`, a loud verdict is timed for
+    the repeat rule.
+    """
+    moment = _now() if now is None else float(now)
+    group = group if group in GROUPS else 'other'
+    level = level if level in LEVELS else 'important'
     sig = signature(title)
-    out = {"group": g, "level": lv, "sig": sig, "verdict": "loud", "why": ""}
-    with _LOCK:
-        d = _load()
-        m = mode_of(g, d)
-        rule = (d["signatures"].get(_key(g, sig)) or {})
-        if m["mode"] == "off" and m["set_by"] != "core":
-            out.update(verdict="drop", why="off")
-            d["dropped"][g] = int(d["dropped"].get(g) or 0) + 1
-            _save(d)
-            return out
-        if rule.get("rule") == "mute" and (lv != "urgent" or rule.get("set_by") == "owner"):
-            out.update(verdict="quiet", why="muted")
-            return out
-        if rule.get("rule") == "always":
-            out["why"] = "always"
-        else:
-            threshold = THRESHOLD.get(m["mode"], 2) if m["mode"] != "off" else 2   # Core's "off" never hides urgent
-            if RANK[lv] < threshold:
-                out.update(verdict="quiet", why="mode")
-                return out
-        key = _key(g, sig)
-        times = [t for t in (d["loud"].get(key) or []) if now - float(t) < REPEAT_WINDOW_S]
-        if lv != "urgent" and len(times) >= REPEAT_N:
-            out.update(verdict="quiet", why="repeat")
-            return out
+    key = _kind_key(group, sig)
+    verdict = {'group': group, 'level': level, 'sig': sig, 'verdict': 'loud', 'why': ''}
+
+    def settle(result, why):
+        verdict.update(verdict=result, why=why)
+        return verdict
+
+    with _STORE_LOCK:
+        state = _read_state()
+        mode = mode_of(group, state)
+        rule = state['signatures'].get(key) or {}
+        if mode['mode'] == 'off' and mode['set_by'] != 'core':
+            state['dropped'][group] = int(state['dropped'].get(group) or 0) + 1
+            _write_state(state)
+            return settle('drop', 'off')
+        owner_muted = rule.get('set_by') == 'owner'
+        if rule.get('rule') == 'mute' and (level != 'urgent' or owner_muted):
+            return settle('quiet', 'muted')
+        if rule.get('rule') == 'always':
+            verdict['why'] = 'always'
+        elif _below_mode(level, mode['mode']):
+            return settle('quiet', 'mode')
+        recent = [
+            stamp
+            for stamp in (state['loud'].get(key) or [])
+            if moment - float(stamp) < REPEAT_WINDOW_S
+        ]
+        if level != 'urgent' and len(recent) >= REPEAT_N:
+            return settle('quiet', 'repeat')
         if record:
-            d["loud"][key] = (times + [now])[-LOUD_KEEP:]
-            if len(d["loud"]) > 1000:
-                for k in sorted(d["loud"], key=lambda k: max(d["loud"][k] or [0]))[:500]:
-                    d["loud"].pop(k, None)
-            _save(d)
-    return out
+            state['loud'][key] = (recent + [moment])[-LOUD_KEEP:]
+            _trim_loud(state['loud'])
+            _write_state(state)
+    return verdict
 
 
-# ── changes (owner or Core) ─────────────────────────────────────────────────────────────────────────────────────────
-def _change(d: dict, kind: str, target: str, frm: Any, to: Any, reason: str, set_by: str, label: str = "") -> dict:
-    c = {"id": uuid.uuid4().hex[:10], "ts": _now(), "kind": kind, "target": target, "from": frm, "to": to,
-         "reason": str(reason or "")[:300], "set_by": set_by, "label": str(label or "")[:120], "undone": False}
-    d["changes"].append(c)
-    d["changes"] = d["changes"][-CHANGES_KEEP:]
-    return c
+# ---- Changes, by the owner or by Core ---------------------------------------------------------
+def _log_change(
+    state: dict,
+    kind: str,
+    target: str,
+    before: Any,
+    after: Any,
+    reason: str,
+    set_by: str,
+    label: str = '',
+) -> dict:
+    entry = {
+        'id': uuid.uuid4().hex[:10],
+        'ts': _now(),
+        'kind': kind,
+        'target': target,
+        'from': before,
+        'to': after,
+        'reason': str(reason or '')[:300],
+        'set_by': set_by,
+        'label': str(label or '')[:120],
+        'undone': False,
+    }
+    state['changes'] = (state['changes'] + [entry])[-CHANGES_KEEP:]
+    return entry
 
 
-def set_mode(group: str, mode: str, set_by: str = "owner", reason: str = "") -> Optional[dict]:
-    """Set a group's mode. Returns the change, or None when nothing changed or the input is not valid."""
+def set_mode(group: str, mode: str, set_by: str = 'owner', reason: str = '') -> Optional[dict]:
+    """Change a group's mode. Returns the logged change, or None when the input is invalid or
+    nothing would change."""
     if group not in GROUPS or mode not in MODES:
         return None
-    with _LOCK:
-        d = _load()
-        cur = mode_of(group, d)
-        if cur["mode"] == mode and cur["set_by"] == set_by:
+    with _STORE_LOCK:
+        state = _read_state()
+        current = mode_of(group, state)
+        if (current['mode'], current['set_by']) == (mode, set_by):
             return None
-        d["groups"][group] = {"mode": mode, "set_by": set_by, "since": _now()}
-        c = _change(d, "group", group, cur["mode"], mode, reason, set_by, group_name(group))
-        _save(d)
-        return c
+        state['groups'][group] = {'mode': mode, 'set_by': set_by, 'since': _now()}
+        change = _log_change(
+            state, 'group', group, current['mode'], mode, reason, set_by, group_name(group)
+        )
+        _write_state(state)
+        return change
 
 
-def set_rule(group: str, sig: str, rule: Optional[str], set_by: str = "owner", label: str = "", reason: str = "") -> Optional[dict]:
-    """Per-kind rule: "mute" (filtered), "always" (always rings unless the owner turned the group off), None (removed)."""
-    if group not in GROUPS or not sig or rule not in ("mute", "always", None):
+def set_rule(
+    group: str,
+    sig: str,
+    rule: Optional[str],
+    set_by: str = 'owner',
+    label: str = '',
+    reason: str = '',
+) -> Optional[dict]:
+    """Rule for one kind of notice: "mute" (filtered), "always" (rings unless the owner switched
+    the group off) or None (rule removed)."""
+    if group not in GROUPS or not sig or rule not in ('mute', 'always', None):
         return None
-    with _LOCK:
-        d = _load()
-        k = _key(group, sig)
-        cur = (d["signatures"].get(k) or {}).get("rule")
-        if cur == rule:
+    with _STORE_LOCK:
+        state = _read_state()
+        key = _kind_key(group, sig)
+        current = (state['signatures'].get(key) or {}).get('rule')
+        if current == rule:
             return None
         if rule is None:
-            d["signatures"].pop(k, None)
+            state['signatures'].pop(key, None)
         else:
-            d["signatures"][k] = {"rule": rule, "set_by": set_by, "label": str(label or sig)[:120], "at": _now()}
-        c = _change(d, "kind", k, cur, rule, reason, set_by, label or sig)
-        _save(d)
-        return c
+            state['signatures'][key] = {
+                'rule': rule,
+                'set_by': set_by,
+                'label': str(label or sig)[:120],
+                'at': _now(),
+            }
+        change = _log_change(state, 'kind', key, current, rule, reason, set_by, label or sig)
+        _write_state(state)
+        return change
 
 
 def undo(change_id: str) -> Optional[dict]:
-    """Put back what one change replaced. Returns the undone change, or None."""
-    with _LOCK:
-        d = _load()
-        c = next((x for x in d["changes"] if x.get("id") == change_id and not x.get("undone")), None)
-        if c is None:
+    """Restore what one change replaced. Returns that change, now marked undone, or None."""
+    with _STORE_LOCK:
+        state = _read_state()
+        change = next(
+            (c for c in state['changes'] if c.get('id') == change_id and not c.get('undone')),
+            None,
+        )
+        if change is None:
             return None
-        if c["kind"] == "group":
-            d["groups"][c["target"]] = {"mode": c["from"] if c["from"] in MODES else default_mode(c["target"]), "set_by": "owner",
-                                        "since": _now()}
+        target, previous = change['target'], change['from']
+        if change['kind'] == 'group':
+            restored = previous if previous in MODES else default_mode(target)
+            state['groups'][target] = {'mode': restored, 'set_by': 'owner', 'since': _now()}
+        elif previous in ('mute', 'always'):
+            existing = state['signatures'].get(target) or {}
+            state['signatures'][target] = {
+                'rule': previous,
+                'set_by': 'owner',
+                'label': existing.get('label') or change.get('label'),
+                'at': _now(),
+            }
         else:
-            if c["from"] in ("mute", "always"):
-                old = d["signatures"].get(c["target"]) or {}
-                d["signatures"][c["target"]] = {"rule": c["from"], "set_by": "owner", "label": old.get("label") or c.get("label"),
-                                                "at": _now()}
-            else:
-                d["signatures"].pop(c["target"], None)
-        c["undone"] = True
-        _save(d)
-        return c
+            state['signatures'].pop(target, None)
+        change['undone'] = True
+        _write_state(state)
+        return change
 
 
-# ── Naota Core's judge: learn from the owner's reactions ───────────────────────────────────────────────────────────
-def score_of(value: str = "", axis: str = "") -> int:
-    return int(EMOJI_SCORE.get(str(value or ""), 0)) + int(AXES.get(str(axis or ""), 0))
+# ---- Core's judge: learning from the owner's reactions ------------------------------------------
+def score_of(value: str = '', axis: str = '') -> int:
+    emoji_points = int(EMOJI_SCORE.get(str(value or ''), 0))
+    return emoji_points + int(AXES.get(str(axis or ''), 0))
 
 
-def react(item: dict, value: str = "", axis: str = "") -> List[dict]:
-    """The owner reacted to one bell item. Records the feedback, then lets Core adjust. Returns Core's changes.
+def _points(entry: dict) -> int:
+    return int(entry.get('score') or 0)
 
-    - "Not needed" (`not_needed`) mutes that kind; on an urgent kind too, since the owner said it.
+
+def _kind_reaction(item, group, sig, label, axis, filtered, vietnamese) -> Optional[dict]:
+    """The per-kind rule an axis button asks for, applied; None when there is none."""
+    if axis == 'not_needed':
+        # The owner said so, so even an urgent kind gets muted (as the owner, which Core cannot).
+        return set_rule(
+            group,
+            sig,
+            'mute',
+            set_by='owner' if item.get('level') == 'urgent' else 'core',
+            label=label,
+            reason='Bạn bấm Không cần báo.' if vietnamese else 'You pressed Not needed.',
+        )
+    if axis == 'needed' and filtered:
+        return set_rule(
+            group,
+            sig,
+            'always',
+            set_by='core',
+            label=label,
+            reason=(
+                'Bạn bấm Nên báo lên một tin đã lọc.'
+                if vietnamese
+                else 'You pressed Needed on a filtered notice.'
+            ),
+        )
+    return None
+
+
+def react(item: dict, value: str = '', axis: str = '') -> List[dict]:
+    """Record the owner's reaction to one bell item and let Core adjust. Returns Core's changes.
+
+    - "Not needed" (`not_needed`) mutes that kind, an urgent one included, since the owner asked.
     - "Needed" (`needed`) on a filtered item makes that kind always ring.
-    - The group's score since its last change, over 30 days: -GROUP_STEP or less lowers the group one notch;
-      +GROUP_STEP or more, counted on filtered items, raises it one notch.
+    - The group's score since its last change, over at most 30 days: -GROUP_STEP or lower moves
+      its mode one step quieter; +GROUP_STEP or more from filtered items moves it one step louder.
     """
-    g = str(item.get("group") or "") or group_of(source=item.get("source") or "", kind=item.get("kind") or "")
-    g = g if g in GROUPS else "other"
-    sig = str(item.get("sig") or signature(item.get("title") or ""))
-    filtered = bool(item.get("filtered"))
-    pts = score_of(value, axis)
-    label = str(item.get("title") or sig)[:120]
+    group = str(item.get('group') or '') or group_of(
+        source=item.get('source') or '', kind=item.get('kind') or ''
+    )
+    if group not in GROUPS:
+        group = 'other'
+    sig = str(item.get('sig') or signature(item.get('title') or ''))
+    filtered = bool(item.get('filtered'))
+    label = str(item.get('title') or sig)[:120]
+    feedback = {
+        'ts': _now(),
+        'group': group,
+        'sig': sig,
+        'score': score_of(value, axis),
+        'filtered': filtered,
+        'value': str(value or ''),
+        'axis': str(axis or ''),
+    }
+    with _STORE_LOCK:
+        state = _read_state()
+        state['feedback'] = (state['feedback'] + [feedback])[-FEEDBACK_KEEP:]
+        _write_state(state)
+
+    vietnamese = _speaks_vietnamese()
     changes: List[dict] = []
-    with _LOCK:
-        d = _load()
-        d["feedback"].append({"ts": _now(), "group": g, "sig": sig, "score": pts, "filtered": filtered,
-                              "value": str(value or ""), "axis": str(axis or "")})
-        d["feedback"] = d["feedback"][-FEEDBACK_KEEP:]
-        _save(d)
-    vi = _vi()
-    if axis == "not_needed":
-        c = set_rule(g, sig, "mute", set_by="owner" if item.get("level") == "urgent" else "core", label=label,
-                     reason=("Bạn bấm Không cần báo." if vi else "You pressed Not needed."))
-        if c:
-            changes.append(c)
-    elif axis == "needed" and filtered:
-        c = set_rule(g, sig, "always", set_by="core", label=label,
-                     reason=("Bạn bấm Nên báo lên một tin đã lọc." if vi else "You pressed Needed on a filtered notice."))
-        if c:
-            changes.append(c)
-    with _LOCK:
-        d = _load()
-        m = mode_of(g, d)
-        since = max(m["since"], _now() - SCORE_WINDOW_S)
-        fb = [f for f in d["feedback"] if f.get("group") == g and float(f.get("ts") or 0) >= since]
-        total = sum(int(f.get("score") or 0) for f in fb)
-        up = sum(int(f.get("score") or 0) for f in fb if f.get("filtered") and int(f.get("score") or 0) > 0)
-    order = list(MODES)
-    i = order.index(m["mode"])
-    if total <= -GROUP_STEP and i < len(order) - 1:
-        c = set_mode(g, order[i + 1], set_by="core",
-                     reason=(f"Điểm phản hồi của nhóm là {total} (nhiều tin bạn thấy không cần)." if vi else
-                             f"The group's feedback score is {total} (many notices you found unneeded)."))
-        if c:
-            changes.append(c)
-    elif up >= GROUP_STEP and i > 0:
-        c = set_mode(g, order[i - 1], set_by="core",
-                     reason=(f"Bạn đánh giá tốt {up} điểm trên các tin đã lọc của nhóm." if vi else
-                             f"You rated the group's filtered notices {up} points up."))
-        if c:
-            changes.append(c)
+    rule_change = _kind_reaction(item, group, sig, label, axis, filtered, vietnamese)
+    if rule_change:
+        changes.append(rule_change)
+
+    with _STORE_LOCK:
+        state = _read_state()
+        mode = mode_of(group, state)
+        window_start = max(mode['since'], _now() - SCORE_WINDOW_S)
+        counted = [
+            entry
+            for entry in state['feedback']
+            if entry.get('group') == group and float(entry.get('ts') or 0) >= window_start
+        ]
+        total = sum(_points(entry) for entry in counted)
+        praise = sum(
+            _points(entry) for entry in counted if entry.get('filtered') and _points(entry) > 0
+        )
+
+    step = MODES.index(mode['mode'])
+    mode_change = None
+    if total <= -GROUP_STEP and step < len(MODES) - 1:
+        mode_change = set_mode(
+            group,
+            MODES[step + 1],
+            set_by='core',
+            reason=(
+                f'Điểm phản hồi của nhóm là {total} (nhiều tin bạn thấy không cần).'
+                if vietnamese
+                else f"The group's feedback score is {total} (many notices you found unneeded)."
+            ),
+        )
+    elif praise >= GROUP_STEP and step > 0:
+        mode_change = set_mode(
+            group,
+            MODES[step - 1],
+            set_by='core',
+            reason=(
+                f'Bạn đánh giá tốt {praise} điểm trên các tin đã lọc của nhóm.'
+                if vietnamese
+                else f"You rated the group's filtered notices {praise} points up."
+            ),
+        )
+    if mode_change:
+        changes.append(mode_change)
     return changes
 
 
+def _describe_kind(label: str, after, vietnamese: bool) -> str:
+    if after == 'mute':
+        if vietnamese:
+            return f'Em sẽ lọc các tin kiểu "{label}".'
+        return f'I will filter notices like "{label}".'
+    if after == 'always':
+        if vietnamese:
+            return f'Em sẽ luôn báo các tin kiểu "{label}".'
+        return f'I will always ring for notices like "{label}".'
+    if vietnamese:
+        return f'Em bỏ luật riêng cho các tin kiểu "{label}".'
+    return f'I removed the rule for notices like "{label}".'
+
+
 def describe(c: dict, hint: bool = True) -> str:
-    """One sentence about a change, for Naota Core's chat and the chat tool (`hint`: say where to undo it)."""
-    vi = _vi()
-    if c.get("kind") == "group":
-        g = group_name(str(c.get("target")))
-        s = (f"Em vừa chuyển nhóm {g} từ {mode_name(c.get('from'))} sang {mode_name(c.get('to'))}." if vi else
-             f"I moved the group {g} from {mode_name(c.get('from'))} to {mode_name(c.get('to'))}.")
-    else:
-        lab = str(c.get("label") or "")
-        to = c.get("to")
-        if to == "mute":
-            s = f"Em sẽ lọc các tin kiểu \"{lab}\"." if vi else f"I will filter notices like \"{lab}\"."
-        elif to == "always":
-            s = f"Em sẽ luôn báo các tin kiểu \"{lab}\"." if vi else f"I will always ring for notices like \"{lab}\"."
+    """One sentence about a change, for Core's chat and the chat tool; `hint` adds where to undo
+    it."""
+    vietnamese = _speaks_vietnamese()
+    if c.get('kind') == 'group':
+        name = group_name(str(c.get('target')))
+        before, after = mode_name(c.get('from')), mode_name(c.get('to'))
+        if vietnamese:
+            sentence = f'Em vừa chuyển nhóm {name} từ {before} sang {after}.'
         else:
-            s = f"Em bỏ luật riêng cho các tin kiểu \"{lab}\"." if vi else f"I removed the rule for notices like \"{lab}\"."
-    if c.get("reason"):
-        s += " " + str(c["reason"])
+            sentence = f'I moved the group {name} from {before} to {after}.'
+    else:
+        sentence = _describe_kind(str(c.get('label') or ''), c.get('to'), vietnamese)
+    if c.get('reason'):
+        sentence += ' ' + str(c['reason'])
     if hint:
-        s += (" Hoàn tác ở Bộ lọc thông báo của chuông." if vi else " Undo it in the bell's notification filter.")
-    return s
+        sentence += (
+            ' Hoàn tác ở Bộ lọc thông báo của chuông.'
+            if vietnamese
+            else " Undo it in the bell's notification filter."
+        )
+    return sentence
 
 
 def status(changes: int = 20) -> dict:
-    """Modes of every group, the per-kind rules, recent changes and dropped counts (dashboard and chat tool)."""
-    with _LOCK:
-        d = _load()
-    groups = [{"group": g, "name": group_name(g), **mode_of(g, d), "dropped": int(d["dropped"].get(g) or 0)} for g in GROUPS]
-    rules = [{"key": k, "group": k.split("|", 1)[0], "sig": k.split("|", 1)[1] if "|" in k else "", **v}
-             for k, v in d["signatures"].items()]
-    rules.sort(key=lambda r: -float(r.get("at") or 0))
-    recent = [dict(c, text=describe(c, hint=False)) for c in list(reversed(d["changes"]))[:max(1, int(changes))]]
-    return {"groups": groups, "rules": rules, "changes": recent,
-            "default": DEFAULT_MODE, "modes": list(MODES)}
+    """Every group's mode, the per-kind rules, recent changes and drop counts (dashboard and chat
+    tool)."""
+    with _STORE_LOCK:
+        state = _read_state()
+    groups = [
+        {
+            'group': g,
+            'name': group_name(g),
+            **mode_of(g, state),
+            'dropped': int(state['dropped'].get(g) or 0),
+        }
+        for g in GROUPS
+    ]
+    rules = []
+    for key, rule in state['signatures'].items():
+        owner_group, _, sig = key.partition('|')
+        rules.append({'key': key, 'group': owner_group, 'sig': sig, **rule})
+    rules.sort(key=lambda r: -float(r.get('at') or 0))
+    newest_first = list(reversed(state['changes']))[: max(1, int(changes))]
+    recent = [dict(c, text=describe(c, hint=False)) for c in newest_first]
+    return {
+        'groups': groups,
+        'rules': rules,
+        'changes': recent,
+        'default': DEFAULT_MODE,
+        'modes': list(MODES),
+    }
 
 
 def find_rules(query: str) -> List[dict]:
-    """Per-kind rules whose label or signature contains `query` (chat tool, op=unmute)."""
-    q = signature(query)
-    return [r for r in status(0)["rules"] if q and (q in r.get("sig", "") or q in signature(r.get("label") or ""))]
+    """Per-kind rules whose signature or label contains `query` (chat tool, op=unmute)."""
+    wanted = signature(query)
+    if not wanted:
+        return []
+    return [
+        r
+        for r in status(0)['rules']
+        if wanted in r.get('sig', '') or wanted in signature(r.get('label') or '')
+    ]

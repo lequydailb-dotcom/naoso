@@ -1,259 +1,378 @@
-"""Danh mục model Ollama - để gợi ý và để tìm kiếm.
+"""Catalogue of Ollama models, used for suggestions and for search.
 
-VÌ SAO CÓ MỘT DANH MỤC NỀN ĐI KÈM APP
---------------------------------------
-Ollama KHÔNG công bố API JSON cho kho model công khai. `/api/tags` là API của MỘT server
-Ollama đang chạy (model đã cài trên máy đó), hoàn toàn khác. Muốn có danh sách "toàn bộ thư
-viện" thì chỉ còn đường cào HTML trang ollama.com/search - một trang không có hợp đồng, đổi
-lúc nào cũng được.
+Why the app ships its own catalogue
+-----------------------------------
+Ollama has no public JSON API for its model library. `/api/tags` belongs to one running Ollama server
+and lists what that machine has installed, which is something else entirely. The whole library can
+only be had by scraping the HTML of ollama.com/search, a page with no contract that may change at any
+time.
 
-Nên module này tách làm hai lớp:
+So this module has two layers:
 
-  NGUỒN NỀN (`_NEN`, ngay trong file này) - đi kèm app, luôn có, không cần mạng. Naota tự cập
-  nhật theo từng bản phát hành nên nó không đứng yên mãi.
+  BUNDLED LIST (`_BUNDLED`, in this file): shipped with the app, always present, no network needed.
+  It is refreshed with each Naota release, so it does not go stale forever.
 
-  NGUỒN SỐNG (`dat_nguon_song`) - một hàm cắm thêm, trả về danh sách như `_NEN`. Chưa có bản
-  cào nào cắm vào; khi nào viết được và THỬ ĐƯỢC với trang thật thì đăng ký vào đây, cache và
-  phần còn lại của module không phải sửa gì.
+  LIVE SOURCE (`dat_nguon_song`): a pluggable function returning entries shaped like the bundled
+  ones. Nothing is plugged in yet. Once a scraper exists and has been tested against the real page it
+  registers here, and neither the cache nor the rest of this module needs to change.
 
-Vì sao chưa cào ngay: viết code parse một trang chưa từng chạy thử được lần nào là đẩy rủi ro
-cho người dùng chứ không phải giao tính năng. Có nguồn nền thì tab không bao giờ trắng - kể cả
-lần chạy đầu tiên khi chưa có cache, đúng cái lỗ mà "giữ cache cũ" không bịt được.
+Why no scraper yet: shipping a parser for a page it never ran against would hand the risk to users
+instead of handing them a feature. The bundled list means the tab is never empty, even on the very
+first run before any cache exists, which is the gap a "keep the old cache" approach cannot close.
 
-Số liệu dung lượng dưới đây là bản quantize mặc định (thường q4) tại thời điểm phát hành, tính
-theo GB. Dùng để lọc "có vừa máy không", nên xê xích vài trăm MB không đổi kết luận.
+Sizes below are in GB for the default quantization (usually q4) at release time. They only decide
+whether a model fits the machine, so a few hundred MB either way does not change the answer.
 """
+
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 
 import localefmt
 
-# name, size_gb, ho (họ model), mô tả ngắn, các nhãn năng lực
-_NEN = [
-    # Qwen3 bản thường là model LAI: có thể suy nghĩ dài trước khi trả lời, và trên CPU thì
-    # phần suy nghĩ đó là thứ ăn hết thời gian. Vụ thật trên VPS 2 vCPU: qwen3:4b nhận
-    # "Say hi in 3 words" rồi sinh gần 2.800 token suy nghĩ, quá giờ chờ; bản instruct trả lời
-    # gọn trong 23 giây. Nên gắn nhãn thinking cho đúng, và có sẵn bản instruct để gợi ý.
-    ("qwen3:4b-instruct", 2.5, "qwen", "Trả lời thẳng, không suy nghĩ dài dòng - hợp nhất cho máy không GPU.", ["tools"]),
-    ("qwen3:4b", 2.6, "qwen", "Nhỏ mà chắc tay, biết suy nghĩ trước khi trả lời.", ["tools", "thinking"]),
-    ("qwen3:8b", 5.2, "qwen", "Cân bằng giữa chất lượng và tốc độ, hợp máy 16GB RAM.", ["tools", "thinking"]),
-    ("qwen3:14b", 9.3, "qwen", "Khá hơn hẳn bản 8b khi viết dài và suy luận nhiều bước.", ["tools", "thinking"]),
-    ("qwen3:32b", 20.0, "qwen", "Mạnh, cần GPU khá hoặc nhiều RAM.", ["tools", "thinking"]),
-    ("qwen3-coder:30b", 19.0, "qwen", "Chuyên viết và đọc code.", ["tools"]),
-    ("llama3.1:8b", 4.9, "llama", "Bản phổ thông của Meta, tài liệu và ví dụ nhiều nhất.", ["tools"]),
-    ("llama3.2:3b", 2.0, "llama", "Rất nhẹ, hợp máy yếu hoặc chạy nền.", ["tools"]),
-    ("llama3.3:70b", 43.0, "llama", "Chất lượng cao nhất dòng Llama, đòi máy rất mạnh.", ["tools"]),
-    ("gemma3:4b", 3.3, "gemma", "Nhẹ, của Google, đọc được cả ảnh.", ["vision"]),
-    ("gemma3:12b", 8.1, "gemma", "Bản vừa tầm của Gemma 3, có thị giác.", ["vision"]),
-    ("gemma3:27b", 17.0, "gemma", "Bản lớn của Gemma 3.", ["vision"]),
-    ("deepseek-r1:8b", 5.2, "deepseek", "Suy luận từng bước, hợp phân tích và giải toán.", ["thinking"]),
-    ("deepseek-r1:14b", 9.0, "deepseek", "Bản suy luận vừa tầm, cần khoảng 16GB RAM.", ["thinking"]),
-    ("deepseek-r1:32b", 20.0, "deepseek", "Suy luận mạnh, đòi máy khá.", ["thinking"]),
-    ("phi4:14b", 9.1, "phi", "Nhỏ gọn nhưng mạnh về logic và toán.", ["tools"]),
-    ("mistral:7b", 4.1, "mistral", "Nhanh, nhẹ, đa năng.", ["tools"]),
-    ("mistral-small:24b", 14.0, "mistral", "Đa năng, phản hồi nhanh, hợp làm trợ lý thường ngày.", ["tools"]),
-    ("nomic-embed-text", 0.3, "nomic", "Sinh vector cho tìm kiếm ngữ nghĩa, không dùng để chat.", ["embedding"]),
-    ("mxbai-embed-large", 0.7, "mxbai", "Vector chất lượng cao cho tìm kiếm.", ["embedding"]),
-    ("llava:7b", 4.7, "llava", "Đọc và mô tả ảnh.", ["vision"]),
-]
 
-_TTL = 6 * 3600          # 6 tiếng: danh mục model không đổi theo giờ
-_nguon_song = None       # hàm () -> list, do nơi khác đăng ký (xem dat_nguon_song)
+def muc(name, size_gb, ho, mo_ta, nhan):
+    return {
+        'name': name,
+        'size_gb': size_gb,
+        'family': ho,
+        'description': mo_ta,
+        'tags': list(nhan),
+    }
+
+
+# Each row: name, default size in GB, family, short description, capability tags.
+_BUNDLED = (
+    # Plain Qwen3 is a HYBRID model that may think at length before answering, and on a CPU that
+    # thinking is where all the time goes. Seen on a 2 vCPU VPS: qwen3:4b got "Say hi in 3 words",
+    # produced close to 2,800 thinking tokens and timed out, while the instruct build answered in
+    # 23 seconds. Hence the honest `thinking` tag and an instruct build ready to recommend.
+    (
+        'qwen3:4b-instruct',
+        2.5,
+        'qwen',
+        'Trả lời thẳng, không suy nghĩ dài dòng - hợp nhất cho máy không GPU.',
+        ('tools',),
+    ),
+    (
+        'qwen3:4b',
+        2.6,
+        'qwen',
+        'Nhỏ mà chắc tay, biết suy nghĩ trước khi trả lời.',
+        ('tools', 'thinking'),
+    ),
+    (
+        'qwen3:8b',
+        5.2,
+        'qwen',
+        'Cân bằng giữa chất lượng và tốc độ, hợp máy 16GB RAM.',
+        ('tools', 'thinking'),
+    ),
+    (
+        'qwen3:14b',
+        9.3,
+        'qwen',
+        'Khá hơn hẳn bản 8b khi viết dài và suy luận nhiều bước.',
+        ('tools', 'thinking'),
+    ),
+    ('qwen3:32b', 20.0, 'qwen', 'Mạnh, cần GPU khá hoặc nhiều RAM.', ('tools', 'thinking')),
+    ('qwen3-coder:30b', 19.0, 'qwen', 'Chuyên viết và đọc code.', ('tools',)),
+    (
+        'llama3.1:8b',
+        4.9,
+        'llama',
+        'Bản phổ thông của Meta, tài liệu và ví dụ nhiều nhất.',
+        ('tools',),
+    ),
+    ('llama3.2:3b', 2.0, 'llama', 'Rất nhẹ, hợp máy yếu hoặc chạy nền.', ('tools',)),
+    (
+        'llama3.3:70b',
+        43.0,
+        'llama',
+        'Chất lượng cao nhất dòng Llama, đòi máy rất mạnh.',
+        ('tools',),
+    ),
+    ('gemma3:4b', 3.3, 'gemma', 'Nhẹ, của Google, đọc được cả ảnh.', ('vision',)),
+    ('gemma3:12b', 8.1, 'gemma', 'Bản vừa tầm của Gemma 3, có thị giác.', ('vision',)),
+    ('gemma3:27b', 17.0, 'gemma', 'Bản lớn của Gemma 3.', ('vision',)),
+    (
+        'deepseek-r1:8b',
+        5.2,
+        'deepseek',
+        'Suy luận từng bước, hợp phân tích và giải toán.',
+        ('thinking',),
+    ),
+    (
+        'deepseek-r1:14b',
+        9.0,
+        'deepseek',
+        'Bản suy luận vừa tầm, cần khoảng 16GB RAM.',
+        ('thinking',),
+    ),
+    ('deepseek-r1:32b', 20.0, 'deepseek', 'Suy luận mạnh, đòi máy khá.', ('thinking',)),
+    ('phi4:14b', 9.1, 'phi', 'Nhỏ gọn nhưng mạnh về logic và toán.', ('tools',)),
+    ('mistral:7b', 4.1, 'mistral', 'Nhanh, nhẹ, đa năng.', ('tools',)),
+    (
+        'mistral-small:24b',
+        14.0,
+        'mistral',
+        'Đa năng, phản hồi nhanh, hợp làm trợ lý thường ngày.',
+        ('tools',),
+    ),
+    (
+        'nomic-embed-text',
+        0.3,
+        'nomic',
+        'Sinh vector cho tìm kiếm ngữ nghĩa, không dùng để chat.',
+        ('embedding',),
+    ),
+    ('mxbai-embed-large', 0.7, 'mxbai', 'Vector chất lượng cao cho tìm kiếm.', ('embedding',)),
+    ('llava:7b', 4.7, 'llava', 'Đọc và mô tả ảnh.', ('vision',)),
+)
+
+# The catalogue does not change by the hour: six hours of cache is plenty.
+_CACHE_TTL_S = 6 * 3600
+# Callable () -> list registered from elsewhere (see dat_nguon_song); None until then.
+_live_source = None
 
 
 def dat_nguon_song(fn):
-    """Đăng ký một nguồn danh mục SỐNG. `fn()` trả list cùng khuôn `muc()`.
+    """Register a LIVE catalogue source; `fn()` returns entries shaped like `muc()`.
 
-    Chưa có ai gọi. Chỗ này tồn tại để bản cào (khi viết và thử được) cắm vào mà không phải
-    sửa cache, sửa gợi ý hay sửa endpoint.
+    No caller yet. It exists so that a scraper, once written and tested, can plug in without
+    touching the cache, the suggestions or the endpoint.
     """
-    global _nguon_song
-    _nguon_song = fn
+    global _live_source
+    _live_source = fn
 
 
-def muc(name, size_gb, ho, mo_ta, nhan):
-    return {"name": name, "size_gb": size_gb, "family": ho, "description": mo_ta,
-            "tags": list(nhan)}
-
-
-def _duong_cache() -> Path:
+def _cache_file() -> Path:
     import config as cfgmod
-    d = Path(cfgmod.STATE_DIR) / "cache"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "ollama_library.json"
+
+    folder = Path(cfgmod.STATE_DIR, 'cache')
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'ollama_library.json'
 
 
-def _doc_cache():
+def _cached_catalogue():
     try:
-        d = json.loads(_duong_cache().read_text(encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("items"), list):
-            return d
+        stored = json.loads(_cache_file().read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        pass
+        return None
+    if isinstance(stored, dict) and isinstance(stored.get('items'), list):
+        return stored
     return None
 
 
-def thu_vien(force: bool = False) -> dict:
-    """Danh mục hiện dùng: {items, source, fetched_at}.
-
-    Thứ tự ưu tiên: cache còn hạn -> nguồn sống (nếu có ai đăng ký) -> cache quá hạn ->
-    nguồn nền. Cache quá hạn đứng TRƯỚC nguồn nền vì dữ liệu cũ vẫn sát thực tế hơn danh sách
-    đóng gói từ lúc phát hành.
-    """
-    cu = _doc_cache()
-    if cu and not force and (time.time() - float(cu.get("fetched_at") or 0)) < _TTL:
-        return cu
-    if _nguon_song is not None:
+def _from_live_source():
+    """A fresh catalogue from the live source (also cached), or None when it is absent or fails."""
+    if _live_source is None:
+        return None
+    try:
+        entries = _live_source()
+        if not entries:
+            return None
+        fresh = {'items': entries, 'source': 'live', 'fetched_at': time.time()}
         try:
-            items = _nguon_song()
-            if items:
-                d = {"items": items, "source": "live", "fetched_at": time.time()}
-                try:
-                    _duong_cache().write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-                except OSError:
-                    pass
-                return d
-        except Exception:
-            pass        # nguồn sống gãy thì rơi xuống dưới, KHÔNG để tab trắng
-    if cu:
-        return cu
-    return {"items": [muc(*x) for x in _NEN], "source": "builtin", "fetched_at": 0}
+            _cache_file().write_text(json.dumps(fresh, ensure_ascii=False), encoding='utf-8')
+        except OSError:
+            pass
+        return fresh
+    except Exception:
+        # A broken live source falls through to the older data; the tab must never be empty.
+        return None
 
 
-def tim(q: str = "", capability: str = "", sort: str = "pho-bien") -> list:
-    """Lọc trong danh mục đang có. Không tự đi lấy dữ liệu - việc đó của thu_vien()."""
-    ds = list(thu_vien().get("items") or [])
-    q = (q or "").strip().lower()
-    if q:
-        ds = [m for m in ds
-              if q in (m.get("name") or "").lower() or q in (m.get("description") or "").lower()]
+def thu_vien(force: bool = False) -> dict:
+    """The catalogue in use: {items, source, fetched_at}.
+
+    Preference order: a fresh cache, then the live source when one is registered, then an expired
+    cache, then the bundled list. An expired cache beats the bundled list because old fetched data is
+    still closer to reality than a list frozen at release time.
+    """
+    cached = _cached_catalogue()
+    if cached and not force:
+        age = time.time() - float(cached.get('fetched_at') or 0)
+        if age < _CACHE_TTL_S:
+            return cached
+    live = _from_live_source()
+    if live is not None:
+        return live
+    if cached:
+        return cached
+    return {'items': [muc(*row) for row in _BUNDLED], 'source': 'builtin', 'fetched_at': 0}
+
+
+def tim(q: str = '', capability: str = '', sort: str = 'pho-bien') -> list:
+    """Filter the catalogue already at hand; fetching is thu_vien()'s job, not this one's."""
+    models = list(thu_vien().get('items') or [])
+    needle = (q or '').strip().lower()
+    if needle:
+        models = [
+            entry
+            for entry in models
+            if needle in (entry.get('name') or '').lower()
+            or needle in (entry.get('description') or '').lower()
+        ]
     if capability:
-        ds = [m for m in ds if capability in (m.get("tags") or [])]
-    if sort == "ten":
-        ds.sort(key=lambda m: (m.get("name") or "").lower())
-    elif sort == "nho-nhat":
-        ds.sort(key=lambda m: m.get("size_gb") or 0)
-    return ds
+        models = [entry for entry in models if capability in (entry.get('tags') or [])]
+    if sort == 'ten':
+        models.sort(key=lambda entry: (entry.get('name') or '').lower())
+    elif sort == 'nho-nhat':
+        models.sort(key=lambda entry: entry.get('size_gb') or 0)
+    return models
 
 
-# ── Gợi ý theo cấu hình máy ─────────────────────────────────────────────────────
+# Suggestions that fit the machine
 
 MAX_GOI_Y = 6
-# Chừa chỗ cho hệ điều hành và chính Naota: nạp một model bằng đúng RAM máy là máy đứng hình,
-# không phải "chạy chậm".
+# Leave room for the OS and for Naota itself: loading a model as big as all the RAM freezes the
+# machine rather than merely slowing it.
 CHUA_LAI = 0.8
-# Chưa biết máy gì thì coi như 8GB RAM. Đây là mức VPS phổ thông và cũng là ngưỡng Ollama tự
-# khuyến nghị cho model 7-8B, nên đoán trượt cũng chỉ trượt về phía an toàn.
+# Unknown hardware is treated as 8 GB of RAM: a typical VPS, and the level Ollama itself recommends
+# for 7-8B models, so a wrong guess errs on the safe side.
 RAM_KHI_CHUA_BIET = 8.0
+
+# Sorting flags that live on the entries only while this module ranks them.
+_SLOW_FLAG = 'cham_vi_nghi'
+_GPU_FLAG = 'chay_gpu'
+
+
+def _size(entry) -> float:
+    return float(entry.get('size_gb') or 0)
+
+
+def _cpu_note(spills_from_gpu: bool, specs_known: bool) -> str:
+    if spills_from_gpu:
+        return localefmt.chu(
+            'Vượt VRAM, phải bù bằng RAM nên chậm hơn',
+            'Exceeds VRAM, spills into RAM so it is slower',
+        )
+    if not specs_known:
+        return localefmt.chu(
+            'Chưa đọc được cấu hình máy - đây là mức an toàn',
+            'Could not read the machine specs - this is the safe size',
+        )
+    return localefmt.chu('Chạy bằng CPU và RAM', 'Runs on CPU and RAM')
+
+
+def _sort_candidates(specs: dict):
+    """Split the chat models that fit into (GPU-resident, RAM-bound) lists, each annotated."""
+    specs_known = (specs.get('source') or 'unknown') != 'unknown'
+    ram = float(specs.get('ram_gb') or 0) or RAM_KHI_CHUA_BIET
+    vram = float(specs.get('vram_gb') or 0)
+    has_gpu = bool(specs.get('has_gpu'))
+    # Apple silicon: the GPU shares system RAM through Metal and there is no separate VRAM. With vram
+    # at 0 every model used to land under "Runs on CPU and RAM" although Ollama runs it entirely on
+    # the GPU. Anything within the RAM ceiling runs on the chip's GPU.
+    apple_chip = has_gpu and vram <= 0 and 'apple' in str(specs.get('gpu_name') or '').lower()
+    ceiling = ram * CHUA_LAI
+    discrete_gpu = has_gpu and vram > 0
+    on_gpu, on_ram = [], []
+    for entry in thu_vien().get('items') or []:
+        tags = entry.get('tags') or []
+        if 'embedding' in tags:
+            continue  # vector models are not for chatting
+        size = _size(entry)
+        if not 0 < size <= ceiling:
+            continue
+        candidate = dict(entry)
+        # A long thinker on a machine WITHOUT a GPU is a trap: the CPU spends ages thinking before
+        # the first word appears. It stays in the list but is flagged and ranked after direct
+        # answerers.
+        slow_thinker = not has_gpu and 'thinking' in tags
+        candidate[_SLOW_FLAG] = slow_thinker
+        if discrete_gpu and size <= vram:
+            candidate['note'] = localefmt.chu(
+                'Chạy trọn trong GPU, nhanh nhất', 'Runs fully on the GPU, fastest'
+            )
+            candidate[_GPU_FLAG] = True
+            on_gpu.append(candidate)
+            continue
+        if apple_chip:
+            candidate['note'] = localefmt.chu(
+                'Chạy bằng GPU của chip Apple, dùng chung RAM',
+                "Runs on the Apple chip's GPU, sharing RAM",
+            )
+            candidate[_GPU_FLAG] = True
+            candidate[_SLOW_FLAG] = False
+            on_gpu.append(candidate)
+            continue
+        candidate['note'] = _cpu_note(discrete_gpu, specs_known)
+        if slow_thinker:
+            candidate['note'] += localefmt.chu(
+                '. Model này suy nghĩ dài trước khi trả lời, trên CPU sẽ rất chậm - nên chọn bản instruct',
+                '. This model thinks at length before answering, which is very slow on CPU - pick the instruct version',
+            )
+        on_ram.append(candidate)
+    # Biggest first in both lists: within one tier a larger model nearly always answers better.
+    # In the RAM list long thinkers still go last, however big.
+    on_gpu.sort(key=lambda entry: -_size(entry))
+    on_ram.sort(key=lambda entry: (1 if entry.get(_SLOW_FLAG) else 0, -_size(entry)))
+    return on_gpu, on_ram
 
 
 def goi_y(specs: dict) -> list:
-    """Tối đa 6 model vừa sức máy, CÓ TRẢI RỘNG chứ không dồn hết vào một hạng.
+    """Up to six models that fit the machine, SPREAD across tiers rather than piled into one.
 
-    Luật xếp hạng ngây thơ ("model lọt VRAM lên đầu") cho ra kết quả sai về chất: máy 32GB RAM
-    kèm GPU 8GB nhận đúng cùng sáu model như máy 8GB không GPU, vì tám model dưới 8GB đã chiếm
-    sạch chỗ. Người có máy mạnh mở tab ra và không thấy một model lớn nào - đúng thứ họ mua máy
-    để chạy.
+    The naive rule ("whatever fits in VRAM goes first") is wrong in kind: a 32 GB RAM machine with an
+    8 GB GPU would get the same six models as an 8 GB machine without one, because eight models
+    under 8 GB fill every slot. The owner of a strong machine would open the tab and find not a
+    single large model, the very thing that machine was bought for.
 
-    Nên chia đôi số chỗ:
-      - nửa đầu: model chui TRỌN vào VRAM (nhanh nhất), lớn nhất trước;
-      - nửa sau: model lớn nhất mà RAM còn gánh nổi (chất lượng cao hơn, đổi lại chậm).
-    Máy không có GPU thì nửa đầu rỗng và nửa sau lấy hết - vẫn ra danh sách đầy.
+    So the slots are split:
+      - first half: models that fit ENTIRELY in VRAM (fastest), largest first;
+      - second half: the largest models RAM can still carry (better quality, slower).
+    Without a GPU the first half is empty and the second takes every slot, so the list stays full.
 
-    Thêm một luật CHỐNG TRÙNG HỌ: mỗi họ (qwen, llama, gemma...) chỉ được một suất ở lượt đầu.
-    Không có nó thì danh sách thành bốn biến thể qwen3, trông như nhiều lựa chọn mà thật ra
-    chỉ có một.
+    On the first pass each family (qwen, llama, gemma...) gets one slot only. Otherwise the list
+    turns into four qwen3 variants that look like choices but are really one.
     """
-    specs = specs or {}
-    biet = (specs.get("source") or "unknown") != "unknown"
-    ram = float(specs.get("ram_gb") or 0) or RAM_KHI_CHUA_BIET
-    vram = float(specs.get("vram_gb") or 0)
-    co_gpu = bool(specs.get("has_gpu"))
-    # Chip Apple: GPU dùng CHUNG RAM (Metal), không có VRAM rời. Trước đây vram = 0 nên mọi model rơi vào nhánh "Chạy bằng
-    # CPU và RAM" dù Ollama chạy trọn trên GPU. Model vừa trần RAM là chạy được bằng GPU của chip.
-    apple = co_gpu and vram <= 0 and "apple" in str(specs.get("gpu_name") or "").lower()
-    tran = ram * CHUA_LAI
+    on_gpu, on_ram = _sort_candidates(specs or {})
+    chosen: list = []
+    families_used: set = set()
 
-    nhanh, lon = [], []
-    for m in thu_vien().get("items") or []:
-        if "embedding" in (m.get("tags") or []):
-            continue                       # không dùng để chat, đừng chen vào gợi ý chính
-        cd = float(m.get("size_gb") or 0)
-        if cd <= 0 or cd > tran:
-            continue
-        d = dict(m)
-        # Model suy nghĩ dài trên máy KHÔNG GPU là cái bẫy: phần suy nghĩ chạy bằng CPU ăn
-        # hết thời gian trước khi ra được chữ đầu tiên. Không cấm - vẫn nằm trong danh sách -
-        # nhưng phải nói thẳng và xếp SAU các bản trả lời thẳng.
-        cham_vi_nghi = (not co_gpu) and "thinking" in (m.get("tags") or [])
-        d["cham_vi_nghi"] = cham_vi_nghi
-        if co_gpu and vram > 0 and cd <= vram:
-            d["note"] = localefmt.chu("Chạy trọn trong GPU, nhanh nhất", "Runs fully on the GPU, fastest")
-            d["chay_gpu"] = True
-            nhanh.append(d)
-        elif apple:
-            d["note"] = localefmt.chu("Chạy bằng GPU của chip Apple, dùng chung RAM",
-                                      "Runs on the Apple chip's GPU, sharing RAM")
-            d["chay_gpu"] = True
-            d["cham_vi_nghi"] = False
-            nhanh.append(d)
-        else:
-            d["note"] = (localefmt.chu("Vượt VRAM, phải bù bằng RAM nên chậm hơn",
-                                       "Exceeds VRAM, spills into RAM so it is slower") if (co_gpu and vram > 0)
-                         else localefmt.chu("Chưa đọc được cấu hình máy - đây là mức an toàn",
-                                            "Could not read the machine specs - this is the safe size") if not biet
-                         else localefmt.chu("Chạy bằng CPU và RAM", "Runs on CPU and RAM"))
-            if cham_vi_nghi:
-                d["note"] += localefmt.chu(
-                    ". Model này suy nghĩ dài trước khi trả lời, trên CPU sẽ rất chậm - nên chọn bản instruct",
-                    ". This model thinks at length before answering, which is very slow on CPU - pick the instruct version")
-            lon.append(d)
-
-    # Lớn trước trong cả hai rổ: cùng một hạng thì model to hơn gần như luôn trả lời khá hơn.
-    # Riêng rổ CPU thì bản suy nghĩ dài xuống cuối, kể cả khi nó to hơn.
-    nhanh.sort(key=lambda m: -float(m.get("size_gb") or 0))
-    lon.sort(key=lambda m: (1 if m.get("cham_vi_nghi") else 0, -float(m.get("size_gb") or 0)))
-
-    ra, da_ho = [], set()
-
-    def nhat(ds, tran_suat):
-        """Lấy tối đa `tran_suat` mục, mỗi họ một suất."""
-        lay = 0
-        for m in ds:
-            if lay >= tran_suat or len(ra) >= MAX_GOI_Y:
-                break
-            ho = m.get("family") or m.get("name")
-            if ho in da_ho:
+    def take(pool, quota):
+        """Add up to `quota` entries from `pool`, one per family."""
+        added = 0
+        for entry in pool:
+            if added >= quota or len(chosen) >= MAX_GOI_Y:
+                return
+            family = entry.get('family') or entry.get('name')
+            if family in families_used:
                 continue
-            da_ho.add(ho)
-            ra.append(m)
-            lay += 1
+            families_used.add(family)
+            chosen.append(entry)
+            added += 1
 
-    nua = MAX_GOI_Y // 2
-    nhat(nhanh, nua)
-    nhat(lon, MAX_GOI_Y - len(ra))
-    # Còn chỗ trống (ít họ quá, hoặc một rổ rỗng) thì nới luật chống trùng họ ra mà lấp nốt:
-    # thà hai bản cùng họ còn hơn để trống một ô.
-    if len(ra) < MAX_GOI_Y:
-        da_co = {m["name"] for m in ra}
-        for m in nhanh + lon:
-            if len(ra) >= MAX_GOI_Y:
+    take(on_gpu, MAX_GOI_Y // 2)
+    take(on_ram, MAX_GOI_Y - len(chosen))
+    # Slots still free (too few families, or one list empty): relax the one-per-family rule and fill
+    # them anyway; two models of one family beat an empty slot.
+    if len(chosen) < MAX_GOI_Y:
+        names = {entry['name'] for entry in chosen}
+        for entry in on_gpu + on_ram:
+            if len(chosen) >= MAX_GOI_Y:
                 break
-            if m["name"] not in da_co:
-                ra.append(m)
-                da_co.add(m["name"])
-    # Chọn xong mới sắp để HIỆN: nhóm chạy trong GPU lên trước, trong mỗi nhóm lớn trước. Việc
-    # trải rộng đã xong ở trên nên sắp lại không làm mất model lớn nào, chỉ để mắt đọc xuôi -
-    # không còn cảnh một model 70B nằm chen giữa mấy model chạy GPU.
-    # Xếp theo cờ chứ không theo chữ của note: note giờ theo ngôn ngữ giao diện.
-    ra.sort(key=lambda m: (0 if m.get("chay_gpu") else 1,
-                           1 if m.get("cham_vi_nghi") else 0,
-                           -float(m.get("size_gb") or 0)))
-    for m in ra:
-        m.pop("cham_vi_nghi", None)       # cờ nội bộ để xếp, không phải dữ liệu cho giao diện
-        m.pop("chay_gpu", None)
-    return ra[:MAX_GOI_Y]
+            if entry['name'] in names:
+                continue
+            chosen.append(entry)
+            names.add(entry['name'])
+    # Only now order them for display: GPU models first, then largest first within each group. The
+    # spread was settled above, so this loses no large model; it just reads top to bottom instead of
+    # dropping a 70B model between GPU ones. The flags drive this, not the note, whose wording follows
+    # the interface language.
+    chosen.sort(
+        key=lambda entry: (
+            0 if entry.get(_GPU_FLAG) else 1,
+            1 if entry.get(_SLOW_FLAG) else 0,
+            -_size(entry),
+        )
+    )
+    for entry in chosen:
+        # Ranking flags only; the interface never sees them.
+        entry.pop(_SLOW_FLAG, None)
+        entry.pop(_GPU_FLAG, None)
+    return chosen[:MAX_GOI_Y]

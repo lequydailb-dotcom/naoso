@@ -214,23 +214,24 @@ with tempfile.TemporaryDirectory() as td:
 src = (SERVER / 'plugins_host.py').read_text(encoding='utf-8')
 
 # Cổng env phải giữ NGUYÊN cho user/vault. Nới nó ra là mở lại đúng lỗ nó sinh ra để bịt.
-i = src.index('def _load_all')
+i = src.index('def _admission')
 than = src[i : i + 4000]
 check(
     'cổng env vẫn áp cho plugin trong vault và toàn cục',
-    'if source in ("user", "vault"):' in than and 'if not env_ok:' in than,
+    "if source in ('user', 'vault') and not user_ok:" in than
+    and '_admission(source, pdir.name, pdir, user_ok)' in src,
 )
 check(
     'nhưng KHÔNG áp cho gói (gói chịu chốt đồng ý + chữ ký mã)',
-    'if source == "pack":' in than and '_pack_duoc_nap' in than,
+    "if source == 'pack':" in than and '_pack_duoc_nap' in than,
 )
 
 check(
     'thứ tự nguồn: bundled trước, pack, rồi user/vault',
-    src.index('for slug, d, _pid in _pack_plugin_dirs()')
-    > src.index('for source, base in (("bundled", BUNDLED_DIR),)')
-    and src.index('for slug, d, _pid in _pack_plugin_dirs()')
-    < src.index('for source, base in (("user", GLOBAL_DIR)'),
+    src.index('for slug, folder, _pack_id in _pack_plugin_dirs()')
+    > src.index('for folder in _plugin_folders(BUNDLED_DIR)')
+    and src.index('for slug, folder, _pack_id in _pack_plugin_dirs()')
+    < src.index("for source, base in (('user', GLOBAL_DIR)"),
 )
 
 # Chèn thư mục plugin vào sys.path làm nó CHE module thật của server cho mọi import plugin đó
@@ -238,27 +239,34 @@ check(
 i2 = src.index('def _import_entry')
 check(
     'nạp module KHÔNG chọc sys.path',
-    'sys.path.insert' not in src[i2 : i2 + 1200]
-    and 'submodule_search_locations' in src[i2 : i2 + 1200],
+    'sys.path.insert' not in src[i2 : i2 + 1600]
+    and 'submodule_search_locations' in src[i2 : i2 + 1600],
 )
 check(
     'nạp hỏng thì không để lại xác trong sys.modules',
-    'sys.modules.pop(mod_name, None)' in src[i2 : i2 + 1200],
+    'sys.modules.pop(module_name, None)' in src[i2 : i2 + 1600],
 )
 
 check('có ctx.on_unload cho plugin tự dọn thread/socket nó mở', 'def on_unload(self' in src)
-check('unload chạy callback NGƯỢC thứ tự đăng ký', 'for fn in reversed(' in src)
-check('và pop module khỏi sys.modules', 'sys.modules.pop(mod, None)' in src)
+check('unload chạy callback NGƯỢC thứ tự đăng ký', 'for callback in reversed(' in src)
+check(
+    'và pop module khỏi sys.modules',
+    'sys.modules.pop(module_name, None)' in src[src.index('def unload') :],
+)
 check(
     'tắt một plugin là DỪNG thật, không chỉ ẩn đi',
     'if not enabled:' in src
-    and src.index('if not enabled:') < src.index('if source == "pack":\n        # Plugin của gói'),
+    and src.index('if not enabled:')
+    < src.index("if source == 'pack':\n        # A pack plugin is not switched alone"),
 )
 
 src_i = (SERVER / 'pack_install.py').read_text(encoding='utf-8')
 check(
     'gỡ gói thì dừng plugin của nó TRƯỚC khi xoá thư mục',
-    src_i.index('plugins_host.unload(slug)') < src_i.index('thu_muc = packs.PACKS_DIR / pid'),
+    (
+        lambda go_src: go_src.index('plugins_host.unload(slug)')
+        < go_src.index('pack_dir = packs.PACKS_DIR / pid')
+    )(src_i.split('async def go(', 1)[1]),
 )
 check('trình cài từ chối gói cướp tên plugin có sẵn', '_slug_bundled()' in src_i)
 check('có quét tương thích lúc khởi động', 'def quet_tuong_thich' in src_i)

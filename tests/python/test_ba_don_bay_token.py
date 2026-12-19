@@ -457,7 +457,7 @@ check(
 _src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: đường mồi lại THẬT SỰ truyền tóm tắt vào',
-    _src_main.count('summary=_row0.get("compact_summary")') >= 3,
+    _src_main.count('summary=t.row.get("compact_summary")') >= 3,
 )
 
 
@@ -626,7 +626,7 @@ check('không có trace thì bỏ qua êm', _rt4.nha_ghim_duong(None, 'fast') is
 # Và chỗ gọi phải THẬT SỰ nhả, không chỉ có hàm nằm đó.
 check(
     'CANARY: lượt lui về engine THẬT SỰ nhả ghim',
-    '_CONTEXT_RUNTIME.nha_ghim_duong(runtime_trace, "fast")' in _src_main,
+    '_CONTEXT_RUNTIME.nha_ghim_duong(t.trace, "fast")' in _src_main,
 )
 check(
     'đường tắt của gói thuê bao chạy ở chế độ im lặng khi lỗi', 'im_lang_khi_loi=True' in _src_main

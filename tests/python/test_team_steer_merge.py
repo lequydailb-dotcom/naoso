@@ -284,7 +284,7 @@ import claude_sdk_engine  # noqa: E402
 SRC_MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     '3 the team step switches the Claude steer hook on for its own engine only',
-    'eng._steer_on = lambda _t=tag: steer_inbox.INBOX.has_tag(_t)' in SRC_MAIN,
+    'engine._steer_on = lambda _t=tag: steer_inbox.INBOX.has_tag(_t)' in SRC_MAIN,
 )
 check(
     '3 the Claude steer hook reads the turn by its tag',

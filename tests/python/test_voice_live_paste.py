@@ -188,8 +188,8 @@ class SourceCanaries(unittest.TestCase):
             'a paste during Live goes through the ask frame',
         )
         js = (ROOT / 'dashboard' / 'voice-live.js').read_text(encoding='utf-8')
-        self.assertIn('type: "ask"', js)
-        self.assertIn('ask: ask', js)
+        self.assertIn("type: 'ask'", js)
+        self.assertIn('ask: askWithFiles', js)
 
 
 if __name__ == '__main__':

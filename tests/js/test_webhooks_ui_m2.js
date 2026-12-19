@@ -137,8 +137,9 @@ for (const lang of ['vi', 'en']) {
 const js = fs.readFileSync(path.join(__dirname, '../../dashboard/webhooks.js'), 'utf8');
 check(
   'Test calls the simulate route with the draft rules, Save goes through update',
-  js.includes('api("/webhooks/simulate", { id: h.id, rules: rr.rules') &&
-    js.includes('api("/webhooks/update", Object.assign({ id: h.id, rules: rr.rules'),
+  js.includes("var body = { id: hook.id, rules: rules.rules, payload: text('.whSample') };") &&
+    js.includes("simHtml(await api('/webhooks/simulate', body))") &&
+    js.includes('{ id: hook.id, rules: rules.rules, actions: actions.actions, verify: verify.rules },'),
 );
 
 if (fails) {

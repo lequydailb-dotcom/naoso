@@ -28,7 +28,7 @@ check(
 const STEPS = fs.readFileSync(path.join(D, 'chat-steps.js'), 'utf8');
 check(
   'khối bước vẽ lại khi từ điển về (hết chữ thô app.steps_done)',
-  STEPS.includes('addEventListener("naota:i18n"') && STEPS.includes('el._st = st'),
+  STEPS.includes("addEventListener('naota:i18n'") && STEPS.includes('node._st = state'),
 );
 
 const APP = fs.readFileSync(path.join(D, 'app.js'), 'utf8');
@@ -52,7 +52,7 @@ check(
 );
 
 const BGS = fs.readFileSync(path.join(D, 'background-strip.js'), 'utf8');
-check('dải trạng thái có nhãn cho việc chạy nền', BGS.includes('job: "bgs.kind.job"'));
+check('dải trạng thái có nhãn cho việc chạy nền', BGS.includes("job: 'bgs.kind.job'"));
 for (const l of ['vi', 'en']) {
   const j = JSON.parse(fs.readFileSync(path.join(D, 'i18n', l + '.json'), 'utf8'));
   check(

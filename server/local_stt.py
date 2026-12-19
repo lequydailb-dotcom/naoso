@@ -1,192 +1,252 @@
-"""Offline speech-to-text: Whisper running on the machine itself, no API key, nothing leaves the machine.
+"""Speech to text that never leaves the machine: Whisper running locally, no API key needed.
 
-Hear voice messages and the sound of customers' videos without Groq, with a second road when the
-first is not there. The API ears (Groq, OpenAI, Gemini) live in `stt.py`;
-this is the one that needs no key. It is an OPTIONAL tool (`optional_tools`, card on the Tools page): the library is
-~450MB and the model another ~500MB, which most installs never need, so nothing is downloaded until the owner presses
-Install. Both land in STATE_DIR, so they survive updates and Docker rebuilds.
+This is the last ear in the chain. When the keyed ears in `stt.py` (Groq, OpenAI, Gemini) are
+missing or failing, it still hears voice messages and the talking in customers' videos. It ships
+as an OPTIONAL tool (a card on the Tools page, see `optional_tools`): the library weighs about
+450MB and the model roughly 500MB more, so nothing is fetched until the owner clicks Install.
+Both live under STATE_DIR, which survives updates and Docker rebuilds.
 
-How it runs: faster-whisper (CTranslate2, int8 on CPU) in a SEPARATE process (`offline_ear/worker.py`) with the
-library on its own path, never imported into the server: its numpy/onnxruntime/huggingface versions cannot clash with
-the server's, its memory is returned when it exits, and a stuck run can be killed. One run at a time (`_ONE`): on a
-small VPS two at once would starve the server itself.
+The work happens in a child process (`offline_ear/worker.py`) running faster-whisper
+(CTranslate2, int8 on the CPU). The library sits on its own path and the server never imports
+it, so its numpy, onnxruntime and huggingface pins cannot fight the server's, its memory is freed
+when the process ends, and a hung run can be killed. `_ONE` allows a single run at a time; two in
+parallel would starve the server on a small VPS.
 
-Cost the owner should know (also on the card): a 30 second clip takes roughly 5 to 30 seconds depending on the CPU,
-and the "small" model hears Vietnamese less well than Groq's large Whisper. `NAOTA_LOCAL_STT_MODEL` picks another size
-(base, small, medium, large-v3-turbo) for a stronger or weaker machine.
+Worth telling the owner (the card says it too): a 30 second clip needs roughly 5 to 30 seconds
+depending on the CPU, and the "small" model understands Vietnamese worse than Groq's large
+Whisper. Set `NAOTA_LOCAL_STT_MODEL` (base, small, medium, large-v3-turbo) to fit the machine.
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
 import sys
 import uuid
 from pathlib import Path
-from typing import Optional
 
 import localefmt
 import winproc
 from config import STATE_DIR
 
-ROOT = STATE_DIR / "local-ear"
-LIB_DIR = ROOT / "lib"
-MODEL_DIR = ROOT / "models"
-TMP_DIR = ROOT / "tmp"
-WORKER = Path(__file__).resolve().parent / "offline_ear" / "worker.py"
-MODEL = (os.getenv("NAOTA_LOCAL_STT_MODEL") or "small").strip() or "small"
-TIMEOUT = 600.0          # one transcription; a long clip on a slow CPU, never forever
-INSTALL_TIMEOUT = 1800.0  # ~1GB over a slow VPS link
-SIZE_HINT = "~1 GB"
+ROOT = STATE_DIR / 'local-ear'
+LIB_DIR = ROOT / 'lib'
+MODEL_DIR = ROOT / 'models'
+TMP_DIR = ROOT / 'tmp'
+WORKER = Path(__file__).resolve().parent / 'offline_ear' / 'worker.py'
+MODEL = (os.getenv('NAOTA_LOCAL_STT_MODEL') or 'small').strip() or 'small'
+# Upper bound for one transcription: a long clip on a slow CPU still has to end somewhere.
+TIMEOUT = 600.0
+# Upper bound for the install: around 1GB through a slow VPS connection.
+INSTALL_TIMEOUT = 1800.0
+SIZE_HINT = '~1 GB'
 _ONE = asyncio.Lock()
+
+# Hugging Face variables for both install and transcription. HF_HOME points into STATE_DIR since
+# the home folder of the Docker user can be read-only.
+_HF_ENV = {'HF_HUB_DISABLE_TELEMETRY': '1', 'PYTHONNOUSERSITE': '1', 'HF_HOME': str(ROOT / 'hf')}
 
 
 def describe() -> dict:
-    return {
-        "id": "local_ear",
-        "ten": localefmt.chu("Bộ nghe offline (Whisper)", "Offline ear (Whisper)"),
-        "mo_ta": localefmt.chu(
-            "Nghe tin thoại và lời nói trong video khách gửi ngay trên máy này, không cần API key nào. Naota chỉ "
-            "dùng khi không có gói ChatGPT hay key Groq, OpenAI, Gemini, hoặc tất cả đang lỗi. Tải về khoảng 1 GB. "
-            "Máy yếu nghe chậm hơn (một video 30 giây mất vài chục giây) và nghe tiếng Việt kém hơn Groq.",
-            "Hears voice messages and the speech in customers' videos on this machine, with no API key. Naota uses "
-            "it only when there is no ChatGPT plan and no Groq, OpenAI or Gemini key, or all of them fail. About 1 GB "
-            "to download. A weak machine hears slowly (a 30 second video can take tens of seconds) and less "
-            "accurately than Groq."),
-        "dung_luong_uoc": SIZE_HINT,
-    }
+    """Name, description and size hint for the Tools page card."""
+    title = localefmt.chu('Bộ nghe offline (Whisper)', 'Offline ear (Whisper)')
+    summary = localefmt.chu(
+        'Nghe tin thoại và lời nói trong video khách gửi ngay trên máy này, không cần API key nào. '
+        'Naota chỉ dùng khi không có gói ChatGPT hay key Groq, OpenAI, Gemini, hoặc tất cả đang lỗi. '
+        'Tải về khoảng 1 GB. Máy yếu nghe chậm hơn (một video 30 giây mất vài chục giây) và nghe '
+        'tiếng Việt kém hơn Groq.',
+        "Hears voice messages and the speech in customers' videos on this machine, with no API key. "
+        'Naota uses it only when there is no ChatGPT plan and no Groq, OpenAI or Gemini key, or all '
+        'of them fail. About 1 GB to download. A weak machine hears slowly (a 30 second video can '
+        'take tens of seconds) and less accurately than Groq.',
+    )
+    return dict(id='local_ear', ten=title, mo_ta=summary, dung_luong_uoc=SIZE_HINT)
 
 
-def _lib_ready() -> bool:
-    return (LIB_DIR / "faster_whisper").is_dir()
+def _library_present() -> bool:
+    return (LIB_DIR / 'faster_whisper').is_dir()
 
 
-def _model_ready() -> bool:
-    try:
-        return any(MODEL_DIR.rglob("model.bin"))
-    except OSError:
-        return False
+def _model_present() -> bool:
+    found = False
+    with contextlib.suppress(OSError):
+        found = any(True for _ in MODEL_DIR.rglob('model.bin'))
+    return found
 
 
 def installed() -> bool:
-    """Library and model are both on disk: `transcribe` can run."""
-    return _lib_ready() and _model_ready()
+    """True when library and model are both on disk, i.e. `transcribe` can work."""
+    return _library_present() and _model_present()
 
 
-def _size(p: Path) -> int:
-    n = 0
-    try:
-        for f in p.rglob("*"):
-            if f.is_file():
-                n += f.stat().st_size
-    except OSError:
-        pass
-    return n
+def _disk_usage(folder: Path) -> int:
+    """Bytes of every file below `folder`; a read error stops the count where it is."""
+    used = 0
+    with contextlib.suppress(OSError):
+        for entry in folder.rglob('*'):
+            if entry.is_file():
+                used += entry.stat().st_size
+    return used
+
+
+def _as_megabytes(size: int) -> str:
+    if not size:
+        return ''
+    return f'{size / (1024 * 1024):.0f} MB'
+
+
+def _card_state(job: dict) -> tuple[str, str]:
+    """(state code, sentence) for the card, from most to least specific situation."""
+    if job.get('dang_chay'):
+        reason = localefmt.chu(
+            'Đang tải bộ nghe về, việc này mất vài phút.',
+            'Downloading the offline ear, this takes a few minutes.',
+        )
+        return 'dang_cai', reason
+    if installed():
+        return 'san_sang', localefmt.chu(f'Sẵn sàng, mô hình {MODEL}.', f'Ready, model {MODEL}.')
+    if not ROOT.exists():
+        reason = localefmt.chu(
+            'Chưa cài. Không có key nào thì Naota chưa nghe được tin thoại.',
+            'Not installed. Without a key Naota cannot hear voice messages yet.',
+        )
+    else:
+        reason = localefmt.chu(
+            'Bản tải về chưa đủ (thiếu thư viện hoặc mô hình). Bấm cài lại.',
+            'The download is incomplete (library or model missing). Install again.',
+        )
+    return 'chua_cai', reason
 
 
 def status(d: dict, job: dict) -> dict:
-    """Fill the card fields of `optional_tools.trang_thai` for this tool."""
-    if job.get("dang_chay"):
-        tt, why = "dang_cai", localefmt.chu("Đang tải bộ nghe về, việc này mất vài phút.",
-                                            "Downloading the offline ear, this takes a few minutes.")
-    elif installed():
-        tt, why = "san_sang", localefmt.chu(f"Sẵn sàng, mô hình {MODEL}.", f"Ready, model {MODEL}.")
-    elif ROOT.exists():
-        tt, why = "chua_cai", localefmt.chu("Bản tải về chưa đủ (thiếu thư viện hoặc mô hình). Bấm cài lại.",
-                                            "The download is incomplete (library or model missing). Install again.")
-    else:
-        tt, why = "chua_cai", localefmt.chu("Chưa cài. Không có key nào thì Naota chưa nghe được tin thoại.",
-                                            "Not installed. Without a key Naota cannot hear voice messages yet.")
-    d.update({"trang_thai": tt, "ly_do": why, "go_duoc": ROOT.exists() and not job.get("dang_chay"),
-              "duong_dan": str(ROOT) if ROOT.exists() else "",
-              "dung_luong": _doc_mb(_size(ROOT)) if ROOT.exists() else ""})
+    """Write this tool's card fields into `d` for `optional_tools.trang_thai`, and return it."""
+    state, reason = _card_state(job)
+    on_disk = ROOT.exists()
+    d['trang_thai'] = state
+    d['ly_do'] = reason
+    d['go_duoc'] = on_disk and not job.get('dang_chay')
+    d['duong_dan'] = str(ROOT) if on_disk else ''
+    d['dung_luong'] = _as_megabytes(_disk_usage(ROOT)) if on_disk else ''
     return d
 
 
-def _doc_mb(n: int) -> str:
-    return f"{n / 1024 / 1024:.0f} MB" if n else ""
-
-
 def install_command() -> tuple:
-    """(argv, cwd, env, timeout, error when Python cannot run) for `optional_tools._chay_tai`."""
+    """(argv, cwd, env, timeout, message when Python will not start) for `optional_tools._chay_tai`."""
     ROOT.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    env["PYTHONNOUSERSITE"] = "1"
-    env["HF_HOME"] = str(ROOT / "hf")      # the Docker user's home may not be writable; STATE_DIR is
-    return ([sys.executable, "-s", str(WORKER), "--install", "--lib", str(LIB_DIR), "--model", MODEL,
-             "--model-dir", str(MODEL_DIR)],
-            str(ROOT), env, INSTALL_TIMEOUT,
-            localefmt.chu("Không chạy được Python để cài bộ nghe.", "Python could not be run to install the ear."))
+    command = [
+        sys.executable, '-s', str(WORKER), '--install',
+        '--lib', str(LIB_DIR),
+        '--model', MODEL,
+        '--model-dir', str(MODEL_DIR),
+    ]  # fmt: skip
+    cannot_start = localefmt.chu(
+        'Không chạy được Python để cài bộ nghe.', 'Python could not be run to install the ear.'
+    )
+    return command, str(ROOT), {**os.environ, **_HF_ENV}, INSTALL_TIMEOUT, cannot_start
 
 
 def remove() -> dict:
+    """Delete everything downloaded for the offline ear."""
     if not ROOT.exists():
-        return {"ok": False, "error": localefmt.chu("Bộ nghe offline chưa được cài.", "The offline ear is not installed.")}
+        missing = localefmt.chu(
+            'Bộ nghe offline chưa được cài.', 'The offline ear is not installed.'
+        )
+        return {'ok': False, 'error': missing}
     shutil.rmtree(ROOT, ignore_errors=True)
-    return {"ok": True}
+    return {'ok': True}
 
 
 def _threads() -> int:
-    """Leave one core to the server. Whisper's default takes every core, and on a 1-2 vCPU VPS a voice
-    message then starved uvicorn until /health failed. NAOTA_LOCAL_STT_THREADS overrides."""
+    """CPU threads for Whisper, leaving one core to the server.
+
+    Left alone Whisper takes every core, and on a 1 or 2 vCPU VPS a single voice message used to
+    starve uvicorn until /health failed. NAOTA_LOCAL_STT_THREADS, when a positive number, wins.
+    """
+    raw = os.environ.get('NAOTA_LOCAL_STT_THREADS') or 0
     try:
-        n = int(os.environ.get("NAOTA_LOCAL_STT_THREADS") or 0)
+        override = int(raw)
     except ValueError:
-        n = 0
-    return n if n > 0 else max(1, (os.cpu_count() or 2) - 1)
+        override = 0
+    return override if override > 0 else max(1, (os.cpu_count() or 2) - 1)
 
 
 def _last_json(out: str) -> dict:
-    for line in reversed((out or "").splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                return json.loads(line)
-            except ValueError:
-                continue
+    """The JSON object on the last line of `out` that holds one, or {} when there is none."""
+    candidates = (row.strip() for row in reversed((out or '').splitlines()))
+    for candidate in candidates:
+        if candidate.startswith('{'):
+            with contextlib.suppress(ValueError):
+                return json.loads(candidate)
     return {}
 
 
-async def transcribe(data: bytes, file_name: str = "audio", lang: Optional[str] = None) -> dict:
-    """Same contract as `stt.groq_nghe`: {"ok", "text", "model"} or {"ok": False, "ly_do", "noi_voi_naota"}."""
+def _failure(stt, reason: str, *detail) -> dict:
+    return {'ok': False, 'ly_do': reason, 'noi_voi_naota': stt.loi_thanh_dong(*detail)}
+
+
+async def _run_worker(argv: list, env: dict):
+    """Run the worker under `_ONE`. Gives (stdout, stderr, exit code), or None on timeout."""
+    async with _ONE:
+        child = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(ROOT),
+            env=env,
+            **winproc.kwargs_no_window(),
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(child.communicate(), TIMEOUT)
+        except asyncio.TimeoutError:
+            child.kill()
+            await child.wait()
+            return None
+    return stdout, stderr, child.returncode
+
+
+async def transcribe(data: bytes, file_name: str = 'audio', lang: str | None = None) -> dict:
+    """Contract of `stt.groq_nghe`: {"ok", "text", "model"} or {"ok": False, "ly_do", "noi_voi_naota"}."""
     import stt
+
     if not installed():
-        return {"ok": False, "ly_do": "thieu_key", "noi_voi_naota": stt.loi_thanh_dong("thieu_key")}
+        return _failure(stt, 'thieu_key', 'thieu_key')
     if not data:
-        return {"ok": False, "ly_do": "rong", "noi_voi_naota": stt.loi_thanh_dong("loi", "file rỗng")}
+        return _failure(stt, 'rong', 'loi', 'file rỗng')
     TMP_DIR.mkdir(parents=True, exist_ok=True)
-    ext = os.path.splitext(str(file_name or ""))[1][:8] or ".bin"
-    src = TMP_DIR / (uuid.uuid4().hex + ext)
-    src.write_bytes(data)
-    env = dict(os.environ, HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", PYTHONNOUSERSITE="1",
-               HF_HOME=str(ROOT / "hf"))
+    extension = os.path.splitext(str(file_name or ''))[1][:8] or '.bin'
+    clip = TMP_DIR / (uuid.uuid4().hex + extension)
+    clip.write_bytes(data)
+    env = {**os.environ, **_HF_ENV, 'HF_HUB_OFFLINE': '1'}
+    argv = [
+        sys.executable, '-s', str(WORKER),
+        '--lib', str(LIB_DIR),
+        '--model', MODEL,
+        '--model-dir', str(MODEL_DIR),
+        '--lang', str(lang or ''),
+        '--threads', str(_threads()),
+        str(clip),
+    ]  # fmt: skip
     try:
-        async with _ONE:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-s", str(WORKER), "--lib", str(LIB_DIR), "--model", MODEL, "--model-dir",
-                str(MODEL_DIR), "--lang", str(lang or ""), "--threads", str(_threads()), str(src),
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                cwd=str(ROOT), env=env, **winproc.kwargs_no_window())
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), TIMEOUT)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                return {"ok": False, "ly_do": "loi",
-                        "noi_voi_naota": stt.loi_thanh_dong("loi", "bộ nghe offline chạy quá lâu")}
-        res = _last_json(out.decode("utf-8", "replace"))
-        if not res.get("ok"):
-            why = str(res.get("error") or err.decode("utf-8", "replace")[-200:] or f"mã {proc.returncode}")
-            print(f"[stt local] {why}", file=sys.stderr)
-            return {"ok": False, "ly_do": "loi", "noi_voi_naota": stt.loi_thanh_dong("loi", why[:200])}
-        text = stt.loc_ao_giac(str(res.get("text") or "").strip())
-        if not text:
-            return {"ok": False, "ly_do": "khong_nghe_ro", "noi_voi_naota": stt.loi_thanh_dong("khong_nghe_ro")}
-        return {"ok": True, "text": text, "model": "whisper-" + MODEL + " (offline)"}
-    except Exception as e:      # noqa: BLE001 - a broken ear must never cost the message
-        print(f"[stt local] {type(e).__name__}: {e}", file=sys.stderr)
-        return {"ok": False, "ly_do": "loi", "noi_voi_naota": stt.loi_thanh_dong("loi", f"{type(e).__name__}")}
+        finished = await _run_worker(argv, env)
+        if finished is None:
+            return _failure(stt, 'loi', 'loi', 'bộ nghe offline chạy quá lâu')
+        stdout, stderr, exit_code = finished
+        answer = _last_json(stdout.decode('utf-8', 'replace'))
+        if not answer.get('ok'):
+            cause = answer.get('error') or stderr.decode('utf-8', 'replace')[-200:]
+            cause = str(cause or f'mã {exit_code}')
+            print(f'[stt local] {cause}', file=sys.stderr)
+            return _failure(stt, 'loi', 'loi', cause[:200])
+        heard = stt.loc_ao_giac(str(answer.get('text') or '').strip())
+        if heard:
+            return {'ok': True, 'text': heard, 'model': f'whisper-{MODEL} (offline)'}
+        return _failure(stt, 'khong_nghe_ro', 'khong_nghe_ro')
+    except Exception as exc:  # noqa: BLE001 - a failing ear must never cost the message
+        print(f'[stt local] {type(exc).__name__}: {exc}', file=sys.stderr)
+        return _failure(stt, 'loi', 'loi', type(exc).__name__)
     finally:
-        src.unlink(missing_ok=True)
+        clip.unlink(missing_ok=True)

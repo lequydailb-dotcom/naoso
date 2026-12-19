@@ -13,6 +13,7 @@ Real temporary store, real ledger, the same event rows the pulse host writes. No
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -454,8 +455,8 @@ check('the tab asks agent_budget for the runs', 'agent_budget' in src and 'runs(
 host = (SERVER / 'agent_pulse_host.py').read_text(encoding='utf-8')
 check(
     'the pulse host still writes the call id and result on the scan event',
-    '"scan", source="bounded" if bounded else "opportunities"' in host
-    and '"call_id": cid, "result": result' in host,
+    "source='bounded' if bounded else 'opportunities'" in host
+    and re.search(r"'call_id': cid,\s*'result': result,", host) is not None,
 )
 
 # The two screens of the owner's report, through the real routes: the number in the Auto block

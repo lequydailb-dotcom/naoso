@@ -1,1307 +1,2638 @@
-/* inbox-agent-chat.js - the "Bàn với Agent" tab of the Conversations page's right panel.
+/* The "Bàn với Agent" tab in the right panel of the Conversations page.
 
-   The owner, looking at a customer's chat, talks to the agent the chatbot speaks as: asks how to handle the customer,
-   has it write a message, teaches it a rule. Approved on an HTML mockup the same day (tabs "Thông tin | Bàn với Agent"
-   where the panel title was, a quick button in the chat head, a wider panel for this tab, reply and rule cards).
+   While reading a customer's chat, the owner talks here with the agent that the chatbot speaks
+   as: how to handle this customer, a message to send, a rule to learn. The layout follows the
+   mockup approved for it: "Thông tin | Bàn với Agent" tabs in the panel title, a shortcut in the
+   chat head, a wider panel for this tab, and reply and rule cards with their own buttons.
 
-   Server: server/inbox_agent_chat.py (GET/POST /conversations/<id>/agent-chat, .../reply, .../rule). conversations.js
-   owns the panel and its tabs and calls `NaotaInboxAgent.mount(el, conv, deps)` to draw this tab's body into `el`;
-   the state of each discussion (messages, the turn running, what is typed) lives here per conversation, so the
-   5-second redraw of the chat and switching tabs never lose it.
+   Server side: server/inbox_agent_chat.py (GET/POST /conversations/<id>/agent-chat and its
+   sub-routes). conversations.js owns the panel and its tabs and calls
+   `NaotaInboxAgent.mount(el, conv, deps)` to draw this tab into `el`. Each discussion's state
+   (messages, a running turn, unsent text) is kept here per conversation, so neither the chat's
+   five-second redraw nor a tab switch loses it.
 
-   The composer follows the shared chat box rules (docs/quy-uoc-dev.md "Khung chat"): the `.ib-cin textarea` box, so
-   chat-list.js continues numbered lists; Enter as the main chat (NaotaActs.enterSends); the mic through NaotaDictate;
-   + and the file chips of the customer reply box (.ib-plus, .ib-files), files uploaded to /upload as the main chat does
-   (pasting a picture works too); while the agent answers, Send turns into Stop (the main chat's red stop button).
-   Under the box, the model and effort chips of this discussion open the main chat's model list and slider. */
+   The composer obeys the shared chat-box conventions (docs/quy-uoc-dev.md, "Khung chat"): a
+   `.ib-cin textarea` so chat-list.js continues numbered lists, Enter handled by
+   NaotaActs.enterSends, the mic through NaotaDictate, + and file chips borrowed from the customer
+   reply box (.ib-plus, .ib-files) with uploads going to /upload like the main chat (pasted
+   pictures included), and Send becoming the red Stop while the agent answers. The model and
+   effort chips under the box reuse the main chat's model list and effort slider. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var S = {};                // conversation id -> { loaded, loading, agent, reason, messages, busy, stage, start, typed, err,
-                             //   edits: {reply card key -> the owner's words}, sending: the key of the card going out,
-                             //   atts: [{name, kind, size, url, path, busy, err, file}] waiting above the box,
-                             //   stopping: Stop pressed, stopped: the last turn ended by Stop,
-                             //   later: messages sent while busy that reached no turn (it had just ended), run next }
-  // A message sent while the agent answers (as the main chat): `m.steer = {id, state, body, err}`, state
-  // sent -> live | after (server's answer) -> read | turn, or dropped (Stop) | failed.
-  var STEER_KEYS = { sent: "ib.ag_steer_sent", live: "ib.ag_steer_live", after: "ib.ag_steer_after", read: "ib.ag_steer_read",
-    turn: "ib.ag_steer_turn", dropped: "ib.ag_steer_dropped", failed: "ib.ag_steer_failed" };
-  var MAX_FILES = 10;                   // inbox_agent_chat.MAX_FILES
-  var MAX_FILE = 25 * 1024 * 1024;      // as the customer reply box
-  var STAGES = { read: "ib.aiw_read", think: "ib.aiw_think", tool: "ib.aiw_tool", write: "ib.aiw_write" };
-  var QUICK = [["ib.ag_q1", "ib.ag_q1_t"], ["ib.ag_q2", "ib.ag_q2_t"], ["ib.ag_q3", "ib.ag_q3_t"], ["ib.ag_q4", "", "ib.ag_q4_fill"]];
-  var D = null;              // the deps of the last mount (helpers from conversations.js)
-  var tick = null;
+	// conversation id -> discussion: { id, loaded, loading, agent, reason, sid, mode, messages, busy,
+	//   stage, start, typed, err, edits: {reply card key -> owner's wording}, sending: key of the card
+	//   being sent, atts: [{name, kind, size, url, path, busy, err, file}] waiting above the box,
+	//   stopping: Stop pressed, stopped: last turn ended by Stop, later: messages sent as a turn was
+	//   ending that no turn read (they go next), plus the partner picker fields pickOpen, pickQ,
+	//   partners, partnersBrain, partnersErr, picking }
+	var discussions = {};
+	// A message typed while the agent works carries `steer = {id, state, body, err}`. Its state moves
+	// sent -> live | after (per the server) -> read | turn, or ends as dropped (Stop) or failed.
+	var STEER_NOTES = {
+		sent: 'ib.ag_steer_sent',
+		live: 'ib.ag_steer_live',
+		after: 'ib.ag_steer_after',
+		read: 'ib.ag_steer_read',
+		turn: 'ib.ag_steer_turn',
+		dropped: 'ib.ag_steer_dropped',
+		failed: 'ib.ag_steer_failed',
+	};
+	var FILE_COUNT_LIMIT = 10; // same as inbox_agent_chat.MAX_FILES
+	var FILE_SIZE_LIMIT = 25 * 1024 * 1024; // same as the customer reply box
+	var STAGE_LABELS = {
+		read: 'ib.aiw_read',
+		think: 'ib.aiw_think',
+		tool: 'ib.aiw_tool',
+		write: 'ib.aiw_write',
+	};
+	// Quick chips: either send `ask` right away, or put `prefill` in the box for the owner to finish.
+	var QUICK_CHIPS = [
+		{ label: 'ib.ag_q1', ask: 'ib.ag_q1_t' },
+		{ label: 'ib.ag_q2', ask: 'ib.ag_q2_t' },
+		{ label: 'ib.ag_q3', ask: 'ib.ag_q3_t' },
+		{ label: 'ib.ag_q4', prefill: 'ib.ag_q4_fill' },
+	];
+	var ctx = null; // helpers handed over by conversations.js on the latest mount
+	var workTicker = null;
 
-  function t(k, p) { return window.t ? window.t(k, p) : k; }
-  // The agent's face: the avatar picked on its card on the Partners page, drawn by NaotaAvatar (the Naota
-  // shape and colours, or the uploaded picture), so the panel shows the agent the owner talks to rather than its bot's
-  // icon. Until the agent is known, or without the drawer, the bot's icon or the A.I. sparkles (no robot icon in the
-  // inbox, owner's rule). `size` 38 for the head, 24 beside each answer.
-  function agentFace(id, size) {
-    var a = st(id).agent, A = window.NaotaAvatar, sm = size < 30 ? " sm" : "";
-    if (a && a.slug && A && A.html) {
-      try {
-        return '<span class="ag-ava is-face' + sm + '" aria-hidden="true">' +
-          A.html({ slug: a.slug, avatar: a.avatar || undefined }, size, "idle") + '</span>';
-      } catch (e) { /* the icon below */ }
-    }
-    var n = a && a.bot_icon;
-    return '<span class="ag-ava' + sm + '" aria-hidden="true">' +
-      D.ic(n && (!window.Icons || !window.Icons.has || window.Icons.has(n)) ? n : "sparkles") + '</span>';
-  }
-  function st(id) { return S[id] || (S[id] = { id: id, loaded: false, loading: false, messages: [], busy: false, typed: "", edits: {}, sending: "", atts: [], later: [] }); }
-  function el() { return D && D.host ? D.host() : null; }
-  function pane(id) { var h = el(); return h ? h.querySelector('.ag-pane[data-conv="' + id + '"]') : null; }
+	function tr(key, vars) {
+		return window.t ? window.t(key, vars) : key;
+	}
 
-  // ---------------------------------------------------------------- drawing
-  function mount(box, c, deps) {
-    D = deps;
-    var s = st(c.id);
-    box.setAttribute("data-conv", String(c.id));
-    box.innerHTML =
-      '<div class="ag-head"></div>' +
-      // The partner picker sits OUTSIDE the head: the head is redrawn by the chat's 5-second refresh, and
-      // a search the owner is typing in must not be wiped by it.
-      '<div class="ag-pick" hidden></div>' +
-      '<div class="ag-msgs" aria-live="polite"></div>' +
-      '<div class="ag-chips" role="group" aria-label="' + D.esc(t("ib.ag_quick")) + '">' + QUICK.map(function (q, i) {
-        return '<button type="button" class="ag-qc" data-q="' + i + '">' + D.esc(t(q[0])) + '</button>';
-      }).join("") + '</div>' +
-      // A call with the agent: the main chat's call bar look, drawn here by paintCall.
-      '<div class="call-bar ag-callbar" hidden></div><div class="ag-call-heard" hidden></div>' +
-      '<div class="ag-compose"><div class="ib-cbox"><div class="ib-files ag-files" hidden></div><div class="ib-cin">' +
-        '<textarea rows="1" placeholder="' + D.esc(t("ib.ag_ph")) + '" aria-label="' + D.esc(t("ib.ag_ph")) + '"></textarea>' +
-        '<button type="button" class="s-btn-ghost ib-mic ag-mic" title="' + D.esc(t("ib.mic")) + '" aria-label="' + D.esc(t("ib.mic")) + '">' + D.ic("mic") + '</button>' +
-        // + as in the customer reply box: left of the box on a computer, left of the second row on a phone (CSS order).
-        '<button type="button" class="s-btn-ghost ib-plus ag-plus" title="' + D.esc(t("ht.file_add")) + '" aria-label="' + D.esc(t("ht.file_add")) + '">' + D.ic("plus") + '</button>' +
-        // In the page, not created on the fly: iOS drops a detached picker while it prepares several photos.
-        '<input type="file" class="ag-plus-in" hidden multiple>' +
-        '<button type="button" class="s-btn ht-send ib-icon-btn ag-send"></button>' +
-      '</div></div>' +
-      // Model and effort of THIS discussion (as the main chat's chips): the popovers are the main chat's
-      // (.mb-pop list from NaotaModelList, .eff-pop slider from NaotaEffortSlider), opened above the row.
-      '<div class="ag-modes" hidden>' +
-        '<button type="button" class="ag-mode ag-mmodel" aria-haspopup="listbox" aria-expanded="false"></button>' +
-        '<button type="button" class="ag-mode ag-meff" aria-haspopup="dialog" aria-expanded="false"></button>' +
-        '<button type="button" class="ag-mode ag-call" title="' + D.esc(t("ib.ag_call_title")) + '">' + D.ic("phone") +
-          '<span class="ag-mode-t">' + D.esc(t("ib.ag_call")) + '</span></button>' +
-        '<div class="mb-pop ag-mpop" role="listbox" aria-label="' + D.esc(t("ib.ag_mode_model")) + '" hidden></div>' +
-        '<div class="eff-pop ag-epop" role="dialog" aria-label="' + D.esc(t("ib.ag_mode_eff")) + '" hidden></div>' +
-      '</div></div>' +
-      '<div class="ag-foot">' + D.ic("lock") + '<span>' + D.esc(t("ib.ag_foot")) + '</span></div>';
-    paintHead(c);
-    paintMsgs(c.id);
-    paintAtts(c.id);
-    paintModes(c.id);
-    paintCall();
-    wire(box, c);
-    // Read again on every opening, not once per visit: the agent's name and face follow a change made on the Partners
-    // page meanwhile. What was drawn stays on screen until the answer comes.
-    if (!s.loading) load(c);
-  }
+	function stateOf(id) {
+		if (!discussions[id]) {
+			discussions[id] = {
+				id: id,
+				loaded: false,
+				loading: false,
+				messages: [],
+				busy: false,
+				typed: '',
+				edits: {},
+				sending: '',
+				atts: [],
+				later: [],
+			};
+		}
+		return discussions[id];
+	}
 
-  function paintHead(c) {
-    var p = pane(c.id);
-    if (!p) return;
-    var s = st(c.id), a = s.agent, h = p.querySelector(".ag-head");
-    var n = Math.min(Number(c.message_count) || 0, 30);     // the turn carries the last 30 messages (CONTEXT_MESSAGES)
-    var J = window.NaotaInfo;
-    var html =
-      agentFace(c.id, 38) +
-      '<span class="ag-tt"><b>' + D.esc(a ? a.name : (s.loaded ? t("ib.ag_tab") : t("common.loading"))) + '</b>' +
-        (a ? '<small' + (a.picked ? ' class="ag-sub-picked"' : "") + '>' +
-          D.esc(a.picked ? t("ib.ag_sub_picked", { own: a.bot_partner_name || a.bot_partner || "" })
-                                        : t("ib.ag_sub", { bot: a.bot_name || c.bot_name || "" })) + '</small>' : "") + '</span>' +
-      (J ? J.btn(t("info.more")) : "") +
-      // Change the partner caring for THIS chat: the bot keeps its own partner for every other customer.
-      (a ? '<button type="button" class="s-btn-ghost ag-swap" aria-expanded="' + (s.pickOpen ? "true" : "false") +
-        '" aria-label="' + D.esc(t("ib.ag_swap_aria")) + '" title="' + D.esc(t("ib.ag_swap_aria")) + '">' +
-        D.ic("arrow-right-left") + '<span>' + D.esc(t("ib.ag_swap")) + '</span></button>' : "") +
-      (a && s.sid ? '<button type="button" class="s-btn-ghost ag-ws" title="' + D.esc(t("ib.ag_open_ws")) + '" aria-label="' + D.esc(t("ib.ag_open_ws")) + '">' +
-        D.ic("external-link") + '</button>' : "") +
-      (J ? J.body(D.esc(t("ib.ag_info"))) : "") +
-      (a ? '<div class="ag-ctx">' + D.ic("circle-check") + '<span>' + D.esc(t("ib.ag_ctx", { n: n })) + '</span></div>' : "");
-    // The chat's 5-second redraw calls this each time: an unchanged head stays as it is, so the agent's face keeps
-    // its blink and an open (i) stays open.
-    if (h._drawn !== html) { h._drawn = html; h.innerHTML = html; }
-    var ws = h.querySelector(".ag-ws");
-    if (ws) ws.onclick = function () { openPartners(a.slug, s.sid); };
-    var sw = h.querySelector(".ag-swap");
-    if (sw) sw.onclick = function () { if (s.pickOpen) closePick(c); else openPick(c); };
-  }
+	function panelHost() {
+		return ctx && ctx.host ? ctx.host() : null;
+	}
 
-  // ---------------------------------------------------------------- the partner caring for this chat
-  // The search-and-tap list of the bot form's partner section (chatbots.js `drawAgResults`): face, name, role; nothing
-  // is changed until a row is tapped. When the chat has its own partner, the first row hands it back to the bot's.
-  function partnerItems(s) {
-    return (s.partners || []).map(function (x) {
-      return { value: x.slug, name: x.name || x.slug, desc: x.role || "", avatar: x.avatar };
-    });
-  }
-  function faceOf(x, size) {
-    var A = window.NaotaAvatar;
-    if (A && A.html) {
-      try { return '<span class="ag-pick-face" aria-hidden="true">' + A.html({ slug: x.value, avatar: x.avatar || undefined }, size, "idle") + '</span>'; }
-      catch (e) { /* the initial below */ }
-    }
-    return '<span class="cb-nl-av" aria-hidden="true">' + D.esc(String(x.name || "?").charAt(0).toUpperCase()) + '</span>';
-  }
-  function paintPick(c) {
-    var p = pane(c.id);
-    if (!p) return;
-    var s = st(c.id), a = s.agent || {}, box = p.querySelector(".ag-pick");
-    if (!box) return;
-    if (!s.pickOpen) { box.hidden = true; box.innerHTML = ""; return; }
-    box.hidden = false;
-    if (!box.querySelector(".ag-pick-q")) {
-      box.innerHTML =
-        '<div class="cb-nl-find">' +
-          '<div class="cb-nl-bar">' + D.ic("search") +
-            '<input type="text" class="cb-nl-q ag-pick-q" autocomplete="off" placeholder="' + D.esc(t("cb2.ag_find_ph")) +
-              '" aria-label="' + D.esc(t("cb2.ag_find_ph")) + '">' +
-            '<button type="button" class="cb-nl-close ag-pick-x" aria-label="' + D.esc(t("common.close")) + '">' + D.ic("x") + '</button>' +
-          '</div>' +
-          '<div class="ag-pick-note">' + D.esc(t("ib.ag_pick_note", { own: a.bot_partner_name || a.bot_partner || "" })) + '</div>' +
-          '<div class="cb-nl-res ag-pick-res" role="list"></div>' +
-        '</div>';
-      var q = box.querySelector(".ag-pick-q");
-      q.value = s.pickQ || "";
-      q.oninput = function () { s.pickQ = q.value; paintPickRows(c); };
-      q.onkeydown = function (e) {
-        if (e.key === "Escape") { e.preventDefault(); closePick(c); }
-        else if (e.key === "Enter") {
-          e.preventDefault();
-          var first = box.querySelector(".ag-pick-hit");
-          if (first) first.click();
-        }
-      };
-      box.querySelector(".ag-pick-x").onclick = function () { closePick(c); };
-      setTimeout(function () { try { q.focus(); } catch (e) { /* ignore */ } }, 0);
-    }
-    paintPickRows(c);
-  }
-  function paintPickRows(c) {
-    var p = pane(c.id), s = st(c.id), a = s.agent || {};
-    var res = p && p.querySelector(".ag-pick-res");
-    if (!res) return;
-    if (s.partnersErr) { res.innerHTML = '<div class="cb-nl-empty">' + D.esc(s.partnersErr) + '</div>'; return; }
-    if (!s.partners) { res.innerHTML = '<div class="cb-nl-empty">' + D.esc(t("common.loading")) + '</div>'; return; }
-    var AP = window.NaotaAgentPicker, q = s.pickQ || "";
-    var items = partnerItems(s).filter(function (x) { return x.value !== a.slug; });
-    var found = AP && AP.filterItems ? AP.filterItems(items, q) : items;
-    var rows = [];
-    if (a.picked && a.bot_partner && !q.trim()) {
-      rows.push('<div role="listitem"><button type="button" class="cb-nl-hit ag-pick-hit ag-pick-back" data-slug="">' +
-        '<span class="cb-nl-plus" aria-hidden="true">' + D.ic("undo-2") + '</span>' +
-        '<span class="cb-nl-who"><span class="cb-nl-name">' + D.esc(t("ib.ag_pick_back")) + '</span>' +
-        '<small>' + D.esc(a.bot_partner_name || a.bot_partner) + '</small></span></button></div>');
-      found = found.filter(function (x) { return x.value !== a.bot_partner; });
-    }
-    found.forEach(function (x) {
-      rows.push('<div role="listitem"><button type="button" class="cb-nl-hit ag-pick-hit" data-slug="' + D.esc(x.value) + '">' +
-        faceOf(x, 36) +
-        '<span class="cb-nl-who"><span class="cb-nl-name">' + D.esc(x.name) + '</span>' +
-        (x.desc ? '<small>' + D.esc(x.desc) + '</small>' : "") + '</span></button></div>');
-    });
-    if (!rows.length) {
-      res.innerHTML = '<div class="cb-nl-empty">' + D.esc(q.trim() ? t("cb2.ag_none_q", { q: q.trim() }) : t("ib.ag_pick_none")) + '</div>';
-      return;
-    }
-    res.innerHTML = rows.join("");
-    res.querySelectorAll(".ag-pick-hit").forEach(function (b) {
-      b.onclick = function () { pickPartner(c, b.getAttribute("data-slug") || ""); };
-    });
-  }
-  async function openPick(c) {
-    var s = st(c.id), a = s.agent;
-    if (!a) return;
-    s.pickOpen = true; s.pickQ = "";
-    paintHead(c);
-    paintPick(c);
-    if (s.partners && s.partnersBrain === a.brain) return;
-    s.partners = null; s.partnersErr = "";
-    try {
-      var d = await D.api("/agents?brain=" + encodeURIComponent(a.brain || "brain") + "&prompt=0");
-      s.partners = d.agents || []; s.partnersBrain = a.brain;
-    } catch (e) { s.partnersErr = e.message || String(e); }
-    if (s.pickOpen) paintPickRows(c);
-  }
-  function closePick(c) {
-    var s = st(c.id);
-    s.pickOpen = false; s.pickQ = "";
-    paintPick(c);
-    paintHead(c);
-  }
-  async function pickPartner(c, slug) {
-    var s = st(c.id);
-    if (s.picking) return;
-    if (s.busy) { D.toast(t("ib.ag_pick_busy")); return; }
-    s.picking = true;
-    var d;
-    try {
-      d = await D.api("/conversations/" + c.id + "/partner", { method: "POST", body: D.fd({ slug: slug }) });
-    } catch (e) {
-      s.picking = false;
-      D.toast(t("ib.ag_pick_fail") + " " + (e.message || ""));
-      return;
-    }
-    s.picking = false;
-    // The answer is the panel as it is now: the new partner, and its own discussion about this customer.
-    s.agent = d.agent || null;
-    s.reason = d.agent ? "" : (d.reason || "no_agent");
-    s.sid = d.session_id || "";
-    s.messages = d.messages || [];
-    closePick(c);
-    paintMsgs(c.id);
-    if (s.agent) D.toast(t(slug ? "ib.ag_pick_done" : "ib.ag_pick_back_done", { name: s.agent.name }));
-  }
+	function paneOf(id) {
+		var host = panelHost();
+		return host ? host.querySelector('.ag-pane[data-conv="' + id + '"]') : null;
+	}
 
-  function partHtml(part, i, mi, c) {
-    if (part.type === "reply") {
-      // The message for the customer (second pass): edited right in the card and sent from it, no detour
-      // through the reply box. Once sent the card stays, faded, with the words that went out and a "Sent" mark.
-      var s0 = st(c.id), k = part.key || "", sent = part.state === "sent";
-      // On a comment thread the Send answers publicly under the comment: the card says so (review).
-      var pub = !!(D.isPublic && D.isPublic(c));
-      var head = '<div class="ag-card-h">' + D.ic("reply") + '<span>' + D.esc(t("ib.ag_reply_h")) + '</span></div>';
-      if (sent) {
-        return '<div class="ag-card ag-reply sent" data-mi="' + mi + '" data-pi="' + i + '">' + head +
-          '<p class="ag-q">' + D.esc(part.sent_text || part.text) + '</p>' +
-          '<div class="ag-sent">' + D.ic("circle-check") + '<span>' + D.esc(t(pub ? "ib.ag_sent_pub" : "ib.ag_sent")) +
-            (part.sent_at ? ' · ' + D.esc(D.time(part.sent_at)) : "") + '</span></div></div>';
-      }
-      var words = k && s0.edits && s0.edits[k] != null ? s0.edits[k] : part.text;
-      var going = !!(k && s0.sending === k);
-      return '<div class="ag-card ag-reply" data-mi="' + mi + '" data-pi="' + i + '">' + head +
-        '<textarea class="ag-q ag-edit" rows="2" aria-label="' + D.esc(t("ib.ag_edit")) + '"' + (going ? " disabled" : "") + '>' +
-          D.esc(words) + '</textarea>' +
-        '<div class="ag-acts"><button type="button" class="s-btn ag-sendc"' + (going || !k ? " disabled" : "") + '>' +
-          (going ? D.ic("loader", { cls: "ic-spin" }) : D.ic("send")) + '<span>' + D.esc(t(going ? "ib.ag_sending" : pub ? "ib.ag_send_pub" : "ib.ag_send")) + '</span></button>' +
-        '<button type="button" class="s-btn-ghost ag-copy">' + D.ic("copy") + '<span>' + D.esc(t("ib.ag_copy")) + '</span></button></div></div>';
-    }
-    if (part.type === "rule") {
-      var name = "ag-sc-" + c.id + "-" + mi + "-" + i;
-      var body;
-      if (part.state === "saved") {
-        body = '<div class="ag-saved">' + D.ic("circle-check") + '<span>' + D.esc(part.where === "one" ? t("ib.ag_saved_one")
-          : t("ib.ag_saved_all", { name: (st(c.id).agent || {}).name || "Agent" })) + '</span>' +
-          '<button type="button" class="ag-link ag-undo">' + D.esc(t("ib.ag_undo")) + '</button></div>';
-      } else if (part.state === "dropped") {
-        body = '<div class="ag-saved off"><span>' + D.esc(t("ib.ag_dropped")) + '</span>' +
-          '<button type="button" class="ag-link ag-undo">' + D.esc(t("ib.ag_undo")) + '</button></div>';
-      } else {
-        body = '<fieldset class="ag-scope"><legend>' + D.esc(t("ib.ag_scope")) + '</legend>' +
-          '<label><input type="radio" name="' + name + '" value="all" checked><span><b>' + D.esc(t("ib.ag_all")) + '</b><small>' +
-            D.esc(t("ib.ag_all_d")) + '</small></span></label>' +
-          '<label><input type="radio" name="' + name + '" value="one"><span><b>' + D.esc(t("ib.ag_one")) + '</b><small>' +
-            D.esc(t("ib.ag_one_d")) + '</small></span></label></fieldset>' +
-          '<div class="ag-acts"><button type="button" class="s-btn ag-save">' + D.ic("check") + '<span>' + D.esc(t("ib.ag_save")) + '</span></button>' +
-          '<button type="button" class="s-btn-ghost ag-drop"><span>' + D.esc(t("ib.ag_drop")) + '</span></button></div>';
-      }
-      return '<div class="ag-card ag-rule" data-mi="' + mi + '" data-pi="' + i + '">' +
-        '<div class="ag-card-h">' + D.ic("lightbulb") + '<span>' + D.esc(t("ib.ag_rule_h")) + '</span></div>' +
-        '<p class="ag-q">' + D.esc(part.text) + '</p>' + body + '</div>';
-    }
-    var html;
-    try { html = window.mdToHtml ? window.mdToHtml(part.text || "", "") : D.esc(part.text || ""); } catch (e) { html = D.esc(part.text || ""); }
-    return '<div class="ag-text">' + html + '</div>';
-  }
+	function composerOf(id) {
+		var pane = paneOf(id);
+		return pane ? pane.querySelector('.ib-cin textarea') : null;
+	}
 
-  function msgHtml(m, mi, c) {
-    if (m.role === "user") {
-      var sn = m.steer && STEER_KEYS[m.steer.state];
-      return '<div class="ag-m me' + (m.steer ? " is-steer" : "") + '">' + filesSentHtml(m.files) +
-        (m.text ? '<div class="ag-bub">' + D.esc(m.text) + '</div>' : "") +
-        (m.ts ? '<time>' + D.esc(D.time(m.ts)) + '</time>' : "") +
-        (sn ? '<div class="ag-steer-note">' + D.esc(t(sn, { err: m.steer.err || "" })) + '</div>' : "") + '</div>';
-    }
-    var a = st(c.id).agent || {};
-    var parts = m.parts && m.parts.length ? m.parts : [{ type: "text", text: m.text || "" }];
-    return '<div class="ag-m ag">' +
-      '<div class="ag-who">' + agentFace(c.id, 24) + '<b>' + D.esc(a.name || "Agent") + '</b>' +
-        (m.ts ? '<time>' + D.esc(D.time(m.ts)) + '</time>' : "") + '</div>' +
-      '<div class="ag-body">' + parts.map(function (p, i) { return partHtml(p, i, mi, c); }).join("") + '</div></div>';
-  }
+	function agentName(discussion) {
+		return (discussion.agent || {}).name || 'Agent';
+	}
 
-  // The files of a message the owner sent: pictures as thumbnails that open full size, other files as a named chip.
-  function filesSentHtml(files) {
-    if (!files || !files.length) return "";
-    return '<div class="ag-mfiles">' + files.map(function (f) {
-      var url = String(f.url || "");
-      if (f.kind === "image" && url) {
-        return '<a class="ag-mimg" href="' + D.esc(url) + '" target="_blank" rel="noopener" title="' + D.esc(f.name) + '">' +
-          '<img src="' + D.esc(url) + '" alt="' + D.esc(f.name) + '" loading="lazy"></a>';
-      }
-      return '<span class="ag-mfile" title="' + D.esc(f.name) + '">' + D.ic("paperclip") + '<span>' + D.esc(f.name) + '</span></span>';
-    }).join("") + '</div>';
-  }
+	function nowSeconds() {
+		return Date.now() / 1000;
+	}
 
-  function workStage(s) { return t(STAGES[s.stage] || "ib.aiw_read"); }
-  function workSecs(s) { return t("ib.aiw_secs", { n: Math.max(0, Math.floor((Date.now() - (s.start || Date.now())) / 1000)) }); }
-  function workHtml(s) {
-    return '<div class="ag-m ag ag-work"><div class="ag-who">' + agentFace(s.id, 24) + '<b>' +
-      D.esc((s.agent || {}).name || "Agent") + '</b></div><div class="ag-body ag-working"><span class="ag-dots"><i></i><i></i><i></i></span>' +
-      '<span class="ag-stage">' + D.esc(workStage(s)) + '</span><small>' + D.esc(workSecs(s)) + '</small></div></div>';
-  }
+	// The agent's face is the avatar chosen on its Partners card, drawn by NaotaAvatar, so the owner
+	// sees who they are talking to rather than the bot's icon. Before the agent is known, or without
+	// the avatar drawer, it falls back to the bot's icon or the A.I. sparkles (the inbox never shows a
+	// robot icon, by the owner's rule). Size 38 in the head, 24 next to each answer.
+	function agentFace(id, size) {
+		var agent = stateOf(id).agent;
+		var avatars = window.NaotaAvatar;
+		var small = size < 30 ? ' sm' : '';
+		if (agent && agent.slug && avatars && avatars.html) {
+			try {
+				var drawn = avatars.html(
+					{ slug: agent.slug, avatar: agent.avatar || undefined },
+					size,
+					'idle',
+				);
+				return '<span class="ag-ava is-face' + small + '" aria-hidden="true">' + drawn + '</span>';
+			} catch (err) {
+				// fall through to the icon
+			}
+		}
+		var botIcon = agent && agent.bot_icon;
+		var known = botIcon && (!window.Icons || !window.Icons.has || window.Icons.has(botIcon));
+		return (
+			'<span class="ag-ava' +
+			small +
+			'" aria-hidden="true">' +
+			ctx.ic(known ? botIcon : 'sparkles') +
+			'</span>'
+		);
+	}
 
-  function paintMsgs(id) {
-    var p = pane(id);
-    if (!p) return;
-    var s = st(id), c = D.conv(id) || { id: id };
-    var box = p.querySelector(".ag-msgs");
-    var atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-    var html;
-    if (!s.loaded) html = '<div class="ag-empty">' + D.esc(t("common.loading")) + '</div>';
-    else if (s.reason) html = '<div class="ag-empty">' + D.esc(t(s.reason === "no_bot" ? "ib.ag_no_bot" : "ib.ag_no_agent",
-      { bot: c.bot_name || "" })) + '</div>';
-    else if (!s.messages.length && !s.busy) html = '<div class="ag-empty">' + D.ic("messages-square") + '<span>' + D.esc(t("ib.ag_empty")) + '</span></div>';
-    else html = s.messages.map(function (m, i) { return msgHtml(m, i, c); }).join("");
-    if (s.busy) html += workHtml(s);
-    if (s.stopped && !s.busy) html += '<div class="ag-stopped">' + D.ic("square") + '<span>' + D.esc(t("ib.ag_stopped")) + '</span></div>';
-    if (s.err) html += '<div class="ag-err">' + D.ic("triangle-alert") + '<span>' + D.esc(t("ib.ag_err", { err: s.err })) + '</span></div>';
-    // A card being edited keeps its caret when an answer arrives and the list is drawn again.
-    var ed = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains("ag-edit") &&
-      box.contains(document.activeElement) ? document.activeElement : null;
-    var edCard = ed && ed.closest(".ag-card"), edAt = ed ? [ed.selectionStart, ed.selectionEnd] : null;
-    var edSel = edCard ? '.ag-card[data-mi="' + edCard.getAttribute("data-mi") + '"][data-pi="' + edCard.getAttribute("data-pi") + '"] .ag-edit' : "";
-    box.innerHTML = html;
-    box.querySelectorAll(".ag-edit").forEach(grow);
-    var back = edSel && box.querySelector(edSel);
-    if (back) { try { back.focus({ preventScroll: true }); back.setSelectionRange(edAt[0], edAt[1]); } catch (e) { /* ignore */ } }
-    if (atEnd || s.busy) box.scrollTop = box.scrollHeight;
-    var off = !!s.reason || !s.loaded;
-    p.querySelectorAll(".ag-qc, .ag-mic, .ag-plus").forEach(function (b) { b.disabled = off || (s.busy && b.classList.contains("ag-qc")); });
-    var ta = p.querySelector(".ib-cin textarea");
-    if (ta) ta.disabled = off;
-    paintSend(id);
-  }
+	// ---------------------------------------------------------------- layout
+	function ghostIconButton(classes, labelKey, iconName) {
+		var label = ctx.esc(tr(labelKey));
+		return (
+			'<button type="button" class="s-btn-ghost ' +
+			classes +
+			'" title="' +
+			label +
+			'" aria-label="' +
+			label +
+			'">' +
+			ctx.ic(iconName) +
+			'</button>'
+		);
+	}
 
-  // Send, or Stop while the agent answers (the main chat's red stop button): one place, so the two never show together.
-  // While it answers, words or a file in the box turn Stop back into Send, which sends them to the work in progress;
-  // emptying the box brings Stop back (the main chat's rule, app.js updateStopBtn).
-  function hasDraft(id) {
-    var p = pane(id), ta = p && p.querySelector(".ib-cin textarea"), s = st(id);
-    return !!((ta && ta.value.trim()) || s.atts.some(function (a) { return a.path || a.busy; }));
-  }
-  function paintSend(id) {
-    var p = pane(id), s = st(id);
-    var b = p && p.querySelector(".ag-send");
-    if (!b) return;
-    var more = !!s.busy && !s.stopping && hasDraft(id);
-    var stop = !!s.busy && !more, k = stop ? (s.stopping ? "ib.ag_stopping" : "ib.ag_stop") : more ? "ib.ag_steer_send" : "ht.gui";
-    var sig = (stop ? "stop" : more ? "more" : "send") + (s.stopping ? "1" : "");
-    if (b._sig !== sig) {
-      b._sig = sig;
-      b.innerHTML = stop ? D.ic("square") : D.ic("send");
-      b.title = t(k);
-      b.setAttribute("aria-label", t(k));
-      b.classList.toggle("is-stop", stop);
-    }
-    b.disabled = !!s.reason || !s.loaded || !!s.stopping;
-  }
+	function quickChipsHtml() {
+		var chips = QUICK_CHIPS.map(function (chip, index) {
+			return (
+				'<button type="button" class="ag-qc" data-q="' +
+				index +
+				'">' +
+				ctx.esc(tr(chip.label)) +
+				'</button>'
+			);
+		});
+		return (
+			'<div class="ag-chips" role="group" aria-label="' +
+			ctx.esc(tr('ib.ag_quick')) +
+			'">' +
+			chips.join('') +
+			'</div>'
+		);
+	}
 
-  // ---------------------------------------------------------------- model and effort of this discussion
-  // The two chips under the box (as in the main chat). What they pick runs from the
-  // discussion's next turn and only there: the agent's settings, its bot's answers to customers and the main chat stay
-  // as they are (server: inbox_agent_chat.set_mode). `s.mode` = {provider, model, reasoning, own_model, own_effort}.
-  var PROVS = null, PROVS_AT = 0, PROVS_WAIT = null;
-  function providers() {
-    if (PROVS && Date.now() - PROVS_AT < 60000) return Promise.resolve(PROVS);
-    if (PROVS_WAIT) return PROVS_WAIT;
-    PROVS_WAIT = D.api("/providers").then(function (d) {
-      PROVS = (d && d.providers) || []; PROVS_AT = Date.now(); return PROVS;
-    }).catch(function () { return PROVS || []; }).then(function (x) { PROVS_WAIT = null; return x; });
-    return PROVS_WAIT;
-  }
-  function provLabel(pid) {
-    var p = (PROVS || []).find(function (x) { return x.id === pid; });
-    return String((p && p.label) || pid || "").replace(/\s*\(.*\)\s*$/, "");
-  }
-  function pretty(id) {
-    var B = window.NaotaModelBar;
-    try { return B && B.prettyModel ? B.prettyModel(id) : String(id || ""); } catch (e) { return String(id || ""); }
-  }
-  var ES = function () { return window.NaotaEffortSlider; };
-  function levelKey(v) { var E = ES(); return (E && E.LABEL_KEY[v]) || "eff.high"; }
-  // The level a turn really runs at: an Antigravity model carries it in its name, the slider is locked to it.
-  function shownLevel(m) {
-    var E = ES();
-    if (E && E.isLocked(m.provider, m.model)) return E.lockedLevel(m.model) || m.reasoning || "high";
-    return m.reasoning || "high";
-  }
-  function paintModes(id) {
-    var p = pane(id), s = st(id);
-    var row = p && p.querySelector(".ag-modes");
-    if (!row) return;
-    var m = s.mode;
-    row.hidden = !s.loaded || !!s.reason;
-    var mb = row.querySelector(".ag-mmodel"), eb = row.querySelector(".ag-meff");
-    mb.hidden = eb.hidden = !m || !m.provider;
-    if (row.hidden || mb.hidden) { if (modesOpen && modesOpen.id === id) closeModes(); return; }
-    var name = m.model ? pretty(m.model) : provLabel(m.provider);
-    mb.innerHTML = D.ic("cpu") + '<span class="ag-mode-t">' + D.esc(name) + '</span>' + D.ic("chevron-down", { cls: "ag-mode-c" });
-    eb.innerHTML = D.ic("brain") + '<span class="ag-mode-t">' + D.esc(t(levelKey(shownLevel(m)))) + '</span>' + D.ic("chevron-down", { cls: "ag-mode-c" });
-    mb.classList.toggle("is-own", !!m.own_model);
-    eb.classList.toggle("is-own", !!m.own_effort);
-    mb.title = t(m.own_model ? "ib.ag_mode_model_own" : "ib.ag_mode_model_agent", { name: provLabel(m.provider) + (m.model ? " · " + m.model : "") });
-    eb.title = t(m.own_effort ? "ib.ag_mode_eff_own" : "ib.ag_mode_eff_agent");
-    mb.setAttribute("aria-label", t("ib.ag_mode_model") + ": " + name);
-    eb.setAttribute("aria-label", t("ib.ag_mode_eff") + ": " + t(levelKey(shownLevel(m))));
-  }
+	function composerHtml() {
+		var placeholder = ctx.esc(tr('ib.ag_ph'));
+		return [
+			'<div class="ag-compose"><div class="ib-cbox"><div class="ib-files ag-files" hidden></div><div class="ib-cin">',
+			'<textarea rows="1" placeholder="' +
+				placeholder +
+				'" aria-label="' +
+				placeholder +
+				'"></textarea>',
+			ghostIconButton('ib-mic ag-mic', 'ib.mic', 'mic'),
+			// The + sits left of the box on a computer and left of the second row on a phone (CSS order).
+			ghostIconButton('ib-plus ag-plus', 'ht.file_add', 'plus'),
+			// Part of the page rather than made on demand: iOS drops a detached picker while it
+			// prepares several photos.
+			'<input type="file" class="ag-plus-in" hidden multiple>',
+			'<button type="button" class="s-btn ht-send ib-icon-btn ag-send"></button>',
+			'</div></div>',
+			modeChipsHtml(),
+			'</div>',
+		].join('');
+	}
 
-  var modesOpen = null;      // {id, kind: "model" | "eff", slider?} of the popover open now
-  function closeModes() {
-    var o = modesOpen;
-    if (!o) return;
-    modesOpen = null;
-    if (o.slider) { try { o.slider.destroy(); } catch (e) { /* ignore */ } }
-    if (o.timer) { clearTimeout(o.timer); o.flush(); }
-    var p = pane(o.id);
-    if (!p) return;
-    p.querySelectorAll(".ag-mpop, .ag-epop").forEach(function (x) { x.hidden = true; x.innerHTML = ""; });
-    p.querySelectorAll(".ag-mode").forEach(function (b) { b.setAttribute("aria-expanded", "false"); });
-  }
-  // A tap outside, or Escape, closes the popover (one listener for every pane).
-  document.addEventListener("pointerdown", function (e) {
-    if (!modesOpen) return;
-    var p = pane(modesOpen.id), row = p && p.querySelector(".ag-modes");
-    if (!row || !row.contains(e.target)) closeModes();
-  }, true);
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && modesOpen) { var b = modesBtn(); closeModes(); if (b) b.focus(); }
-  });
-  function modesBtn() {
-    var p = modesOpen && pane(modesOpen.id);
-    return p ? p.querySelector(modesOpen.kind === "model" ? ".ag-mmodel" : ".ag-meff") : null;
-  }
+	// Model and effort for THIS discussion, shaped like the main chat's chips. Their popovers are the
+	// main chat's own (.mb-pop from NaotaModelList, .eff-pop from NaotaEffortSlider), opened above.
+	function modeChipsHtml() {
+		return [
+			'<div class="ag-modes" hidden>',
+			'<button type="button" class="ag-mode ag-mmodel" aria-haspopup="listbox" aria-expanded="false"></button>',
+			'<button type="button" class="ag-mode ag-meff" aria-haspopup="dialog" aria-expanded="false"></button>',
+			'<button type="button" class="ag-mode ag-call" title="' +
+				ctx.esc(tr('ib.ag_call_title')) +
+				'">' +
+				ctx.ic('phone') +
+				'<span class="ag-mode-t">' +
+				ctx.esc(tr('ib.ag_call')) +
+				'</span></button>',
+			'<div class="mb-pop ag-mpop" role="listbox" aria-label="' +
+				ctx.esc(tr('ib.ag_mode_model')) +
+				'" hidden></div>',
+			'<div class="eff-pop ag-epop" role="dialog" aria-label="' +
+				ctx.esc(tr('ib.ag_mode_eff')) +
+				'" hidden></div>',
+			'</div>',
+		].join('');
+	}
 
-  function openModel(c) {
-    var was = modesOpen && modesOpen.id === c.id && modesOpen.kind === "model";
-    closeModes();
-    if (was || !window.NaotaModelList) return;
-    var p = pane(c.id), pop = p && p.querySelector(".ag-mpop"), btn = p && p.querySelector(".ag-mmodel");
-    if (!pop) return;
-    var s = st(c.id), me = { id: c.id, kind: "model" }, look = { expanded: (s.mode || {}).provider || "", filter: "" };
-    modesOpen = me;
-    pop.hidden = false;
-    btn.setAttribute("aria-expanded", "true");
-    var searchId = "agMSearch" + c.id;
-    var draw = async function () {
-      var m = st(c.id).mode || {};
-      var o = { providers: await providers(), connectedOnly: true, expanded: look.expanded, filter: look.filter, noWait: true,
-                selected: { provider: m.provider, model: m.model },
-                searchId: searchId, short: pretty };
-      var html = await window.NaotaModelList.render(o);
-      if (modesOpen !== me) return;
-      var typing = document.activeElement && document.activeElement.id === searchId;
-      // First row: back to the agent's own model (shown only once this discussion picked one).
-      pop.innerHTML = (m.own_model ? '<button type="button" class="mb-follow" data-follow="1">' + D.ic("rotate-cw") + " " +
-        D.esc(t("ib.ag_mode_follow", { name: (s.agent && s.agent.name) || "Agent" })) + "</button>" : "") + html;
-      var inp = pop.querySelector("#" + searchId);
-      if (inp) {
-        inp.oninput = function () { look.filter = inp.value; draw(); };
-        if (typing) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-      }
-      if (o.cho.length) Promise.all(o.cho).then(function () { if (modesOpen === me) draw(); });
-    };
-    pop.onclick = function (e) {
-      if (e.target.closest("[data-goto]")) { closeModes(); goModels(); return; }
-      if (e.target.closest("[data-follow]")) { closeModes(); setMode(c, { provider: "" }); return; }
-      var it = e.target.closest(".mb-item[data-model]");
-      if (it) { closeModes(); setMode(c, { provider: it.getAttribute("data-prov"), model: it.getAttribute("data-model") }); return; }
-      var h = e.target.closest(".mb-prov[data-prov]");
-      if (h && h.getAttribute("data-prov")) { var pid = h.getAttribute("data-prov"); look.expanded = look.expanded === pid ? "" : pid; draw(); }
-    };
-    draw();
-  }
+	function mount(box, c, deps) {
+		ctx = deps;
+		var discussion = stateOf(c.id);
+		box.setAttribute('data-conv', String(c.id));
+		box.innerHTML = [
+			'<div class="ag-head"></div>',
+			// The partner picker lives OUTSIDE the head: the head is redrawn by the five-second
+			// refresh, which must not wipe a search the owner is typing.
+			'<div class="ag-pick" hidden></div>',
+			'<div class="ag-msgs" aria-live="polite"></div>',
+			quickChipsHtml(),
+			// Call with the agent: the main chat's call bar, drawn by paintCall.
+			'<div class="call-bar ag-callbar" hidden></div><div class="ag-call-heard" hidden></div>',
+			composerHtml(),
+			'<div class="ag-foot">' +
+				ctx.ic('lock') +
+				'<span>' +
+				ctx.esc(tr('ib.ag_foot')) +
+				'</span></div>',
+		].join('');
+		paintHead(c);
+		paintMsgs(c.id);
+		paintAtts(c.id);
+		paintModes(c.id);
+		paintCall();
+		wire(box, c);
+		// Fetched on every opening, not once per visit, so a name or face changed on the Partners
+		// page meanwhile shows up. The old drawing stays until the answer arrives.
+		if (!discussion.loading) load(c);
+	}
 
-  function openEffort(c) {
-    var was = modesOpen && modesOpen.id === c.id && modesOpen.kind === "eff";
-    closeModes();
-    var E = ES();
-    if (was || !E || !E.mount) return;
-    var p = pane(c.id), pop = p && p.querySelector(".ag-epop"), btn = p && p.querySelector(".ag-meff");
-    var m = st(c.id).mode;
-    if (!pop || !m) return;
-    var locked = E.isLocked(m.provider, m.model);
-    var me = { id: c.id, kind: "eff", want: "" };
-    // The slider fires at every stop it passes while dragged: only the level it rests on is saved.
-    me.flush = function () { me.timer = 0; if (me.want) { var v = me.want; me.want = ""; setMode(c, { reasoning: v }); } };
-    modesOpen = me;
-    pop.hidden = false;
-    btn.setAttribute("aria-expanded", "true");
-    var body = document.createElement("div");
-    pop.innerHTML = "";
-    pop.appendChild(body);
-    me.slider = E.mount(body, {
-      value: m.reasoning || "high", locked: locked, lockedValue: locked ? E.lockedLevel(m.model) : "",
-      onChange: function (v) {
-        var s = st(c.id);
-        if (s.mode) { s.mode.reasoning = v; s.mode.own_effort = true; paintModes(c.id); }
-        me.want = v;
-        if (me.timer) clearTimeout(me.timer);
-        me.timer = setTimeout(me.flush, 350);
-      }
-    });
-    if (m.own_effort && !locked) {
-      var back = document.createElement("button");
-      back.type = "button";
-      back.className = "mb-follow ag-eff-back";
-      back.innerHTML = D.ic("rotate-cw") + " " + D.esc(t("ib.ag_mode_follow_eff"));
-      back.onclick = function () { me.want = ""; closeModes(); setMode(c, { reasoning: "" }); };
-      pop.appendChild(back);
-    }
-    if (me.slider && me.slider.focus) me.slider.focus();
-  }
+	function headSubtitle(agent, c) {
+		if (agent.picked) {
+			var own = agent.bot_partner_name || agent.bot_partner || '';
+			return (
+				'<small class="ag-sub-picked">' + ctx.esc(tr('ib.ag_sub_picked', { own: own })) + '</small>'
+			);
+		}
+		return (
+			'<small>' + ctx.esc(tr('ib.ag_sub', { bot: agent.bot_name || c.bot_name || '' })) + '</small>'
+		);
+	}
 
-  // "Add a key on the Models page" in the list: the page where a card is connected.
-  function goModels() {
-    try {
-      if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go("models");
-      else if (window.Alpine) window.Alpine.store("nav").go("models");
-    } catch (e) { /* stay */ }
-  }
+	function paintHead(c) {
+		var pane = paneOf(c.id);
+		if (!pane) return;
+		var discussion = stateOf(c.id);
+		var agent = discussion.agent;
+		var head = pane.querySelector('.ag-head');
+		var info = window.NaotaInfo;
+		// A turn reads the last 30 messages of the chat (CONTEXT_MESSAGES).
+		var contextCount = Math.min(Number(c.message_count) || 0, 30);
+		var title;
+		if (agent) title = agent.name;
+		else title = discussion.loaded ? tr('ib.ag_tab') : tr('common.loading');
+		var parts = [
+			agentFace(c.id, 38),
+			'<span class="ag-tt"><b>' +
+				ctx.esc(title) +
+				'</b>' +
+				(agent ? headSubtitle(agent, c) : '') +
+				'</span>',
+			info ? info.btn(tr('info.more')) : '',
+		];
+		if (agent) {
+			// Switch the partner for THIS chat only; the bot keeps its own partner for everyone else.
+			var swapLabel = ctx.esc(tr('ib.ag_swap_aria'));
+			parts.push(
+				'<button type="button" class="s-btn-ghost ag-swap" aria-expanded="' +
+					(discussion.pickOpen ? 'true' : 'false') +
+					'" aria-label="' +
+					swapLabel +
+					'" title="' +
+					swapLabel +
+					'">' +
+					ctx.ic('arrow-right-left') +
+					'<span>' +
+					ctx.esc(tr('ib.ag_swap')) +
+					'</span></button>',
+			);
+		}
+		if (agent && discussion.sid)
+			parts.push(ghostIconButton('ag-ws', 'ib.ag_open_ws', 'external-link'));
+		parts.push(info ? info.body(ctx.esc(tr('ib.ag_info'))) : '');
+		if (agent) {
+			parts.push(
+				'<div class="ag-ctx">' +
+					ctx.ic('circle-check') +
+					'<span>' +
+					ctx.esc(tr('ib.ag_ctx', { n: contextCount })) +
+					'</span></div>',
+			);
+		}
+		var html = parts.join('');
+		// Called on every five-second redraw: an unchanged head is left alone so the face keeps
+		// blinking and an open (i) stays open.
+		if (head._drawn !== html) {
+			head._drawn = html;
+			head.innerHTML = html;
+		}
+		var workspaceButton = head.querySelector('.ag-ws');
+		if (workspaceButton) {
+			workspaceButton.onclick = function () {
+				openPartners(agent.slug, discussion.sid);
+			};
+		}
+		var swapButton = head.querySelector('.ag-swap');
+		if (swapButton) {
+			swapButton.onclick = function () {
+				if (discussion.pickOpen) closePick(c);
+				else openPick(c);
+			};
+		}
+	}
 
-  async function setMode(c, change) {
-    var s = st(c.id);
-    // An empty pick goes back to the agent's settings for that part (`follow`).
-    var body = {}, back = [];
-    if (change.provider != null) { if (change.provider) { body.provider = change.provider; body.model = change.model || ""; } else back.push("model"); }
-    if (change.reasoning != null) { if (change.reasoning) body.reasoning = change.reasoning; else back.push("effort"); }
-    if (back.length) body.follow = back.join(",");
-    if (s.mode && change.provider) { s.mode.provider = change.provider; s.mode.model = change.model || ""; s.mode.own_model = true; }
-    paintModes(c.id);
-    try {
-      var d = await D.api("/conversations/" + c.id + "/agent-chat/mode", { method: "POST", body: D.fd(body) });
-      if (d && d.mode) s.mode = d.mode;
-    } catch (e) {
-      D.toast(t("ib.ag_mode_failed", { err: e.message }));
-      try { var g = await D.api("/conversations/" + c.id + "/agent-chat"); s.mode = g.mode || s.mode; } catch (x) { /* keep */ }
-    }
-    paintModes(c.id);
-  }
+	// ---------------------------------------------------------------- partner for this chat
+	// Same search-and-tap list as the partner section of the bot form (chatbots.js drawAgResults):
+	// face, name, role, and nothing changes until a row is tapped. When the chat already has its own
+	// partner, the first row returns it to the bot's partner.
+	function partnerItems(discussion) {
+		return (discussion.partners || []).map(function (partner) {
+			return {
+				value: partner.slug,
+				name: partner.name || partner.slug,
+				desc: partner.role || '',
+				avatar: partner.avatar,
+			};
+		});
+	}
 
-  // ---------------------------------------------------------------- files waiting above the box
-  function paintAtts(id) {
-    var p = pane(id), s = st(id);
-    var box = p && p.querySelector(".ag-files");
-    if (!box) return;
-    box.hidden = !s.atts.length;
-    box.innerHTML = s.atts.map(function (a, i) {
-      var img = a.kind === "image" && a.url;
-      return '<span class="ib-file' + (a.err ? " is-err" : "") + '" title="' + D.esc(a.err ? a.name + ": " + a.err : a.name) + '">' +
-        (img ? '<img src="' + D.esc(a.url) + '" alt="">' : '<span class="ib-file-ico">' + D.ic(a.err ? "triangle-alert" : "paperclip") +
-          '</span><span class="ib-file-n">' + D.esc(a.name) + '</span>') +
-        (a.busy ? '<span class="ag-file-busy">' + D.ic("loader", { cls: "ic-spin" }) + '</span>' : "") +
-        '<button type="button" class="ib-file-x" data-i="' + i + '" aria-label="' + D.esc(t("ht.file_remove")) + '" title="' +
-          D.esc(t("ht.file_remove")) + '">' + D.ic("x") + '</button></span>';
-    }).join("");
-    paintSend(id);
-  }
+	function partnerFace(item, size) {
+		var avatars = window.NaotaAvatar;
+		if (avatars && avatars.html) {
+			try {
+				var drawn = avatars.html(
+					{ slug: item.value, avatar: item.avatar || undefined },
+					size,
+					'idle',
+				);
+				return '<span class="ag-pick-face" aria-hidden="true">' + drawn + '</span>';
+			} catch (err) {
+				// fall through to the initial
+			}
+		}
+		var initial = String(item.name || '?')
+			.charAt(0)
+			.toUpperCase();
+		return '<span class="cb-nl-av" aria-hidden="true">' + ctx.esc(initial) + '</span>';
+	}
 
-  function addFiles(c, list) {
-    var s = st(c.id), big = [], over = false;
-    Array.prototype.forEach.call(list || [], function (f) {
-      if (!f) return;
-      if (s.atts.length >= MAX_FILES) { over = true; return; }
-      if (f.size > MAX_FILE) { big.push(f.name); return; }
-      var a = { name: f.name || "file", size: f.size, kind: /^image\//.test(f.type || "") ? "image" : "file", url: "", path: "",
-        busy: true, err: "", file: f };
-      if (a.kind === "image" && window.URL && URL.createObjectURL) { try { a.url = URL.createObjectURL(f); } catch (e) { a.url = ""; } }
-      s.atts.push(a);
-      upload(c, a);
-    });
-    if (big.length) D.toast(t("ht.file_big", { ten: big.join(", "), mb: MAX_FILE / 1048576 }));
-    if (over) D.toast(t("ib.ag_att_max", { n: MAX_FILES }));
-    paintAtts(c.id);
-  }
+	function pickerShellHtml(agent) {
+		var findLabel = ctx.esc(tr('cb2.ag_find_ph'));
+		var own = agent.bot_partner_name || agent.bot_partner || '';
+		return [
+			'<div class="cb-nl-find">',
+			'<div class="cb-nl-bar">' + ctx.ic('search'),
+			'<input type="text" class="cb-nl-q ag-pick-q" autocomplete="off" placeholder="' +
+				findLabel +
+				'" aria-label="' +
+				findLabel +
+				'">',
+			'<button type="button" class="cb-nl-close ag-pick-x" aria-label="' +
+				ctx.esc(tr('common.close')) +
+				'">' +
+				ctx.ic('x') +
+				'</button>',
+			'</div>',
+			'<div class="ag-pick-note">' + ctx.esc(tr('ib.ag_pick_note', { own: own })) + '</div>',
+			'<div class="cb-nl-res ag-pick-res" role="list"></div>',
+			'</div>',
+		].join('');
+	}
 
-  // One file to /upload, the staging folder every chat box uses. The chip spins until the server keeps it.
-  async function upload(c, a) {
-    var f = new FormData();
-    f.append("file", a.file, a.name);
-    try {
-      var r = await fetch("/upload", { method: "POST", body: f, credentials: "same-origin" });
-      var j = {};
-      try { j = await r.json(); } catch (e) { j = {}; }
-      if (!r.ok || !j.ok || !j.staged) throw new Error((j && (j.error || j.detail)) || t("cb.loi_ma", { ma: r.status }));
-      a.path = j.staged; a.file = null;
-      // The server's copy shows the picture after the message is sent, and after a reload.
-      if (j.url) { if (a.url && window.URL && URL.revokeObjectURL) { try { URL.revokeObjectURL(a.url); } catch (e) { /* ignore */ } } a.url = a.kind === "image" ? j.url : ""; a.raw = j.url; }
-    } catch (e) {
-      a.err = e.message || String(e);
-    }
-    a.busy = false;
-    paintAtts(c.id);
-  }
+	function paintPick(c) {
+		var pane = paneOf(c.id);
+		if (!pane) return;
+		var discussion = stateOf(c.id);
+		var picker = pane.querySelector('.ag-pick');
+		if (!picker) return;
+		if (!discussion.pickOpen) {
+			picker.hidden = true;
+			picker.innerHTML = '';
+			return;
+		}
+		picker.hidden = false;
+		if (!picker.querySelector('.ag-pick-q')) {
+			picker.innerHTML = pickerShellHtml(discussion.agent || {});
+			var query = picker.querySelector('.ag-pick-q');
+			query.value = discussion.pickQ || '';
+			query.oninput = function () {
+				discussion.pickQ = query.value;
+				paintPickRows(c);
+			};
+			query.onkeydown = function (ev) {
+				if (ev.key === 'Escape') {
+					ev.preventDefault();
+					closePick(c);
+					return;
+				}
+				if (ev.key !== 'Enter') return;
+				ev.preventDefault();
+				var firstHit = picker.querySelector('.ag-pick-hit');
+				if (firstHit) firstHit.click();
+			};
+			picker.querySelector('.ag-pick-x').onclick = function () {
+				closePick(c);
+			};
+			setTimeout(function () {
+				try {
+					query.focus();
+				} catch (err) {
+					// not critical, carry on
+				}
+			}, 0);
+		}
+		paintPickRows(c);
+	}
 
-  function dropAtt(c, i) {
-    var s = st(c.id), a = s.atts.splice(i, 1)[0];
-    if (a && a.url && /^blob:/.test(a.url) && window.URL && URL.revokeObjectURL) { try { URL.revokeObjectURL(a.url); } catch (e) { /* ignore */ } }
-    paintAtts(c.id);
-  }
+	function pickerNotice(text) {
+		return '<div class="cb-nl-empty">' + ctx.esc(text) + '</div>';
+	}
 
-  // Every second while a turn runs: only the stage and the seconds change, the face and the dots keep moving.
-  function paintWork(id) {
-    var p = pane(id), s = st(id);
-    var w = p && p.querySelector(".ag-work");
-    if (!w || !s.busy) return;
-    var stage = w.querySelector(".ag-stage"), secs = w.querySelector(".ag-working small");
-    if (!stage || !secs) { w.outerHTML = workHtml(s); return; }
-    stage.textContent = workStage(s);
-    secs.textContent = workSecs(s);
-  }
+	function pickRowHtml(slug, extraClass, leading, name, detail) {
+		return (
+			'<div role="listitem"><button type="button" class="cb-nl-hit ag-pick-hit' +
+			extraClass +
+			'" data-slug="' +
+			ctx.esc(slug) +
+			'">' +
+			leading +
+			'<span class="cb-nl-who"><span class="cb-nl-name">' +
+			ctx.esc(name) +
+			'</span>' +
+			(detail ? '<small>' + ctx.esc(detail) + '</small>' : '') +
+			'</span></button></div>'
+		);
+	}
 
-  // ---------------------------------------------------------------- talking to the server
-  async function load(c) {
-    var s = st(c.id);
-    s.loading = true;
-    try {
-      var d = await D.api("/conversations/" + c.id + "/agent-chat");
-      s.agent = d.agent || null;
-      s.reason = d.agent ? "" : (d.reason || "no_agent");
-      s.sid = d.session_id || "";
-      s.mode = d.mode || null;
-      if (!s.busy) s.messages = d.messages || [];
-      if (d.busy && !s.busy) { s.busy = true; s.stage = "think"; s.start = Date.now(); startTick(); pollWhileBusy(c); }
-    } catch (e) {
-      s.err = e.message;
-    }
-    s.loaded = true; s.loading = false;
-    paintHead(c);
-    paintMsgs(c.id);
-    paintModes(c.id);
-    // The provider names for the model chip (one request for every discussion, kept a minute).
-    providers().then(function () { paintModes(c.id); });
-  }
+	function paintPickRows(c) {
+		var pane = paneOf(c.id);
+		var discussion = stateOf(c.id);
+		var agent = discussion.agent || {};
+		var results = pane && pane.querySelector('.ag-pick-res');
+		if (!results) return;
+		if (discussion.partnersErr) {
+			results.innerHTML = pickerNotice(discussion.partnersErr);
+			return;
+		}
+		if (!discussion.partners) {
+			results.innerHTML = pickerNotice(tr('common.loading'));
+			return;
+		}
+		var picker = window.NaotaAgentPicker;
+		var query = discussion.pickQ || '';
+		var others = partnerItems(discussion).filter(function (item) {
+			return item.value !== agent.slug;
+		});
+		var matches = picker && picker.filterItems ? picker.filterItems(others, query) : others;
+		var rows = [];
+		if (agent.picked && agent.bot_partner && !query.trim()) {
+			var undoIcon = '<span class="cb-nl-plus" aria-hidden="true">' + ctx.ic('undo-2') + '</span>';
+			rows.push(
+				pickRowHtml(
+					'',
+					' ag-pick-back',
+					undoIcon,
+					tr('ib.ag_pick_back'),
+					agent.bot_partner_name || agent.bot_partner,
+				),
+			);
+			matches = matches.filter(function (item) {
+				return item.value !== agent.bot_partner;
+			});
+		}
+		matches.forEach(function (item) {
+			rows.push(pickRowHtml(item.value, '', partnerFace(item, 36), item.name, item.desc));
+		});
+		if (rows.length === 0) {
+			var trimmed = query.trim();
+			results.innerHTML = pickerNotice(
+				trimmed ? tr('cb2.ag_none_q', { q: trimmed }) : tr('ib.ag_pick_none'),
+			);
+			return;
+		}
+		results.innerHTML = rows.join('');
+		results.querySelectorAll('.ag-pick-hit').forEach(function (button) {
+			button.onclick = function () {
+				pickPartner(c, button.getAttribute('data-slug') || '');
+			};
+		});
+	}
 
-  // A turn started before this page loaded (or in another tab): read again until it is done.
-  function pollWhileBusy(c) {
-    setTimeout(async function () {
-      var s = st(c.id);
-      try {
-        var d = await D.api("/conversations/" + c.id + "/agent-chat");
-        if (!d.busy) {
-          if (s.stopping) s.stopped = true;
-          s.busy = false; s.stopping = false; s.messages = d.messages || s.messages; s.sid = d.session_id || s.sid; stopTick(); paintMsgs(c.id); return;
-        }
-      } catch (e) { /* try again */ }
-      pollWhileBusy(c);
-    }, 4000);
-  }
+	async function openPick(c) {
+		var discussion = stateOf(c.id);
+		var agent = discussion.agent;
+		if (!agent) return;
+		discussion.pickOpen = true;
+		discussion.pickQ = '';
+		paintHead(c);
+		paintPick(c);
+		if (discussion.partners && discussion.partnersBrain === agent.brain) return;
+		discussion.partners = null;
+		discussion.partnersErr = '';
+		try {
+			var listing = await ctx.api(
+				'/agents?brain=' + encodeURIComponent(agent.brain || 'brain') + '&prompt=0',
+			);
+			discussion.partners = listing.agents || [];
+			discussion.partnersBrain = agent.brain;
+		} catch (err) {
+			discussion.partnersErr = err.message || String(err);
+		}
+		if (discussion.pickOpen) paintPickRows(c);
+	}
 
-  // `follow`: messages already on screen, sent while the previous answer ran and read by no turn (it had just ended):
-  // they go as this message, without a new bubble. `spoken`: words heard in a call, which leave what is typed in the
-  // box and the files waiting above it where they are.
-  async function send(c, text, follow, spoken) {
-    var s = st(c.id);
-    var words = String(text || "").trim();
-    if (s.reason) return;
-    if (s.busy && !follow) { steer(c, text, spoken); return; }
-    if (s.busy) return;
-    var atts = [];
-    if (!follow && !spoken) {
-      if (s.atts.some(function (a) { return a.busy; })) { D.toast(t("ib.ag_att_wait")); return; }
-      // A file that failed to upload is never dropped silently: remove it first (the main chat's rule).
-      if (s.atts.some(function (a) { return a.err; })) { D.toast(t("ib.ag_att_failed")); return; }
-      atts = s.atts.filter(function (a) { return a.path; });
-    }
-    if (!words && !atts.length) return;
-    s.err = ""; s.stopped = false; s.stopping = false;
-    if (follow) follow.forEach(function (m) { m.steer.state = "turn"; });
-    else {
-      s.messages.push({ role: "user", text: words, ts: Date.now() / 1000,
-        files: atts.map(function (a) { return { name: a.name, kind: a.kind, url: a.raw || "" }; }) });
-      if (!spoken) {
-        s.typed = ""; s.atts = [];
-        var p = pane(c.id), ta = p && p.querySelector(".ib-cin textarea");
-        if (ta) { ta.value = ""; growTyping(ta); }
-      }
-    }
-    s.busy = true; s.stage = "read"; s.start = Date.now();
-    paintCall();
-    paintAtts(c.id);
-    startTick();
-    paintMsgs(c.id);
-    var res = { status: 0, body: {} };
-    try {
-      var r = await fetch("/conversations/" + c.id + "/agent-chat", { method: "POST", body: D.fd({ text: words, stream: "1",
-        files: atts.length ? JSON.stringify(atts.map(function (a) { return a.path; })) : null }) });
-      res = await D.readStream(r, function (ev) {
-        if (ev.type === "stage" && ev.stage) { s.stage = String(ev.stage); paintWork(c.id); return; }
-        if (ev.type === "steer_read" || ev.type === "steer_turn") {
-          steerState(s, ev.ids, ev.type === "steer_read" ? "read" : "turn");
-          if (ev.type === "steer_turn") { s.stage = "read"; s.start = Date.now(); }
-          paintMsgs(c.id);
-          return;
-        }
-        // An answer before the last: the server goes on with what was sent meanwhile, the agent is still at work.
-        if (ev.type === "answer" && ev.body && ev.body.message) { placeAnswer(s, ev.body.message); paintMsgs(c.id); }
-      });
-    } catch (e) { res = { status: 0, body: { error: e.message } }; }
-    s.busy = false;
-    stopTick();
-    var b = res.body || {};
-    steerState(s, b.dropped, "dropped");
-    // What the last turn was running for: answered, stopped, or (an error, said below the list) nothing more to say.
-    s.messages.forEach(function (m) {
-      if (m.steer && m.steer.state === "turn") m.steer.state = b.ok ? "read" : b.code === "stopped" ? "dropped" : "";
-    });
-    if (res.status === 200 && b.ok && b.message) {
-      placeAnswer(s, b.message);
-      if (b.session_id && !s.sid) { s.sid = b.session_id; paintHead(c); }
-    } else if (b.code === "stopped") {
-      s.stopped = true;
-      if (b.session_id && !s.sid) { s.sid = b.session_id; paintHead(c); }
-    } else {
-      s.err = b.error || t(res.lost ? "ib.aiw_lost" : "cb.loi_ma", { ma: res.status });
-      callAnswer(c.id, null, s.err);
-    }
-    s.stopping = false;
-    paintCall();
-    // What was sent in the moment the answer ended reached no turn: it goes now, unless the owner stopped.
-    var later = s.later.splice(0);
-    if (later.length && b.code === "stopped") later.forEach(function (m) { m.steer.state = "dropped"; });
-    paintMsgs(c.id);
-    if (later.length && b.code !== "stopped") {
-      send(c, later.map(function (m) { return m.steer.body; }).join("\n\n"), later);
-    }
-  }
+	function closePick(c) {
+		var discussion = stateOf(c.id);
+		discussion.pickOpen = false;
+		discussion.pickQ = '';
+		paintPick(c);
+		paintHead(c);
+	}
 
-  // A message sent while the agent answers: shown at once with its status, then held for the running turn.
-  async function steer(c, text, spoken) {
-    var s = st(c.id);
-    if (s.stopping) return;
-    if (!spoken && s.atts.some(function (a) { return a.busy; })) { D.toast(t("ib.ag_att_wait")); return; }
-    if (!spoken && s.atts.some(function (a) { return a.err; })) { D.toast(t("ib.ag_att_failed")); return; }
-    var atts = spoken ? [] : s.atts.filter(function (a) { return a.path; });
-    var words = String(text || "").trim();
-    if (!words && !atts.length) return;
-    // Files go along as their paths, the way the main chat sends more while it works.
-    var body = words + (atts.length ? (words ? "\n\n" : "") + atts.map(function (a) { return "\uD83D\uDCCE " + a.path; }).join("\n") : "");
-    var m = { role: "user", text: words, ts: Date.now() / 1000, steer: { state: "sent", body: body },
-      files: atts.map(function (a) { return { name: a.name, kind: a.kind, url: a.raw || "" }; }) };
-    s.messages.push(m);
-    if (!spoken) {
-      s.typed = ""; s.atts = [];
-      var p = pane(c.id), ta = p && p.querySelector(".ib-cin textarea");
-      if (ta) { ta.value = ""; growTyping(ta); }
-      paintAtts(c.id);
-    }
-    paintMsgs(c.id);
-    var d = {}, status = 0;
-    try {
-      var r = await fetch("/conversations/" + c.id + "/agent-chat/steer", { method: "POST", body: D.fd({ text: body }) });
-      status = r.status;
-      try { d = await r.json(); } catch (e) { d = {}; }
-    } catch (e) { d = { error: e.message }; }
-    if (d.ok) {
-      m.steer.id = d.id;
-      if (m.steer.state === "sent") m.steer.state = d.mode === "live" ? "live" : "after";
-    } else if (d.code === "idle" && s.busy) {
-      // The answer was just ending: this goes as the next message once it is in.
-      m.steer.state = "after";
-      s.later.push(m);
-    } else if (d.code === "idle") {
-      m.steer.state = "turn";
-      send(c, body, [m]);
-      return;
-    } else {
-      m.steer.state = "failed";
-      m.steer.err = d.error || t("cb.loi_ma", { ma: status });
-    }
-    paintMsgs(c.id);
-  }
+	// Server answer shared by load and the partner switch: who answers and the discussion so far.
+	function takeAgent(discussion, answer) {
+		discussion.agent = answer.agent || null;
+		discussion.reason = answer.agent ? '' : answer.reason || 'no_agent';
+		discussion.sid = answer.session_id || '';
+	}
 
-  function steerState(s, ids, state) {
-    if (!ids || !ids.length) return;
-    s.messages.forEach(function (m) {
-      if (m.steer && m.steer.id != null && ids.indexOf(m.steer.id) >= 0) m.steer.state = state;
-    });
-  }
+	async function pickPartner(c, slug) {
+		var discussion = stateOf(c.id);
+		if (discussion.picking) return;
+		if (discussion.busy) {
+			ctx.toast(tr('ib.ag_pick_busy'));
+			return;
+		}
+		discussion.picking = true;
+		var answer;
+		try {
+			answer = await ctx.api('/conversations/' + c.id + '/partner', {
+				method: 'POST',
+				body: ctx.fd({ slug: slug }),
+			});
+		} catch (err) {
+			discussion.picking = false;
+			ctx.toast(tr('ib.ag_pick_fail') + ' ' + (err.message || ''));
+			return;
+		}
+		discussion.picking = false;
+		// The answer describes the panel as it now stands: the new partner and its own discussion
+		// about this customer.
+		takeAgent(discussion, answer);
+		discussion.messages = answer.messages || [];
+		closePick(c);
+		paintMsgs(c.id);
+		if (discussion.agent) {
+			var doneKey = slug ? 'ib.ag_pick_done' : 'ib.ag_pick_back_done';
+			ctx.toast(tr(doneKey, { name: discussion.agent.name }));
+		}
+	}
 
-  // An answer goes after what its turn read, and before what the owner sent that it has not read yet (those wait for
-  // the next turn), so the discussion reads in the order things happened, as a reload shows it.
-  function placeAnswer(s, msg) {
-    callAnswer(s.id, msg);
-    var at = s.messages.length;
-    for (var i = s.messages.length - 1; i >= 0; i--) {
-      var m = s.messages[i];
-      if (!m.steer || ["sent", "live", "after"].indexOf(m.steer.state) < 0) break;
-      at = i;
-    }
-    s.messages.splice(at, 0, msg);
-  }
+	// ---------------------------------------------------------------- message parts
+	function cardAttrs(kind, messageIndex, partIndex) {
+		return (
+			'<div class="ag-card ' +
+			kind +
+			'" data-mi="' +
+			messageIndex +
+			'" data-pi="' +
+			partIndex +
+			'">'
+		);
+	}
 
-  // Stop: the server cancels the turn and kills its engine; the stream of send() then ends with "stopped". A turn
-  // started in another tab (pollWhileBusy) stops the same way, its poll sees it end.
-  async function stop(c) {
-    var s = st(c.id);
-    if (!s.busy || s.stopping) return;
-    s.stopping = true;
-    paintSend(c.id);
-    var d = null;
-    try {
-      d = await D.api("/conversations/" + c.id + "/agent-chat/stop", { method: "POST" });
-    } catch (e) {
-      s.stopping = false;
-      paintSend(c.id);
-      D.toast(t("ib.ag_err", { err: e.message }));
-      return;
-    }
-    // Nothing was running any more (the answer was arriving): the stream brings it, nothing to undo.
-    if (d && !d.stopped) { s.stopping = false; paintSend(c.id); }
-  }
+	// A message meant for the customer. It is edited inside the card and sent from it, without a
+	// detour through the reply box. Once sent the card stays, faded, showing what went out.
+	function replyCardHtml(part, partIndex, messageIndex, c) {
+		var discussion = stateOf(c.id);
+		var key = part.key || '';
+		// On a comment thread Send answers publicly under the comment, and the card says so.
+		var isPublic = !!(ctx.isPublic && ctx.isPublic(c));
+		var head =
+			'<div class="ag-card-h">' +
+			ctx.ic('reply') +
+			'<span>' +
+			ctx.esc(tr('ib.ag_reply_h')) +
+			'</span></div>';
+		if (part.state === 'sent') {
+			var when = part.sent_at ? ' · ' + ctx.esc(ctx.time(part.sent_at)) : '';
+			return (
+				cardAttrs('ag-reply sent', messageIndex, partIndex) +
+				head +
+				'<p class="ag-q">' +
+				ctx.esc(part.sent_text || part.text) +
+				'</p><div class="ag-sent">' +
+				ctx.ic('circle-check') +
+				'<span>' +
+				ctx.esc(tr(isPublic ? 'ib.ag_sent_pub' : 'ib.ag_sent')) +
+				when +
+				'</span></div></div>'
+			);
+		}
+		var hasEdit = key && discussion.edits && discussion.edits[key] != null;
+		var wording = hasEdit ? discussion.edits[key] : part.text;
+		var sendingNow = !!(key && discussion.sending === key);
+		var sendLabel = sendingNow ? 'ib.ag_sending' : isPublic ? 'ib.ag_send_pub' : 'ib.ag_send';
+		return (
+			cardAttrs('ag-reply', messageIndex, partIndex) +
+			head +
+			'<textarea class="ag-q ag-edit" rows="2" aria-label="' +
+			ctx.esc(tr('ib.ag_edit')) +
+			'"' +
+			(sendingNow ? ' disabled' : '') +
+			'>' +
+			ctx.esc(wording) +
+			'</textarea><div class="ag-acts"><button type="button" class="s-btn ag-sendc"' +
+			(sendingNow || !key ? ' disabled' : '') +
+			'>' +
+			(sendingNow ? ctx.ic('loader', { cls: 'ic-spin' }) : ctx.ic('send')) +
+			'<span>' +
+			ctx.esc(tr(sendLabel)) +
+			'</span></button><button type="button" class="s-btn-ghost ag-copy">' +
+			ctx.ic('copy') +
+			'<span>' +
+			ctx.esc(tr('ib.ag_copy')) +
+			'</span></button></div></div>'
+		);
+	}
 
-  // A reply card's Send: the words in the card go to the customer through the inbox's own Send; every card of the same
-  // proposal turns into its sent form. A refusal (already sent elsewhere) reloads the discussion to show the truth.
-  async function sendCard(c, mi, pi, text) {
-    var s = st(c.id), part = ((s.messages[mi] || {}).parts || [])[pi];
-    var words = String(text || "").trim();
-    if (!part || !part.key || !words || s.sending) return;
-    s.sending = part.key;
-    paintMsgs(c.id);
-    var d;
-    try {
-      d = await D.api("/conversations/" + c.id + "/agent-chat/send", { method: "POST", body: D.fd({ text: words, key: part.key }) });
-    } catch (e) {
-      s.sending = "";
-      paintMsgs(c.id);
-      D.toast(t("ib.ag_err", { err: e.message }));
-      load(c);
-      return;
-    }
-    s.sending = "";
-    s.messages.forEach(function (x) {
-      (x.parts || []).forEach(function (q) {
-        if (q.type === "reply" && q.key === d.key) { q.state = "sent"; q.sent_text = d.sent_text; q.sent_at = d.sent_at; }
-      });
-    });
-    delete s.edits[d.key];
-    paintMsgs(c.id);
-    var pub = !!(D.isPublic && D.isPublic(D.conv(c.id) || c));
-    if (!pub && d.bot_on_duty) {
-      // The bot keeps answering this chat; one tap pauses it when the owner wants to carry on by hand.
-      D.toast(t("ib.ag_sent_on_duty"), function () { pauseBot(c); }, t("ib.ag_pause_bot"));
-    } else {
-      D.toast(t(pub ? "ib.ag_sent_pub" : d.tiep_quan ? "ib.ag_sent_took" : "ib.ag_sent"));
-    }
-    if (D.onSent) D.onSent(c);
-  }
+	function undoLink() {
+		return (
+			'<button type="button" class="ag-link ag-undo">' + ctx.esc(tr('ib.ag_undo')) + '</button>'
+		);
+	}
 
-  async function pauseBot(c) {
-    try {
-      await D.api("/conversations/" + c.id + "/mode", { method: "POST", body: D.fd({ mode: "human" }) });
-    } catch (e) {
-      D.toast(t("ib.ag_err", { err: e.message }));
-      return;
-    }
-    D.toast(t("ib.ag_bot_paused"));
-    if (D.onSent) D.onSent(c);
-  }
+	function scopeOption(groupName, value, titleKey, detailKey, checked) {
+		return (
+			'<label><input type="radio" name="' +
+			groupName +
+			'" value="' +
+			value +
+			'"' +
+			(checked ? ' checked' : '') +
+			'><span><b>' +
+			ctx.esc(tr(titleKey)) +
+			'</b><small>' +
+			ctx.esc(tr(detailKey)) +
+			'</small></span></label>'
+		);
+	}
 
-  async function ruleAct(c, mi, pi, action, where) {
-    var s = st(c.id), m = s.messages[mi], part = m && m.parts && m.parts[pi];
-    if (!part) return;
-    var d;
-    try {
-      d = await D.api("/conversations/" + c.id + "/agent-chat/rule",
-        { method: "POST", body: D.fd({ text: part.text, action: action, where: where || "all" }) });
-    } catch (e) { D.toast(t("ib.ag_err", { err: e.message })); return; }
-    // The same rule may stand in several answers: every card of it follows.
-    s.messages.forEach(function (x) {
-      (x.parts || []).forEach(function (q) { if (q.type === "rule" && q.key === d.key) { q.state = d.state; q.where = d.where; } });
-    });
-    paintMsgs(c.id);
-    if (action === "save") D.toast(t(d.where === "one" ? "ib.ag_saved_one" : "ib.ag_saved_all", { name: (s.agent || {}).name || "Agent" }));
-    if (where === "one" || action === "undo") D.onProfile(c);
-  }
+	function ruleCardHtml(part, partIndex, messageIndex, c) {
+		var groupName = 'ag-sc-' + c.id + '-' + messageIndex + '-' + partIndex;
+		var footer;
+		if (part.state === 'saved') {
+			var savedText =
+				part.where === 'one'
+					? tr('ib.ag_saved_one')
+					: tr('ib.ag_saved_all', { name: (stateOf(c.id).agent || {}).name || 'Agent' });
+			footer =
+				'<div class="ag-saved">' +
+				ctx.ic('circle-check') +
+				'<span>' +
+				ctx.esc(savedText) +
+				'</span>' +
+				undoLink() +
+				'</div>';
+		} else if (part.state === 'dropped') {
+			footer =
+				'<div class="ag-saved off"><span>' +
+				ctx.esc(tr('ib.ag_dropped')) +
+				'</span>' +
+				undoLink() +
+				'</div>';
+		} else {
+			footer =
+				'<fieldset class="ag-scope"><legend>' +
+				ctx.esc(tr('ib.ag_scope')) +
+				'</legend>' +
+				scopeOption(groupName, 'all', 'ib.ag_all', 'ib.ag_all_d', true) +
+				scopeOption(groupName, 'one', 'ib.ag_one', 'ib.ag_one_d', false) +
+				'</fieldset><div class="ag-acts"><button type="button" class="s-btn ag-save">' +
+				ctx.ic('check') +
+				'<span>' +
+				ctx.esc(tr('ib.ag_save')) +
+				'</span></button><button type="button" class="s-btn-ghost ag-drop"><span>' +
+				ctx.esc(tr('ib.ag_drop')) +
+				'</span></button></div>';
+		}
+		return (
+			cardAttrs('ag-rule', messageIndex, partIndex) +
+			'<div class="ag-card-h">' +
+			ctx.ic('lightbulb') +
+			'<span>' +
+			ctx.esc(tr('ib.ag_rule_h')) +
+			'</span></div><p class="ag-q">' +
+			ctx.esc(part.text) +
+			'</p>' +
+			footer +
+			'</div>'
+		);
+	}
 
-  function openPartners(slug, sid) {
-    var go = function () {
-      if (window.NaotaWorkspace && window.NaotaWorkspace.openCommand) { window.NaotaWorkspace.openCommand("agent", slug, sid); return true; }
-      return false;
-    };
-    if (go()) return;
-    if (window.NaotaNapCham) window.NaotaNapCham.goi("congviec", go);
-  }
+	function textPartHtml(part) {
+		var source = part.text || '';
+		var html;
+		try {
+			html = window.mdToHtml ? window.mdToHtml(source, '') : ctx.esc(source);
+		} catch (err) {
+			html = ctx.esc(source);
+		}
+		return '<div class="ag-text">' + html + '</div>';
+	}
 
-  async function copy(text) {
-    try { await navigator.clipboard.writeText(text); D.toast(t("ib.ag_copied")); } catch (e) {
-      if (D.copyText && await D.copyText(text)) D.toast(t("ib.ag_copied"));
-    }
-  }
+	function partHtml(part, partIndex, messageIndex, c) {
+		if (part.type === 'reply') return replyCardHtml(part, partIndex, messageIndex, c);
+		if (part.type === 'rule') return ruleCardHtml(part, partIndex, messageIndex, c);
+		return textPartHtml(part);
+	}
 
-  // ---------------------------------------------------------------- the composer
-  function grow(ta) { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 200) + "px"; }
-  // The composer while typing (typing lagged): where the browser can, the box grows in CSS (`field-sizing`,
-  // inbox-v5.css) and nothing is measured per key. Elsewhere the height is read once per frame, and the box is only
-  // collapsed to measure again when the text got shorter: that collapse made every keystroke lay the page out twice.
-  var FIELD_SIZING = !!(window.CSS && CSS.supports && CSS.supports("field-sizing", "content"));
-  function growTyping(ta) {
-    if (FIELD_SIZING || ta._growing) return;
-    ta._growing = (window.requestAnimationFrame || setTimeout)(function () {
-      ta._growing = 0;
-      var len = ta.value.length, shorter = len < (ta._grownLen || 0);
-      ta._grownLen = len;
-      if (shorter) { grow(ta); return; }
-      if (ta.scrollHeight > ta.clientHeight && ta.clientHeight < 200) ta.style.height = Math.min(ta.scrollHeight, 200) + "px";
-    });
-  }
+	function stampHtml(ts) {
+		return ts ? '<time>' + ctx.esc(ctx.time(ts)) + '</time>' : '';
+	}
 
-  function wire(box, c) {
-    var s = st(c.id);
-    var ta = box.querySelector(".ib-cin textarea");
-    ta.value = s.typed || "";
-    if (ta.value && !FIELD_SIZING) grow(ta);
-    var A = window.NaotaActs, composing = A ? A.trackComposition(ta) : function () { return false; };
-    ta.onkeydown = function (e) {
-      var go = A ? A.enterSends(e, composing()) : e.key === "Enter" && !e.shiftKey && !e.isComposing;
-      if (go) { e.preventDefault(); send(c, ta.value); }
-    };
-    ta.oninput = function () { s.typed = ta.value; growTyping(ta); if (s.busy) paintSend(c.id); };
-    // Typing on a phone: with the keyboard up the panel keeps only the agent's name, the messages and this
-    // box (inbox-v5.css `.is-typing`). The flag leaves a moment after the focus does, so the rows that come back never
-    // move Send from under the finger that is tapping it.
-    ta.addEventListener("focus", function () { clearTimeout(box._typingOff); box.classList.add("is-typing"); });
-    ta.addEventListener("blur", function () {
-      clearTimeout(box._typingOff);
-      box._typingOff = setTimeout(function () { box.classList.remove("is-typing"); }, 300);
-    });
-    // A picture pasted into the box joins the files, as in the main chat; pasted text stays plain text.
-    ta.onpaste = function (e) {
-      var items = (e.clipboardData && e.clipboardData.files) || [];
-      if (!items.length) return;
-      e.preventDefault();
-      addFiles(c, items);
-    };
-    box.querySelector(".ag-send").onclick = function () {
-      if (st(c.id).busy && !hasDraft(c.id)) stop(c); else send(c, ta.value);
-    };
-    var plus = box.querySelector(".ag-plus"), plusIn = box.querySelector(".ag-plus-in");
-    plus.onclick = function () { plusIn.value = ""; plusIn.click(); };
-    plusIn.onchange = function () { addFiles(c, Array.prototype.slice.call(plusIn.files || [])); plusIn.value = ""; };
-    box.querySelector(".ag-files").onclick = function (e) {
-      var x = e.target && e.target.closest && e.target.closest(".ib-file-x");
-      if (x) dropAtt(c, Number(x.getAttribute("data-i")) || 0);
-    };
-    box.querySelector(".ag-mic").onclick = function () { mic(c, ta, box.querySelector(".ag-mic")); };
-    box.querySelector(".ag-mmodel").onclick = function () { openModel(c); };
-    box.querySelector(".ag-meff").onclick = function () { openEffort(c); };
-    box.querySelector(".ag-call").onclick = function () { if (CALL && CALL.id === c.id) callEnd(); else callStart(c); };
-    box.querySelectorAll(".ag-qc").forEach(function (b) {
-      b.onclick = function () {
-        var q = QUICK[Number(b.getAttribute("data-q")) || 0];
-        if (q[2]) {
-          ta.value = t(q[2]); s.typed = ta.value; growTyping(ta); ta.focus();
-          try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) { /* ignore */ }
-          return;
-        }
-        send(c, t(q[1]));
-      };
-    });
-    var msgs = box.querySelector(".ag-msgs");
-    // The list follows the newest message when it gets shorter: the keyboard coming up, the box growing a
-    // line. Read at the end means stay at the end; a list scrolled up to read stays where it is, and so does a reply
-    // card being edited (the focusin handler below brings that card into view itself).
-    msgs._atEnd = true;
-    msgs.addEventListener("scroll", function () {
-      msgs._atEnd = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 80;
-    }, { passive: true });
-    if (window.ResizeObserver) {
-      new ResizeObserver(function () {
-        var a = document.activeElement;
-        if (!msgs._atEnd || (a && a.classList && a.classList.contains("ag-edit") && msgs.contains(a))) return;
-        msgs.scrollTop = msgs.scrollHeight;
-      }).observe(msgs);
-    }
-    // Once the phone keyboard is up, bring the edited draft's buttons into view (Send, Copy).
-    msgs.addEventListener("focusin", function (e) {
-      var ed = e.target;
-      if (!ed || !ed.classList || !ed.classList.contains("ag-edit")) return;
-      setTimeout(function () {
-        var card = ed.closest && ed.closest(".ag-card");
-        var acts = card && card.querySelector(".ag-sendc, .ag-copy");
-        try { (acts || ed).scrollIntoView({ block: "nearest" }); } catch (err) { /* old browser */ }
-      }, 350);
-    });
-    // What the owner types in a reply card is kept per card, so a redraw (a new answer, a reload) never loses it.
-    msgs.oninput = function (e) {
-      var ed = e.target;
-      if (!ed || !ed.classList || !ed.classList.contains("ag-edit")) return;
-      var card = ed.closest(".ag-card");
-      var part = card && ((st(c.id).messages[Number(card.getAttribute("data-mi"))] || {}).parts || [])[Number(card.getAttribute("data-pi"))];
-      if (part && part.key) st(c.id).edits[part.key] = ed.value;
-      grow(ed);
-    };
-    msgs.onclick = function (e) {
-      var b = e.target && e.target.closest && e.target.closest("button");
-      var card = b && b.closest(".ag-card");
-      if (!card) return;
-      var mi = Number(card.getAttribute("data-mi")), pi = Number(card.getAttribute("data-pi"));
-      var part = ((st(c.id).messages[mi] || {}).parts || [])[pi];
-      if (!part) return;
-      var ed = card.querySelector(".ag-edit");
-      var words = ed ? ed.value : part.text;
-      if (b.classList.contains("ag-sendc")) sendCard(c, mi, pi, words);
-      else if (b.classList.contains("ag-copy")) copy(words);
-      else if (b.classList.contains("ag-save")) {
-        var pick = card.querySelector("input[type=radio]:checked");
-        ruleAct(c, mi, pi, "save", pick ? pick.value : "all");
-      } else if (b.classList.contains("ag-drop")) ruleAct(c, mi, pi, "drop");
-      else if (b.classList.contains("ag-undo")) ruleAct(c, mi, pi, "undo");
-    };
-  }
+	function ownerMessageHtml(message) {
+		var steer = message.steer;
+		var noteKey = steer && STEER_NOTES[steer.state];
+		return (
+			'<div class="ag-m me' +
+			(steer ? ' is-steer' : '') +
+			'">' +
+			filesSentHtml(message.files) +
+			(message.text ? '<div class="ag-bub">' + ctx.esc(message.text) + '</div>' : '') +
+			stampHtml(message.ts) +
+			(noteKey
+				? '<div class="ag-steer-note">' + ctx.esc(tr(noteKey, { err: steer.err || '' })) + '</div>'
+				: '') +
+			'</div>'
+		);
+	}
 
-  // ---------------------------------------------------------------- a call with the agent
-  // A call button to talk live. Hands-free, as the main chat's basic call: the panel
-  // listens (voice.js, the owner's language, voice and ear from the main chat's settings), a finished sentence is sent
-  // as a message, the answer is read aloud, then it listens again. While the agent works it keeps listening, and what
-  // is said then reaches the work in progress (send more). One call at a time, and never beside the main chat's call:
-  // starting one ends the other. Leaving the chat, or the panel, hangs up.
-  var CALL = null;           // {id, v, state: "listening" | "thinking" | "speaking", muted, start, heard, timer}
-  function callConv(id) { return (D && D.conv && D.conv(id)) || { id: id }; }
-  // The main chat's call shows on its mic button (composer-dictate.js reads it the same way). app.js is left alone: it
-  // loads when the app opens, and that code may only shrink (test_startup_bundle_single_page.js).
-  function mainCallBtn() {
-    var b = document.getElementById("voiceBtn");
-    return b && (b.classList.contains("handsfree") || b.classList.contains("in-call")) ? b : null;
-  }
+	function msgHtml(message, messageIndex, c) {
+		if (message.role === 'user') return ownerMessageHtml(message);
+		var agent = stateOf(c.id).agent || {};
+		var parts =
+			message.parts && message.parts.length
+				? message.parts
+				: [{ type: 'text', text: message.text || '' }];
+		var body = parts
+			.map(function (part, partIndex) {
+				return partHtml(part, partIndex, messageIndex, c);
+			})
+			.join('');
+		return (
+			'<div class="ag-m ag"><div class="ag-who">' +
+			agentFace(c.id, 24) +
+			'<b>' +
+			ctx.esc(agent.name || 'Agent') +
+			'</b>' +
+			stampHtml(message.ts) +
+			'</div><div class="ag-body">' +
+			body +
+			'</div></div>'
+		);
+	}
 
-  function callStart(c) {
-    var s = st(c.id);
-    if (s.reason) return;
-    if (CALL) callEnd();
-    closeModes();
-    if (typeof window.NaotaVoice !== "function" && typeof NaotaVoice !== "function") { D.toast(t("ib.ag_call_unsupported")); return; }
-    var Voice = window.NaotaVoice || NaotaVoice;
-    // One mic at a time: a call in the main chat hangs up first, as a tap on its mic button does. This call hears and
-    // speaks with the owner's own voice settings, read off the main chat's voice (app.js NaotaVoiceMode.voice).
-    var main = mainCallBtn(), set = {};
-    if (main) { try { main.click(); } catch (e) { /* ignore */ } }
-    try { set = (window.NaotaVoiceMode && window.NaotaVoiceMode.voice) || {}; } catch (e) { set = {}; }
-    if (dict) { try { dict.cancel(); } catch (e) { /* ignore */ } }
-    var me = { id: c.id, state: "listening", muted: false, start: Date.now(), heard: "" };
-    var v = new Voice({
-      lang: set.lang || "vi-VN",
-      onInterim: function (text) { if (CALL !== me) return; me.heard = String(text || ""); paintHeard(); },
-      onTranscript: function (text) {
-        if (CALL !== me) return;
-        var words = String(text || "").trim();
-        me.heard = ""; paintHeard();
-        if (!words) return;
-        if (!st(me.id).busy) me.state = "thinking";
-        paintCall();
-        send(callConv(me.id), words, null, true);
-      },
-      onEnd: function () { if (CALL === me) listenSoon(me); },
-      onError: function (err) {
-        if (CALL !== me) return;
-        if (v.micHong && v.micHong()) { D.toast(t("ib.ag_call_mic")); callEnd(); return; }
-        listenSoon(me, 600);
-      },
-      onSpeakStart: function () { if (CALL === me) { me.state = "speaking"; paintCall(); } },
-      onSpeakEnd: function () {
-        if (CALL !== me) return;
-        me.state = st(me.id).busy ? "thinking" : "listening";
-        paintCall();
-        listenSoon(me, 250);
-      }
-    });
-    if (!v.isSupported() || !v.recognition) { D.toast(t("ib.ag_call_unsupported")); return; }
-    try {
-      if (set.ttsVoice) v.setVoice(set.ttsVoice);
-      if (set.ttsRate) v.setRate(set.ttsRate);
-      v.setRecognitionLang(set.langAuto ? "auto" : (set.lang || "vi-VN"));
-      // The ear of the agent's own model hears, as a call in that partner's chat does (voice.js sttSession).
-      v.sttUpload = !!set.sttUpload;
-      v.sttSession = function () { return st(me.id).sid || ""; };
-    } catch (e) { /* the defaults */ }
-    v.ttsEnabled = true;
-    me.v = v;
-    CALL = me;
-    // Keep the screen awake: a phone that locks cuts the mic (the main chat's call does the same).
-    try { if (window.NaotaScreenAwake) window.NaotaScreenAwake.hold(); } catch (e) { /* ignore */ }
-    me.timer = setInterval(function () {
-      if (CALL !== me) return;
-      // The panel or the chat was left (two ticks in a row, so a redraw of the panel never hangs up).
-      me.gone = pane(me.id) ? 0 : (me.gone || 0) + 1;
-      if (me.gone >= 2) { callEnd(); return; }
-      paintClock();
-    }, 1000);
-    paintCall();
-    v.startListening(false);        // inside the tap: an iPhone lets the mic and the speaker start only here
-  }
+	// Files on a message the owner sent: pictures as thumbnails opening full size, the rest as chips.
+	function filesSentHtml(files) {
+		if (!files || !files.length) return '';
+		var items = files.map(function (file) {
+			var url = String(file.url || '');
+			var name = ctx.esc(file.name);
+			if (file.kind === 'image' && url) {
+				return (
+					'<a class="ag-mimg" href="' +
+					ctx.esc(url) +
+					'" target="_blank" rel="noopener" title="' +
+					name +
+					'"><img src="' +
+					ctx.esc(url) +
+					'" alt="' +
+					name +
+					'" loading="lazy"></a>'
+				);
+			}
+			return (
+				'<span class="ag-mfile" title="' +
+				name +
+				'">' +
+				ctx.ic('paperclip') +
+				'<span>' +
+				name +
+				'</span></span>'
+			);
+		});
+		return '<div class="ag-mfiles">' + items.join('') + '</div>';
+	}
 
-  // Listen again unless something else holds the turn: the agent speaking, the mic muted, a run still open.
-  function listenSoon(me, ms) {
-    setTimeout(function () {
-      if (CALL !== me || me.muted || me.state === "speaking") return;
-      var v = me.v;
-      if (v.isSpeaking && v.isSpeaking()) return;
-      if (!v.isListening) v.startListening(true, true);
-    }, ms || 300);
-  }
+	function workStage(discussion) {
+		return tr(STAGE_LABELS[discussion.stage] || 'ib.aiw_read');
+	}
 
-  function callEnd() {
-    var me = CALL;
-    if (!me) return;
-    CALL = null;
-    clearInterval(me.timer);
-    try { me.v.handsFree = false; me.v.cancelListening(); me.v.stopSpeaking(); } catch (e) { /* ignore */ }
-    try { if (window.NaotaScreenAwake) window.NaotaScreenAwake.release(); } catch (e) { /* ignore */ }
-    paintCall(me.id);
-  }
+	function workSecs(discussion) {
+		var startedAt = discussion.start || Date.now();
+		var seconds = Math.floor((Date.now() - startedAt) / 1000);
+		return tr('ib.aiw_secs', { n: Math.max(0, seconds) });
+	}
 
-  // "Interrupt": the agent stops reading and the panel listens at once.
-  function callCut() {
-    var me = CALL;
-    if (!me) return;
-    try { me.v.stopSpeaking(); } catch (e) { /* ignore */ }
-    me.state = st(me.id).busy ? "thinking" : "listening";
-    paintCall();
-    listenSoon(me, 50);
-  }
+	function workHtml(discussion) {
+		return (
+			'<div class="ag-m ag ag-work"><div class="ag-who">' +
+			agentFace(discussion.id, 24) +
+			'<b>' +
+			ctx.esc(agentName(discussion)) +
+			'</b></div><div class="ag-body ag-working"><span class="ag-dots"><i></i><i></i><i></i></span>' +
+			'<span class="ag-stage">' +
+			ctx.esc(workStage(discussion)) +
+			'</span><small>' +
+			ctx.esc(workSecs(discussion)) +
+			'</small></div></div>'
+		);
+	}
 
-  function callMute(want) {
-    var me = CALL;
-    if (!me) return;
-    me.muted = !!want;
-    me.v.muted = me.muted;
-    if (me.muted) { try { me.v.cancelListening(); } catch (e) { /* ignore */ } me.heard = ""; }
-    else listenSoon(me, 50);
-    paintCall();
-  }
+	function listBodyHtml(discussion, c) {
+		if (!discussion.loaded)
+			return '<div class="ag-empty">' + ctx.esc(tr('common.loading')) + '</div>';
+		if (discussion.reason) {
+			var reasonKey = discussion.reason === 'no_bot' ? 'ib.ag_no_bot' : 'ib.ag_no_agent';
+			return (
+				'<div class="ag-empty">' + ctx.esc(tr(reasonKey, { bot: c.bot_name || '' })) + '</div>'
+			);
+		}
+		if (!discussion.messages.length && !discussion.busy) {
+			return (
+				'<div class="ag-empty">' +
+				ctx.ic('messages-square') +
+				'<span>' +
+				ctx.esc(tr('ib.ag_empty')) +
+				'</span></div>'
+			);
+		}
+		return discussion.messages
+			.map(function (message, index) {
+				return msgHtml(message, index, c);
+			})
+			.join('');
+	}
 
-  // What the agent answered, read aloud while a call is on: its words, then each message it proposes for the customer
-  // and each rule, said as such. `err`: the turn failed, which is said too, so the owner is not left waiting.
-  function callAnswer(id, msg, err) {
-    var me = CALL;
-    if (!me || me.id !== id) return;
-    var say = err ? t("ib.ag_call_err", { err: err }) : spokenOf(msg);
-    if (!say) { me.state = st(id).busy ? "thinking" : "listening"; paintCall(); return; }
-    try { me.v.cancelListening(); } catch (e) { /* ignore */ }
-    me.heard = "";
-    me.state = "speaking";
-    paintCall();
-    me.v.enqueueSpeak(say, { force: true });
-  }
-  function spokenOf(msg) {
-    if (!msg) return "";
-    var parts = msg.parts && msg.parts.length ? msg.parts : [{ type: "text", text: msg.text }];
-    return parts.map(function (p) {
-      var words = String(p.text || "").trim();
-      if (!words) return "";
-      if (p.type === "reply") return t("ib.ag_call_reply") + " " + words;
-      if (p.type === "rule") return t("ib.ag_call_rule") + " " + words;
-      return words;
-    }).filter(Boolean).join("\n\n");
-  }
+	function isCardEditor(node) {
+		return !!(node && node.classList && node.classList.contains('ag-edit'));
+	}
 
-  function callClock(me) {
-    var sec = Math.max(0, Math.floor((Date.now() - me.start) / 1000)), m = Math.floor(sec / 60), x = sec % 60;
-    return (m < 10 ? "0" : "") + m + ":" + (x < 10 ? "0" : "") + x;
-  }
-  function paintClock() {
-    var me = CALL, p = me && pane(me.id), el = p && p.querySelector(".ag-callbar .call-clock");
-    if (el) el.textContent = callClock(me);
-  }
-  function paintHeard() {
-    var me = CALL, p = me && pane(me.id), el = p && p.querySelector(".ag-call-heard");
-    if (!el) return;
-    el.hidden = !me.heard;
-    el.textContent = me.heard;
-  }
-  // The call bar of the pane in front (`id`: a pane whose call just ended, to clear it).
-  function paintCall(id) {
-    var me = CALL, h = el();
-    if (!h) return;
-    h.querySelectorAll(".ag-pane").forEach(function (p) {
-      var on = !!me && String(me.id) === p.getAttribute("data-conv");
-      var bar = p.querySelector(".ag-callbar"), btn = p.querySelector(".ag-call"), heard = p.querySelector(".ag-call-heard");
-      // During the call its bar above the box carries Hang up; the chip steps aside rather than repeat it.
-      if (btn) btn.hidden = on;
-      if (heard && !on) { heard.hidden = true; heard.textContent = ""; }
-      if (!bar) return;
-      bar.hidden = !on;
-      if (!on) { bar.innerHTML = ""; return; }
-      var busy = st(me.id).busy;
-      var shown = me.muted ? "muted" : me.state === "speaking" ? "speaking" : busy || me.state === "thinking" ? "working" : "listening";
-      var words = shown === "muted" ? t("call.muted") : shown === "speaking" ? t("ib.ag_call_speaking")
-        : shown === "working" ? t("ib.ag_call_thinking") : t("call.listening");
-      bar.dataset.state = shown;
-      bar.setAttribute("role", "status");
-      bar.innerHTML = '<span class="call-dot"></span><span class="call-state">' + D.esc(words) + '</span>' +
-        '<span class="call-clock">' + callClock(me) + '</span>' +
-        (shown === "speaking" ? '<button type="button" class="call-btn call-cut">' + D.esc(t("ib.ag_call_cut")) + '</button>' : "") +
-        '<button type="button" class="call-btn call-mute" aria-pressed="' + (me.muted ? "true" : "false") + '">' +
-          D.esc(t(me.muted ? "call.unmute" : "call.mute")) + '</button>' +
-        '<button type="button" class="call-btn call-hangup">' + D.esc(t("call.hangup")) + '</button>';
-      var cut = bar.querySelector(".call-cut");
-      if (cut) cut.onclick = function () { callCut(); };
-      bar.querySelector(".call-mute").onclick = function () { callMute(!me.muted); };
-      bar.querySelector(".call-hangup").onclick = function () { callEnd(); };
-    });
-    if (me) paintHeard();
-  }
-  // The main chat starts its own call with a tap on its mic button (or a click from code, as the incoming call card
-  // does): this one ends first, in the capture phase, so its mic is closed before that call opens one.
-  document.addEventListener("click", function (e) {
-    if (CALL && e.target && e.target.closest && e.target.closest("#voiceBtn")) callEnd();
-  }, true);
+	// Remember which reply card holds the caret, so a redraw can put it back.
+	function rememberEditor(list) {
+		var active = document.activeElement;
+		if (!isCardEditor(active) || !list.contains(active)) return null;
+		var card = active.closest('.ag-card');
+		if (!card) return { range: null, selector: '' };
+		return {
+			range: [active.selectionStart, active.selectionEnd],
+			selector:
+				'.ag-card[data-mi="' +
+				card.getAttribute('data-mi') +
+				'"][data-pi="' +
+				card.getAttribute('data-pi') +
+				'"] .ag-edit',
+		};
+	}
 
-  var dict = null;
-  function mic(c, ta, btn) {
-    if (CALL) { D.toast(t("ib.ag_call_busy_mic")); return; }
-    var Dc = window.NaotaDictate;
-    if (!Dc) { D.toast(t("dict.unsupported")); return; }
-    if (dict) { try { dict.stop(); } catch (e) { /* ignore */ } return; }
-    var base = ta.value, heard = "";
-    var live = !(Dc.isPhoneUA && Dc.isPhoneUA());
-    var d = Dc.create({
-      context: function () {
-        var m = pane(c.id);
-        return Dc.recentMessages && m ? Dc.recentMessages(m.querySelector(".ag-msgs"), ".ag-bub, .ag-text", 4) : [];
-      },
-      onText: function (text, final) {
-        heard = String(text || "");
-        if (live && !final) { ta.value = Dc.joinText(base, heard); growTyping(ta); }
-      },
-      onState: function (state) {
-        btn.classList.toggle("is-rec", state !== "idle");
-        btn.innerHTML = D.ic(state === "idle" ? "mic" : "square");
-        if (state !== "idle") return;
-        dict = null;
-        if (heard) { ta.value = Dc.joinText(base, heard); st(c.id).typed = ta.value; growTyping(ta); }
-        try { ta.focus(); } catch (e) { /* ignore */ }
-      },
-      onError: function (code) { D.toast(t(code === "denied" ? "dict.denied" : code === "unsupported" ? "dict.unsupported" : "dict.failed")); }
-    });
-    dict = d;
-    d.start();
-  }
+	function restoreEditor(list, saved) {
+		var editor = saved && saved.selector && list.querySelector(saved.selector);
+		if (!editor) return;
+		try {
+			editor.focus({ preventScroll: true });
+			editor.setSelectionRange(saved.range[0], saved.range[1]);
+		} catch (err) {
+			// not critical, carry on
+		}
+	}
 
-  function startTick() {
-    if (tick) return;
-    tick = setInterval(function () {
-      var busy = false;
-      Object.keys(S).forEach(function (id) { if (S[id].busy) { busy = true; paintWork(id); } });
-      if (!busy) stopTick();
-    }, 1000);
-  }
-  function stopTick() {
-    var any = Object.keys(S).some(function (id) { return S[id].busy; });
-    if (!any && tick) { clearInterval(tick); tick = null; }
-  }
+	function paintMsgs(id) {
+		var pane = paneOf(id);
+		if (!pane) return;
+		var discussion = stateOf(id);
+		var c = ctx.conv(id) || { id: id };
+		var list = pane.querySelector('.ag-msgs');
+		var wasAtEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+		var html = listBodyHtml(discussion, c);
+		if (discussion.busy) html += workHtml(discussion);
+		if (discussion.stopped && !discussion.busy) {
+			html +=
+				'<div class="ag-stopped">' +
+				ctx.ic('square') +
+				'<span>' +
+				ctx.esc(tr('ib.ag_stopped')) +
+				'</span></div>';
+		}
+		if (discussion.err) {
+			html +=
+				'<div class="ag-err">' +
+				ctx.ic('triangle-alert') +
+				'<span>' +
+				ctx.esc(tr('ib.ag_err', { err: discussion.err })) +
+				'</span></div>';
+		}
+		// A card being edited keeps its caret when an answer arrives and the list is redrawn.
+		var editing = rememberEditor(list);
+		list.innerHTML = html;
+		list.querySelectorAll('.ag-edit').forEach(grow);
+		restoreEditor(list, editing);
+		if (wasAtEnd || discussion.busy) list.scrollTop = list.scrollHeight;
+		var unavailable = !!discussion.reason || !discussion.loaded;
+		pane.querySelectorAll('.ag-qc, .ag-mic, .ag-plus').forEach(function (button) {
+			var chipWhileBusy = discussion.busy && button.classList.contains('ag-qc');
+			button.disabled = unavailable || chipWhileBusy;
+		});
+		var box = pane.querySelector('.ib-cin textarea');
+		if (box) box.disabled = unavailable;
+		paintSend(id);
+	}
 
-  // The customer chat moved on (a new message): the count in the head follows, nothing else is redrawn.
-  function refresh(c) {
-    var p = pane(c.id);
-    if (p && st(c.id).loaded) paintHead(c);
-  }
+	// One button for Send and Stop (the main chat's red stop), so both never show together. While the
+	// agent works, text or a file in the box turns Stop back into Send, which adds them to the work in
+	// progress; clearing the box brings Stop back (app.js updateStopBtn follows the same rule).
+	function hasDraft(id) {
+		var box = composerOf(id);
+		var typed = !!(box && box.value.trim());
+		return (
+			typed ||
+			stateOf(id).atts.some(function (att) {
+				return att.path || att.busy;
+			})
+		);
+	}
 
-  window.NaotaInboxAgent = { mount: mount, refresh: refresh, has: function (id) { return !!pane(id); },
-    // for tests
-    _state: function (id) { return st(id); }, _call: function () { return CALL; }, _spokenOf: spokenOf };
+	function paintSend(id) {
+		var pane = paneOf(id);
+		var discussion = stateOf(id);
+		var button = pane && pane.querySelector('.ag-send');
+		if (!button) return;
+		var addsToTurn = !!discussion.busy && !discussion.stopping && hasDraft(id);
+		var stop = !!discussion.busy && !addsToTurn;
+		var labelKey;
+		if (stop) labelKey = discussion.stopping ? 'ib.ag_stopping' : 'ib.ag_stop';
+		else labelKey = addsToTurn ? 'ib.ag_steer_send' : 'ht.gui';
+		var signature =
+			(stop ? 'stop' : addsToTurn ? 'more' : 'send') + (discussion.stopping ? '1' : '');
+		if (button._sig !== signature) {
+			button._sig = signature;
+			button.innerHTML = stop ? ctx.ic('square') : ctx.ic('send');
+			button.title = tr(labelKey);
+			button.setAttribute('aria-label', tr(labelKey));
+			button.classList.toggle('is-stop', stop);
+		}
+		button.disabled = !!discussion.reason || !discussion.loaded || !!discussion.stopping;
+	}
+
+	// ---------------------------------------------------------------- model and effort
+	// The two chips under the box. A pick applies from this discussion's next turn and nowhere else:
+	// the agent's settings, its bot's replies to customers and the main chat are untouched (server:
+	// inbox_agent_chat.set_mode). `mode` = {provider, model, reasoning, own_model, own_effort}.
+	var providerCache = { list: null, at: 0, pending: null };
+
+	function providers() {
+		if (providerCache.list && Date.now() - providerCache.at < 60000)
+			return Promise.resolve(providerCache.list);
+		if (providerCache.pending) return providerCache.pending;
+		providerCache.pending = ctx
+			.api('/providers')
+			.then(function (answer) {
+				providerCache.list = (answer && answer.providers) || [];
+				providerCache.at = Date.now();
+				return providerCache.list;
+			})
+			.catch(function () {
+				return providerCache.list || [];
+			})
+			.then(function (list) {
+				providerCache.pending = null;
+				return list;
+			});
+		return providerCache.pending;
+	}
+
+	function provLabel(providerId) {
+		var match = (providerCache.list || []).find(function (item) {
+			return item.id === providerId;
+		});
+		var label = (match && match.label) || providerId || '';
+		return String(label).replace(/\s*\(.*\)\s*$/, '');
+	}
+
+	function pretty(modelId) {
+		var bar = window.NaotaModelBar;
+		try {
+			return bar && bar.prettyModel ? bar.prettyModel(modelId) : String(modelId || '');
+		} catch (err) {
+			return String(modelId || '');
+		}
+	}
+
+	function effortSlider() {
+		return window.NaotaEffortSlider;
+	}
+
+	function levelKey(level) {
+		var slider = effortSlider();
+		return (slider && slider.LABEL_KEY[level]) || 'eff.high';
+	}
+
+	// The level a turn actually runs at: an Antigravity model names it, and the slider is locked to it.
+	function shownLevel(mode) {
+		var slider = effortSlider();
+		if (slider && slider.isLocked(mode.provider, mode.model)) {
+			return slider.lockedLevel(mode.model) || mode.reasoning || 'high';
+		}
+		return mode.reasoning || 'high';
+	}
+
+	function chipInner(iconName, text) {
+		return (
+			ctx.ic(iconName) +
+			'<span class="ag-mode-t">' +
+			ctx.esc(text) +
+			'</span>' +
+			ctx.ic('chevron-down', { cls: 'ag-mode-c' })
+		);
+	}
+
+	function paintModes(id) {
+		var pane = paneOf(id);
+		var discussion = stateOf(id);
+		var row = pane && pane.querySelector('.ag-modes');
+		if (!row) return;
+		var mode = discussion.mode;
+		row.hidden = !discussion.loaded || !!discussion.reason;
+		var modelChip = row.querySelector('.ag-mmodel');
+		var effortChip = row.querySelector('.ag-meff');
+		var noProvider = !mode || !mode.provider;
+		modelChip.hidden = noProvider;
+		effortChip.hidden = noProvider;
+		if (row.hidden || noProvider) {
+			if (openPopover && openPopover.id === id) closeModes();
+			return;
+		}
+		var modelName = mode.model ? pretty(mode.model) : provLabel(mode.provider);
+		var levelText = tr(levelKey(shownLevel(mode)));
+		modelChip.innerHTML = chipInner('cpu', modelName);
+		effortChip.innerHTML = chipInner('brain', levelText);
+		modelChip.classList.toggle('is-own', !!mode.own_model);
+		effortChip.classList.toggle('is-own', !!mode.own_effort);
+		var fullName = provLabel(mode.provider) + (mode.model ? ' · ' + mode.model : '');
+		modelChip.title = tr(mode.own_model ? 'ib.ag_mode_model_own' : 'ib.ag_mode_model_agent', {
+			name: fullName,
+		});
+		effortChip.title = tr(mode.own_effort ? 'ib.ag_mode_eff_own' : 'ib.ag_mode_eff_agent');
+		modelChip.setAttribute('aria-label', tr('ib.ag_mode_model') + ': ' + modelName);
+		effortChip.setAttribute('aria-label', tr('ib.ag_mode_eff') + ': ' + levelText);
+	}
+
+	var openPopover = null; // {id, kind: 'model' | 'eff', slider?, timer?, flush?} currently shown
+
+	function closeModes() {
+		var current = openPopover;
+		if (!current) return;
+		openPopover = null;
+		if (current.slider) {
+			try {
+				current.slider.destroy();
+			} catch (err) {
+				// not critical, carry on
+			}
+		}
+		if (current.timer) {
+			clearTimeout(current.timer);
+			current.flush();
+		}
+		var pane = paneOf(current.id);
+		if (!pane) return;
+		pane.querySelectorAll('.ag-mpop, .ag-epop').forEach(function (popover) {
+			popover.hidden = true;
+			popover.innerHTML = '';
+		});
+		pane.querySelectorAll('.ag-mode').forEach(function (chip) {
+			chip.setAttribute('aria-expanded', 'false');
+		});
+	}
+
+	function popoverChip() {
+		var pane = openPopover && paneOf(openPopover.id);
+		if (!pane) return null;
+		return pane.querySelector(openPopover.kind === 'model' ? '.ag-mmodel' : '.ag-meff');
+	}
+
+	// A tap outside the chip row, or Escape, closes the popover. One listener serves every pane.
+	document.addEventListener(
+		'pointerdown',
+		function (ev) {
+			if (!openPopover) return;
+			var pane = paneOf(openPopover.id);
+			var row = pane && pane.querySelector('.ag-modes');
+			if (!row || !row.contains(ev.target)) closeModes();
+		},
+		true,
+	);
+	document.addEventListener('keydown', function (ev) {
+		if (ev.key !== 'Escape' || !openPopover) return;
+		var chip = popoverChip();
+		closeModes();
+		if (chip) chip.focus();
+	});
+
+	function isOpenPopover(id, kind) {
+		return !!openPopover && openPopover.id === id && openPopover.kind === kind;
+	}
+
+	function openModel(c) {
+		var wasOpen = isOpenPopover(c.id, 'model');
+		closeModes();
+		if (wasOpen || !window.NaotaModelList) return;
+		var pane = paneOf(c.id);
+		var popover = pane && pane.querySelector('.ag-mpop');
+		var chip = pane && pane.querySelector('.ag-mmodel');
+		if (!popover) return;
+		var discussion = stateOf(c.id);
+		var token = { id: c.id, kind: 'model' };
+		var view = { expanded: (discussion.mode || {}).provider || '', filter: '' };
+		var searchId = 'agMSearch' + c.id;
+		openPopover = token;
+		popover.hidden = false;
+		chip.setAttribute('aria-expanded', 'true');
+		var render = async function () {
+			var mode = stateOf(c.id).mode || {};
+			var options = {
+				providers: await providers(),
+				connectedOnly: true,
+				expanded: view.expanded,
+				filter: view.filter,
+				noWait: true,
+				selected: { provider: mode.provider, model: mode.model },
+				searchId: searchId,
+				short: pretty,
+			};
+			var listHtml = await window.NaotaModelList.render(options);
+			if (openPopover !== token) return;
+			var searching = document.activeElement && document.activeElement.id === searchId;
+			// First row returns to the agent's own model; only shown once this discussion picked one.
+			var followRow = mode.own_model
+				? '<button type="button" class="mb-follow" data-follow="1">' +
+					ctx.ic('rotate-cw') +
+					' ' +
+					ctx.esc(
+						tr('ib.ag_mode_follow', {
+							name: (discussion.agent && discussion.agent.name) || 'Agent',
+						}),
+					) +
+					'</button>'
+				: '';
+			popover.innerHTML = followRow + listHtml;
+			var search = popover.querySelector('#' + searchId);
+			if (search) {
+				search.oninput = function () {
+					view.filter = search.value;
+					render();
+				};
+				if (searching) {
+					search.focus();
+					search.setSelectionRange(search.value.length, search.value.length);
+				}
+			}
+			if (options.cho.length) {
+				Promise.all(options.cho).then(function () {
+					if (openPopover === token) render();
+				});
+			}
+		};
+		popover.onclick = function (ev) {
+			var target = ev.target;
+			if (target.closest('[data-goto]')) {
+				closeModes();
+				goModels();
+				return;
+			}
+			if (target.closest('[data-follow]')) {
+				closeModes();
+				setMode(c, { provider: '' });
+				return;
+			}
+			var item = target.closest('.mb-item[data-model]');
+			if (item) {
+				closeModes();
+				setMode(c, {
+					provider: item.getAttribute('data-prov'),
+					model: item.getAttribute('data-model'),
+				});
+				return;
+			}
+			var group = target.closest('.mb-prov[data-prov]');
+			var groupId = group && group.getAttribute('data-prov');
+			if (groupId) {
+				view.expanded = view.expanded === groupId ? '' : groupId;
+				render();
+			}
+		};
+		render();
+	}
+
+	function openEffort(c) {
+		var wasOpen = isOpenPopover(c.id, 'eff');
+		closeModes();
+		var slider = effortSlider();
+		if (wasOpen || !slider || !slider.mount) return;
+		var pane = paneOf(c.id);
+		var popover = pane && pane.querySelector('.ag-epop');
+		var chip = pane && pane.querySelector('.ag-meff');
+		var mode = stateOf(c.id).mode;
+		if (!popover || !mode) return;
+		var locked = slider.isLocked(mode.provider, mode.model);
+		var token = { id: c.id, kind: 'eff', want: '' };
+		// The slider reports every stop it crosses while dragged; only where it comes to rest is saved.
+		token.flush = function () {
+			token.timer = 0;
+			if (!token.want) return;
+			var level = token.want;
+			token.want = '';
+			setMode(c, { reasoning: level });
+		};
+		openPopover = token;
+		popover.hidden = false;
+		chip.setAttribute('aria-expanded', 'true');
+		var holder = document.createElement('div');
+		popover.innerHTML = '';
+		popover.appendChild(holder);
+		token.slider = slider.mount(holder, {
+			value: mode.reasoning || 'high',
+			locked: locked,
+			lockedValue: locked ? slider.lockedLevel(mode.model) : '',
+			onChange: function (level) {
+				var discussion = stateOf(c.id);
+				if (discussion.mode) {
+					discussion.mode.reasoning = level;
+					discussion.mode.own_effort = true;
+					paintModes(c.id);
+				}
+				token.want = level;
+				if (token.timer) clearTimeout(token.timer);
+				token.timer = setTimeout(token.flush, 350);
+			},
+		});
+		if (mode.own_effort && !locked) {
+			var followButton = document.createElement('button');
+			followButton.type = 'button';
+			followButton.className = 'mb-follow ag-eff-back';
+			followButton.innerHTML = ctx.ic('rotate-cw') + ' ' + ctx.esc(tr('ib.ag_mode_follow_eff'));
+			followButton.onclick = function () {
+				token.want = '';
+				closeModes();
+				setMode(c, { reasoning: '' });
+			};
+			popover.appendChild(followButton);
+		}
+		if (token.slider && token.slider.focus) token.slider.focus();
+	}
+
+	// The list's "Add a key on the Models page" link opens the page where providers are connected.
+	function goModels() {
+		try {
+			if (window.NaotaNav && window.NaotaNav.go) window.NaotaNav.go('models');
+			else if (window.Alpine) window.Alpine.store('nav').go('models');
+		} catch (err) {
+			// not critical, carry on
+		}
+	}
+
+	// Turn a chip pick into the request body. An empty value returns that part to the agent's own
+	// setting, sent as `follow`.
+	function modeRequest(change) {
+		var request = {};
+		var follow = [];
+		if (change.provider != null) {
+			if (change.provider) {
+				request.provider = change.provider;
+				request.model = change.model || '';
+			} else {
+				follow.push('model');
+			}
+		}
+		if (change.reasoning != null) {
+			if (change.reasoning) request.reasoning = change.reasoning;
+			else follow.push('effort');
+		}
+		if (follow.length) request.follow = follow.join(',');
+		return request;
+	}
+
+	async function setMode(c, change) {
+		var discussion = stateOf(c.id);
+		var request = modeRequest(change);
+		if (discussion.mode && change.provider) {
+			discussion.mode.provider = change.provider;
+			discussion.mode.model = change.model || '';
+			discussion.mode.own_model = true;
+		}
+		paintModes(c.id);
+		var chatUrl = '/conversations/' + c.id + '/agent-chat';
+		try {
+			var answer = await ctx.api(chatUrl + '/mode', { method: 'POST', body: ctx.fd(request) });
+			if (answer && answer.mode) discussion.mode = answer.mode;
+		} catch (err) {
+			ctx.toast(tr('ib.ag_mode_failed', { err: err.message }));
+			try {
+				var fresh = await ctx.api(chatUrl);
+				discussion.mode = fresh.mode || discussion.mode;
+			} catch (ignored) {
+				// not critical, carry on
+			}
+		}
+		paintModes(c.id);
+	}
+
+	// ---------------------------------------------------------------- files waiting above the box
+	function attachmentChipHtml(att, index) {
+		var removeLabel = ctx.esc(tr('ht.file_remove'));
+		var preview;
+		if (att.kind === 'image' && att.url) {
+			preview = '<img src="' + ctx.esc(att.url) + '" alt="">';
+		} else {
+			preview =
+				'<span class="ib-file-ico">' +
+				ctx.ic(att.err ? 'triangle-alert' : 'paperclip') +
+				'</span><span class="ib-file-n">' +
+				ctx.esc(att.name) +
+				'</span>';
+		}
+		return (
+			'<span class="ib-file' +
+			(att.err ? ' is-err' : '') +
+			'" title="' +
+			ctx.esc(att.err ? att.name + ': ' + att.err : att.name) +
+			'">' +
+			preview +
+			(att.busy
+				? '<span class="ag-file-busy">' + ctx.ic('loader', { cls: 'ic-spin' }) + '</span>'
+				: '') +
+			'<button type="button" class="ib-file-x" data-i="' +
+			index +
+			'" aria-label="' +
+			removeLabel +
+			'" title="' +
+			removeLabel +
+			'">' +
+			ctx.ic('x') +
+			'</button></span>'
+		);
+	}
+
+	function paintAtts(id) {
+		var pane = paneOf(id);
+		var discussion = stateOf(id);
+		var strip = pane && pane.querySelector('.ag-files');
+		if (!strip) return;
+		strip.hidden = !discussion.atts.length;
+		strip.innerHTML = discussion.atts.map(attachmentChipHtml).join('');
+		paintSend(id);
+	}
+
+	function releasePreview(url) {
+		if (!url || !window.URL || !URL.revokeObjectURL) return;
+		try {
+			URL.revokeObjectURL(url);
+		} catch (err) {
+			// not critical, carry on
+		}
+	}
+
+	function addFiles(c, list) {
+		var discussion = stateOf(c.id);
+		var tooBig = [];
+		var overLimit = false;
+		Array.prototype.forEach.call(list || [], function (file) {
+			if (!file) return;
+			if (discussion.atts.length >= FILE_COUNT_LIMIT) {
+				overLimit = true;
+				return;
+			}
+			if (file.size > FILE_SIZE_LIMIT) {
+				tooBig.push(file.name);
+				return;
+			}
+			var att = {
+				name: file.name || 'file',
+				size: file.size,
+				kind: /^image\//.test(file.type || '') ? 'image' : 'file',
+				url: '',
+				path: '',
+				busy: true,
+				err: '',
+				file: file,
+			};
+			if (att.kind === 'image' && window.URL && URL.createObjectURL) {
+				try {
+					att.url = URL.createObjectURL(file);
+				} catch (err) {
+					att.url = '';
+				}
+			}
+			discussion.atts.push(att);
+			upload(c, att);
+		});
+		if (tooBig.length)
+			ctx.toast(tr('ht.file_big', { ten: tooBig.join(', '), mb: FILE_SIZE_LIMIT / 1048576 }));
+		if (overLimit) ctx.toast(tr('ib.ag_att_max', { n: FILE_COUNT_LIMIT }));
+		paintAtts(c.id);
+	}
+
+	// Sends one file to /upload, the staging area every chat box uses; the chip spins until it is kept.
+	async function upload(c, att) {
+		var form = new FormData();
+		form.append('file', att.file, att.name);
+		try {
+			var res = await fetch('/upload', { method: 'POST', body: form, credentials: 'same-origin' });
+			var reply = {};
+			try {
+				reply = await res.json();
+			} catch (err) {
+				reply = {};
+			}
+			if (!res.ok || !reply.ok || !reply.staged) {
+				throw new Error(
+					(reply && (reply.error || reply.detail)) || tr('cb.loi_ma', { ma: res.status }),
+				);
+			}
+			att.path = reply.staged;
+			att.file = null;
+			// The server's copy keeps the picture visible after sending and after a reload.
+			if (reply.url) {
+				releasePreview(att.url);
+				att.url = att.kind === 'image' ? reply.url : '';
+				att.raw = reply.url;
+			}
+		} catch (err) {
+			att.err = err.message || String(err);
+		}
+		att.busy = false;
+		paintAtts(c.id);
+	}
+
+	function dropAtt(c, index) {
+		var discussion = stateOf(c.id);
+		var removed = discussion.atts.splice(index, 1)[0];
+		if (removed && removed.url && /^blob:/.test(removed.url)) releasePreview(removed.url);
+		paintAtts(c.id);
+	}
+
+	// Once a second during a turn only the stage and the seconds change; face and dots keep animating.
+	function paintWork(id) {
+		var pane = paneOf(id);
+		var discussion = stateOf(id);
+		var working = pane && pane.querySelector('.ag-work');
+		if (!working || !discussion.busy) return;
+		var stageText = working.querySelector('.ag-stage');
+		var seconds = working.querySelector('.ag-working small');
+		if (!stageText || !seconds) {
+			working.outerHTML = workHtml(discussion);
+			return;
+		}
+		stageText.textContent = workStage(discussion);
+		seconds.textContent = workSecs(discussion);
+	}
+
+	// ---------------------------------------------------------------- server calls
+	function markBusy(discussion, stage) {
+		discussion.busy = true;
+		discussion.stage = stage;
+		discussion.start = Date.now();
+	}
+
+	async function load(c) {
+		var discussion = stateOf(c.id);
+		discussion.loading = true;
+		try {
+			var answer = await ctx.api('/conversations/' + c.id + '/agent-chat');
+			takeAgent(discussion, answer);
+			discussion.mode = answer.mode || null;
+			if (!discussion.busy) discussion.messages = answer.messages || [];
+			if (answer.busy && !discussion.busy) {
+				markBusy(discussion, 'think');
+				startTick();
+				pollWhileBusy(c);
+			}
+		} catch (err) {
+			discussion.err = err.message;
+		}
+		discussion.loaded = true;
+		discussion.loading = false;
+		paintHead(c);
+		paintMsgs(c.id);
+		paintModes(c.id);
+		// Provider names for the model chip: one request serves every discussion for a minute.
+		providers().then(function () {
+			paintModes(c.id);
+		});
+	}
+
+	// A turn begun before this page loaded (or in another tab): ask again until it finishes.
+	function pollWhileBusy(c) {
+		setTimeout(async function () {
+			var discussion = stateOf(c.id);
+			try {
+				var answer = await ctx.api('/conversations/' + c.id + '/agent-chat');
+				if (!answer.busy) {
+					if (discussion.stopping) discussion.stopped = true;
+					discussion.busy = false;
+					discussion.stopping = false;
+					discussion.messages = answer.messages || discussion.messages;
+					discussion.sid = answer.session_id || discussion.sid;
+					stopTick();
+					paintMsgs(c.id);
+					return;
+				}
+			} catch (err) {
+				// asked again below
+			}
+			pollWhileBusy(c);
+		}, 4000);
+	}
+
+	function clearComposer(c, discussion) {
+		discussion.typed = '';
+		discussion.atts = [];
+		var box = composerOf(c.id);
+		if (box) {
+			box.value = '';
+			growTyping(box);
+		}
+	}
+
+	// Returns false (after telling the owner) when waiting files block sending.
+	function attachmentsReady(discussion) {
+		if (
+			discussion.atts.some(function (att) {
+				return att.busy;
+			})
+		) {
+			ctx.toast(tr('ib.ag_att_wait'));
+			return false;
+		}
+		// A file that failed to upload is never dropped quietly; it must be removed first (main chat rule).
+		if (
+			discussion.atts.some(function (att) {
+				return att.err;
+			})
+		) {
+			ctx.toast(tr('ib.ag_att_failed'));
+			return false;
+		}
+		return true;
+	}
+
+	function uploadedAtts(discussion) {
+		return discussion.atts.filter(function (att) {
+			return att.path;
+		});
+	}
+
+	function sentFiles(atts) {
+		return atts.map(function (att) {
+			return { name: att.name, kind: att.kind, url: att.raw || '' };
+		});
+	}
+
+	// Ends a turn according to the final stream body.
+	function settleTurn(c, discussion, result) {
+		var body = result.body || {};
+		steerState(discussion, body.dropped, 'dropped');
+		// Messages the finished turn was working for: answered, stopped, or (an error, shown below the
+		// list) nothing more to say about them.
+		discussion.messages.forEach(function (message) {
+			if (!message.steer || message.steer.state !== 'turn') return;
+			if (body.ok) message.steer.state = 'read';
+			else message.steer.state = body.code === 'stopped' ? 'dropped' : '';
+		});
+		var keepSession = function () {
+			if (body.session_id && !discussion.sid) {
+				discussion.sid = body.session_id;
+				paintHead(c);
+			}
+		};
+		if (result.status === 200 && body.ok && body.message) {
+			placeAnswer(discussion, body.message);
+			keepSession();
+		} else if (body.code === 'stopped') {
+			discussion.stopped = true;
+			keepSession();
+		} else {
+			discussion.err =
+				body.error || tr(result.lost ? 'ib.aiw_lost' : 'cb.loi_ma', { ma: result.status });
+			callAnswer(c.id, null, discussion.err);
+		}
+		return body;
+	}
+
+	// `follow`: messages already shown, typed while the last answer ran but read by no turn (it had
+	// just ended); they travel as this message, with no new bubble. `spoken`: words heard during a
+	// call, which leave the typed text and the waiting files alone.
+	async function send(c, text, follow, spoken) {
+		var discussion = stateOf(c.id);
+		var words = String(text || '').trim();
+		if (discussion.reason) return;
+		if (discussion.busy) {
+			if (!follow) steer(c, text, spoken);
+			return;
+		}
+		var atts = [];
+		if (!follow && !spoken) {
+			if (!attachmentsReady(discussion)) return;
+			atts = uploadedAtts(discussion);
+		}
+		if (!words && !atts.length) return;
+		discussion.err = '';
+		discussion.stopped = false;
+		discussion.stopping = false;
+		if (follow) {
+			follow.forEach(function (message) {
+				message.steer.state = 'turn';
+			});
+		} else {
+			discussion.messages.push({
+				role: 'user',
+				text: words,
+				ts: nowSeconds(),
+				files: sentFiles(atts),
+			});
+			if (!spoken) clearComposer(c, discussion);
+		}
+		markBusy(discussion, 'read');
+		paintCall();
+		paintAtts(c.id);
+		startTick();
+		paintMsgs(c.id);
+		var result = { status: 0, body: {} };
+		try {
+			var paths = atts.length
+				? JSON.stringify(
+						atts.map(function (att) {
+							return att.path;
+						}),
+					)
+				: null;
+			var res = await fetch('/conversations/' + c.id + '/agent-chat', {
+				method: 'POST',
+				body: ctx.fd({ text: words, stream: '1', files: paths }),
+			});
+			result = await ctx.readStream(res, function (ev) {
+				onStreamEvent(c, discussion, ev);
+			});
+		} catch (err) {
+			result = { status: 0, body: { error: err.message } };
+		}
+		discussion.busy = false;
+		stopTick();
+		var body = settleTurn(c, discussion, result);
+		discussion.stopping = false;
+		paintCall();
+		// Whatever was sent just as the answer ended reached no turn: it goes now, unless the owner stopped.
+		var leftover = discussion.later.splice(0);
+		var stopped = body.code === 'stopped';
+		if (leftover.length && stopped) {
+			leftover.forEach(function (message) {
+				message.steer.state = 'dropped';
+			});
+		}
+		paintMsgs(c.id);
+		if (leftover.length && !stopped) {
+			var joined = leftover
+				.map(function (message) {
+					return message.steer.body;
+				})
+				.join('\n\n');
+			send(c, joined, leftover);
+		}
+	}
+
+	function onStreamEvent(c, discussion, ev) {
+		if (ev.type === 'stage' && ev.stage) {
+			discussion.stage = String(ev.stage);
+			paintWork(c.id);
+			return;
+		}
+		if (ev.type === 'steer_read' || ev.type === 'steer_turn') {
+			var startsTurn = ev.type === 'steer_turn';
+			steerState(discussion, ev.ids, startsTurn ? 'turn' : 'read');
+			if (startsTurn) {
+				discussion.stage = 'read';
+				discussion.start = Date.now();
+			}
+			paintMsgs(c.id);
+			return;
+		}
+		// An answer before the final one: the server carries on with what was sent meanwhile.
+		if (ev.type === 'answer' && ev.body && ev.body.message) {
+			placeAnswer(discussion, ev.body.message);
+			paintMsgs(c.id);
+		}
+	}
+
+	// A message typed while the agent answers: shown at once with its status, then given to the turn.
+	async function steer(c, text, spoken) {
+		var discussion = stateOf(c.id);
+		if (discussion.stopping) return;
+		if (!spoken && !attachmentsReady(discussion)) return;
+		var atts = spoken ? [] : uploadedAtts(discussion);
+		var words = String(text || '').trim();
+		if (!words && !atts.length) return;
+		// Files travel as their paths, the way the main chat adds to running work.
+		var fileLines = atts
+			.map(function (att) {
+				return '\uD83D\uDCCE ' + att.path;
+			})
+			.join('\n');
+		var payload = atts.length ? words + (words ? '\n\n' : '') + fileLines : words;
+		var message = {
+			role: 'user',
+			text: words,
+			ts: nowSeconds(),
+			steer: { state: 'sent', body: payload },
+			files: sentFiles(atts),
+		};
+		discussion.messages.push(message);
+		if (!spoken) {
+			clearComposer(c, discussion);
+			paintAtts(c.id);
+		}
+		paintMsgs(c.id);
+		var reply = {};
+		var status = 0;
+		try {
+			var res = await fetch('/conversations/' + c.id + '/agent-chat/steer', {
+				method: 'POST',
+				body: ctx.fd({ text: payload }),
+			});
+			status = res.status;
+			try {
+				reply = await res.json();
+			} catch (err) {
+				reply = {};
+			}
+		} catch (err) {
+			reply = { error: err.message };
+		}
+		if (reply.ok) {
+			message.steer.id = reply.id;
+			if (message.steer.state === 'sent')
+				message.steer.state = reply.mode === 'live' ? 'live' : 'after';
+		} else if (reply.code === 'idle' && discussion.busy) {
+			// The answer was finishing: this becomes the next message once it is in.
+			message.steer.state = 'after';
+			discussion.later.push(message);
+		} else if (reply.code === 'idle') {
+			message.steer.state = 'turn';
+			send(c, payload, [message]);
+			return;
+		} else {
+			message.steer.state = 'failed';
+			message.steer.err = reply.error || tr('cb.loi_ma', { ma: status });
+		}
+		paintMsgs(c.id);
+	}
+
+	function steerState(discussion, ids, state) {
+		if (!ids || !ids.length) return;
+		discussion.messages.forEach(function (message) {
+			var steerInfo = message.steer;
+			if (steerInfo && steerInfo.id != null && ids.indexOf(steerInfo.id) >= 0)
+				steerInfo.state = state;
+		});
+	}
+
+	var UNREAD_STEER = ['sent', 'live', 'after'];
+
+	// An answer lands after what its turn read and before the owner's messages it has not read yet
+	// (those wait for the next turn), so the order matches what happened and what a reload shows.
+	function placeAnswer(discussion, answer) {
+		callAnswer(discussion.id, answer);
+		var messages = discussion.messages;
+		var insertAt = messages.length;
+		while (insertAt > 0) {
+			var previous = messages[insertAt - 1];
+			if (!previous.steer || UNREAD_STEER.indexOf(previous.steer.state) < 0) break;
+			insertAt -= 1;
+		}
+		messages.splice(insertAt, 0, answer);
+	}
+
+	// Stop asks the server to cancel the turn and kill its engine; send()'s stream then ends with
+	// "stopped". A turn begun in another tab (pollWhileBusy) stops the same way and its poll notices.
+	async function stop(c) {
+		var discussion = stateOf(c.id);
+		if (!discussion.busy || discussion.stopping) return;
+		discussion.stopping = true;
+		paintSend(c.id);
+		var answer = null;
+		try {
+			answer = await ctx.api('/conversations/' + c.id + '/agent-chat/stop', { method: 'POST' });
+		} catch (err) {
+			discussion.stopping = false;
+			paintSend(c.id);
+			ctx.toast(tr('ib.ag_err', { err: err.message }));
+			return;
+		}
+		// Nothing was running any more (the answer was on its way): the stream delivers it.
+		if (answer && !answer.stopped) {
+			discussion.stopping = false;
+			paintSend(c.id);
+		}
+	}
+
+	function partAt(discussion, messageIndex, partIndex) {
+		return ((discussion.messages[messageIndex] || {}).parts || [])[partIndex];
+	}
+
+	// Apply `update` to every part of type `type` whose key is `key`, in every message.
+	function eachPartWithKey(discussion, type, key, update) {
+		discussion.messages.forEach(function (message) {
+			(message.parts || []).forEach(function (part) {
+				if (part.type === type && part.key === key) update(part);
+			});
+		});
+	}
+
+	// Send on a reply card: the card's words go to the customer through the inbox's own sending, and
+	// every card of that proposal switches to its sent look. A refusal (already sent elsewhere)
+	// reloads the discussion to show what really happened.
+	async function sendCard(c, messageIndex, partIndex, text) {
+		var discussion = stateOf(c.id);
+		var part = partAt(discussion, messageIndex, partIndex);
+		var words = String(text || '').trim();
+		if (!part || !part.key || !words || discussion.sending) return;
+		discussion.sending = part.key;
+		paintMsgs(c.id);
+		var answer;
+		try {
+			answer = await ctx.api('/conversations/' + c.id + '/agent-chat/send', {
+				method: 'POST',
+				body: ctx.fd({ text: words, key: part.key }),
+			});
+		} catch (err) {
+			discussion.sending = '';
+			paintMsgs(c.id);
+			ctx.toast(tr('ib.ag_err', { err: err.message }));
+			load(c);
+			return;
+		}
+		discussion.sending = '';
+		eachPartWithKey(discussion, 'reply', answer.key, function (card) {
+			card.state = 'sent';
+			card.sent_text = answer.sent_text;
+			card.sent_at = answer.sent_at;
+		});
+		delete discussion.edits[answer.key];
+		paintMsgs(c.id);
+		var isPublic = !!(ctx.isPublic && ctx.isPublic(ctx.conv(c.id) || c));
+		if (!isPublic && answer.bot_on_duty) {
+			// The bot stays on this chat; one tap pauses it when the owner wants to take over by hand.
+			ctx.toast(
+				tr('ib.ag_sent_on_duty'),
+				function () {
+					pauseBot(c);
+				},
+				tr('ib.ag_pause_bot'),
+			);
+		} else {
+			var sentKey = isPublic ? 'ib.ag_sent_pub' : answer.tiep_quan ? 'ib.ag_sent_took' : 'ib.ag_sent';
+			ctx.toast(tr(sentKey));
+		}
+		if (ctx.onSent) ctx.onSent(c);
+	}
+
+	async function pauseBot(c) {
+		try {
+			await ctx.api('/conversations/' + c.id + '/mode', { method: 'POST', body: ctx.fd({ mode: 'human' }) });
+		} catch (err) {
+			ctx.toast(tr('ib.ag_err', { err: err.message }));
+			return;
+		}
+		ctx.toast(tr('ib.ag_bot_paused'));
+		if (ctx.onSent) ctx.onSent(c);
+	}
+
+	async function ruleAct(c, messageIndex, partIndex, action, where) {
+		var discussion = stateOf(c.id);
+		var message = discussion.messages[messageIndex];
+		var part = message && message.parts && message.parts[partIndex];
+		if (!part) return;
+		var answer;
+		try {
+			answer = await ctx.api('/conversations/' + c.id + '/agent-chat/rule', {
+				method: 'POST',
+				body: ctx.fd({ text: part.text, action: action, where: where || 'all' }),
+			});
+		} catch (err) {
+			ctx.toast(tr('ib.ag_err', { err: err.message }));
+			return;
+		}
+		// The same rule can appear in several answers; all of its cards follow.
+		eachPartWithKey(discussion, 'rule', answer.key, function (card) {
+			card.state = answer.state;
+			card.where = answer.where;
+		});
+		paintMsgs(c.id);
+		if (action === 'save') {
+			var savedKey = answer.where === 'one' ? 'ib.ag_saved_one' : 'ib.ag_saved_all';
+			ctx.toast(tr(savedKey, { name: agentName(discussion) }));
+		}
+		if (where === 'one' || action === 'undo') ctx.onProfile(c);
+	}
+
+	function openPartners(slug, sessionId) {
+		var openWorkspace = function () {
+			var workspace = window.NaotaWorkspace;
+			if (!workspace || !workspace.openCommand) return false;
+			workspace.openCommand('agent', slug, sessionId);
+			return true;
+		};
+		if (openWorkspace()) return;
+		if (window.NaotaNapCham) window.NaotaNapCham.goi('congviec', openWorkspace);
+	}
+
+	async function copy(text) {
+		try {
+			await navigator.clipboard.writeText(text);
+			ctx.toast(tr('ib.ag_copied'));
+		} catch (err) {
+			if (ctx.copyText && (await ctx.copyText(text))) ctx.toast(tr('ib.ag_copied'));
+		}
+	}
+
+	// ---------------------------------------------------------------- composer
+	var BOX_MAX_HEIGHT = 200;
+
+	function grow(area) {
+		area.style.height = 'auto';
+		area.style.height = Math.min(area.scrollHeight, BOX_MAX_HEIGHT) + 'px';
+	}
+
+	// Typing used to lag. Where the browser supports it the box grows in CSS (`field-sizing`,
+	// inbox-v5.css) and nothing is measured per key. Elsewhere the height is read once per frame and
+	// the box is collapsed to re-measure only when the text got shorter: collapsing on every key made
+	// each keystroke lay the page out twice.
+	var FIELD_SIZING = !!(window.CSS && CSS.supports && CSS.supports('field-sizing', 'content'));
+
+	function growTyping(area) {
+		if (FIELD_SIZING || area._growing) return;
+		var schedule = window.requestAnimationFrame || setTimeout;
+		area._growing = schedule(function () {
+			area._growing = 0;
+			var length = area.value.length;
+			var shrank = length < (area._grownLen || 0);
+			area._grownLen = length;
+			if (shrank) {
+				grow(area);
+				return;
+			}
+			if (area.scrollHeight > area.clientHeight && area.clientHeight < BOX_MAX_HEIGHT) {
+				area.style.height = Math.min(area.scrollHeight, BOX_MAX_HEIGHT) + 'px';
+			}
+		});
+	}
+
+	function wireComposer(box, c, area) {
+		var discussion = stateOf(c.id);
+		var acts = window.NaotaActs;
+		var composing = acts
+			? acts.trackComposition(area)
+			: function () {
+					return false;
+				};
+		area.onkeydown = function (ev) {
+			var sends = acts
+				? acts.enterSends(ev, composing())
+				: ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing;
+			if (!sends) return;
+			ev.preventDefault();
+			send(c, area.value);
+		};
+		area.oninput = function () {
+			discussion.typed = area.value;
+			growTyping(area);
+			if (discussion.busy) paintSend(c.id);
+		};
+		// On a phone with the keyboard up the panel keeps only the agent's name, the messages and this
+		// box (inbox-v5.css `.is-typing`). The class leaves a moment after focus does, so the rows that
+		// come back never shift Send out from under a tapping finger.
+		area.addEventListener('focus', function () {
+			clearTimeout(box._typingOff);
+			box.classList.add('is-typing');
+		});
+		area.addEventListener('blur', function () {
+			clearTimeout(box._typingOff);
+			box._typingOff = setTimeout(function () {
+				box.classList.remove('is-typing');
+			}, 300);
+		});
+		// A pasted picture joins the files, as in the main chat; pasted text stays text.
+		area.onpaste = function (ev) {
+			var pasted = (ev.clipboardData && ev.clipboardData.files) || [];
+			if (!pasted.length) return;
+			ev.preventDefault();
+			addFiles(c, pasted);
+		};
+		box.querySelector('.ag-send').onclick = function () {
+			if (stateOf(c.id).busy && !hasDraft(c.id)) stop(c);
+			else send(c, area.value);
+		};
+		var plusButton = box.querySelector('.ag-plus');
+		var picker = box.querySelector('.ag-plus-in');
+		plusButton.onclick = function () {
+			picker.value = '';
+			picker.click();
+		};
+		picker.onchange = function () {
+			addFiles(c, Array.prototype.slice.call(picker.files || []));
+			picker.value = '';
+		};
+		box.querySelector('.ag-files').onclick = function (ev) {
+			var remove = ev.target && ev.target.closest && ev.target.closest('.ib-file-x');
+			if (remove) dropAtt(c, Number(remove.getAttribute('data-i')) || 0);
+		};
+	}
+
+	function wireChips(box, c, area) {
+		var discussion = stateOf(c.id);
+		box.querySelector('.ag-mic').onclick = function () {
+			mic(c, area, box.querySelector('.ag-mic'));
+		};
+		box.querySelector('.ag-mmodel').onclick = function () {
+			openModel(c);
+		};
+		box.querySelector('.ag-meff').onclick = function () {
+			openEffort(c);
+		};
+		box.querySelector('.ag-call').onclick = function () {
+			if (activeCall && activeCall.id === c.id) callEnd();
+			else callStart(c);
+		};
+		box.querySelectorAll('.ag-qc').forEach(function (chipButton) {
+			chipButton.onclick = function () {
+				var chip = QUICK_CHIPS[Number(chipButton.getAttribute('data-q')) || 0];
+				if (!chip.prefill) {
+					send(c, tr(chip.ask));
+					return;
+				}
+				area.value = tr(chip.prefill);
+				discussion.typed = area.value;
+				growTyping(area);
+				area.focus();
+				try {
+					area.setSelectionRange(area.value.length, area.value.length);
+				} catch (err) {
+					// not critical, carry on
+				}
+			};
+		});
+	}
+
+	function editedPart(c, card) {
+		var messageIndex = Number(card.getAttribute('data-mi'));
+		var partIndex = Number(card.getAttribute('data-pi'));
+		return partAt(stateOf(c.id), messageIndex, partIndex);
+	}
+
+	function wireMessages(box, c) {
+		var list = box.querySelector('.ag-msgs');
+		// The list sticks to the newest message when it gets shorter (keyboard coming up, the box
+		// growing a line) if it was read to the end. A list scrolled up stays put, and so does a reply
+		// card being edited (the focusin handler scrolls that card into view itself).
+		list._atEnd = true;
+		list.addEventListener(
+			'scroll',
+			function () {
+				list._atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+			},
+			{ passive: true },
+		);
+		if (window.ResizeObserver) {
+			new ResizeObserver(function () {
+				var active = document.activeElement;
+				if (!list._atEnd || (isCardEditor(active) && list.contains(active))) return;
+				list.scrollTop = list.scrollHeight;
+			}).observe(list);
+		}
+		// With the phone keyboard up, bring the edited draft's buttons (Send, Copy) into view.
+		list.addEventListener('focusin', function (ev) {
+			var editor = ev.target;
+			if (!isCardEditor(editor)) return;
+			setTimeout(function () {
+				var card = editor.closest && editor.closest('.ag-card');
+				var actions = card && card.querySelector('.ag-sendc, .ag-copy');
+				try {
+					(actions || editor).scrollIntoView({ block: 'nearest' });
+				} catch (err) {
+					// not critical, carry on
+				}
+			}, 350);
+		});
+		// What the owner types into a reply card is kept per card, so no redraw can lose it.
+		list.oninput = function (ev) {
+			var editor = ev.target;
+			if (!isCardEditor(editor)) return;
+			var card = editor.closest('.ag-card');
+			var part = card && editedPart(c, card);
+			if (part && part.key) stateOf(c.id).edits[part.key] = editor.value;
+			grow(editor);
+		};
+		list.onclick = function (ev) {
+			var button = ev.target && ev.target.closest && ev.target.closest('button');
+			var card = button && button.closest('.ag-card');
+			if (!card) return;
+			var messageIndex = Number(card.getAttribute('data-mi'));
+			var partIndex = Number(card.getAttribute('data-pi'));
+			var part = partAt(stateOf(c.id), messageIndex, partIndex);
+			if (!part) return;
+			var editor = card.querySelector('.ag-edit');
+			var wording = editor ? editor.value : part.text;
+			var has = function (name) {
+				return button.classList.contains(name);
+			};
+			if (has('ag-sendc')) {
+				sendCard(c, messageIndex, partIndex, wording);
+			} else if (has('ag-copy')) {
+				copy(wording);
+			} else if (has('ag-save')) {
+				var chosen = card.querySelector('input[type=radio]:checked');
+				ruleAct(c, messageIndex, partIndex, 'save', chosen ? chosen.value : 'all');
+			} else if (has('ag-drop')) {
+				ruleAct(c, messageIndex, partIndex, 'drop');
+			} else if (has('ag-undo')) {
+				ruleAct(c, messageIndex, partIndex, 'undo');
+			}
+		};
+	}
+
+	function wire(box, c) {
+		var area = box.querySelector('.ib-cin textarea');
+		area.value = stateOf(c.id).typed || '';
+		if (area.value && !FIELD_SIZING) grow(area);
+		wireComposer(box, c, area);
+		wireChips(box, c, area);
+		wireMessages(box, c);
+	}
+
+	// ---------------------------------------------------------------- calling the agent
+	// Hands-free like the main chat's basic call: the panel listens (voice.js, with the owner's
+	// language, voice and speech-to-text settings from the main chat), a finished sentence is sent
+	// as a message, the answer is read aloud, then it listens again. While the agent works it keeps
+	// listening, and what is said then joins the running work. Only one call at a time, never next to
+	// the main chat's call: starting either ends the other. Leaving the chat or the panel hangs up.
+	var activeCall = null; // {id, v, state: 'listening' | 'thinking' | 'speaking', muted, start, heard, timer, gone}
+
+	function callConv(id) {
+		return (ctx && ctx.conv && ctx.conv(id)) || { id: id };
+	}
+
+	// The main chat's call is shown on its mic button (composer-dictate.js checks it the same way).
+	// app.js is not touched: it loads at start-up and may only get smaller
+	// (test_startup_bundle_single_page.js).
+	function mainCallBtn() {
+		var button = document.getElementById('voiceBtn');
+		if (!button) return null;
+		var inCall = button.classList.contains('handsfree') || button.classList.contains('in-call');
+		return inCall ? button : null;
+	}
+
+	function settledCallState(call) {
+		return stateOf(call.id).busy ? 'thinking' : 'listening';
+	}
+
+	function callVoiceSettings() {
+		try {
+			return (window.NaotaVoiceMode && window.NaotaVoiceMode.voice) || {};
+		} catch (err) {
+			return {};
+		}
+	}
+
+	function callStart(c) {
+		var discussion = stateOf(c.id);
+		if (discussion.reason) return;
+		if (activeCall) callEnd();
+		closeModes();
+		if (typeof window.NaotaVoice !== 'function' && typeof NaotaVoice !== 'function') {
+			ctx.toast(tr('ib.ag_call_unsupported'));
+			return;
+		}
+		var VoiceEngine = window.NaotaVoice || NaotaVoice;
+		// One mic at a time: a call in the main chat is hung up first, as tapping its mic would. This
+		// call uses the owner's voice settings, read from the main chat (app.js NaotaVoiceMode.voice).
+		var mainCall = mainCallBtn();
+		if (mainCall) {
+			try {
+				mainCall.click();
+			} catch (err) {
+				// not critical, carry on
+			}
+		}
+		var settings = callVoiceSettings();
+		if (dictation) {
+			try {
+				dictation.cancel();
+			} catch (err) {
+				// not critical, carry on
+			}
+		}
+		var call = { id: c.id, state: 'listening', muted: false, start: Date.now(), heard: '' };
+		var voice = new VoiceEngine({
+			lang: settings.lang || 'vi-VN',
+			onInterim: function (text) {
+				if (activeCall !== call) return;
+				call.heard = String(text || '');
+				paintHeard();
+			},
+			onTranscript: function (text) {
+				if (activeCall !== call) return;
+				var words = String(text || '').trim();
+				call.heard = '';
+				paintHeard();
+				if (!words) return;
+				if (!stateOf(call.id).busy) call.state = 'thinking';
+				paintCall();
+				send(callConv(call.id), words, null, true);
+			},
+			onEnd: function () {
+				if (activeCall === call) listenSoon(call);
+			},
+			onError: function () {
+				if (activeCall !== call) return;
+				if (voice.micHong && voice.micHong()) {
+					ctx.toast(tr('ib.ag_call_mic'));
+					callEnd();
+					return;
+				}
+				listenSoon(call, 600);
+			},
+			onSpeakStart: function () {
+				if (activeCall !== call) return;
+				call.state = 'speaking';
+				paintCall();
+			},
+			onSpeakEnd: function () {
+				if (activeCall !== call) return;
+				call.state = settledCallState(call);
+				paintCall();
+				listenSoon(call, 250);
+			},
+		});
+		if (!voice.isSupported() || !voice.recognition) {
+			ctx.toast(tr('ib.ag_call_unsupported'));
+			return;
+		}
+		try {
+			if (settings.ttsVoice) voice.setVoice(settings.ttsVoice);
+			if (settings.ttsRate) voice.setRate(settings.ttsRate);
+			voice.setRecognitionLang(settings.langAuto ? 'auto' : settings.lang || 'vi-VN');
+			// Speech is transcribed by the agent's own model, as in that partner's chat (voice.js sttSession).
+			voice.sttUpload = !!settings.sttUpload;
+			voice.sttSession = function () {
+				return stateOf(call.id).sid || '';
+			};
+		} catch (err) {
+			// keep the defaults
+		}
+		voice.ttsEnabled = true;
+		call.v = voice;
+		activeCall = call;
+		// Keep the screen on: a phone that locks cuts the mic (the main chat's call does the same).
+		try {
+			if (window.NaotaScreenAwake) window.NaotaScreenAwake.hold();
+		} catch (err) {
+			// not critical, carry on
+		}
+		call.timer = setInterval(function () {
+			if (activeCall !== call) return;
+			// The panel or chat was left. Two ticks in a row are required, so a redraw never hangs up.
+			call.gone = paneOf(call.id) ? 0 : (call.gone || 0) + 1;
+			if (call.gone >= 2) {
+				callEnd();
+				return;
+			}
+			paintClock();
+		}, 1000);
+		paintCall();
+		voice.startListening(false); // still inside the tap: iPhones only allow mic and speaker to start here
+	}
+
+	// Listen again unless something holds the turn: the agent speaking, a muted mic, a run still open.
+	function listenSoon(call, delay) {
+		setTimeout(function () {
+			if (activeCall !== call || call.muted || call.state === 'speaking') return;
+			var voice = call.v;
+			if (voice.isSpeaking && voice.isSpeaking()) return;
+			if (!voice.isListening) voice.startListening(true, true);
+		}, delay || 300);
+	}
+
+	function callEnd() {
+		var call = activeCall;
+		if (!call) return;
+		activeCall = null;
+		clearInterval(call.timer);
+		try {
+			call.v.handsFree = false;
+			call.v.cancelListening();
+			call.v.stopSpeaking();
+		} catch (err) {
+			// not critical, carry on
+		}
+		try {
+			if (window.NaotaScreenAwake) window.NaotaScreenAwake.release();
+		} catch (err) {
+			// not critical, carry on
+		}
+		paintCall(call.id);
+	}
+
+	// "Interrupt": the agent stops reading and the panel listens straight away.
+	function callCut() {
+		var call = activeCall;
+		if (!call) return;
+		try {
+			call.v.stopSpeaking();
+		} catch (err) {
+			// not critical, carry on
+		}
+		call.state = settledCallState(call);
+		paintCall();
+		listenSoon(call, 50);
+	}
+
+	function callMute(want) {
+		var call = activeCall;
+		if (!call) return;
+		call.muted = !!want;
+		call.v.muted = call.muted;
+		if (call.muted) {
+			try {
+				call.v.cancelListening();
+			} catch (err) {
+				// not critical, carry on
+			}
+			call.heard = '';
+		} else {
+			listenSoon(call, 50);
+		}
+		paintCall();
+	}
+
+	// During a call the answer is read aloud: its words, then each proposed customer message and each
+	// rule, introduced as such. `err` means the turn failed, which is said too so nobody waits in silence.
+	function callAnswer(id, answer, err) {
+		var call = activeCall;
+		if (!call || call.id !== id) return;
+		var speech = err ? tr('ib.ag_call_err', { err: err }) : spokenOf(answer);
+		if (!speech) {
+			call.state = settledCallState(call);
+			paintCall();
+			return;
+		}
+		try {
+			call.v.cancelListening();
+		} catch (cancelErr) {
+			// not critical, carry on
+		}
+		call.heard = '';
+		call.state = 'speaking';
+		paintCall();
+		call.v.enqueueSpeak(speech, { force: true });
+	}
+
+	function spokenOf(msg) {
+		if (!msg) return '';
+		var parts = msg.parts && msg.parts.length ? msg.parts : [{ type: 'text', text: msg.text }];
+		var lines = [];
+		parts.forEach(function (part) {
+			var words = String(part.text || '').trim();
+			if (!words) return;
+			if (part.type === 'reply') lines.push(tr('ib.ag_call_reply') + ' ' + words);
+			else if (part.type === 'rule') lines.push(tr('ib.ag_call_rule') + ' ' + words);
+			else lines.push(words);
+		});
+		return lines.join('\n\n');
+	}
+
+	function twoDigits(value) {
+		return (value < 10 ? '0' : '') + value;
+	}
+
+	function callClock(call) {
+		var elapsed = Math.max(0, Math.floor((Date.now() - call.start) / 1000));
+		return twoDigits(Math.floor(elapsed / 60)) + ':' + twoDigits(elapsed % 60);
+	}
+
+	function callPaneElement(selector) {
+		var call = activeCall;
+		var pane = call && paneOf(call.id);
+		return pane ? pane.querySelector(selector) : null;
+	}
+
+	function paintClock() {
+		var clock = callPaneElement('.ag-callbar .call-clock');
+		if (clock) clock.textContent = callClock(activeCall);
+	}
+
+	function paintHeard() {
+		var heardLine = callPaneElement('.ag-call-heard');
+		if (!heardLine) return;
+		heardLine.hidden = !activeCall.heard;
+		heardLine.textContent = activeCall.heard;
+	}
+
+	function callDisplayState(call) {
+		if (call.muted) return 'muted';
+		if (call.state === 'speaking') return 'speaking';
+		if (stateOf(call.id).busy || call.state === 'thinking') return 'working';
+		return 'listening';
+	}
+
+	var CALL_STATE_TEXT = {
+		muted: 'call.muted',
+		speaking: 'ib.ag_call_speaking',
+		working: 'ib.ag_call_thinking',
+		listening: 'call.listening',
+	};
+
+	function callButton(classes, label, extra) {
+		return (
+			'<button type="button" class="call-btn ' +
+			classes +
+			'"' +
+			(extra || '') +
+			'>' +
+			ctx.esc(label) +
+			'</button>'
+		);
+	}
+
+	// Draws the call bar of every pane; only the pane in the call shows it. (`id`, a pane whose call
+	// just ended, is accepted for callers that want it cleared; every pane is refreshed anyway.)
+	function paintCall(id) {
+		var call = activeCall;
+		var host = panelHost();
+		if (!host) return;
+		host.querySelectorAll('.ag-pane').forEach(function (pane) {
+			var inCall = !!call && String(call.id) === pane.getAttribute('data-conv');
+			var bar = pane.querySelector('.ag-callbar');
+			var chip = pane.querySelector('.ag-call');
+			var heardLine = pane.querySelector('.ag-call-heard');
+			// During a call the bar above the box has Hang up, so the chip steps aside.
+			if (chip) chip.hidden = inCall;
+			if (heardLine && !inCall) {
+				heardLine.hidden = true;
+				heardLine.textContent = '';
+			}
+			if (!bar) return;
+			bar.hidden = !inCall;
+			if (!inCall) {
+				bar.innerHTML = '';
+				return;
+			}
+			var shown = callDisplayState(call);
+			bar.dataset.state = shown;
+			bar.setAttribute('role', 'status');
+			bar.innerHTML =
+				'<span class="call-dot"></span><span class="call-state">' +
+				ctx.esc(tr(CALL_STATE_TEXT[shown])) +
+				'</span><span class="call-clock">' +
+				callClock(call) +
+				'</span>' +
+				(shown === 'speaking' ? callButton('call-cut', tr('ib.ag_call_cut')) : '') +
+				callButton(
+					'call-mute',
+					tr(call.muted ? 'call.unmute' : 'call.mute'),
+					' aria-pressed="' + (call.muted ? 'true' : 'false') + '"',
+				) +
+				callButton('call-hangup', tr('call.hangup'));
+			var cutButton = bar.querySelector('.call-cut');
+			if (cutButton) {
+				cutButton.onclick = function () {
+					callCut();
+				};
+			}
+			bar.querySelector('.call-mute').onclick = function () {
+				callMute(!call.muted);
+			};
+			bar.querySelector('.call-hangup').onclick = function () {
+				callEnd();
+			};
+		});
+		if (call) paintHeard();
+	}
+
+	// The main chat starts its call from a tap on its mic (or a scripted click, as the incoming-call
+	// card does). Ending this call in the capture phase frees the mic before that one opens it.
+	document.addEventListener(
+		'click',
+		function (ev) {
+			if (activeCall && ev.target && ev.target.closest && ev.target.closest('#voiceBtn')) callEnd();
+		},
+		true,
+	);
+
+	var dictation = null;
+
+	function dictationError(code) {
+		if (code === 'denied') return 'dict.denied';
+		if (code === 'unsupported') return 'dict.unsupported';
+		return 'dict.failed';
+	}
+
+	function mic(c, area, button) {
+		if (activeCall) {
+			ctx.toast(tr('ib.ag_call_busy_mic'));
+			return;
+		}
+		var dictate = window.NaotaDictate;
+		if (!dictate) {
+			ctx.toast(tr('dict.unsupported'));
+			return;
+		}
+		if (dictation) {
+			try {
+				dictation.stop();
+			} catch (err) {
+				// not critical, carry on
+			}
+			return;
+		}
+		var before = area.value;
+		var heard = '';
+		var liveText = !(dictate.isPhoneUA && dictate.isPhoneUA());
+		var session = dictate.create({
+			context: function () {
+				var pane = paneOf(c.id);
+				if (!dictate.recentMessages || !pane) return [];
+				return dictate.recentMessages(pane.querySelector('.ag-msgs'), '.ag-bub, .ag-text', 4);
+			},
+			onText: function (text, final) {
+				heard = String(text || '');
+				if (liveText && !final) {
+					area.value = dictate.joinText(before, heard);
+					growTyping(area);
+				}
+			},
+			onState: function (state) {
+				var idle = state === 'idle';
+				button.classList.toggle('is-rec', !idle);
+				button.innerHTML = ctx.ic(idle ? 'mic' : 'square');
+				if (!idle) return;
+				dictation = null;
+				if (heard) {
+					area.value = dictate.joinText(before, heard);
+					stateOf(c.id).typed = area.value;
+					growTyping(area);
+				}
+				try {
+					area.focus();
+				} catch (err) {
+					// not critical, carry on
+				}
+			},
+			onError: function (code) {
+				ctx.toast(tr(dictationError(code)));
+			},
+		});
+		dictation = session;
+		session.start();
+	}
+
+	function anyBusy() {
+		return Object.keys(discussions).some(function (id) {
+			return discussions[id].busy;
+		});
+	}
+
+	function startTick() {
+		if (workTicker) return;
+		workTicker = setInterval(function () {
+			var running = false;
+			Object.keys(discussions).forEach(function (id) {
+				if (!discussions[id].busy) return;
+				running = true;
+				paintWork(id);
+			});
+			if (!running) stopTick();
+		}, 1000);
+	}
+
+	function stopTick() {
+		if (anyBusy() || !workTicker) return;
+		clearInterval(workTicker);
+		workTicker = null;
+	}
+
+	// The customer chat got a new message: only the count in the head changes.
+	function refresh(c) {
+		if (paneOf(c.id) && stateOf(c.id).loaded) paintHead(c);
+	}
+
+	window.NaotaInboxAgent = {
+		mount: mount,
+		refresh: refresh,
+		has: function (id) {
+			return !!paneOf(id);
+		},
+		// test hooks
+		_state: function (id) {
+			return stateOf(id);
+		},
+		_call: function () {
+			return activeCall;
+		},
+		_spokenOf: spokenOf,
+	};
 })();

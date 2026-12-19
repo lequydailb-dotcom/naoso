@@ -188,11 +188,11 @@ except sessions.DmReactionError as ex:
 # Reading main: the dashboard turn puts the emoji after the answer is saved, and also when there are no words.
 src = (main.Path(main.__file__)).read_text(encoding='utf-8')
 check(
-    'the dashboard turn hands the box to the end-of-turn handler', 'react_out=_dm_react_box' in src
+    'the dashboard turn hands the box to the end-of-turn handler', 'react_out=reaction' in src
 )
 check(
     'and reacts after saving the answer, and with no answer',
-    src.count('await _dm_agent_react(store, conv_sid, brain,') == 2,
+    src.count('await _dm_agent_react(t.store, t.sid, t.brain,') == 2,
 )
 check(
     "the corrected answer frame says it replaces the turn's answer",

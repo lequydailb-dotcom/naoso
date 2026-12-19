@@ -1,18 +1,21 @@
-"""Owner-started self-learning runs for one user skill (product side of server/improvement_loop.py).
+"""Self-learning runs on one user skill, started by the owner (the product side of server/improvement_loop.py).
 
-The owner keeps examples with known answers next to the skill (`skills/<slug>/examples.json`, a list of
-`{"prompt": ..., "expected": ..., "family"?: ...}`); Naota can write that file from chat. The host splits them
-deterministically into tuning and sealed qualification cases (at least 10 sealed, so a verdict is possible), runs
-the loop with the brain's selected engine in text-only mode (no tools, no MCP, no files) on the skill BODY only,
-and stores the report. The frontmatter (name, description, group...) is never handed to the improver.
+Next to the skill the owner keeps examples with known answers: `skills/<slug>/examples.json`, a list of
+`{"prompt": ..., "expected": ..., "family"?: ...}` that Naota can also write from chat. They are split
+deterministically into tuning cases and sealed qualification cases (10 sealed at least, so a verdict is
+possible). The loop then runs on the skill BODY alone with the brain's selected engine in text-only mode
+(no tools, no MCP, no files), and the report is stored. The improver never receives the frontmatter
+(name, description, group...).
 
-Nothing changes until the owner presses Apply, which is offered only for a "helped" verdict on a sealed set not
-used before, and writes the original frontmatter plus the chosen body only if the skill file is still the exact
-bytes the run started from, after keeping a backup under the state folder. System and pack skills are refused.
+Nothing changes before the owner presses Apply. Apply is offered only for a "helped" verdict on a sealed
+set that was never used before, keeps a backup under the state folder, and writes the original
+frontmatter plus the chosen body only while the skill file still holds the exact bytes the run began
+with. System and pack skills are refused.
 
-Runs are files under `<state>/improvement/loops/<brain-key>/`, one at a time per brain, each with the server boot
-id and a heartbeat: a run left "running" by a restart or a hung engine is marked interrupted, and the owner can
-cancel. Zero setup: no key, package or setting beyond the engine the user already selected.
+Each run is a file under `<state>/improvement/loops/<brain-key>/`, one at a time per brain, carrying the
+server boot id and a heartbeat. A run still "running" after a restart or a hung engine is marked
+interrupted, and the owner may cancel. No setup at all: no key, package or setting beyond the engine the
+user already picked.
 """
 
 from __future__ import annotations
@@ -33,24 +36,38 @@ MAX_EXAMPLES = 40
 MAX_EXAMPLES_BYTES = 1_000_000
 MIN_TUNING, MIN_QUALIFICATION = 3, 10
 MAX_PROMPT_CHARS = 6000
-STALE_AFTER_S = 900  # no progress for 15 minutes: the run is not coming back
+# Fifteen minutes without progress: that run is not coming back.
+STALE_AFTER_S = 900
 _RUN = re.compile(r'ilr_[0-9a-f]{24}')
-BOOT_ID = secrets.token_hex(8)  # one per server process
+# Unique per server process.
+BOOT_ID = secrets.token_hex(8)
+
+_SUMMARY_KEYS = ('run_id', 'slug', 'state', 'created_at')
+_FILE_RETRIES = 20
+_FILE_RETRY_PAUSE = 0.05
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
 
 
 def _norm(value):
+    """Comparable form of an answer: trimmed strings, sorted keys, lists as sets, booleans tagged."""
     if isinstance(value, bool):
-        return ('bool', value)  # True must not equal 1
+        # Tagged so that True never equals 1.
+        return ('bool', value)
     if isinstance(value, dict):
-        return {str(k): _norm(v) for k, v in sorted(value.items())}
+        return {str(key): _norm(item) for key, item in sorted(value.items())}
     if isinstance(value, list):
-        items = [_norm(v) for v in value]
+        normalised = [_norm(item) for item in value]
         try:
-            return sorted(
-                items, key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
-            )
+            return sorted(normalised, key=_canonical)
         except TypeError:
-            return items
+            return normalised
     if isinstance(value, str):
         return value.strip()
     return value
@@ -59,137 +76,169 @@ def _norm(value):
 def parse_json_output(text: str):
     text = text.strip()
     if '```' in text:
+        # Take the first fenced block, without its "json" language tag.
         text = text.split('```')[1]
-        text = text[4:] if text.startswith('json') else text
-    first = min([i for i in (text.find('{'), text.find('[')) if i >= 0], default=-1)
-    if first < 0:
+        if text.startswith('json'):
+            text = text[4:]
+    openings = [index for index in (text.find('{'), text.find('[')) if index >= 0]
+    if not openings:
         raise ValueError('no_json')
-    last = max(text.rfind('}'), text.rfind(']'))
-    return json.loads(text[first : last + 1])
+    closing = max(text.rfind('}'), text.rfind(']'))
+    return json.loads(text[min(openings) : closing + 1])
 
 
-def check(case, output: str) -> dict:
-    """Structured answers compare field by field (lists as sets); plain text answers compare after trimming."""
-    expected = case.answer
-    if isinstance(expected, (dict, list)) or expected is None:
-        try:
-            got = (
-                parse_json_output(output)
-                if expected is not None
-                else json.loads(output.strip() or 'null')
-            )
-        except Exception:  # noqa: BLE001
-            return {
-                'pass': False,
-                'score': 0.0,
-                'feedback': "the answer must be JSON in the skill's format",
-            }
-        if isinstance(expected, dict) and isinstance(got, dict):
-            keys = sorted(expected)
-            right = [k for k in keys if _norm(got.get(k)) == _norm(expected[k])]
-            wrong = [
-                f'{k}: expected {json.dumps(expected[k], ensure_ascii=False)}, got '
-                f'{json.dumps(got.get(k), ensure_ascii=False)}'
-                for k in keys
-                if k not in right
-            ]
-            return {
-                'pass': not wrong,
-                'score': len(right) / max(1, len(keys)),
-                'feedback': 'all fields correct' if not wrong else '; '.join(wrong)[:1500],
-            }
-        ok = _norm(got) == _norm(expected)
-        return {
-            'pass': ok,
-            'score': 1.0 if ok else 0.0,
-            'feedback': 'correct' if ok else 'different answer',
-        }
-    ok = output.strip().casefold() == str(expected).strip().casefold()
+def _verdict(ok: bool, wrong_feedback: str, right_feedback: str = 'correct') -> dict:
     return {
         'pass': ok,
         'score': 1.0 if ok else 0.0,
-        'feedback': 'correct' if ok else f'expected {expected}',
+        'feedback': right_feedback if ok else wrong_feedback,
     }
 
 
+def _compare_fields(expected: dict, got: dict) -> dict:
+    names = sorted(expected)
+    misses = []
+    for name in names:
+        if _norm(got.get(name)) == _norm(expected[name]):
+            continue
+        want = json.dumps(expected[name], ensure_ascii=False)
+        have = json.dumps(got.get(name), ensure_ascii=False)
+        misses.append(f'{name}: expected {want}, got {have}')
+    return {
+        'pass': not misses,
+        'score': (len(names) - len(misses)) / max(1, len(names)),
+        'feedback': '; '.join(misses)[:1500] if misses else 'all fields correct',
+    }
+
+
+def check(case, output: str) -> dict:
+    """Structured answers are compared field by field (lists as sets); plain text after trimming."""
+    expected = case.answer
+    structured = expected is None or isinstance(expected, (dict, list))
+    if not structured:
+        same = output.strip().casefold() == str(expected).strip().casefold()
+        return _verdict(same, f'expected {expected}')
+    try:
+        if expected is None:
+            got = json.loads(output.strip() or 'null')
+        else:
+            got = parse_json_output(output)
+    except Exception:  # noqa: BLE001
+        return {
+            'pass': False,
+            'score': 0.0,
+            'feedback': "the answer must be JSON in the skill's format",
+        }
+    if isinstance(expected, dict) and isinstance(got, dict):
+        return _compare_fields(expected, got)
+    return _verdict(_norm(got) == _norm(expected), 'different answer')
+
+
 def split_frontmatter(text: str) -> tuple:
-    """(frontmatter block incl. fences, body). The improver only ever sees the body. CRLF and a BOM are normalised
-    first, so a file saved on Windows splits too (Apply writes LF)."""
+    """(frontmatter block with its fences, body); only the body ever reaches the improver.
+
+    A BOM and CRLF line ends are normalised first, so a file saved on Windows still splits (Apply
+    writes LF).
+    """
     text = text.lstrip('\ufeff').replace('\r\n', '\n')
-    if text.startswith('---\n'):
-        end = text.find('\n---\n', 4)
-        if end > 0:
-            return text[: end + 5], text[end + 5 :]
-    return '', text
+    if not text.startswith('---\n'):
+        return '', text
+    fence = text.find('\n---\n', 4)
+    if fence <= 0:
+        return '', text
+    cut = fence + 5
+    return text[:cut], text[cut:]
 
 
-def load_cases(root: Path, slug: str, consumed: frozenset = frozenset()) -> list:
-    """`consumed`: sealed families that already judged a candidate of this skill. They join the tuning side (their
-    answers are no secret any more) and the sealed side is built only from fresh families."""
-    path = Path(root) / 'skills' / slug / 'examples.json'
+def _read_examples(path: Path) -> list:
+    """(family, prompt, expected) of every example, after the size, count and shape checks."""
     if not path.is_file():
         raise ValueError('examples_missing')
     if path.stat().st_size > MAX_EXAMPLES_BYTES:
         raise ValueError('examples_too_large')
     raw = json.loads(path.read_text(encoding='utf-8'))
-    if type(raw) is not list or not MIN_TUNING + MIN_QUALIFICATION <= len(raw) <= MAX_EXAMPLES:
+    if type(raw) is not list:
         raise ValueError('examples_count')
-    cases, families = [], set()
-    for index, item in enumerate(raw):
-        if (
-            type(item) is not dict
-            or type(item.get('prompt')) is not str
-            or 'expected' not in item
-            or not 1 <= len(item['prompt']) <= MAX_PROMPT_CHARS
-        ):
+    if not MIN_TUNING + MIN_QUALIFICATION <= len(raw) <= MAX_EXAMPLES:
+        raise ValueError('examples_count')
+    examples, seen = [], set()
+    for position, item in enumerate(raw, start=1):
+        if type(item) is not dict:
             raise ValueError('examples_shape')
-        family = str(item.get('family') or f'example-{index + 1}')
-        if family in families:
+        prompt = item.get('prompt')
+        if type(prompt) is not str or 'expected' not in item:
+            raise ValueError('examples_shape')
+        if not 1 <= len(prompt) <= MAX_PROMPT_CHARS:
+            raise ValueError('examples_shape')
+        family = str(item.get('family') or f'example-{position}')
+        if family in seen:
             raise ValueError('examples_family_repeated')
-        families.add(family)
-        cases.append((family, item['prompt'], item['expected']))
-    # Deterministic split by family hash: about a quarter tuning (at least 3), the rest sealed (at least 10).
-    used = sorted((c for c in cases if c[0] in consumed), key=lambda c: c[0])
-    fresh = sorted(
-        (c for c in cases if c[0] not in consumed),
-        key=lambda c: hashlib.sha256(c[0].encode('utf-8')).hexdigest(),
-    )
-    n_tuning = max(MIN_TUNING - len(used), len(cases) // 4 - len(used), 0)
-    if len(fresh) - n_tuning < MIN_QUALIFICATION:
-        raise ValueError('examples_need_fresh_sealed' if used else 'examples_count')
-    tuning, sealed = used + fresh[:n_tuning], fresh[n_tuning:]
-    return [L.Case(f't{i + 1:02d}', f, 'tuning', p, e) for i, (f, p, e) in enumerate(tuning)] + [
-        L.Case(f'q{i + 1:02d}', f, 'qualification', p, e) for i, (f, p, e) in enumerate(sealed)
+        seen.add(family)
+        examples.append((family, prompt, item['expected']))
+    return examples
+
+
+def _numbered(prefix: str, split: str, examples) -> list:
+    return [
+        L.Case(f'{prefix}{number:02d}', family, split, prompt, expected)
+        for number, (family, prompt, expected) in enumerate(examples, start=1)
     ]
 
 
-def consumed_families(runs: list, slug: str) -> frozenset:
-    """Sealed families of earlier runs of this skill that judged a real candidate."""
-    return frozenset(
-        f
-        for r in runs
-        if r.get('slug') == slug
-        and r.get('state') == 'done'
-        and (r.get('result') or {}).get('chosen') not in (None, 'base')
-        for f in r.get('sealed_families', [])
+def load_cases(root: Path, slug: str, consumed: frozenset = frozenset()) -> list:
+    """`consumed`: sealed families that already judged a candidate of this skill.
+
+    Their answers are no longer secret, so they move to the tuning side and the sealed side is drawn
+    from fresh families only.
+    """
+    examples = _read_examples(Path(root) / 'skills' / slug / 'examples.json')
+    # Deterministic split by family hash: roughly a quarter tuning (3 at least), the rest sealed
+    # (10 at least).
+    known = sorted((entry for entry in examples if entry[0] in consumed), key=lambda e: e[0])
+    fresh = sorted(
+        (entry for entry in examples if entry[0] not in consumed), key=lambda e: _sha256(e[0])
     )
+    tuning_count = max(MIN_TUNING - len(known), len(examples) // 4 - len(known), 0)
+    if len(fresh) - tuning_count < MIN_QUALIFICATION:
+        raise ValueError('examples_need_fresh_sealed' if known else 'examples_count')
+    tuning = known + fresh[:tuning_count]
+    sealed = fresh[tuning_count:]
+    return _numbered('t', 'tuning', tuning) + _numbered('q', 'qualification', sealed)
+
+
+def _judged_a_candidate(run) -> bool:
+    """A finished run whose sealed set judged something other than the base skill."""
+    chosen = (run.get('result') or {}).get('chosen')
+    return run.get('state') == 'done' and chosen not in (None, 'base')
+
+
+def consumed_families(runs: list, slug: str) -> frozenset:
+    """Sealed families of this skill's earlier runs that judged a real candidate."""
+    used = set()
+    for run in runs:
+        if run.get('slug') == slug and _judged_a_candidate(run):
+            used.update(run.get('sealed_families', []))
+    return frozenset(used)
 
 
 def sealed_hash(cases: list) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            sorted((c.family, c.prompt) for c in cases if c.split == 'qualification'),
-            ensure_ascii=False,
-        ).encode('utf-8')
-    ).hexdigest()
+    sealed = sorted((case.family, case.prompt) for case in cases if case.split == 'qualification')
+    return _sha256(json.dumps(sealed, ensure_ascii=False))
 
 
 def estimate_calls(cases: list, k: int = 1) -> int:
-    n_t = sum(c.split == 'tuning' for c in cases)
-    n_q = len(cases) - n_t
-    return (
-        n_t * (1 + 3 * k) + 3 * k * 1 + 4 * n_q
-    )  # tuning rolls, improver calls, 2 arms x 2 repeats sealed
+    tuning = sum(case.split == 'tuning' for case in cases)
+    sealed = len(cases) - tuning
+    # Tuning rolls, then the improver calls, then two arms times two repeats on the sealed set.
+    return tuning * (1 + 3 * k) + 3 * k + 4 * sealed
+
+
+def _summary(run: dict) -> dict:
+    return {name: run[name] for name in _SUMMARY_KEYS}
+
+
+def _start_thread(fn):
+    threading.Thread(target=fn, daemon=True, name='naota-improvement-loop').start()
 
 
 class LoopRuns:
@@ -202,112 +251,106 @@ class LoopRuns:
         clock: Callable[[], float] = time.time,
         spawn: Callable = None,
     ):
-        """`engines(brain)` -> (solve, improve) for the brain's selected engine in text-only mode, raising when that
-        engine cannot run text-only. `protected(brain, slug)` -> True for system/pack skills."""
-        self.root, self.engines, self.protected, self.clock = (
-            Path(state_dir),
-            engines,
-            protected,
-            clock,
-        )
-        self.spawn = spawn or (
-            lambda fn: threading.Thread(
-                target=fn, daemon=True, name='naota-improvement-loop'
-            ).start()
-        )
+        """`engines(brain)` gives (solve, improve) for the brain's selected engine in text-only mode and
+        raises when that engine cannot run text-only. `protected(brain, slug)` is True for system and
+        pack skills."""
+        self.root = Path(state_dir)
+        self.engines = engines
+        self.protected = protected
+        self.clock = clock
+        self.spawn = spawn or _start_thread
         self._lock = threading.Lock()
         self._cancel: set = set()
-        self._live: set = (
-            set()
-        )  # runs whose worker is alive in this process: never marked interrupted
+        # Runs whose worker lives in this process; those are never marked interrupted.
+        self._live: set = set()
+
+    # Run files
 
     def _dir(self, brain: str) -> Path:
-        path = (
-            self.root
-            / 'improvement'
-            / 'loops'
-            / hashlib.sha256(brain.encode('utf-8')).hexdigest()[:24]
-        )
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        folder = self.root / 'improvement' / 'loops' / _sha256(brain)[:24]
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
     def _save(self, brain, run):
-        target = self._dir(brain) / f"{run['run_id']}.json"
-        temp = target.with_name(target.name + f'.{threading.get_ident()}.tmp')
-        temp.write_bytes(json.dumps(run, ensure_ascii=False, indent=1).encode('utf-8'))
-        for attempt in range(
-            20
-        ):  # Windows refuses replace while a poll holds the file open: retry briefly
+        final = self._dir(brain) / f'{run["run_id"]}.json'
+        staging = final.with_name(f'{final.name}.{threading.get_ident()}.tmp')
+        staging.write_bytes(json.dumps(run, ensure_ascii=False, indent=1).encode('utf-8'))
+        # Windows refuses the replace while a poll has the file open, so retry for a moment.
+        for _ in range(_FILE_RETRIES):
             try:
-                temp.replace(target)
-                return
+                staging.replace(final)
             except PermissionError:
-                time.sleep(0.05)
-        temp.replace(target)
+                time.sleep(_FILE_RETRY_PAUSE)
+            else:
+                return
+        staging.replace(final)
 
     def _read(self, path: Path):
-        for attempt in range(20):
+        for _ in range(_FILE_RETRIES):
             try:
                 return json.loads(path.read_text(encoding='utf-8'))
             except PermissionError:
-                time.sleep(0.05)
+                time.sleep(_FILE_RETRY_PAUSE)
             except (OSError, ValueError):
-                return None  # half-written or vanished: skip it this time
+                # Half written or gone: skip it this round.
+                return None
         return None
 
+    def _is_abandoned(self, run) -> bool:
+        if run.get('state') != 'running' or run['run_id'] in self._live:
+            return False
+        if run.get('boot_id') != BOOT_ID:
+            return True
+        return self.clock() - run.get('heartbeat_at', 0) > STALE_AFTER_S
+
     def _runs(self, brain: str) -> list:
-        runs = []
+        found = []
         for path in self._dir(brain).glob('ilr_*.json'):
             run = self._read(path)
             if run is None:
                 continue
-            stale = (
-                run.get('state') == 'running'
-                and run['run_id'] not in self._live
-                and (
-                    run.get('boot_id') != BOOT_ID
-                    or self.clock() - run.get('heartbeat_at', 0) > STALE_AFTER_S
-                )
-            )
-            if (
-                stale
-            ):  # a restart or a hung engine: never comes back, and must not block the next run
+            if self._is_abandoned(run):
+                # After a restart or a hung engine it never returns, and it must not block the next run.
                 run.update(state='failed', error='interrupted', finished_at=self.clock())
                 self._save(brain, run)
-            runs.append(run)
-        return sorted(runs, key=lambda r: r['created_at'], reverse=True)
+            found.append(run)
+        found.sort(key=lambda run: run['created_at'], reverse=True)
+        return found
 
     def get(self, brain: str, run_id: str) -> dict:
         if type(run_id) is not str or not _RUN.fullmatch(run_id):
             raise ValueError('invalid_loop_run')
-        for run in self._runs(brain):
-            if run['run_id'] == run_id:
-                return run
-        raise PermissionError('loop_run_unavailable')
+        match = next((run for run in self._runs(brain) if run['run_id'] == run_id), None)
+        if match is None:
+            raise PermissionError('loop_run_unavailable')
+        return match
 
     def status(self, brain: str, slug: str) -> dict:
         import skill_router as SR
 
         if type(slug) is not str or not SR.valid_file_slug(slug):
             raise ValueError('invalid_skill')
-        runs = [r for r in self._runs(brain) if r.get('slug') == slug]
+        history = [run for run in self._runs(brain) if run.get('slug') == slug]
         try:
-            cases = load_cases(Path(brain), slug, consumed_families(runs, slug))
-            examples = {
-                'ok': True,
-                'tuning': sum(c.split == 'tuning' for c in cases),
-                'qualification': sum(c.split == 'qualification' for c in cases),
-                'estimated_calls': estimate_calls(cases),
-            }
+            cases = load_cases(Path(brain), slug, consumed_families(history, slug))
         except (OSError, ValueError) as error:
             examples = {'ok': False, 'reason': str(error)}
-        runs = runs[:10]
+        else:
+            tuning = sum(case.split == 'tuning' for case in cases)
+            examples = {
+                'ok': True,
+                'tuning': tuning,
+                'qualification': sum(case.split == 'qualification' for case in cases),
+                'estimated_calls': estimate_calls(cases),
+            }
         return {
             'examples': examples,
             'protected': bool(self.protected(brain, slug)),
             'exists': SR.read_skill_asset(Path(brain), slug) is not None,
-            'runs': runs,
+            'runs': history[:10],
         }
+
+    # Starting and running
 
     def start(self, brain: str, slug: str, *, event_key: str, k: int = 1) -> dict:
         import skill_router as SR
@@ -316,44 +359,46 @@ class LoopRuns:
             raise ValueError('invalid_skill')
         if self.protected(brain, slug):
             raise PermissionError('skill_protected')
-        canonical = SR.read_skill_asset(Path(brain), slug)
-        if canonical is None:
+        skill = SR.read_skill_asset(Path(brain), slug)
+        if skill is None:
             raise PermissionError('skill_unavailable')
         try:
-            frontmatter, body = split_frontmatter(canonical.content.decode('utf-8'))
+            frontmatter, body = split_frontmatter(skill.content.decode('utf-8'))
         except UnicodeDecodeError:
             raise ValueError('skill_not_utf8') from None
-        solve, improve = self.engines(brain)  # raises when the selected engine cannot run text-only
+        # Raises when the selected engine cannot run text-only.
+        solve, improve = self.engines(brain)
         with self._lock:
-            runs = self._runs(brain)
-            for run in runs:
-                if run.get('event_key') == event_key:
-                    return {
-                        k: run[k] for k in ('run_id', 'slug', 'state', 'created_at')
-                    }  # an exact retry
-            if any(r.get('state') == 'running' for r in runs):
+            history = self._runs(brain)
+            for earlier in history:
+                if earlier.get('event_key') == event_key:
+                    # The very same request sent again.
+                    return _summary(earlier)
+            if any(earlier.get('state') == 'running' for earlier in history):
                 raise ConflictError('loop_run_busy')
-            cases = load_cases(Path(brain), slug, consumed_families(runs, slug))
+            cases = load_cases(Path(brain), slug, consumed_families(history, slug))
             seal = sealed_hash(cases)
             reused = any(
-                r.get('sealed_hash') == seal
-                and r.get('state') == 'done'
-                and (r.get('result') or {}).get('chosen') not in (None, 'base')
-                for r in runs
-                if r.get('slug') == slug
+                earlier.get('slug') == slug
+                and earlier.get('sealed_hash') == seal
+                and _judged_a_candidate(earlier)
+                for earlier in history
             )
+            now = self.clock()
             run = {
-                'run_id': 'ilr_' + secrets.token_hex(12),
+                'run_id': f'ilr_{secrets.token_hex(12)}',
                 'slug': slug,
                 'state': 'running',
                 'k': int(k),
                 'event_key': event_key,
-                'base_hash': canonical.content_hash,
+                'base_hash': skill.content_hash,
                 'sealed_hash': seal,
                 'sealed_reused': reused,
-                'sealed_families': sorted(c.family for c in cases if c.split == 'qualification'),
+                'sealed_families': sorted(
+                    case.family for case in cases if case.split == 'qualification'
+                ),
                 'boot_id': BOOT_ID,
-                'created_at': self.clock(),
+                'created_at': now,
                 'heartbeat_at': self.clock(),
                 'estimated_calls': estimate_calls(cases, k),
                 'progress': [],
@@ -364,52 +409,62 @@ class LoopRuns:
             self._save(brain, run)
 
         def work():
-            def on_event(kind, data):
-                run['progress'].append(
-                    {'kind': kind, **{k: v for k, v in data.items() if k != 'tuning'}}
-                )
-                run['heartbeat_at'] = self.clock()
-                try:
-                    self._save(brain, run)
-                except OSError:
-                    pass  # progress is a convenience; the run goes on and saves its result at the end
+            self._work(brain, run, cases, solve, improve, frontmatter, body)
 
-            try:
-                result = L.Loop(
-                    cases,
-                    solve=solve,
-                    improve=improve,
-                    check=check,
-                    width=3,
-                    on_event=on_event,
-                    stop=lambda: run['run_id'] in self._cancel,
-                ).run(body, k=run['k'], qualification_repeats=2)
-                report = dict(result.report)
-                if run['sealed_reused'] and report.get('verdict') == 'helped':
-                    # The same sealed cases already judged an earlier candidate: a repeat cannot prove anything.
-                    report.update(verdict='inconclusive', reason='sealed_set_reused')
-                run['result'] = {
-                    **result.to_dict(),
-                    'report': report,
-                    'chosen_text': frontmatter + result.versions.get(result.chosen, body),
-                }
-                run['state'] = 'done'
-            except L.LoopStopped:
-                run['state'], run['error'] = 'cancelled', 'owner_cancel'
-            except L.EngineUnavailable as error:
-                run['state'], run['error'] = 'failed', f'engine_unavailable: {error}'[:300]
-            except Exception as error:  # noqa: BLE001 - a failed run is reported, nothing is applied
-                run['state'], run['error'] = 'failed', f'{type(error).__name__}: {error}'[:300]
-            run['finished_at'] = self.clock()
-            self._cancel.discard(run['run_id'])
-            self._live.discard(run['run_id'])
+        self.spawn(work)
+        return _summary(run)
+
+    def _work(self, brain, run, cases, solve, improve, frontmatter, body):
+        run_id = run['run_id']
+
+        def on_event(kind, data):
+            entry = {'kind': kind}
+            entry.update((name, value) for name, value in data.items() if name != 'tuning')
+            run['progress'].append(entry)
+            run['heartbeat_at'] = self.clock()
             try:
                 self._save(brain, run)
             except OSError:
-                pass  # the heartbeat lapses and the next read marks it interrupted
+                # Progress is only a convenience; the run carries on and saves its result at the end.
+                pass
 
-        self.spawn(work)
-        return {k: run[k] for k in ('run_id', 'slug', 'state', 'created_at')}
+        try:
+            loop = L.Loop(
+                cases,
+                solve=solve,
+                improve=improve,
+                check=check,
+                width=3,
+                on_event=on_event,
+                stop=lambda: run_id in self._cancel,
+            )
+            outcome = loop.run(body, k=run['k'], qualification_repeats=2)
+            report = dict(outcome.report)
+            if run['sealed_reused'] and report.get('verdict') == 'helped':
+                # These sealed cases already judged an earlier candidate, so a repeat proves nothing.
+                report.update(verdict='inconclusive', reason='sealed_set_reused')
+            finished = outcome.to_dict()
+            finished['report'] = report
+            finished['chosen_text'] = frontmatter + outcome.versions.get(outcome.chosen, body)
+            run['result'] = finished
+            run['state'] = 'done'
+        except L.LoopStopped:
+            run['state'] = 'cancelled'
+            run['error'] = 'owner_cancel'
+        except L.EngineUnavailable as error:
+            run['state'] = 'failed'
+            run['error'] = f'engine_unavailable: {error}'[:300]
+        except Exception as error:  # noqa: BLE001 - a failed run is reported and nothing is applied
+            run['state'] = 'failed'
+            run['error'] = f'{type(error).__name__}: {error}'[:300]
+        run['finished_at'] = self.clock()
+        self._cancel.discard(run_id)
+        self._live.discard(run_id)
+        try:
+            self._save(brain, run)
+        except OSError:
+            # The heartbeat then lapses and the next read marks the run interrupted.
+            pass
 
     def cancel(self, brain: str, run_id: str) -> dict:
         run = self.get(brain, run_id)
@@ -420,42 +475,44 @@ class LoopRuns:
         self._save(brain, run)
         return {'run_id': run_id, 'cancelling': True}
 
+    # Applying the chosen text
+
     def apply(self, brain: str, run_id: str) -> dict:
-        """The owner applies the chosen text to their own skill: only a helped verdict, only over unchanged bytes."""
+        """Write the chosen text into the owner's skill: helped verdicts only, over unchanged bytes only."""
         import skill_router as SR
 
         with self._lock:
             run = self.get(brain, run_id)
             result = run.get('result') or {}
-            if (
-                run.get('state') != 'done'
-                or result.get('chosen') in (None, 'base')
-                or run.get('applied_at')
-            ):
+            if run.get('applied_at') or not _judged_a_candidate(run):
                 raise PermissionError('loop_run_nothing_to_apply')
             verdict = (result.get('report') or {}).get('verdict')
             if verdict != 'helped':
-                # Spec: inconclusive, hurt or a regression keeps the current skill.
-                raise PermissionError(f"loop_run_{verdict or 'unknown'}")
-            if self.protected(brain, run['slug']):
+                # As the spec says: inconclusive, hurt or a regression leaves the skill as it is.
+                raise PermissionError(f'loop_run_{verdict or "unknown"}')
+            slug = run['slug']
+            if self.protected(brain, slug):
                 raise PermissionError('skill_protected')
-            canonical = SR.read_skill_asset(Path(brain), run['slug'])
-            if canonical is None or canonical.content_hash != run['base_hash']:
+
+            def unchanged(asset):
+                return asset is not None and asset.content_hash == run['base_hash']
+
+            skill = SR.read_skill_asset(Path(brain), slug)
+            if not unchanged(skill):
                 raise ConflictError('loop_run_skill_changed')
-            backups = self._dir(brain) / 'backups'
-            backups.mkdir(exist_ok=True)
-            backup = backups / f"{run['slug']}-{run_id}.md"
-            backup.write_bytes(canonical.content)
-            path = Path(brain) / canonical.relative_path
-            temp = path.with_name(path.name + f'.{run_id}.tmp')
-            temp.write_bytes(
-                (result['chosen_text'].rstrip() + '\n').encode('utf-8')
-            )  # LF, never CRLF on Windows
-            again = SR.read_skill_asset(Path(brain), run['slug'])
-            if again is None or again.content_hash != run['base_hash']:
-                temp.unlink(missing_ok=True)
+            backup_dir = self._dir(brain) / 'backups'
+            backup_dir.mkdir(exist_ok=True)
+            backup = backup_dir / f'{slug}-{run_id}.md'
+            backup.write_bytes(skill.content)
+            destination = Path(brain) / skill.relative_path
+            staging = destination.with_name(f'{destination.name}.{run_id}.tmp')
+            # Always LF, never CRLF, even on Windows.
+            staging.write_bytes(f'{result["chosen_text"].rstrip()}\n'.encode('utf-8'))
+            if not unchanged(SR.read_skill_asset(Path(brain), slug)):
+                staging.unlink(missing_ok=True)
                 raise ConflictError('loop_run_skill_changed')
-            temp.replace(path)
-            run['applied_at'], run['backup'] = self.clock(), str(backup)
+            staging.replace(destination)
+            run['applied_at'] = self.clock()
+            run['backup'] = str(backup)
             self._save(brain, run)
             return {'run_id': run_id, 'applied': True, 'backup': backup.name}

@@ -150,7 +150,7 @@ expect(
 )
 expect(
     'đường chat dashboard truyền dòng phiên và mức quyền của phiên',
-    'coding_row=_row0' in main_src and '_muc_quyen_luot_chat(_row0, user_message)' in main_src,
+    'coding_row=t.row' in main_src and '_muc_quyen_luot_chat(t.row, t.message)' in main_src,
 )
 expect(
     'chỉ phiên trang Coding (kênh coding:) mới nhận ngữ cảnh Coding',

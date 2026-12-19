@@ -46,30 +46,31 @@ check(
 );
 check(
   'trình sửa .md cũng đi qua cùng cửa ải',
-  /setMode\("wys"\); focusNeuDuocPhep\(wys\)/.test(FE),
+  /setMode\(['"]wys['"]\);\s*focusNeuDuocPhep\(wys\)/.test(FE),
 );
 // Người dùng TỰ bấm sang chế độ soạn thì focus là đúng ý họ - đừng chặn nhầm cái đó.
 check(
   'bấm tay sang chế độ soạn thì vẫn focus như cũ',
-  /bWys\.onclick[^\n]*wys\.focus\(\)/.test(FE),
+  /bWys\.onclick = function \(\) \{\s*setMode\(['"]wys['"]\);\s*focusQuietly\(wys\);/.test(FE) &&
+    /function focusQuietly\(target\) \{[\s\S]{0,80}target\.focus\(\)/.test(FE),
 );
 
 // ============================================================
 // 2. Màn hẹp: toàn màn hình, nút Đóng không bao giờ trôi khỏi tầm tay
 // ============================================================
-const mq = (FE.match(/@media\(max-width:700px\)\{[\s\S]{0,1200}?\n\s*"\}"/) || [''])[0];
+const mq = (FE.match(/@media\(max-width:700px\)\{[\s\S]{0,1200}?\n\s*['"]\}['"]/) || [''])[0];
 check('có khối CSS riêng cho màn hẹp', mq.length > 0);
 // thẻ cao theo khung nền (fixed inset:0, giãn theo align-items:stretch) thay vì 100dvh,
 // vì khung nền nay chừa VÙNG AN TOÀN của iPhone mở từ màn hình chính (thanh trạng thái trong
 // suốt từng đè lên đầu thẻ, che nút Đóng). 100dvh cộng phần chừa đó là thẻ tràn xuống dưới.
 check(
   'CANARY: thẻ chiếm trọn chiều cao khung (giãn theo nền), không phải 88vh căn giữa',
-  /\.jvfe-card\{[^"]*height:auto;align-self:stretch;max-height:none/.test(mq) &&
+  /\.jvfe-card\{[^"']*height:auto;align-self:stretch;max-height:none/.test(mq) &&
     /align-items:stretch/.test(mq),
 );
 check(
   'nền chỉ chừa đúng vùng an toàn để thẻ dán vào bốn cạnh',
-  /\.jvfe-modal\{padding:env\(safe-area-inset-top,0px\) env\(safe-area-inset-right,0px\) " \+\s*\n\s*"env\(safe-area-inset-bottom,0px\) env\(safe-area-inset-left,0px\)/.test(
+  /\.jvfe-modal\{padding:env\(safe-area-inset-top,0px\) env\(safe-area-inset-right,0px\) env\(safe-area-inset-bottom,0px\) env\(safe-area-inset-left,0px\)/.test(
     mq,
   ),
 );
@@ -91,7 +92,10 @@ check(
 // ============================================================
 // 3. Ba đường thoát, không phải một
 // ============================================================
-check('CANARY: nút Back của điện thoại đóng trình sửa', /addEventListener\("popstate"/.test(FE));
+check(
+  'CANARY: nút Back của điện thoại đóng trình sửa',
+  /addEventListener\(['"]popstate['"]/.test(FE),
+);
 check('mở file thì chèn một bước lịch sử để Back có chỗ lui', /history\.pushState/.test(FE));
 check(
   'đóng bằng nút X thì nhả luôn bước đó (không để Back rỗng một nhịp)',
@@ -99,9 +103,9 @@ check(
 );
 check(
   'bấm nền mờ nghe cả click, không chỉ mousedown (iOS)',
-  /modal\.addEventListener\("click"/.test(FE),
+  /modal\.addEventListener\(['"]click['"]/.test(FE),
 );
-check('phím Esc vẫn còn cho máy tính', /e\.key === "Escape"/.test(FE));
+check('phím Esc vẫn còn cho máy tính', /ev\.key === ['"]Escape['"]/.test(FE));
 check('nút Đóng vẫn có trong mọi kiểu file', (FE.match(/closeBtn\(\)/g) || []).length >= 5);
 
 console.log('');

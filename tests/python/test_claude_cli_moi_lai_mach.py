@@ -44,8 +44,8 @@ check('the anthropic-cli branch is found', lane_start > 0)
 # rebuild code. It used to be a fixed 6000 characters, then 7000 (when three
 # lines of skill suggestions were added), and broke every time a line was added
 # near the top of the lane.
-lane_end = main_src.find('async def _consume_claude', lane_start)
-check('the end of the rebuild region is found (_consume_claude)', lane_end > lane_start)
+lane_end = main_src.find('run.started = time.time()', lane_start)
+check('the end of the rebuild region is found (the first claude call)', lane_end > lane_start)
 lane = main_src[lane_start:lane_end]
 
 empty_thread_gate_at = lane.find('if not cli.session_id:')
@@ -61,34 +61,34 @@ check(
 )
 check(
     'a rotation sets cli.session_id = None (so it falls into the empty-thread gate)',
-    'cli.session_id = None' in lane,
+    'await _claude_check_thread(t)' in lane
+    and 'cli.session_id = None' in main_src[main_src.index('async def _claude_check_thread(') : lane_start],
 )
 
 # The rebuild must leave out the current message ([:-1]) and bring the compact
 # summary along if there is one. History is read in a worker thread
 # (performance stage 3); [:-1] still drops the current message.
-history_reads = (
-    'store.get_messages(conv_sid)[:-1]',
-    '(await asyncio.to_thread(store.get_messages, conv_sid))[:-1]',
-)
 check(
     'the rebuilt transcript leaves out the current user message',
-    any(read in lane for read in history_reads),
+    'await t.saved_history()' in lane
+    and 'for m in stored[:-1]' in main_src[main_src.index('async def saved_history(') :][:600],
 )
 check(
     'the compact_summary is carried into the rebuild',
-    'summary=_row0.get("compact_summary")' in lane,
+    'summary=t.row.get("compact_summary")' in lane,
 )
 
 check(
     'Codex still rebuilds when it has no thread',
     re.search(
-        r'_codex_current if stored_codex_thread else\s*\n\s*compaction\.bootstrap_prompt', main_src
+        r'current if thread else compaction\.bootstrap_prompt\(history, current, summary=summary\)', main_src
     ),
 )
 check(
     'Grok still rebuilds when it has no thread',
-    re.search(r'_k_cur if _k_mach else compaction\.bootstrap_prompt', main_src),
+    re.search(
+        r'current if thread else compaction\.bootstrap_prompt\(\s*history, current, summary=t\.row', main_src
+    ),
 )
 
 # With the new gate, bootstrap_prompt also runs on the very first turn of a NEW

@@ -287,7 +287,8 @@ const A = require(path.join(ROOT, 'dashboard/editor-autosave.js'));
   check('popup editor attaches the mic', /ED\.attach\(/.test(fe));
   check(
     'popup editor writes pending words when it closes (also a Back swipe)',
-    /function close\(\)[\s\S]{0,300}dropAssist\(\)/.test(fe),
+    /function close\(\)[\s\S]{0,300}resetFrame\(/.test(fe) &&
+      /function resetFrame\(\w*\) \{\s*dropAssist\(\);/.test(fe),
   );
   check(
     'index.html loads both before the editors',

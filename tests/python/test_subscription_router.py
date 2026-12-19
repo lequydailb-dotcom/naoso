@@ -119,8 +119,8 @@ for _hong in (
 _src_acr = (ROOT / 'server' / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
 check(
     'CANARY: ngân sách thuê bao chỉ dùng khi provider_kind là cli/oauth',
-    'if quota is None and subscription:' in _src_acr
-    and 'provider_kind or "").strip().casefold() in ("cli", "oauth")' in _src_acr,
+    'if budget is None and on_plan:' in _src_acr
+    and "provider_kind or '').strip().casefold() in ('cli', 'oauth')" in _src_acr,
 )
 
 # ============================================================
@@ -133,14 +133,14 @@ _i = _src_acr.find('quota_reason = context_compiler.quota_block_reason(report)')
 _khoi = _src_acr[_i : _i + 1600]
 check(
     'CANARY: thuê bao vượt ngân sách → về legacy, KHÔNG reject',
-    'if quota_reason and subscription:' in _khoi
-    and '"legacy", "subscription_soft_over_budget"' in _khoi,
+    'if on_plan:' in _khoi
+    and "fallback('subscription_soft_over_budget')" in _khoi,
 )
-check('nhánh reject cho engine API vẫn còn nguyên', '"reject", quota_reason' in _khoi)
+check('nhánh reject cho engine API vẫn còn nguyên', "'reject',\n            quota_reason" in _khoi)
 # Thứ tự quan trọng: xét thuê bao TRƯỚC, nếu không nhánh reject nuốt mất.
 check(
     'xét nhánh thuê bao TRƯỚC nhánh reject',
-    _khoi.find('and subscription:') < _khoi.find('"reject", quota_reason'),
+    -1 < _khoi.find('if on_plan:') < _khoi.find("'reject',\n            quota_reason"),
 )
 
 # ============================================================
@@ -148,42 +148,50 @@ check(
 # ============================================================
 check(
     'có hàm dựng prompt riêng cho engine thuê bao',
-    'async def _subscription_system_prompt(' in _MAIN_SRC,
+    'async def subscription_prompt(' in _MAIN_SRC,
 )
 # Cắt đúng THÂN hàm: đếm ký tự thì sửa vài dòng là cửa sổ trượt sang code khác, và assertion
 # "không có build_adaptive_source_prompt" sẽ đỏ/xanh vì lý do chẳng liên quan.
-_than = _MAIN_SRC.split('async def _subscription_system_prompt(')[1]
-_than = _than[: _than.find('\n            final_text = ""')]
+_than = _MAIN_SRC.split('async def subscription_prompt(')[1]
+_than = _than[: _than.find('\n    async def skills_head(')]
 check('cắt được đúng thân hàm', 0 < len(_than) < 4000)
 check('hàm đó thật sự gọi prepare() của Phase 8', '_get_adaptive_context().prepare,' in _than)
 
 # Nền phải là build_system_prompt (GIỮ CLAUDE.md), không phải build_adaptive_source_prompt.
 # Bỏ CLAUDE.md là bỏ 21.500 ký tự luật hành xử của Naota để tiết kiệm thứ gói thuê bao không
 # tính tiền - đổi hành vi lấy một khoản không cần.
-check('CANARY: nền vẫn là build_system_prompt (giữ CLAUDE.md)', 'build_system_prompt(' in _than)
+check(
+    'CANARY: nền vẫn là build_system_prompt (giữ CLAUDE.md)',
+    'self._owner_prompt(stable, include_memory=include_memory, include_skills=include_skills)' in _than
+    and 'build_system_prompt('
+    in _MAIN_SRC[_MAIN_SRC.index('def _owner_prompt(') : _MAIN_SRC.index('def legacy_prompt(')],
+)
 # Soi lời GỌI (có dấu mở ngoặc), không soi cái TÊN: docstring của hàm có nhắc tên đó để
 # giải thích vì sao KHÔNG dùng nó, quét tên trần là bắt nhầm chính lời giải thích.
 check(
     'CANARY: KHÔNG dùng nền rút gọn vốn bỏ CLAUDE.md', 'build_adaptive_source_prompt(' not in _than
 )
-check('lỗi ở Phase 8 thì rơi về prompt cũ, không phá lượt chat', '_legacy_system_prompt()' in _than)
+check(
+    'lỗi ở Phase 8 thì rơi về prompt cũ, không phá lượt chat',
+    'return self.legacy_prompt(stable=stable), None' in _than,
+)
 
 # Hai nhánh engine phải GỌI nó. Đây là chỗ mà bốn lần trước code đúng mà không ai gọi.
 check(
     'CANARY: nhánh Claude Code gọi hàm mới',
-    '_subscription_system_prompt(\n                    "cli"' in _MAIN_SRC,
+    't.subscription_prompt(\n        "cli"' in _MAIN_SRC,
 )
-check('CANARY: nhánh Codex gọi hàm mới', '_subscription_system_prompt("codex"' in _MAIN_SRC)
+check('CANARY: nhánh Codex gọi hàm mới', 't.subscription_prompt("codex"' in _MAIN_SRC)
 # Và không được còn nhánh nào lặng lẽ quay về đường cũ.
-_cli_khoi = _MAIN_SRC[_MAIN_SRC.find('# ===== PROVIDER anthropic-cli') :][:600]
+_cli_khoi = _MAIN_SRC[_MAIN_SRC.find('async def _turn_lane_claude(t):') :][:2000]
 check(
     'nhánh Claude Code không còn gán thẳng prompt cũ',
-    'sysprompt = _legacy_system_prompt()' not in _cli_khoi,
+    '= t.legacy_prompt()' not in _cli_khoi and 't.subscription_prompt(' in _cli_khoi,
 )
-_codex_khoi = _MAIN_SRC[_MAIN_SRC.find('# ===== ChatGPT subscription qua CODEX CLI') :][:600]
+_codex_khoi = _MAIN_SRC[_MAIN_SRC.find('async def _turn_lane_codex(t):') :][:1000]
 check(
     'nhánh Codex không còn gán thẳng prompt cũ',
-    'sysprompt = _legacy_system_prompt()' not in _codex_khoi,
+    '= t.legacy_prompt()' not in _codex_khoi and 't.subscription_prompt(' in _codex_khoi,
 )
 
 # ============================================================
@@ -347,37 +355,33 @@ check(
 )
 check(
     'cửa chung của bốn nhánh dịch bằng hàm đó',
-    'noi, lim = _subscription_limit_event(raw or "", engine_hint)' in _MAIN_SRC,
+    'notice, lim = _subscription_limit_event(raw or "", engine_hint)' in _MAIN_SRC,
 )
 # vòng đọc sự kiện của nhánh Claude Code được gói vào `_consume_claude` (để mồi lại khi
 # mất mạch, cùng cách `_consume_codex`) nên thụt vào thêm một nấc - mẫu dưới đi theo, giống mẫu Codex.
 check(
     'CANARY: nhánh Claude Code dùng câu đã dịch',
-    '_limit_frame(\n                                event.get("content") or "", "claude-code"'
-    in _MAIN_SRC,
+    't.limit_frame(event.get("content") or "", "claude-code"' in _MAIN_SRC,
 )
 check(
     'CANARY: nhánh Codex dùng câu đã dịch',
-    '_limit_frame(\n                                    ev.get("content") or "", "codex"'
-    in _MAIN_SRC,
+    't.limit_frame(ev.get("content") or "", "codex"' in _MAIN_SRC,
 )
 # Antigravity CLI cũng chạy bằng gói Google nên cùng luật: hết lượt phải ra
 # câu tiếng Việt, không phải nguyên văn của Google.
 check(
     'CANARY: nhánh Antigravity CLI dùng câu đã dịch',
-    '_limit_frame(\n                                ev.get("content") or "", "antigravity-cli"'
-    in _MAIN_SRC,
+    't.limit_frame(ev.get("content") or "", "antigravity-cli"' in _MAIN_SRC,
 )
 # Bộ não thứ 11 (Grok Build CLI) chạy bằng gói SuperGrok / X Premium+ nên cùng luật: hết lượt
 # phải ra câu tiếng Việt, không phải nguyên văn của xAI.
 check(
     'CANARY: nhánh Grok Build CLI dùng câu đã dịch',
-    '_limit_frame(\n                                ev.get("content") or "", "grok-cli"'
-    in _MAIN_SRC,
+    't.limit_frame(ev.get("content") or "", "grok-cli"' in _MAIN_SRC,
 )
 check(
     'không nhận ra thì vẫn trả nguyên văn lỗi gốc, không nuốt mất',
-    '"content": noi or raw or ""' in _MAIN_SRC,
+    '"content": notice or raw or ""' in _MAIN_SRC,
 )
 check(
     'hàm dịch nuốt mọi lỗi của chính nó (câu báo lỗi không được tự nổ)',

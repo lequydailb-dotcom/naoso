@@ -141,21 +141,21 @@ check(
 const SRC = fs.readFileSync(path.join(ROOT, 'dashboard', 'packs.js'), 'utf8');
 check(
   'dem ban moi tren MOI loai, khong chi tab dang mo',
-  /const capNhat = ds\.filter\(coBanMoi\)/.test(SRC),
+  /const updates = packs\.filter\(coBanMoi\)/.test(SRC),
 );
 check('co bang bao ban moi dat NGOAI tabs', /kho-bao-moi/.test(SRC));
 check(
   'chip tren bang nhay sang dung tab va loc san',
-  /data-kho-moi/.test(SRC) && /_kho\.nhom = "Có bản mới"/.test(SRC),
+  /data-kho-moi/.test(SRC) && /store\.group = GROUP_UPDATES/.test(SRC),
 );
 check('tab mang huy hieu so ban moi cua rieng no', /kho-dem moi/.test(SRC));
 check(
   "cot nhom co hang loc 'Co ban moi'",
-  /\["Có bản mới", capNhatLoai\.length/.test(SRC) && /dsNhom\.map/.test(SRC),
+  /rows\.push\(\[GROUP_UPDATES, updates,/.test(SRC) && /rows\.map\(groupButton\)/.test(SRC),
 );
 check(
   'danh muc qua cu thi tu lay lai mot lan o nen',
-  /CU_QUA/.test(SRC) && /packs\/store\?refresh=1/.test(SRC),
+  /STALE_AFTER_S/.test(SRC) && /packs\/store\?refresh=1/.test(SRC),
 );
 // Chu "Danh muc luc ..." da vao tu dien i18n, nen soi chuoi tieng Viet literal trong
 // .js la het thay. Bao dam khong doi, chi doi cho chung cu, nen kiem DU HAI VE: packs.js goi

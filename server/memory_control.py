@@ -1,22 +1,23 @@
-"""What Naota remembers, and the person's control over it (Naota Core spec sections 10, 12 and 13).
+"""Owner controls over a brain's memory (Naota Core spec, sections 10, 12 and 13).
 
-The brain's memory stays where it always was: `memory/MEMORY.md` (the index loaded before every turn) and one file
-per memory in `memory/facts/`. This module adds the controls the spec asks for, nothing parallel:
+Memory itself is unchanged: `memory/MEMORY.md` is the index every turn loads, and each memory is one
+file under `memory/facts/`. This module only adds the controls on top of that layout:
 
-- list: every memory with what its frontmatter says about it (type, origin, source, status, dates);
-- edit: change one memory's text or type; it is then marked as edited by the owner;
-- forget: delete the memory file and its index line, and remember a FINGERPRINT of it (no content) in
-  `memory/forgotten.json`, so neither the learning loop nor the index curator brings it back from old chats;
-- learning switch per brain (`memory/learning.json`): off = nothing new is written by the learning loop or by
-  agent lessons, and the chat model is told so; what is already remembered is still used.
+- list every memory together with its frontmatter fields (type, origin, source, status, dates);
+- edit the text or type of a memory, which marks it as written by the owner;
+- forget a memory: its file and index line go away, and only a hash of its text is kept in
+  `memory/forgotten.json`, so the learner and the index curator never resurrect it from old chats;
+- a learning switch per brain (`memory/learning.json`). Off means the learner and agent lessons write
+  nothing new and the model is told so; existing memories keep being used.
 
-Limits, stated where the person can read them (docs and the screen): a brain kept in git still has the old text in
-its git history, and a backup made before forgetting still has it. Forgetting does not delete chat history; deleting
-a chat does not delete memory.
+What forgetting cannot reach is said on screen and in the docs: git history of a versioned brain, and
+backups taken earlier. Chats and memory are independent: removing one never removes the other.
 
-A per-person profile shared by every brain lives in `STATE_DIR/user_profile.md` (spec 10.2). One instance has one
-account, so one file. It is loaded before the brain's own memory, which therefore wins where they differ (10.3).
+The owner's profile is shared by all brains and stored in `STATE_DIR/user_profile.md` (spec 10.2).
+An instance belongs to one account, hence one file. The prompt puts it before the brain's memory, so
+the brain's own memory takes precedence on any conflict (10.3).
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -27,446 +28,559 @@ import sys
 import threading
 import time
 import unicodedata
-from contextlib import contextmanager
+import contextlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import fastyaml
 import main_prompt_rendering
 import yaml
 
 _LOCK = threading.RLock()
-FORGOTTEN = "forgotten.json"
-LEARNING = "learning.json"
+FORGOTTEN = 'forgotten.json'
+LEARNING = 'learning.json'
 PROFILE_MAX = 4000
-_SLUG_RE = re.compile(r"^[^\s/\\:]{1,120}$")
+
+_SAFE_SLUG = re.compile(r'^[^\s/\\:]{1,120}$')
+_MARKUP_CHARS = re.compile(r'[`*_>#\-\[\]()|]')
+_SPACES = re.compile(r'\s+')
+_PLAIN_KEY_LINE = re.compile(r'^([A-Za-z_][\w-]*):(?:[ \t]+(.*))?$')
+_INDEX_ENTRY = re.compile(r'\s*-\s*\[([^\]]+)\]\(facts/([^)]+?)\.md\)\s*(?:[-:]\s*(.*))?$')
+
+_FORGOTTEN_CAP = 2000
+_EDIT_TOOLS = ('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 
 
-def _norm(text: str) -> str:
-    t = unicodedata.normalize("NFC", str(text or "")).lower()
-    t = re.sub(r"[`*_>#\-\[\]()|]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+def _flatten_for_hash(text: str) -> str:
+    """Lowercase NFC text with markdown punctuation and runs of whitespace reduced to single spaces."""
+    lowered = unicodedata.normalize('NFC', str(text or '')).lower()
+    return _SPACES.sub(' ', _MARKUP_CHARS.sub(' ', lowered)).strip()
 
 
-def fingerprint(text: str) -> str:
-    """A short hash of a memory's normalized text: enough to recognise it again, no content kept."""
-    n = _norm(text)
-    return hashlib.sha256(n.encode("utf-8")).hexdigest()[:20] if n else ""
+def fingerprint(content: str) -> str:
+    """Twenty hex chars of SHA-256 over the flattened text; recognises a memory without storing it."""
+    flat = _flatten_for_hash(content)
+    if not flat:
+        return ''
+    return hashlib.sha256(flat.encode('utf-8')).hexdigest()[:20]
 
 
-_FLAT_LINE = re.compile(r"^([A-Za-z_][\w-]*):(?:[ \t]+(.*))?$")
+def _value_from_plain_line(raw_value: str) -> Any:
+    """Parse one header value on its own. Text that only looks like a mapping stays text."""
+    if not raw_value:
+        return ''
+    try:
+        parsed = fastyaml.safe_load(raw_value)
+    except Exception:  # noqa: BLE001 - not YAML by itself, so keep what was written
+        return raw_value
+    # The earlier writer only produced a mapping in `{...}` form; `Note: example` is just a phrase.
+    if isinstance(parsed, dict) and not raw_value.startswith('{'):
+        return raw_value
+    return parsed
 
 
-def _salvage(header: str) -> Optional[dict]:
-    """Read a header that is not valid YAML but is one `key: value` per line. That is exactly what `_join` wrote before
-    it quoted anything: `description: Note: example` breaks YAML yet every key is still there. Each value is
-    read as YAML on its own when it can be (`['tag']` back to a list, a date back to a date), else kept as text.
-    Anything else (an indented line, a line with no key) returns None: guessing there could lose data."""
-    meta: Dict[str, Any] = {}
-    for raw in str(header or "").splitlines():
-        line = raw.rstrip()
+def _rescue_plain_header(header: str) -> dict | None:
+    """Recover a header that YAML rejects but that still has one `key: value` per line.
+
+    The old unquoted writer produced exactly that shape (`description: Note: example`). Each value is
+    parsed separately so lists and dates come back typed. Any other shape (indentation, a line without
+    a key) gives None, because guessing could drop data.
+    """
+    recovered: dict[str, Any] = {}
+    for line in str(header or '').splitlines():
+        line = line.rstrip()
         if not line.strip():
             continue
-        m = _FLAT_LINE.match(line)
-        if not m:
+        match = _PLAIN_KEY_LINE.match(line)
+        if match is None:
             return None
-        raw_value = (m.group(2) or "").strip()
-        value: Any = raw_value
-        try:
-            parsed = fastyaml.safe_load(raw_value) if raw_value else ""
-            # `Note: example` reads as a one-key mapping; the old writer only ever wrote a mapping as `{...}`.
-            if not (isinstance(parsed, dict) and not raw_value.startswith("{")):
-                value = parsed
-        except Exception:  # noqa: BLE001 - not YAML on its own: keep the text as written
-            pass
-        meta[m.group(1)] = value
-    return meta or None
+        recovered[match.group(1)] = _value_from_plain_line((match.group(2) or '').strip())
+    return recovered or None
 
 
-def _read(text: str):
-    """(meta, body, state). state: "none" (no frontmatter), "ok" (valid YAML mapping), "salvaged" (see `_salvage`),
-    "broken" (a frontmatter block that cannot be read; meta is then {} and must not be written back)."""
-    parts = fastyaml.split_frontmatter(text)
-    if not parts:
-        return {}, str(text or "").strip(), "none"
+def _read(raw: str) -> tuple[dict, str, str]:
+    """Return (meta, body, state) for a memory file.
+
+    state is 'none' without frontmatter, 'ok' for a YAML mapping, 'salvaged' when the plain-line
+    rescue worked, and 'broken' otherwise. A broken file yields meta {} that must never be saved back.
+    """
+    pieces = fastyaml.split_frontmatter(raw)
+    if not pieces:
+        return {}, str(raw or '').strip(), 'none'
+    header, rest = pieces[0], pieces[1].strip()
     try:
-        meta = fastyaml.safe_load(parts[0]) or {}
+        parsed = fastyaml.safe_load(header) or {}
     except Exception:  # noqa: BLE001
-        meta = None
-    if isinstance(meta, dict):
-        return meta, parts[1].strip(), "ok"
-    rescued = _salvage(parts[0])
-    if rescued is not None:
-        return rescued, parts[1].strip(), "salvaged"
-    return {}, parts[1].strip(), "broken"
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed, rest, 'ok'
+    rescued = _rescue_plain_header(header)
+    if rescued is None:
+        return {}, rest, 'broken'
+    return rescued, rest, 'salvaged'
 
 
-def _split(text: str):
-    meta, body, _state = _read(text)
-    return meta, body
+def _split(raw: str) -> tuple[dict, str]:
+    fields, body, _ = _read(raw)
+    return fields, body
 
 
-def _dump(meta: dict) -> str:
-    """Frontmatter lines for `meta`. safe_dump quotes whatever YAML needs quoted (a colon, `#`, quotes, a leading
-    `[`), so the file reads back to the same values. Same settings as learn.dump_fm."""
-    keep = {k: v for k, v in meta.items() if v is not None and str(v) != ""}
-    if not keep:
-        return ""
-    return yaml.safe_dump(keep, allow_unicode=True, sort_keys=False, default_flow_style=False, width=1000)
+def _yaml_lines(meta: dict) -> str:
+    """Frontmatter text for the non-empty entries of `meta`, quoted wherever YAML needs it.
+
+    Uses the same dump options as learn.dump_fm, so a colon, `#`, quotes or a leading `[` read back
+    as the same value.
+    """
+    present = {}
+    for key, value in meta.items():
+        if value is None or str(value) == '':
+            continue
+        present[key] = value
+    if not present:
+        return ''
+    return yaml.safe_dump(
+        present, allow_unicode=True, sort_keys=False, default_flow_style=False, width=1000
+    )
 
 
-def _join(meta: dict, body: str) -> str:
-    return "---\n" + _dump(meta) + "---\n" + body.strip() + "\n"
+def _join(fields: dict, body: str) -> str:
+    return f'---\n{_yaml_lines(fields)}---\n{body.strip()}\n'
 
 
-def _insert_keys(text: str, extra: dict) -> Optional[str]:
-    """Add keys to the frontmatter of `text` without rewriting the ones already there (their quoting, order, comments
-    and list style stay byte for byte). None when `text` has no frontmatter block."""
-    parts = fastyaml.split_frontmatter(text)
-    if not parts:
+def _append_header_keys(text: str, extra: dict) -> str | None:
+    """Insert `extra` just before the closing `---`, leaving existing header bytes untouched.
+
+    Returns None when the text has no frontmatter.
+    """
+    pieces = fastyaml.split_frontmatter(text)
+    if not pieces:
         return None
-    close = len(text) - len(parts[1]) - 3   # where the closing `---` line starts (always right after a newline)
-    return text[:close] + _dump(extra) + text[close:]
+    # The closing fence always starts a line, three characters before the body begins.
+    fence_at = len(text) - len(pieces[1]) - 3
+    return f'{text[:fence_at]}{_yaml_lines(extra)}{text[fence_at:]}'
 
 
-def valid_slug(slug: str) -> bool:
-    s = str(slug or "")
-    return bool(_SLUG_RE.match(s)) and ".." not in s and not s.startswith(".")
+def valid_slug(name) -> bool:
+    candidate = str(name or '')
+    hidden_or_climbing = candidate.startswith('.') or '..' in candidate
+    return not hidden_or_climbing and _SAFE_SLUG.match(candidate) is not None
 
 
-# ── forgotten list ────────────────────────────────────────────────────────────
+def _text_or_none(path: Path) -> str | None:
+    """File contents as text, or None when the file cannot be opened."""
+    with contextlib.suppress(OSError):
+        return path.read_text(encoding='utf-8')
+    return None
 
-def _forgotten_path(mem_dir: Path) -> Path:
-    return Path(mem_dir) / FORGOTTEN
+
+def _write_atomically(target: Path, content: str) -> None:
+    staging = target.with_name(f'{target.name}.tmp')
+    staging.write_text(content, encoding='utf-8')
+    staging.replace(target)
 
 
-def forgotten(mem_dir: Path) -> List[dict]:
+# Forgotten memories
+
+
+def _forgotten_file(memory_dir) -> Path:
+    return Path(memory_dir).joinpath(FORGOTTEN)
+
+
+def _load_json(path: Path):
+    """Parsed JSON from `path`, or None when the file is missing or not JSON."""
     try:
-        d = json.loads(_forgotten_path(mem_dir).read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
+        return None
+
+
+def forgotten(memory_dir: Path) -> list[dict]:
+    stored = _load_json(_forgotten_file(memory_dir))
+    if not isinstance(stored, dict):
         return []
-    return [x for x in (d.get("items") or []) if isinstance(x, dict)] if isinstance(d, dict) else []
+    return [entry for entry in stored.get('items') or [] if isinstance(entry, dict)]
 
 
-def is_forgotten(mem_dir: Path, *, slug: str = "", text: str = "") -> bool:
-    """True when a memory with this slug or this text was forgotten on purpose (checked before any re-learning)."""
-    items = forgotten(mem_dir)
-    fp = fingerprint(text) if text else ""
-    return any((slug and x.get("slug") == slug) or (fp and x.get("fp") == fp) for x in items)
+def is_forgotten(memory_dir: Path, *, slug: str = '', text: str = '') -> bool:
+    """Whether this slug or this exact text was deliberately forgotten; asked before relearning."""
+    wanted_fp = fingerprint(text) if text else ''
+    return any(
+        (slug and entry.get('slug') == slug) or (wanted_fp and entry.get('fp') == wanted_fp)
+        for entry in forgotten(memory_dir)
+    )
 
 
-def _remember_forgotten(mem_dir: Path, slug: str, title: str, body: str) -> None:
-    items = forgotten(mem_dir)
-    items.append({"slug": slug, "fp": fingerprint(body), "title": str(title or slug)[:80],
-                  "at": time.strftime("%Y-%m-%d")})
-    p = _forgotten_path(mem_dir)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"items": items[-2000:]}, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(p)
+def _record_forgotten(memory_dir: Path, slug: str, title: str, body: str) -> None:
+    entries = forgotten(memory_dir)
+    entries.append(
+        {
+            'slug': slug,
+            'fp': fingerprint(body),
+            'title': str(title or slug)[:80],
+            'at': time.strftime('%Y-%m-%d'),
+        }
+    )
+    payload = json.dumps({'items': entries[-_FORGOTTEN_CAP:]}, ensure_ascii=False, indent=1)
+    _write_atomically(_forgotten_file(memory_dir), payload)
 
 
-# ── learning switch ───────────────────────────────────────────────────────────
-
-# ── memory writes that leave no file behind ─────────────────────────
-# A lesson revoked or added through the memory tool lives in the lesson store, not under memory/. The turn's receipt
-# and the empty-claim check (memory_receipt) still have to know something was written, so the tools note it here.
-_ACTIVITY: Dict[str, float] = {}
+# Writes that do not show up as files under memory/.
+# Lessons added or revoked via the memory tool are kept in the lesson store. The turn receipt and the
+# empty-claim check in memory_receipt still need to see that a write happened, so the tools log it here.
+_LAST_WRITE_AT: dict[str, float] = {}
 
 
-def note_change(mem_dir) -> None:
+def note_change(memory_dir) -> None:
+    stamp = time.time()
     with _LOCK:
-        _ACTIVITY[str(Path(mem_dir))] = time.time()
+        _LAST_WRITE_AT[str(Path(memory_dir))] = stamp
 
 
-def changed_since(mem_dir, t: float) -> bool:
-    return _ACTIVITY.get(str(Path(mem_dir)), 0.0) >= float(t or 0)
+def changed_since(memory_dir, moment: float) -> bool:
+    last = _LAST_WRITE_AT.get(str(Path(memory_dir)), 0.0)
+    return last >= float(moment or 0)
 
 
-def learning_enabled(mem_dir: Path) -> bool:
-    try:
-        d = json.loads((Path(mem_dir) / LEARNING).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return True
-    return not (isinstance(d, dict) and d.get("enabled") is False)
+# Learning switch
 
 
-def set_learning(mem_dir: Path, on: bool) -> bool:
-    p = Path(mem_dir) / LEARNING
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"enabled": bool(on), "updated": time.strftime("%Y-%m-%d")}), encoding="utf-8")
-    return bool(on)
+def learning_enabled(memory_dir: Path) -> bool:
+    setting = _load_json(Path(memory_dir) / LEARNING)
+    switched_off = isinstance(setting, dict) and setting.get('enabled') is False
+    return not switched_off
 
 
-LEARNING_OFF_NOTE = ("\n\n# === GHI NHỚ MỚI ĐANG TẮT (saving new memories is OFF) ===\n"
-                     "The user has turned off saving new memories for this brain. Keep using the memory that exists, "
-                     "but do NOT create or edit files in memory/ and do not add lines to MEMORY.md. If the user asks "
-                     "you to remember something, say clearly that saving memories is off and where to turn it back on "
-                     "(Naota Core, its memory section).")
+def set_learning(memory_dir: Path, enable: bool) -> bool:
+    enabled = bool(enable)
+    switch_file = Path(memory_dir) / LEARNING
+    switch_file.parent.mkdir(parents=True, exist_ok=True)
+    switch_file.write_text(
+        json.dumps({'enabled': enabled, 'updated': time.strftime('%Y-%m-%d')}), encoding='utf-8'
+    )
+    return enabled
 
 
-# ── list / edit / forget ──────────────────────────────────────────────────────
+LEARNING_OFF_NOTE = (
+    '\n\n# === GHI NHỚ MỚI ĐANG TẮT (saving new memories is OFF) ===\n'
+    'The user has turned off saving new memories for this brain. Keep using the memory that exists, '
+    'but do NOT create or edit files in memory/ and do not add lines to MEMORY.md. If the user asks '
+    'you to remember something, say clearly that saving memories is off and where to turn it back on '
+    '(Naota Core, its memory section).'
+)
 
-def _index_titles(mem_dir: Path) -> Dict[str, str]:
-    """slug -> title from MEMORY.md and the secondary indexes (memory_index_files). MEMORY.md wins a tie."""
-    import memory_index_files
-    out = {}
-    for f in memory_index_files.index_files(mem_dir):
-        try:
-            for line in f.read_text(encoding="utf-8").splitlines():
-                m = re.match(r"\s*-\s*\[([^\]]+)\]\(facts/([^)]+?)\.md\)\s*(?:[-:]\s*(.*))?$", line)
-                if m and m.group(2) not in out:
-                    out[m.group(2)] = m.group(1).strip()
-        except OSError:
+
+# Listing, editing and forgetting
+
+
+def _index_titles(memory_dir: Path) -> dict[str, str]:
+    """Map slug to title using MEMORY.md and the secondary indexes; the first file listed wins."""
+    from memory_index_files import index_files
+
+    titles: dict[str, str] = {}
+    for index_file in index_files(memory_dir):
+        content = _text_or_none(index_file)
+        if content is None:
             continue
-    return out
+        for line in content.splitlines():
+            entry = _INDEX_ENTRY.match(line)
+            if entry is None:
+                continue
+            titles.setdefault(entry.group(2), entry.group(1).strip())
+    return titles
 
 
-def list_memories(mem_dir: Path) -> List[Dict[str, Any]]:
-    facts = Path(mem_dir) / "facts"
-    titles = _index_titles(mem_dir)
-    out = []
-    for f in sorted(facts.glob("*.md")) if facts.is_dir() else []:
-        try:
-            meta, body = _split(f.read_text(encoding="utf-8"))
-        except OSError:
+_LISTED_FIELDS = ('type', 'origin', 'provenance', 'source', 'status', 'scope', 'created', 'updated')
+
+
+def _first_text_line(body: str) -> str:
+    for line in body.splitlines():
+        if line.strip():
+            return line.strip()
+    return ''
+
+
+def list_memories(memory_dir: Path) -> list[dict[str, Any]]:
+    facts_dir = Path(memory_dir) / 'facts'
+    known_titles = _index_titles(memory_dir)
+    if not facts_dir.is_dir():
+        return []
+    rows: list[dict[str, Any]] = []
+    for fact in sorted(facts_dir.glob('*.md')):
+        raw = _text_or_none(fact)
+        if raw is None:
             continue
-        if meta.get("superseded_by"):
-            continue   # replaced by a newer memory: not in use
-        first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
-        out.append({
-            "slug": f.stem,
-            "title": titles.get(f.stem) or first[:80] or f.stem,
-            "body": body[:2000],
-            "type": str(meta.get("type") or ""),
-            "origin": str(meta.get("origin") or ""),
-            "provenance": str(meta.get("provenance") or ""),
-            "source": str(meta.get("source") or ""),
-            "status": str(meta.get("status") or ""),
-            "scope": str(meta.get("scope") or ""),
-            "created": str(meta.get("created") or ""),
-            "updated": str(meta.get("updated") or ""),
-        })
-    out.sort(key=lambda x: (x["updated"] or x["created"], x["slug"]), reverse=True)
-    return out
+        fields, body = _split(raw)
+        if fields.get('superseded_by'):
+            continue  # a newer memory replaced this one
+        row: dict[str, Any] = {
+            'slug': fact.stem,
+            'title': known_titles.get(fact.stem) or _first_text_line(body)[:80] or fact.stem,
+            'body': body[:2000],
+        }
+        row.update((name, str(fields.get(name) or '')) for name in _LISTED_FIELDS)
+        rows.append(row)
+    rows.sort(key=lambda row: (row['updated'] or row['created'], row['slug']), reverse=True)
+    return rows
 
 
-def edit_memory(mem_dir: Path, slug: str, body: str, type_: Optional[str] = None) -> dict:
+def _fact_file(memory_dir, slug: str) -> Path:
+    return Path(memory_dir, 'facts', f'{slug}.md')
+
+
+def _require_slug(slug) -> None:
     if not valid_slug(slug):
-        raise ValueError("bad slug")
-    body = str(body or "").strip()
-    if not body:
-        raise ValueError("empty")
-    p = Path(mem_dir) / "facts" / f"{slug}.md"
+        raise ValueError('bad slug')
+
+
+def edit_memory(memory_dir: Path, slug: str, body: str, type_: str | None = None) -> dict:
+    _require_slug(slug)
+    new_body = str(body or '').strip()
+    if not new_body:
+        raise ValueError('empty')
+    fact = _fact_file(memory_dir, slug)
     with _LOCK:
-        if not p.is_file():
+        if not fact.is_file():
             raise FileNotFoundError(slug)
-        meta, _old, state = _read(p.read_text(encoding="utf-8"))
-        if state == "broken":
-            # Writing {} back would drop every key the file has. The owner fixes the file by hand first.
-            raise ValueError("frontmatter unreadable")
+        fields, _, state = _read(fact.read_text(encoding='utf-8'))
+        if state == 'broken':
+            # Saving the empty meta would wipe every key; the owner has to repair the header first.
+            raise ValueError('frontmatter unreadable')
         if type_:
-            meta["type"] = str(type_)[:20]
-        meta["origin"] = "owner-edited"
-        meta["status"] = "confirmed"   # the owner wrote it: a confirmed memory, not a guess
-        meta["updated"] = time.strftime("%Y-%m-%d")
-        p.write_text(_join(meta, body), encoding="utf-8")
-    return {"slug": slug, "updated": meta["updated"]}
+            fields['type'] = str(type_)[:20]
+        today = time.strftime('%Y-%m-%d')
+        # Written by the owner, so it counts as confirmed rather than inferred.
+        fields.update(origin='owner-edited', status='confirmed', updated=today)
+        fact.write_text(_join(fields, new_body), encoding='utf-8')
+    return {'slug': slug, 'updated': today}
 
 
-# Set by main.py: called with (memory dir, {slug, title, learned}) after a memory was forgotten. A memory Naota
-# had learned on its own and the owner then removed is the clearest sign there is that the learner got it wrong.
+# main.py installs a callback here, invoked with (memory dir, {slug, title, learned}) after forgetting.
+# When the owner removes something Naota learned by itself, that is strong evidence the learner erred.
 on_forget = None
 
 
-def forget_memory(mem_dir: Path, slug: str) -> dict:
-    """Delete one memory and keep only its fingerprint, so it is not learnt again. Returns what was removed."""
-    if not valid_slug(slug):
-        raise ValueError("bad slug")
-    mem_dir = Path(mem_dir)
-    p = mem_dir / "facts" / f"{slug}.md"
+def _drop_index_line(index_file: Path, slug: str) -> bool:
+    """Remove the index line pointing at `slug`; True when such a line was found."""
+    marker = f'(facts/{slug}.md)'
+    found = False
+    with contextlib.suppress(OSError):
+        lines = index_file.read_text(encoding='utf-8').splitlines(keepends=True)
+        remaining = [line for line in lines if marker not in line]
+        found = len(remaining) != len(lines)
+        if found:
+            index_file.write_text(''.join(remaining), encoding='utf-8')
+    return found
+
+
+def forget_memory(memory_dir: Path, slug: str) -> dict:
+    """Remove a memory, keeping only its hash so it is not learnt again; report what went away."""
+    _require_slug(slug)
+    folder = Path(memory_dir)
+    fact = _fact_file(folder, slug)
     with _LOCK:
-        if not p.is_file():
+        if not fact.is_file():
             raise FileNotFoundError(slug)
-        meta, body = _split(p.read_text(encoding="utf-8"))
-        title = _index_titles(mem_dir).get(slug) or slug
-        _remember_forgotten(mem_dir, slug, title, body)
-        p.unlink()
-        idx = mem_dir / "MEMORY.md"
-        removed_line = False
+        fields, body = _split(fact.read_text(encoding='utf-8'))
+        title = _index_titles(folder).get(slug, '') or slug
+        _record_forgotten(folder, slug, title, body)
+        fact.unlink()
+        line_dropped = _drop_index_line(folder / 'MEMORY.md', slug)
+    result = {'slug': slug, 'title': title, 'index_line_removed': line_dropped}
+    listener = on_forget
+    if listener is not None:
+        # `learned` is true only for memories the self-learning loop wrote (origin naota-learned).
+        self_learned = str(fields.get('origin') or '') == 'naota-learned'
         try:
-            lines = idx.read_text(encoding="utf-8").splitlines(keepends=True)
-            keep = [ln for ln in lines if f"(facts/{slug}.md)" not in ln]
-            removed_line = len(keep) != len(lines)
-            if removed_line:
-                idx.write_text("".join(keep), encoding="utf-8")
-        except OSError:
-            pass
-    out = {"slug": slug, "title": title, "index_line_removed": removed_line}
-    if on_forget is not None:
-        try:
-            # `learned`: the self-learning loop wrote this memory (origin: naota-learned), not the owner or a chat.
-            on_forget(mem_dir, {**out, "learned": str(meta.get("origin") or "") == "naota-learned"})
-        except Exception as e:   # noqa: BLE001 - a listener must not undo the forgetting
-            print(f"[memory forget] listener: {type(e).__name__}: {e}", file=sys.stderr)
-    return out
+            listener(folder, {**result, 'learned': self_learned})
+        except Exception as exc:  # noqa: BLE001 - the forget already happened; a listener cannot undo it
+            print(f'[memory forget] listener: {type(exc).__name__}: {exc}', file=sys.stderr)
+    return result
 
 
-# ── person profile shared by every brain ──────────────────────────────────────
+# Owner profile, shared by every brain
+
 
 def _profile_path() -> Path:
-    import config as cfgmod
-    return Path(cfgmod.STATE_DIR) / "user_profile.md"
+    import config
+
+    return Path(config.STATE_DIR, 'user_profile.md')
 
 
 def read_profile() -> str:
-    try:
-        return _profile_path().read_text(encoding="utf-8").strip()[:PROFILE_MAX]
-    except OSError:
-        return ""
+    stored = _text_or_none(_profile_path()) or ''
+    return stored.strip()[:PROFILE_MAX]
 
 
-def write_profile(text: str) -> str:
-    text = str(text or "").strip()[:PROFILE_MAX]
-    p = _profile_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text + ("\n" if text else ""), encoding="utf-8")
-    tmp.replace(p)
-    return text
+def write_profile(new_text: str) -> str:
+    cleaned = str(new_text or '').strip()[:PROFILE_MAX]
+    target = _profile_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomically(target, f'{cleaned}\n' if cleaned else '')
+    return cleaned
 
 
 def profile_block() -> str:
-    """The person's profile for the prompt, before the brain's own memory (which wins where they differ)."""
-    # read_profile already strips and caps. Preserve that prepared string exactly,
-    # including whitespace at the cap boundary; do not normalize it a second time.
+    """Prompt section with the owner's profile, placed ahead of the brain's memory."""
+    # read_profile has already trimmed and capped the text; pass it on untouched, including any
+    # whitespace sitting at the cap.
     return main_prompt_rendering.render_profile_block(read_profile(), preserve_full_protected=True)
 
 
-# ── Hard block for Claude Code, and a source on every new memory ─────────────────────────────────────────
+# Claude Code deny rules, and the source stamp on new memories
 
-def claude_deny_rules(vault_root) -> List[str]:
-    """Permission rules for a Claude Code turn in this brain (`disallowed_tools`; deny rules hold even in
-    bypassPermissions). The switch file and the forgotten list are never the model's to write; with learning off
-    nothing under memory/ is. Paths are given both relative to the brain (the turn's cwd) and absolute."""
-    if not vault_root:
+
+def claude_deny_rules(brain_root) -> list[str]:
+    """`disallowed_tools` entries for a Claude Code turn in this brain.
+
+    Deny rules apply even under bypassPermissions. The model may never write the learning switch or
+    the forgotten list; when learning is off, nothing under memory/ is writable. Every path appears
+    twice: relative to the brain (the turn's cwd) and absolute.
+    """
+    if not brain_root:
         return []
-    mem = Path(vault_root) / "memory"
-    rels, tools = [], ("Write", "Edit", "MultiEdit", "NotebookEdit")
-    if learning_enabled(mem):
-        rels = [f"memory/{LEARNING}", f"memory/{FORGOTTEN}"]
-    else:
-        rels = ["memory/**"]
-    out = []
-    for r in rels:
-        absolute = "/" + str((Path(vault_root) / r).as_posix()).lstrip("/")
-        for t in tools:
-            out.append(f"{t}({r})")
-            out.append(f"{t}(/{absolute})")   # "//abs/path" = absolute in Claude Code rule syntax
-    return out
+    root = Path(brain_root)
+    protected = (
+        [f'memory/{LEARNING}', f'memory/{FORGOTTEN}']
+        if learning_enabled(root / 'memory')
+        else ['memory/**']
+    )
+    rules: list[str] = []
+    for relative in protected:
+        absolute = '/' + str((root / relative).as_posix()).lstrip('/')
+        for tool in _EDIT_TOOLS:
+            # A leading `//` marks an absolute path in Claude Code's rule syntax.
+            rules.extend((f'{tool}({relative})', f'{tool}(/{absolute})'))
+    return rules
 
 
-# Background work that may write files, per brain: [brain key, start, end (0.0 while running)]. A chat turn
-# stamps the memories changed while it ran with its own source; a memory a Kanban job, reminder or loop wrote at the
-# same moment used to get that chat's source too. While such work runs in the same brain, a memory changed in the
-# overlap is left without a source: none is better than a wrong one.
-_WRITER_SPANS: List[list] = []
-WRITER_SPAN_KEEP_S = 3600
-_WRITER_SLACK_S = 1.0     # mtime resolution and the instant between a write and the span's own clock reading
+# Spans of background work that may write files, one entry per run: [brain key, start, end], where
+# end stays 0.0 while it runs. Chat turns stamp the memories they changed with their own source, and a
+# memory written at the same time by a Kanban job, reminder or loop used to inherit that source. Now a
+# memory changed while such work overlaps gets no source at all, since none beats a wrong one.
+_WRITER_SPANS: list[list] = []
+_SPAN_RETENTION_S = 3600
+# Covers mtime granularity plus the gap between a write and the span reading the clock.
+_STAMP_SLACK_S = 1.0
 
 
-def _brain_key(root) -> str:
+def _brain_identity(location) -> str:
     try:
-        return os.path.normcase(str(Path(root).expanduser().resolve()))
+        resolved = str(Path(location).expanduser().resolve())
     except Exception:  # noqa: BLE001
-        return os.path.normcase(str(root))
+        resolved = str(location)
+    return os.path.normcase(resolved)
 
 
-@contextmanager
-def background_writer(root, mode: str = "full"):
-    """Mark background work in brain `root` that may write files (`auto` and `full`; `suggest` only reads)."""
-    if not root or str(mode or "full").strip().lower() not in ("auto", "full"):
+def _within(path_key: str, brain_key: str) -> bool:
+    return path_key == brain_key or path_key.startswith(brain_key.rstrip(os.sep) + os.sep)
+
+
+@contextlib.contextmanager
+def background_writer(brain_root, mode: str = 'full'):
+    """Register background work in `brain_root` that may write (`auto`, `full`; `suggest` only reads)."""
+    writes = str(mode or 'full').strip().lower() in ('auto', 'full')
+    if brain_root and writes:
+        entry = [_brain_identity(brain_root), time.time(), 0.0]
+        with _LOCK:
+            oldest_kept = time.time() - _SPAN_RETENTION_S
+            _WRITER_SPANS[:] = [old for old in _WRITER_SPANS if not old[2] or old[2] >= oldest_kept]
+            _WRITER_SPANS.append(entry)
+        try:
+            yield
+        finally:
+            entry[2] = time.time()
+    else:
         yield
-        return
-    span = [_brain_key(root), time.time(), 0.0]
-    with _LOCK:
-        cutoff = time.time() - WRITER_SPAN_KEEP_S
-        _WRITER_SPANS[:] = [s for s in _WRITER_SPANS if not s[2] or s[2] >= cutoff]
-        _WRITER_SPANS.append(span)
-    try:
-        yield
-    finally:
-        span[2] = time.time()
 
 
-def background_active(root) -> bool:
-    """Background work (loop, reminder, Kanban job) is running in brain `root` right now. luot_dang_chay asks before it
-    guesses which chat a tool call without a turn came from: during such work the call may be that work's own."""
-    if not root:
+def background_active(brain_root) -> bool:
+    """True while a loop, reminder or Kanban job is running in `brain_root`.
+
+    luot_dang_chay checks this before attributing a turnless tool call to a chat, because during such
+    work the call may belong to the work itself.
+    """
+    if not brain_root:
         return False
-    key = _brain_key(root)
+    key = _brain_identity(brain_root)
     with _LOCK:
-        return any(not end and (key == k or key.startswith(k.rstrip(os.sep) + os.sep))
-                   for k, _start, end in _WRITER_SPANS)
+        return any(not end and _within(key, brain) for brain, _, end in _WRITER_SPANS)
 
 
-def background_at(root, ts: float, slack: float = 2.0) -> bool:
-    """A background writer of brain `root` was running at time `ts` (change_receipt: a schedule or file that appeared
-    then may be that work's, not the chat turn's)."""
-    if not root:
+def _overlapping_spans(location, since: float) -> list[tuple]:
+    """(start, end) of writers in the brain containing `location` alive at or after `since`."""
+    key = _brain_identity(location)
+    now = time.time()
+    found = []
+    with _LOCK:
+        for brain, start, end in _WRITER_SPANS:
+            finished = end or now
+            if finished >= since and _within(key, brain):
+                found.append((start, finished))
+    return found
+
+
+def background_at(brain_root, ts: float, slack: float = 2.0) -> bool:
+    """Whether a background writer of `brain_root` was running at `ts`.
+
+    change_receipt uses it: a schedule or file that appeared at that moment may belong to that work
+    rather than to the chat turn.
+    """
+    if not brain_root:
         return False
     try:
-        ts = float(ts)
+        moment = float(ts)
     except (TypeError, ValueError):
         return False
-    return any(start - slack <= ts <= end + slack for start, end in _writer_spans(root, ts - slack))
+    spans = _overlapping_spans(brain_root, moment - slack)
+    return any(start - slack <= moment <= end + slack for start, end in spans)
 
 
-def _writer_spans(mem_dir, since: float) -> List[tuple]:
-    """(start, end) of background writers in the brain holding `mem_dir` that overlap `since`..now."""
-    mem = _brain_key(mem_dir)
-    now = time.time()
-    out = []
-    with _LOCK:
-        for key, start, end in _WRITER_SPANS:
-            if (mem == key or mem.startswith(key.rstrip(os.sep) + os.sep)) and (end or now) >= since:
-                out.append((start, end or now))
-    return out
+def _written_by_background(mtime: float, spans: list[tuple]) -> bool:
+    return any(start - _STAMP_SLACK_S <= mtime <= end + _STAMP_SLACK_S for start, end in spans)
 
 
-def stamp_new_facts(mem_dir, *, source: str, since: float) -> List[str]:
-    """Give a source to memories written during a turn that did not record one (spec 12.3): the chat and the date.
-    The model is asked to, but the server makes sure. Returns the slugs it stamped."""
-    facts = Path(mem_dir) / "facts"
-    if not facts.is_dir() or not source:
+def stamp_new_facts(memory_dir, *, source: str, since: float) -> list[str]:
+    """Add the chat and date as `source` to memories this turn wrote without one (spec 12.3).
+
+    The model is asked to record a source; this makes sure it is there. Returns the stamped slugs.
+    """
+    facts_dir = Path(memory_dir) / 'facts'
+    if not source or not facts_dir.is_dir():
         return []
-    done = []
-    others = _writer_spans(mem_dir, since)
-    for f in facts.glob("*.md"):
+    busy_spans = _overlapping_spans(memory_dir, since)
+    stamped: list[str] = []
+    for fact in facts_dir.glob('*.md'):
         try:
-            mtime = f.stat().st_mtime
+            mtime = fact.stat().st_mtime
             if mtime < since:
                 continue
-            if any(start - _WRITER_SLACK_S <= mtime <= end + _WRITER_SLACK_S for start, end in others):
-                continue   # background work in this brain was writing at that moment: whose memory it is, is unknown
-            text = f.read_text(encoding="utf-8")
+            if _written_by_background(mtime, busy_spans):
+                continue  # background work was writing here then, so the author is unknown
+            text = fact.read_text(encoding='utf-8')
         except OSError:
             continue
-        meta, body, state = _read(text)
-        if state in ("broken", "salvaged"):
-            # Not valid YAML: rewriting it from what could be read loses keys or quoting. Leave it alone.
-            print(f"[memory stamp] {f.name}: frontmatter is not valid YAML, left as is", file=sys.stderr)
+        fields, body, state = _read(text)
+        if state in ('broken', 'salvaged'):
+            # Rebuilding an invalid header from what could be parsed would lose keys or quoting.
+            print(
+                f'[memory stamp] {fact.name}: frontmatter is not valid YAML, left as is',
+                file=sys.stderr,
+            )
             continue
-        if meta.get("source") or not body:
+        if not body or fields.get('source'):
             continue
-        extra = {"source": source[:120]}
-        if not meta.get("status") and meta.get("origin") == "owner-edited":
-            extra["status"] = "confirmed"
-        # Add the new keys only: rebuilding the whole frontmatter is what dropped the quotes of the other ones.
-        new = _insert_keys(text, extra) if state == "ok" else _join(extra, body)
+        extra = {'source': source[:120]}
+        if fields.get('origin') == 'owner-edited' and not fields.get('status'):
+            extra['status'] = 'confirmed'
+        # Only append the new keys: regenerating the whole header used to strip quotes elsewhere.
+        if state == 'ok':
+            updated_text = _append_header_keys(text, extra)
+        else:
+            updated_text = _join(extra, body)
         with _LOCK:
             try:
-                f.write_text(new, encoding="utf-8")
-                done.append(f.stem)
+                fact.write_text(updated_text, encoding='utf-8')
             except OSError:
-                pass
-    return done
+                continue
+            stamped.append(fact.stem)
+    return stamped

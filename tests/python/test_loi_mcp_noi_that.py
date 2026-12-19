@@ -83,8 +83,8 @@ verify('lỗi thường vẫn giữ gợi ý key/URL cũ', 'Kiểm tra lại key
 src_client = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
 verify(
     'stdout đóng thì đợi drain stderr rồi mới raise',
-    'await self._doi_stderr_xong()' in src_client
-    and src_client.index('_doi_stderr_xong()') < src_client.index('process đóng stdout'),
+    'await self._await_stderr_drain()' in src_client
+    and src_client.index('_await_stderr_drain()') < src_client.index('process đóng stdout'),
 )
 
 # == 4. Catalog: ghim đúng chỗ, không ghim bừa ==

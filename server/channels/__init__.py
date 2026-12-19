@@ -1,652 +1,845 @@
-"""Sổ đăng ký KÊNH của Hộp thư hội thoại: nơi DUY NHẤT trong lõi biết một kênh là gì.
+"""The inbox CHANNEL registry: the only place in the core that knows what a channel is.
 
-Trước đây, "kiến thức về một kênh" (tên, logo, lấy token ở đâu, có nhóm không, gửi file
-được không, lớp vận chuyển nào, ghi tin vào kho ra sao) nằm rải ở tám chỗ: `chatbot_store`,
-`chatbot_runtime`, `conversations`, `GET /chatbots` trong main.py, route `/conversations/channels`,
-`icons.js`, `chatbots.js`, `conversations.js`. Thêm Zalo OA hay Facebook là sửa cả tám, và Zalo
-cá nhân thành một "trường hợp đặc biệt" trong mỗi chỗ. Yêu cầu: mọi kênh
-được đối xử NHƯ NHAU và thêm kênh về sau không phải đụng lõi.
+Everything about a channel (its name, logo, where its token comes from, whether it has groups or
+can send files, its transport, how it stores messages) used to be spread over eight places
+(`chatbot_store`, `chatbot_runtime`, `conversations`, `GET /chatbots` and
+`/conversations/channels` in main.py, `icons.js`, `chatbots.js`, `conversations.js`), and
+personal Zalo was a special case in each of them. Now every channel is treated ALIKE and a new
+channel never touches the core.
 
-Cách làm: mỗi kênh là MỘT module trong gói này, khai một `KenhSpec` và một bộ hàm theo đúng
-khế ước dưới đây. Lõi (kho bot, bộ giám sát, route, giao diện) chỉ đọc sổ; giao diện KHÔNG
-được đoán theo id kênh mà vẽ theo `logo`, `nhan`, `nang_luc` server trả về.
+Each channel is ONE module of this package declaring a `KenhSpec` plus the functions of the
+contract below. The core (bot store, supervisor, routes, UI) only reads the registry, and the UI
+never guesses from a channel id: it draws from the `logo`, `nhan` and `nang_luc` the server sends.
 
-Khế ước một module kênh (hàm thiếu = năng lực đó không có, sổ tự điền False):
+Module contract (a missing function means the capability is absent and reads as False):
 
-    SPEC: KenhSpec                                   bắt buộc
-    async verify_token(token) -> dict                kind="bot": hỏi nền tảng token này là bot nào.
-                                                     Trả {"ok", "username", "bot_name", ...} hoặc
-                                                     {"ok": False, "error"}.
-    Transport: class                                 kind="bot": lớp long-polling (khế ước TelegramBot)
-    tai_khoan() -> list[dict]                        kind="account": tài khoản đang có (id, label,
-                                                     theo_doi, lan_cuoi, loi, so_tin)
-    bat(account_id, on) -> dict                      kind="account": bật/tắt ghi vào hộp thư
-    async gui(tk: dict, chat_id, text, chat_type)    gửi MỘT tin chữ từ tài khoản `tk` tới cuộc
-                                                     chat. Trả (ok, loi). Có hàm này = kênh có
-                                                     năng lực "trả lời từ Naota".
+    SPEC: KenhSpec                                  required
+    async verify_token(token) -> dict               kind="bot": which bot is this token? Returns
+                                                    {"ok", "username", "bot_name", ...} or
+                                                    {"ok": False, "error"}.
+    Transport: class                                kind="bot": the long-polling class (the
+                                                    TelegramBot contract)
+    tai_khoan() -> list[dict]                       kind="account": the accounts it has (id,
+                                                    label, theo_doi, lan_cuoi, loi, so_tin)
+    bat(account_id, on) -> dict                     kind="account": inbox recording on/off
+    async gui(tk: dict, chat_id, text, chat_type)   send ONE text message from account `tk`;
+                                                    returns (ok, error). Having it gives the
+                                                    "reply from Naota" capability.
 
-Ba LOẠI kênh (`kind`), khác nhau ở cách có tài khoản chứ không ở cách hiện ra:
-    bot      - tài khoản là một TOKEN bot (Telegram Bot API, Zalo Bot API). Lưu ở
-               `channel_accounts`, long-poll bằng `Transport`.
-    account  - tài khoản là một PHIÊN đăng nhập sẵn có ở nơi khác (Zalo cá nhân qua MCP). Module
-               tự liệt kê qua `tai_khoan()`, có công tắc ghi.
-    webhook  - nền tảng GỌI NGƯỢC vào Naota (chừa chỗ, chưa kênh nào dùng). WhatsApp, Messenger và Zalo OA
-               cũng nhận tin qua webhook nhưng khai kind "bot": tài khoản vẫn là token lưu ở kho tài
-               khoản, module khai thêm `WEBHOOK_PATH` để form thêm tài khoản hiện địa chỉ cần dán sang nền tảng.
+The three channel KINDS differ in where accounts come from, not in how they look:
+    bot      an account is a bot TOKEN (Telegram Bot API, Zalo Bot API), stored in
+             `channel_accounts` and long-polled through `Transport`.
+    account  an account is a sign-in that already exists elsewhere (personal Zalo through MCP);
+             the module lists them with `tai_khoan()` and has a recording switch.
+    webhook  the platform CALLS Naota (reserved, unused). WhatsApp, Messenger and Zalo OA also
+             receive by webhook but declare kind "bot": their account is still a stored token, and
+             the module adds `WEBHOOK_PATH` so the add-account form shows the address to paste.
 
-Thêm một kênh = thêm một file ở đây + một dòng trong `_MODULES` + một logo trong icons.js.
-Không sửa gì khác.
+Adding a channel = one file here + one line in `_MODULES` + one logo in icons.js. Nothing else.
 
-Channels from a Store pack: a pack lists `provides.channels: [channels/<name>.py]` in its manifest. The module
-follows the same contract as a core channel, so `_MODULES` does not change. A pack channel loads
-after the core ones, only from an ENABLED pack whose code passed the install gate (`packs.code_allowed`), and
-never replaces a channel id that already exists: on any problem it is MISSING, never half-loaded.
+Store pack channels: a pack lists `provides.channels: [channels/<name>.py]` in its manifest and
+follows the same contract, so `_MODULES` stays as it is. They load after the core channels, only
+from an ENABLED pack whose code passed the install gate (`packs.code_allowed`), and never replace
+an existing channel id: on any problem the channel is MISSING, never half loaded.
 
-Optional module attributes (internal API channel):
-    GENERATED_KEY = True          the account secret is a key Naota generates on Save and shows once (no pasted token);
-                                  the module provides `new_key()`, `key_meta(raw)`, `default_settings()`
-    PERMISSION_CEILING = "<level>"  the highest Chatbot permission level a turn on this channel may run at;
-                                  `chatbot_runtime` refuses a turn above it
-    clean_settings(data), account_settings_spec()   numeric account settings edited on the account form
-    MAX_ACCOUNTS_PER_BOT = <n>    how many accounts of this channel one bot may serve (default 20, see
-                                  `max_accounts_per_bot`)
-    TOKEN_FORM = {...}            the account form as declared fields instead of one token box (see `_token_form`)
-    NETWORKS = ("<network>", ...) social networks a CORE channel answers (default: its `logo`). A pack channel that
-                                  can reach one of them again is warned about it, see `covered_networks`.
+Optional module attributes:
+    GENERATED_KEY = True            the secret is a key Naota generates on Save and shows once (no
+                                    pasted token); the module has `new_key()`, `key_meta(raw)`,
+                                    `default_settings()` (internal API channel)
+    PERMISSION_CEILING = "<level>"  the highest Chatbot permission level a turn may run at;
+                                    `chatbot_runtime` refuses anything above it
+    clean_settings(data), account_settings_spec()   numeric settings on the account form
+    MAX_ACCOUNTS_PER_BOT = <n>      accounts of this channel one bot may serve (default 20, see
+                                    `max_accounts_per_bot`)
+    TOKEN_FORM = {...}              the account form as declared fields instead of one token box
+                                    (see `_token_form`)
+    NETWORKS = ("<network>", ...)   social networks a CORE channel answers (default: its `logo`);
+                                    a pack channel that reaches one again is warned, see
+                                    `covered_networks`
 
-Pack channels may also set `SPEC.logo_svg`: their own logo, the inner SVG of a 24x24 viewBox, filtered to plain
-drawing elements (`_clean_svg`), so icons.js does not need to know them.
+A pack channel may set `SPEC.logo_svg`, its own logo as the inner SVG of a 24x24 viewBox, cut
+down to plain drawing elements (`_clean_svg`), so icons.js never has to know it.
 
-    NETWORK_LOGOS = {"<network>": {"nhan": "Shopee", "mau": "#EE4D2D", "logo_svg": "<inner SVG, 24x24>"}}
-                                  how the inbox draws the networks a channel reaches (a chat's logo and chip, the Network
-                                  filter), for networks icons.js does not know: Shopee, Lazada, TikTok Shop... through a
-                                  pack bridging them. The logo is filtered like `SPEC.logo_svg`; a network whose logo is
-                                  missing or refused still gets its display name. A network icons.js already draws keeps
-                                  its own logo and name, so a pack can never repaint a core network.
+    NETWORK_LOGOS = {"<network>": {"nhan": "Shopee", "mau": "#EE4D2D", "logo_svg": "<inner SVG>"}}
+                                    how the inbox draws networks icons.js does not know (Shopee,
+                                    Lazada, TikTok Shop... through a bridging pack): a chat's logo
+                                    and chip, the Network filter. Logos are filtered like
+                                    `SPEC.logo_svg`; a refused logo keeps its name. A network
+                                    icons.js already draws keeps its own logo and name, so a pack
+                                    can never repaint a core network.
 
 Renaming a chat from the inbox:
-    RENAMES = {"group": "title", "private": "alias"}   which chats the platform lets Naota rename, and how: "title" is
-                                  the chat's own name, the same for everyone (a Zalo or Telegram group); "alias" is the
-                                  account's private nickname for a person (a Zalo friend alias)
+    RENAMES = {"group": "title", "private": "alias"}   what the platform lets Naota rename and
+                                    how: "title" is the chat's own name, the same for everyone (a
+                                    Zalo or Telegram group); "alias" is the account's private
+                                    nickname for a person (a Zalo friend alias)
     async rename(tk, chat_id, name, chat_type) -> (ok, error)
-    A chat type missing from RENAMES (or no `rename`) is renamed in Naota only. Either way the platform's name comes
-    back on its own: a message carrying a name the platform never gave before renames the chat (`conversations`).
+    A chat type missing from RENAMES (or no `rename`) is renamed in Naota only. Either way the
+    platform's own name comes back by itself: a message carrying a name the platform never sent
+    before renames the chat (`conversations`).
 """
+
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import functools
-import importlib
 import importlib.util
 import re
 import sys
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional
 
-KIND = ("bot", "account", "webhook")
+KIND = ('bot', 'account', 'webhook')
 
-# Năng lực mà lõi và giao diện hỏi. Khoá thiếu trong spec thì là False.
-NANG_LUC_MAC_DINH = {
-    "nhom": False,            # bot đứng được trong nhóm
-    "gui_chu": False,         # gửi được chữ ra ngoài
-    "gui_file": False,        # gửi được ảnh/tài liệu ra ngoài
-    "tra_loi_tu_naota": False,   # chủ trả lời khách ngay từ Hộp thư (cần hàm `gui`)
-    "bot": False,             # gắn được một Bot chuyên trách (kind == "bot")
-    "ghi_theo_cong_tac": False,  # ghi vào hộp thư khi chủ BẬT (kind == "account")
-    "nhap_lich_su": False,    # nhập lại tin cũ vào hộp thư khi chủ bấm (cần hàm `nhap_lich_su`)
+# Capabilities the core and the UI ask about; a key a spec leaves out is False.
+DEFAULT_CAPABILITIES = {
+    'nhom': False,  # a bot can sit in a group
+    'gui_chu': False,  # can send text out
+    'gui_file': False,  # can send images or documents out
+    'tra_loi_tu_naota': False,  # the owner answers straight from the inbox (needs `gui`)
+    'bot': False,  # a dedicated Bot can be attached
+    'ghi_theo_cong_tac': False,  # recorded into the inbox while the owner has it ON (kind account)
+    'nhap_lich_su': False,  # old messages can be imported on request (needs `nhap_lich_su`)
 }
 
 
-@dataclass
+@dataclasses.dataclass
 class KenhSpec:
-    id: str                     # id kho hiểu: telegram | zalo | zalo_personal | ...
-    nhan: str                   # tên hiện ra: "Telegram", "Zalo Bot", "Zalo cá nhân"
-    kind: str                   # bot | account | webhook
-    logo: str = ""              # khoá logo trong icons.js (Icons.kenh): "telegram", "zalo"
-    mau: str = ""               # màu thương hiệu, cho giao diện tô chip
-    lay_token: str = ""         # kind=bot: hướng dẫn lấy token, một câu
-    nang_luc: Dict[str, bool] = field(default_factory=dict)
-    # Một câu tóm tắt cho ô chọn kênh (ai nhắn được, kênh này KHÔNG làm được gì).
-    tom_tat: str = ""
-    # Tên tài khoản phía nền tảng có tiền tố "@" không (Telegram có, Zalo không).
-    tien_to_ten: str = ""
-    # Bản tiếng Anh của chữ hiện ra (`nhan`, `lay_token`, `tom_tat`). Thiếu thì lấy ở
-    # `_EN_MAC_DINH` theo id, rồi mới tới bản tiếng Việt.
-    en: Dict[str, str] = field(default_factory=dict)
-    # Id of the Store pack that added this channel ("" for core channels).
-    pack: str = ""
-    # Logo of a channel that icons.js does not know (pack channels): inner SVG of a 24x24 viewBox.
-    logo_svg: str = ""
+    id: str  # store id: telegram | zalo | zalo_personal | ...
+    nhan: str  # display name: "Telegram", "Zalo Bot", "Zalo cá nhân"
+    kind: str  # bot | account | webhook
+    logo: str = ''  # logo key in icons.js (Icons.kenh): "telegram", "zalo"
+    mau: str = ''  # brand colour for the UI chip
+    lay_token: str = ''  # kind=bot: one sentence on where to get the token
+    nang_luc: dict[str, bool] = dataclasses.field(default_factory=dict)
+    # One line for the channel picker: who can message, and what this channel CANNOT do.
+    tom_tat: str = ''
+    # Whether the platform's account name carries an "@" (Telegram yes, Zalo no).
+    tien_to_ten: str = ''
+    # English for the shown texts (`nhan`, `lay_token`, `tom_tat`). Missing ones fall back to
+    # `_ENGLISH_TEXT` by id, then to the Vietnamese.
+    en: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Id of the Store pack that added the channel ("" for a core channel).
+    pack: str = ''
+    # Logo of a channel icons.js does not know (pack channels): inner SVG of a 24x24 viewBox.
+    logo_svg: str = ''
 
-    def nl(self, khoa: str) -> bool:
-        return bool(self.nang_luc.get(khoa, NANG_LUC_MAC_DINH.get(khoa, False)))
+    def nl(self, capability: str) -> bool:
+        fallback = DEFAULT_CAPABILITIES.get(capability, False)
+        return bool(self.nang_luc.get(capability, fallback))
 
 
-# Thứ tự ở đây là thứ tự hiện trên giao diện. KHÔNG có kênh nào "chính": Zalo đứng đầu vì
-# khách Việt Nam dùng nhiều nhất, không phải vì nó được ưu ái trong mã.
-_MODULES = ("channels.zalo_bot", "channels.zalo_personal", "channels.zalo_oa", "channels.messenger", "channels.threads",
-            "channels.telegram", "channels.slack", "channels.whatsapp", "channels.wechat", "channels.lark",
-            "channels.api")
+# Registry order is the order on screen. No channel is the "main" one: Zalo comes first because
+# Vietnamese customers use it most, not because the code favours it.
+_MODULES = (
+    'channels.zalo_bot',
+    'channels.zalo_personal',
+    'channels.zalo_oa',
+    'channels.messenger',
+    'channels.threads',
+    'channels.telegram',
+    'channels.slack',
+    'channels.whatsapp',
+    'channels.wechat',
+    'channels.lark',
+    'channels.api',
+)
 
-# Chữ tiếng Anh cho các kênh có sẵn. Để ở đây (chứ không trong từng module kênh) cho một chỗ
-# duy nhất phải sửa khi đổi chữ hiển thị; kênh mới có thể tự khai `en=` trong SPEC.
-_EN_MAC_DINH: Dict[str, Dict[str, str]] = {
-    "telegram": {
-        "lay_token": "Message @BotFather on Telegram, type /newbot and follow the steps.",
-        "tom_tat": "Can join groups and send images and documents. Less common in Vietnam.",
+# English for the built-in channels, kept in one place so changing a shown text is one edit. A
+# new channel can declare its own `en=` in SPEC instead.
+_ENGLISH_TEXT: dict[str, dict[str, str]] = {
+    'telegram': {
+        'lay_token': 'Message @BotFather on Telegram, type /newbot and follow the steps.',
+        'tom_tat': 'Can join groups and send images and documents. Less common in Vietnam.',
     },
-    "zalo": {
-        "lay_token": "Open the Zalo app, find the Official Account \"Zalo Bot Manager\" and choose Create bot. "
-                     "The bot name must start with \"Bot\". The token is sent to you as a Zalo message.",
-        "tom_tat": "Vietnamese customers already have it on their phones. Private chats only, cannot send documents yet.",
+    'zalo': {
+        'lay_token': (
+            'Open the Zalo app, find the Official Account "Zalo Bot Manager" and choose Create '
+            'bot. The bot name must start with "Bot". The token is sent to you as a Zalo message.'
+        ),
+        'tom_tat': (
+            'Vietnamese customers already have it on their phones. Private chats only, cannot '
+            'send documents yet.'
+        ),
     },
-    "zalo_personal": {
-        "nhan": "Personal Zalo",
-        "tom_tat": "Your own Zalo account. When a bot is on duty it replies in private chats and allowed groups, under your name.",
+    'zalo_personal': {
+        'nhan': 'Personal Zalo',
+        'tom_tat': (
+            'Your own Zalo account. When a bot is on duty it replies in private chats and allowed '
+            'groups, under your name.'
+        ),
     },
 }
 
-_DS: Optional[Dict[str, KenhSpec]] = None
-_DS_SIG: Optional[str] = None
-_MOD: Dict[str, object] = {}
+_registry: dict[str, KenhSpec] | None = None
+_registry_signature: str | None = None
+_loaded_modules: dict[str, object] = {}
 
 
-def _nap() -> Dict[str, KenhSpec]:
-    global _DS, _DS_SIG
-    sig = _packs_signature()
-    if _DS is not None and _DS_SIG == sig:
-        return _DS
-    _DS_SIG = sig
-    ds: Dict[str, KenhSpec] = {}
-    mods: dict = {}
-    sources = [(ten, "") for ten in _MODULES] + _pack_channel_files()
-    for ten, pid in sources:
+def _channel_key(channel) -> str:
+    return str(channel or '').strip().lower()
+
+
+def _import_channel(name: str, pack_id: str):
+    if pack_id:
+        return _load_pack_module(name, pack_id)
+    return importlib.import_module(name)
+
+
+def _derive_capabilities(spec: KenhSpec, mod) -> dict:
+    """The declared capabilities plus the ones the module itself proves (a function or class it
+    really has), never taken on the spec's word."""
+    capabilities = dict(DEFAULT_CAPABILITIES)
+    capabilities.update(spec.nang_luc or {})
+
+    def has(name):
+        return callable(getattr(mod, name, None))
+
+    capabilities['tra_loi_tu_naota'] = bool(capabilities.get('gui_chu')) and has('gui')
+    # Any channel with a transport can take a bot, kind "account" included (personal Zalo has no
+    # token, but messages arrive through its own reader and the bot answers with `gui`). The
+    # kinds differ only in where accounts come from, see `bot_token_ids`.
+    has_transport = getattr(mod, 'Transport', None) is not None
+    capabilities['bot'] = spec.kind in ('bot', 'account') and has_transport
+    capabilities['ghi_theo_cong_tac'] = spec.kind == 'account' and has('bat')
+    capabilities['nhap_lich_su'] = has('nhap_lich_su')
+    return capabilities
+
+
+def _admit(name: str, pack_id: str, mod, registry: dict) -> KenhSpec | None:
+    """The module's SPEC ready for the registry, or None (reported) when it cannot be used."""
+    declared = getattr(mod, 'SPEC', None)
+    usable = isinstance(declared, KenhSpec) and declared.kind in KIND and bool(declared.id)
+    if not usable:
+        print(f'[channels] {name} không có SPEC hợp lệ, bỏ qua', file=sys.stderr)
+        return None
+    if pack_id and declared.id in registry:
+        print(
+            f"[channels] pack {pack_id}: channel '{declared.id}' already exists, skipped",
+            file=sys.stderr,
+        )
+        return None
+    if pack_id:
+        declared.pack = pack_id
+        declared.logo_svg = _clean_svg(declared.logo_svg)
+    declared.nang_luc = _derive_capabilities(declared, mod)
+    declared.logo = declared.logo or declared.id
+    return declared
+
+
+def _nap() -> dict[str, KenhSpec]:
+    """The registry, rebuilt whenever the set of packs changed since the last build."""
+    global _registry, _registry_signature
+    signature = _packs_signature()
+    if _registry is not None and _registry_signature == signature:
+        return _registry
+    _registry_signature = signature
+    built: dict[str, KenhSpec] = {}
+    modules: dict = {}
+    sources = [(name, '') for name in _MODULES]
+    sources.extend(_pack_channel_files())
+    for name, pack_id in sources:
         try:
-            m = _load_pack_module(ten, pid) if pid else importlib.import_module(ten)
-        except Exception as e:      # một kênh hỏng KHÔNG được kéo cả sổ chết
-            print(f"[channels] không nạp được {ten}: {type(e).__name__}: {e}", file=sys.stderr)
+            mod = _import_channel(name, pack_id)
+        except Exception as exc:  # one broken channel must never take the registry down
+            print(f'[channels] không nạp được {name}: {type(exc).__name__}: {exc}', file=sys.stderr)
             continue
-        spec: KenhSpec = getattr(m, "SPEC", None)
-        if not isinstance(spec, KenhSpec) or spec.kind not in KIND or not spec.id:
-            print(f"[channels] {ten} không có SPEC hợp lệ, bỏ qua", file=sys.stderr)
-            continue
-        if pid:
-            if spec.id in ds:
-                print(f"[channels] pack {pid}: channel '{spec.id}' already exists, skipped", file=sys.stderr)
-                continue
-            spec.pack = pid
-            spec.logo_svg = _clean_svg(spec.logo_svg)
-        nl = dict(NANG_LUC_MAC_DINH)
-        nl.update(spec.nang_luc or {})
-        # Hai năng lực suy ra từ chính module, không tin lời khai: có hàm mới có năng lực.
-        nl["tra_loi_tu_naota"] = bool(nl.get("gui_chu")) and callable(getattr(m, "gui", None))
-        # Kênh nào có lớp vận chuyển thì gắn được bot. Gồm cả kind "account" (Zalo cá
-        # nhân): nó không có token nhưng tin đi vào qua vòng đọc của chính module, và bot trả lời
-        # bằng `gui`. Cái khác nhau giữa hai loại là NGUỒN tài khoản (token ở kho tài khoản, hay
-        # kết nối ở trang Kết nối), xem `bot_token_ids`.
-        nl["bot"] = spec.kind in ("bot", "account") and getattr(m, "Transport", None) is not None
-        nl["ghi_theo_cong_tac"] = spec.kind == "account" and callable(getattr(m, "bat", None))
-        nl["nhap_lich_su"] = callable(getattr(m, "nhap_lich_su", None))
-        spec.nang_luc = nl
-        if not spec.logo:
-            spec.logo = spec.id
-        ds[spec.id] = spec
-        mods[spec.id] = m
-    # Swap both at once: a channel of a pack that was just removed must not linger in _MOD.
-    _MOD.clear()
-    _MOD.update(mods)
-    _DS = ds
-    return ds
+        spec = _admit(name, pack_id, mod, built)
+        if spec is not None:
+            built[spec.id] = spec
+            modules[spec.id] = mod
+    # Replace both together, so a channel of a pack just removed cannot linger.
+    _loaded_modules.clear()
+    _loaded_modules.update(modules)
+    _registry = built
+    return built
+
+
+def _packs_module():
+    return importlib.import_module('packs')
 
 
 def _packs_signature() -> str:
-    try:
-        import packs
-        return str(packs.signature())
-    except Exception:  # noqa: BLE001
-        return ""
+    """Changes whenever a pack is installed, removed or switched; "" when packs cannot load."""
+    with contextlib.suppress(Exception):
+        return str(_packs_module().signature())
+    return ''
 
 
-def _pack_channel_files() -> list:
-    """[(file path, pack id)] of pack channels allowed to run. Never raises."""
+def _pack_channel_files() -> list[tuple[str, str]]:
+    """[(file path, pack id)] for every pack channel allowed to run. Never raises."""
     try:
-        import packs
-        ra = []
-        for pid, path in packs.channel_files():
-            ok, reason = packs.code_allowed(pid)
-            if not ok:
-                print(f"[channels] pack {pid}: channel {path.name} not loaded: {reason}", file=sys.stderr)
-                continue
-            ra.append((str(path), pid))
-        return ra
-    except Exception as e:  # noqa: BLE001
-        print(f"[channels] could not read pack channels: {type(e).__name__}: {e}", file=sys.stderr)
+        packs = _packs_module()
+        allowed = []
+        for pack_id, path in packs.channel_files():
+            ok, reason = packs.code_allowed(pack_id)
+            if ok:
+                allowed.append((str(path), pack_id))
+            else:
+                print(
+                    f'[channels] pack {pack_id}: channel {path.name} not loaded: {reason}',
+                    file=sys.stderr,
+                )
+        return allowed
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f'[channels] could not read pack channels: {type(exc).__name__}: {exc}',
+            file=sys.stderr,
+        )
         return []
 
 
-def _load_pack_module(path: str, pid: str):
-    """Import one pack channel file as `channels._pack_<pack>_<name>` (stable name, so a reload replaces it)."""
+def _load_pack_module(path: str, pack_id: str):
+    """Import one pack channel file as `channels._pack_<pack>_<name>`; the stable name lets a
+    reload replace it."""
     from pathlib import Path
-    ten = "channels._pack_" + re.sub(r"[^a-z0-9_]", "_", pid) + "_" + Path(path).stem
-    spec = importlib.util.spec_from_file_location(ten, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(path)
-    m = importlib.util.module_from_spec(spec)
-    sys.modules[ten] = m
+
+    safe_pack = re.sub(r'[^a-z0-9_]', '_', pack_id)
+    module_name = f'channels._pack_{safe_pack}_{Path(path).stem}'
+    found = importlib.util.spec_from_file_location(module_name, path)
+    if found is None or found.loader is None:
+        raise ImportError(f'no loader for {path}')
+    loaded = importlib.util.module_from_spec(found)
+    sys.modules[module_name] = loaded
     try:
-        spec.loader.exec_module(m)
+        found.loader.exec_module(loaded)
     except BaseException:
-        sys.modules.pop(ten, None)
+        sys.modules.pop(module_name, None)
         raise
-    return m
+    return loaded
 
 
-def reload_registry() -> None:
-    """Forget the registry so the next read rebuilds it (a pack was installed, removed, switched)."""
-    global _DS, _DS_SIG
-    _DS, _DS_SIG = None, None
-    _MOD.clear()
+def reload_registry():
+    """Drop the registry so the next read builds it again (a pack was installed, removed or
+    switched)."""
+    global _registry, _registry_signature
+    _registry = None
+    _registry_signature = None
+    _loaded_modules.clear()
 
 
-# Whitelist for `SPEC.logo_svg`. The logo is put into the page as markup, so anything outside plain drawing
-# (script, foreignObject, event handlers, links, external references, style) is refused, and the WHOLE logo is
-# dropped rather than repaired: a pack channel without a logo still reads fine next to its name.
-_SVG_TAGS = {"g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "defs",
-             "lineargradient", "radialgradient", "stop", "title"}
-_SVG_ATTRS = {"d", "x", "y", "x1", "y1", "x2", "y2", "cx", "cy", "r", "rx", "ry", "width", "height",
-              "points", "fill", "fill-rule", "clip-rule", "fill-opacity", "stroke", "stroke-width",
-              "stroke-linecap", "stroke-linejoin", "stroke-opacity", "opacity", "transform", "id",
-              "offset", "stop-color", "stop-opacity", "gradientunits", "gradienttransform"}
-_SVG_BAD_VALUE = re.compile(r"url\(\s*(?!#)|javascript:|data:|expression|[<>]", re.I)
+# What `SPEC.logo_svg` may contain. The logo goes into the page as markup, so anything beyond
+# plain drawing (script, foreignObject, event handlers, links, external references, style) is
+# refused and the WHOLE logo dropped rather than repaired: a pack channel without a logo still
+# reads fine beside its name.
+_SVG_NS = 'http://www.w3.org/2000/svg'
+_SVG_TAGS = frozenset(
+    'g path rect circle ellipse line polyline polygon defs lineargradient radialgradient stop '
+    'title'.split()
+)
+_SVG_ATTRS = frozenset(
+    'd x y x1 y1 x2 y2 cx cy r rx ry width height points fill fill-rule clip-rule fill-opacity '
+    'stroke stroke-width stroke-linecap stroke-linejoin stroke-opacity opacity transform id '
+    'offset stop-color stop-opacity gradientunits gradienttransform'.split()
+)
+_SVG_BAD_VALUE = re.compile(r'url\(\s*(?!#)|javascript:|data:|expression|[<>]', re.I)
+_MAX_SVG_CHARS = 8000
 
 
-@functools.lru_cache(maxsize=256)
-def _clean_svg_cached(svg: str) -> str:
-    """`_clean_svg` once per distinct logo: the channel list is served on every inbox refresh."""
-    return _clean_svg(svg)
+def _local_name(qualified: str) -> str:
+    return qualified.split('}')[-1].lower()
 
 
-def _clean_svg(svg: str) -> str:
-    svg = str(svg or "").strip()
-    if not svg or len(svg) > 8000:
-        return ""
-    import xml.etree.ElementTree as ET
+def _svg_element_ok(element) -> bool:
+    if _local_name(element.tag) not in _SVG_TAGS:
+        return False
+    return all(
+        _local_name(name) in _SVG_ATTRS and not _SVG_BAD_VALUE.search(str(value))
+        for name, value in element.attrib.items()
+    )
+
+
+def _clean_svg(svg: str | None) -> str:
+    markup = str(svg or '').strip()
+    if not markup or len(markup) > _MAX_SVG_CHARS:
+        return ''
+    from xml.etree import ElementTree
+
     try:
-        root = ET.fromstring('<svg xmlns="http://www.w3.org/2000/svg">' + svg + "</svg>")
-    except ET.ParseError:
-        return ""
-    for el in root.iter():
-        if el is root:
-            continue
-        if el.tag.split("}")[-1].lower() not in _SVG_TAGS:
-            return ""
-        for k, v in el.attrib.items():
-            if k.split("}")[-1].lower() not in _SVG_ATTRS or _SVG_BAD_VALUE.search(str(v)):
-                return ""
-    ET.register_namespace("", "http://www.w3.org/2000/svg")
-    return "".join(ET.tostring(c, encoding="unicode") for c in root).replace(' xmlns="http://www.w3.org/2000/svg"', "")
+        wrapper = ElementTree.fromstring(f'<svg xmlns="{_SVG_NS}">{markup}</svg>')
+    except ElementTree.ParseError:
+        return ''
+    if not all(_svg_element_ok(node) for node in wrapper.iter() if node is not wrapper):
+        return ''
+    ElementTree.register_namespace('', _SVG_NS)
+    inner = ''.join(ElementTree.tostring(child, encoding='unicode') for child in wrapper)
+    return inner.replace(f' xmlns="{_SVG_NS}"', '')
 
 
-_NETWORK = re.compile(r"^[a-z][a-z0-9_]{0,29}$")
+# Each distinct logo is cleaned once: the channel list goes out on every inbox refresh.
+_clean_svg_cached = functools.lru_cache(maxsize=256)(_clean_svg)
+
+_NETWORK = re.compile(r'^[a-z][a-z0-9_]{0,29}$')
 
 
-def channel_networks(channel_id: str) -> List[str]:
-    """Networks one channel answers: its module's `NETWORKS`, else its logo id (Telegram -> telegram)."""
-    s = spec(channel_id)
-    if not s:
+def channel_networks(channel_id: str | None) -> list[str]:
+    """The networks one channel answers: its module's `NETWORKS`, else its logo id."""
+    found = spec(channel_id)
+    if not found:
         return []
-    nets = getattr(_MOD.get(s.id), "NETWORKS", None)
-    if nets is None:
-        nets = (s.logo or s.id,)
-    return [n for n in (str(x or "").strip().lower() for x in nets) if _NETWORK.match(n)]
+    declared = getattr(_loaded_modules.get(found.id), 'NETWORKS', None)
+    if declared is None:
+        declared = (found.logo or found.id,)
+    names = (str(item or '').strip().lower() for item in declared)
+    return [name for name in names if _NETWORK.match(name)]
 
 
-def covered_networks() -> Dict[str, str]:
-    """{network: core channel id} for every network a CORE channel already answers (Messenger: facebook, instagram).
+def covered_networks() -> dict[str, str]:
+    """{network: core channel id} for every network a CORE channel already answers (Messenger:
+    facebook, instagram).
 
-    A pack channel that bridges many networks can reach one of these again; the same customer would then
-    arrive twice and could be answered twice under the shop's name, so the account form warns and the account routes
-    refuse that pick without an explicit acknowledgement."""
-    out: Dict[str, str] = {}
-    for s in danh_sach():
-        if s.pack:
+    A pack channel bridging many networks could reach one of them again, so the same customer
+    would arrive twice and might be answered twice in the shop's name. The account form warns
+    about it and the account routes refuse the pick without an explicit acknowledgement."""
+    covered: dict[str, str] = {}
+    for entry in danh_sach():
+        if entry.pack:
             continue
-        for n in channel_networks(s.id):
-            out.setdefault(n, s.id)
-    return out
+        for network in channel_networks(entry.id):
+            covered.setdefault(network, entry.id)
+    return covered
 
 
-def clean_network(v) -> str:
-    v = str(v or "").strip().lower()
-    return v if _NETWORK.match(v) else ""
+def clean_network(v: object) -> str:
+    candidate = str(v or '').strip().lower()
+    return candidate if _NETWORK.match(candidate) else ''
 
 
-def danh_sach() -> List[KenhSpec]:
-    return list(_nap().values())
+def danh_sach() -> list[KenhSpec]:
+    return [*_nap().values()]
 
 
-def ids() -> tuple:
-    return tuple(_nap().keys())
+def ids() -> tuple[str, ...]:
+    return tuple(_nap())
 
 
-def spec(kenh: str) -> Optional[KenhSpec]:
-    return _nap().get(str(kenh or "").strip().lower())
+def spec(kenh: str | None) -> KenhSpec | None:
+    return _nap().get(_channel_key(kenh))
 
 
-def module(kenh: str):
+def module(kenh: str | None):
     _nap()
-    return _MOD.get(str(kenh or "").strip().lower())
+    return _loaded_modules.get(_channel_key(kenh))
 
 
-def bot_ids() -> tuple:
-    """Kênh gắn được Bot chuyên trách (có Transport). Thứ tự = thứ tự sổ."""
-    return tuple(k for k, s in _nap().items() if s.nl("bot"))
+def bot_ids() -> tuple[str, ...]:
+    """Channels that can take a dedicated Bot (they have a Transport), in registry order."""
+    return tuple(channel_id for channel_id, entry in _nap().items() if entry.nl('bot'))
 
 
-def bot_token_ids() -> tuple:
-    """Kênh gắn được bot VÀ tài khoản là một token lưu ở kho tài khoản (Telegram, Zalo Bot).
+def bot_token_ids() -> tuple[str, ...]:
+    """Channels that take a bot AND whose accounts are tokens in the account store (Telegram,
+    Zalo Bot).
 
-    Khác `bot_ids` ở đúng Zalo cá nhân: tài khoản của nó là kết nối ở trang Kết nối, không có
-    token để tạo/lưu, nên mọi đường "tạo tài khoản token" phải dùng danh sách này.
+    Differs from `bot_ids` by exactly personal Zalo, whose accounts are Connections-page sign-ins
+    with no token to create or store, so every "create a token account" path uses this list.
     """
-    return tuple(k for k, s in _nap().items() if s.nl("bot") and s.kind == "bot")
+    return tuple(
+        channel_id
+        for channel_id, entry in _nap().items()
+        if entry.nl('bot') and entry.kind == 'bot'
+    )
 
 
-# How many accounts of ONE channel one bot may serve, when the channel module does not say. A channel that polls or
-# holds a session per account (personal Zalo, Telegram, Zalo Bot) pays for each account the whole time the bot runs,
-# so it keeps this cap. A webhook channel (Messenger: the platform pushes to one route, nothing is held per Page)
-# declares a larger one with `MAX_ACCOUNTS_PER_BOT` (a shop with 26 Fanpages wants one bot).
+# Accounts of ONE channel a bot may serve when the module does not say. A channel that polls or
+# keeps a session per account (personal Zalo, Telegram, Zalo Bot) pays for each account the whole
+# time the bot runs, so it keeps this cap; a webhook channel (Messenger, where the platform pushes
+# to one route and nothing is held per Page) declares more with `MAX_ACCOUNTS_PER_BOT`, since a
+# shop with 26 Fanpages wants one bot.
 MAX_ACCOUNTS_PER_BOT_DEFAULT = 20
 
 
-def max_accounts_per_bot(kenh: str) -> int:
-    """The cap on accounts of channel `kenh` one bot may serve: the module's `MAX_ACCOUNTS_PER_BOT`, else 20."""
+def max_accounts_per_bot(kenh: str | None) -> int:
+    """The module's `MAX_ACCOUNTS_PER_BOT` for channel `kenh`, else 20."""
     try:
-        n = int(getattr(module(kenh), "MAX_ACCOUNTS_PER_BOT", 0) or 0)
+        declared = int(getattr(module(kenh), 'MAX_ACCOUNTS_PER_BOT', 0) or 0)
     except (TypeError, ValueError):
-        n = 0
-    return n if n > 0 else MAX_ACCOUNTS_PER_BOT_DEFAULT
+        declared = 0
+    return declared if declared > 0 else MAX_ACCOUNTS_PER_BOT_DEFAULT
 
 
-def nhan(kenh: str) -> str:
-    s = spec(kenh)
-    return s.nhan if s else str(kenh or "")
+def nhan(kenh: str | None) -> str:
+    found = spec(kenh)
+    return found.nhan if found else str(kenh or '')
 
 
-def logo(kenh: str) -> str:
-    s = spec(kenh)
-    return s.logo if s else ""
+def logo(kenh: str | None) -> str:
+    found = spec(kenh)
+    return found.logo if found else ''
 
 
-def nhan_theo_id() -> Dict[str, str]:
-    return {k: s.nhan for k, s in _nap().items()}
+def nhan_theo_id() -> dict[str, str]:
+    return {channel_id: entry.nhan for channel_id, entry in _nap().items()}
 
 
-def _chu_spec(s: KenhSpec, khoa: str) -> str:
-    """Chữ hiện ra của spec theo ngôn ngữ giao diện. Chỉ cho màn hình, không cho prompt."""
-    import localefmt   # lười: sổ kênh được nạp sớm, không kéo cấu hình lúc import
-    vi = str(getattr(s, khoa, "") or "")
-    en = (s.en or {}).get(khoa) or (_EN_MAC_DINH.get(s.id) or {}).get(khoa) or vi
-    return localefmt.chu(vi, en) if vi else ""
+def _shown_text(entry: KenhSpec, attribute: str) -> str:
+    """A spec text in the UI language; for screens only, never for prompts."""
+    vietnamese = str(getattr(entry, attribute, '') or '')
+    if not vietnamese:
+        return ''
+    english = (
+        (entry.en or {}).get(attribute)
+        or (_ENGLISH_TEXT.get(entry.id) or {}).get(attribute)
+        or vietnamese
+    )
+    return _bilingual(vietnamese, english)
 
 
-def nhan_giao_dien(kenh: str) -> str:
-    """Tên kênh để HIỆN TRÊN MÀN HÌNH (theo ngôn ngữ giao diện). Prompt vẫn dùng `nhan`."""
-    s = spec(kenh)
-    return _chu_spec(s, "nhan") if s else str(kenh or "")
+def nhan_giao_dien(kenh: str | None) -> str:
+    """The channel name to SHOW on screen (UI language). Prompts keep using `nhan`."""
+    found = spec(kenh)
+    return _shown_text(found, 'nhan') if found else str(kenh or '')
 
 
-def cho_giao_dien() -> List[dict]:
-    """Bản cho giao diện: đủ để vẽ ô chọn kênh, chip, form thêm tài khoản, KHÔNG đoán gì thêm."""
-    out = []
-    for s in danh_sach():
-        out.append({
-            "id": s.id, "nhan": _chu_spec(s, "nhan"), "kind": s.kind, "logo": s.logo, "mau": s.mau,
-            "pack": s.pack,
-            # Pack channels draw their own logo (icons.js does not know them), see `Icons.learnChannels`.
-            "logo_svg": s.logo_svg,
-            # Networks a core channel answers; the account form warns before a pack channel answers one again.
-            "networks": [] if s.pack else channel_networks(s.id),
-            "lay_token": _chu_spec(s, "lay_token"), "tom_tat": _chu_spec(s, "tom_tat"),
-            "tien_to_ten": s.tien_to_ten,
-            "nang_luc": dict(s.nang_luc),
-            # Hai cờ cũ giao diện Chatbot đang đọc; giữ để không đổi hai chỗ cùng lúc.
-            # `co_nhom` là câu hỏi của form BOT: bot có đứng được trong nhóm không. Gồm
-            # cả Zalo cá nhân (bot trả lời trong nhóm đã cho phép); Zalo Bot thì không có `nhom`.
-            "co_nhom": s.nl("nhom") and s.nl("bot"), "gui_tai_lieu": s.nl("gui_file"),
-            # Kênh nhận tin qua webhook (Messenger): form thêm tài khoản hỏi
-            # GET /channels/webhook-info để hiện địa chỉ và mã xác minh cần dán sang nền tảng.
-            "webhook": str(getattr(_MOD.get(s.id), "WEBHOOK_PATH", "") or ""),
-            # Step-by-step guide: {"vi": "<file in docs/>", "en": "<file in docs/en/>"}. The add-account
-            # form links to it next to the token hint; a channel without one shows no link.
-            "huong_dan": dict(getattr(_MOD.get(s.id), "GUIDE", None) or {}),
-            # The channel has its own card on the Connections page (Messenger).
-            "the_ket_noi": bool(getattr(_MOD.get(s.id), "CONNECT_CARD", False)),
-            # Naota generates the account key and shows it once (internal API): no token field, a Rotate button.
-            "khoa_tu_sinh": bool(getattr(_MOD.get(s.id), "GENERATED_KEY", False)),
-            "tran_muc_quyen": str(getattr(_MOD.get(s.id), "PERMISSION_CEILING", "") or ""),
-            "cai_dat_tk": _account_settings(_MOD.get(s.id)),
-            # Declarative credential form (pack channels): fields the dashboard draws instead of one token box.
-            "token_form": _token_form(_MOD.get(s.id)),
-            # Logos and names of the networks this channel reaches (`NETWORK_LOGOS`), see `Icons.learnChannels`.
-            "network_logos": _network_logos(_MOD.get(s.id)),
-        })
-    return out
+def _ui_entry(entry: KenhSpec) -> dict:
+    mod = _loaded_modules.get(entry.id)
+    return {
+        'id': entry.id,
+        'nhan': _shown_text(entry, 'nhan'),
+        'kind': entry.kind,
+        'logo': entry.logo,
+        'mau': entry.mau,
+        'pack': entry.pack,
+        # A pack channel draws its own logo (icons.js does not know it), see Icons.learnChannels.
+        'logo_svg': entry.logo_svg,
+        # Networks a core channel answers; the form warns before a pack channel answers one again.
+        'networks': [] if entry.pack else channel_networks(entry.id),
+        'lay_token': _shown_text(entry, 'lay_token'),
+        'tom_tat': _shown_text(entry, 'tom_tat'),
+        'tien_to_ten': entry.tien_to_ten,
+        'nang_luc': dict(entry.nang_luc),
+        # Two older flags the Chatbot UI still reads. `co_nhom` is the BOT form's question, can a
+        # bot sit in a group: personal Zalo counts (it answers in allowed groups), Zalo Bot has no
+        # `nhom`.
+        'co_nhom': entry.nl('nhom') and entry.nl('bot'),
+        'gui_tai_lieu': entry.nl('gui_file'),
+        # Webhook channels (Messenger): the add-account form asks GET /channels/webhook-info for
+        # the address and verify code to paste on the platform.
+        'webhook': str(getattr(mod, 'WEBHOOK_PATH', '') or ''),
+        # Step-by-step guide {"vi": "<file in docs/>", "en": "<file in docs/en/>"}, linked next to
+        # the token hint; no guide, no link.
+        'huong_dan': dict(getattr(mod, 'GUIDE', None) or {}),
+        # The channel has its own card on the Connections page (Messenger).
+        'the_ket_noi': bool(getattr(mod, 'CONNECT_CARD', False)),
+        # Naota makes the key and shows it once (internal API): no token box, a Rotate button.
+        'khoa_tu_sinh': bool(getattr(mod, 'GENERATED_KEY', False)),
+        'tran_muc_quyen': str(getattr(mod, 'PERMISSION_CEILING', '') or ''),
+        'cai_dat_tk': _account_settings(mod),
+        # Declared credential form (pack channels), drawn instead of one token box.
+        'token_form': _token_form(mod),
+        # Logos and names of the networks this channel reaches, see Icons.learnChannels.
+        'network_logos': _network_logos(mod),
+    }
 
 
-_HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{3,8}$")
+def cho_giao_dien() -> list[dict]:
+    """What the UI needs to draw the channel picker, chips and add-account form, guessing nothing."""
+    return [_ui_entry(entry) for entry in danh_sach()]
+
+
+_HEX_COLOR = re.compile(r'^#[0-9A-Fa-f]{3,8}$')
 MAX_NETWORK_LOGOS = 40
 
 
-def _network_logos(m) -> List[dict]:
-    """`NETWORK_LOGOS` of a channel module as [{"id", "nhan", "mau", "logo_svg"}], cleaned entry by entry: a bad
-    network id or an entry with neither a name nor a usable logo is dropped, a refused logo leaves the name."""
-    raw = getattr(m, "NETWORK_LOGOS", None)
-    if not isinstance(raw, dict):
-        return []
-    out = []
+def _module_label(m) -> str:
+    return getattr(m, '__name__', m)
+
+
+def _guarded(what: str, m: object, build, fallback):
+    """`build()`, or `fallback` (reported) when it raises: one broken declaration in a channel
+    module must never take the whole channel list down."""
     try:
-        for net, v in list(raw.items())[:MAX_NETWORK_LOGOS]:
-            net = clean_network(net)
-            if not net or not isinstance(v, dict):
-                continue
-            name = _form_text(v.get("nhan"), 40).strip()
-            svg = _clean_svg_cached(str(v.get("logo_svg") or ""))
-            if not name and not svg:
-                continue
-            color = str(v.get("mau") or "")
-            out.append({"id": net, "nhan": name or net, "mau": color if _HEX_COLOR.match(color) else "",
-                        "logo_svg": svg})
-    except Exception as e:  # noqa: BLE001 - a broken table must not take the channel list down
-        print(f"[channels] network logos of {getattr(m, '__name__', m)}: {type(e).__name__}: {e}", file=sys.stderr)
+        return build()
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f'[channels] {what} of {_module_label(m)}: {type(exc).__name__}: {exc}',
+            file=sys.stderr,
+        )
+        return fallback
+
+
+def _network_logos(m: object) -> list[dict]:
+    """A module's `NETWORK_LOGOS` as [{"id", "nhan", "mau", "logo_svg"}], cleaned per entry: a bad
+    network id, or an entry with neither a name nor a usable logo, is dropped; a refused logo
+    keeps the name."""
+    table = getattr(m, 'NETWORK_LOGOS', None)
+    if not isinstance(table, dict):
         return []
-    return out
+
+    def build():
+        pairs = list(table.items())[:MAX_NETWORK_LOGOS]
+        drawn = (_network_logo(raw_network, entry) for raw_network, entry in pairs)
+        return [item for item in drawn if item]
+
+    return _guarded('network logos', m, build, [])
 
 
-# `TOKEN_FORM` (optional module attribute): the account form as DATA, so a channel with a structured credential
-# (several ids, a connection to pick, accounts to list) needs no code in conversations.js and a pack ships no
-# dashboard JS. The dashboard joins the sent fields into one JSON object and posts it as the token; the module's
-# `prepare_token` / `verify_token` read it as usual. Anything outside this shape is dropped here, field by field:
+def _network_logo(raw_network, entry) -> dict | None:
+    network = clean_network(raw_network)
+    if not network or not isinstance(entry, dict):
+        return None
+    label = _form_text(entry.get('nhan'), 40).strip()
+    svg = _clean_svg_cached(str(entry.get('logo_svg') or ''))
+    if not (label or svg):
+        return None
+    colour = str(entry.get('mau') or '')
+    return {
+        'id': network,
+        'nhan': label or network,
+        'mau': colour if _HEX_COLOR.match(colour) else '',
+        'logo_svg': svg,
+    }
+
+
+# `TOKEN_FORM` (optional): the account form as DATA, so a channel with a structured credential
+# (several ids, a connection to pick, accounts to list) needs no code in conversations.js and a
+# pack ships no dashboard JS. The dashboard joins the fields into one JSON object and posts it as
+# the token, which `prepare_token` / `verify_token` read as usual. Anything outside this shape is
+# dropped, field by field:
 #
-#   {"fields": [{"key": "account_id", "type": "text" | "password" | "select", "label": str | {"vi","en"},
-#                "hint": ..., "required": bool, "required_unless": "<other key>", "hidden_when": "<other key>",
+#   {"fields": [{"key": "account_id", "type": "text" | "password" | "select",
+#                "label": str | {"vi","en"}, "hint": ..., "required": bool,
+#                "required_unless": "<other key>", "hidden_when": "<other key>",
 #                "send": bool (default True), "initial": "external_id" | "meta.<key>",
-#                "generate": bool (text/password only: Generate + Copy buttons, a random 64-hex-char secret),
-#                "options": {"url": "/ext/<slug>/<path>", "list": "<array key>", "value": "<item key>",
-#                            "label": "@{username} ({platform})", "empty": label, "from": ["<keys>"],
-#                            "fill": {"<field key>": "<item key>"}, "button": label, "auto_single": bool,
-#                            "network": "<item key>", "open_connections": bool}}],
+#                "generate": bool (text/password: Generate + Copy, a random 64-hex secret),
+#                "options": {"url": "/ext/<slug>/<path>", "list": "<array key>",
+#                            "value": "<item key>", "label": "@{username} ({platform})",
+#                            "empty": label, "from": ["<keys>"], "fill": {"<field>": "<item key>"},
+#                            "button": label, "auto_single": bool, "network": "<item key>",
+#                            "open_connections": bool}}],
 #    "webhook_params": {"<query param>": "<field key>"}}
 #
-# `webhook_params` goes into a GET query string (logs, browser history), so it may only name a NON-secret field: a
-# password field, a generated secret, or a key that reads like a credential (`_SECRET_KEY`) is dropped.
+# `webhook_params` ends up in a GET query string (logs, browser history), so it may only name a
+# NON-secret field: password fields, generated secrets and credential-like keys (`_SECRET_KEY`)
+# are dropped.
 #
-# A select with `options.from` POSTs those fields as a form body (a typed key never lands in a URL); without it,
-# a GET. Option URLs must stay under /ext/ (plugin routes), so a declared form can never call a core route.
-# `options.network` names the item key holding the item's social network: an item on a network a core channel already
-# answers (`covered_networks`) is never picked by itself and asks for an acknowledgement when the owner picks it.
-# `options.open_connections`: the select lists accounts already connected on the Connections page (a QR
-# sign-in, a saved API key), so the dashboard puts an Open Connections button beside it, the way the personal Zalo card
-# does: the owner adds or fixes the connection there instead of pasting its secret a second time.
-_FORM_KEY = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
-_FORM_URL = re.compile(r"^/ext/[a-z0-9][a-z0-9._-]{0,63}(/[A-Za-z0-9._-]+){1,4}$")
-_FORM_TYPES = ("text", "password", "select")
-_SECRET_KEY = re.compile(r"(secret|password|passwd|token|api_?key|private|credential)")
+# A select with `options.from` POSTs those fields as a form body (a typed key never lands in a
+# URL); without it, a GET. Option URLs must stay under /ext/ (plugin routes), so a declared form
+# can never call a core route. `options.network` names the item key holding its social network:
+# an item on a network a core channel already answers (`covered_networks`) is never picked
+# automatically and needs an acknowledgement when picked. `options.open_connections`: the select
+# lists accounts already connected on the Connections page (a QR sign-in, a saved API key), so the
+# dashboard adds an Open Connections button, like the personal Zalo card: the owner fixes the
+# connection there instead of pasting its secret again.
+_FORM_KEY = re.compile(r'^[a-z][a-z0-9_]{0,39}$')
+_FORM_URL = re.compile(r'^/ext/[a-z0-9][a-z0-9._-]{0,63}(/[A-Za-z0-9._-]+){1,4}$')
+_FORM_TYPES = ('text', 'password', 'select')
+_SECRET_KEY = re.compile(r'(secret|password|passwd|token|api_?key|private|credential)')
+_MAX_FORM_FIELDS = 12
 
 
-def _form_text(v, limit: int = 300) -> str:
-    import localefmt
-    if isinstance(v, dict):
-        vi, en = str(v.get("vi") or ""), str(v.get("en") or "")
-        v = localefmt.chu(vi or en, en or vi) if (vi or en) else ""
-    return str(v or "")[:limit] if isinstance(v, str) else ""
+def _form_text(v: object, limit: int = 300) -> str:
+    """A declared label: plain text, or {"vi", "en"} shown in the UI language; cut to `limit`."""
+    value = v
+    if isinstance(value, dict):
+        vi_text, en_text = str(value.get('vi') or ''), str(value.get('en') or '')
+        value = _bilingual(vi_text or en_text, en_text or vi_text) if (vi_text or en_text) else ''
+    return value[:limit] if isinstance(value, str) else ''
 
 
-def _form_key(v) -> str:
-    v = str(v or "")
-    return v if _FORM_KEY.match(v) else ""
+def _form_key(v: object) -> str:
+    candidate = str(v or '')
+    return candidate if _FORM_KEY.match(candidate) else ''
 
 
-def _token_form(m) -> dict:
-    tf = getattr(m, "TOKEN_FORM", None)
-    if not isinstance(tf, dict) or not isinstance(tf.get("fields"), list):
+def _select_options(declared: dict):
+    """The cleaned `options` of a select field, or None when its URL is not allowed."""
+    url = str(declared.get('url') or '')
+    if not _FORM_URL.match(url) or any(part in ('.', '..') for part in url.split('/')):
+        return None
+    value_key = _form_key(declared.get('value')) or 'id'
+    sources = [key for key in (declared.get('from') or []) if _form_key(key)]
+    fill = declared.get('fill') or {}
+    return {
+        'url': url,
+        'list': _form_key(declared.get('list')) or 'items',
+        'value': value_key,
+        'label': str(declared.get('label') or '{' + value_key + '}')[:80],
+        'empty': _form_text(declared.get('empty'), 120),
+        'from': sources[:4],
+        'fill': {key: item for key, item in fill.items() if _form_key(key) and _form_key(item)},
+        'button': _form_text(declared.get('button'), 60),
+        'auto_single': bool(declared.get('auto_single')),
+        'network': _form_key(declared.get('network')),
+        'open_connections': declared.get('open_connections') is True,
+    }
+
+
+def _form_field(raw):
+    """One cleaned form field, or None when it is malformed or not allowed."""
+    if not isinstance(raw, dict) or not _form_key(raw.get('key')):
+        return None
+    kind = raw.get('type')
+    if kind not in _FORM_TYPES:
+        return None
+    key = raw['key']
+    cleaned = {
+        'key': key,
+        'type': kind,
+        'label': _form_text(raw.get('label'), 120) or key,
+        'hint': _form_text(raw.get('hint')),
+        'required': bool(raw.get('required')),
+        'send': raw.get('send', True) is not False,
+    }
+    if kind in ('text', 'password') and raw.get('generate') is True:
+        cleaned['generate'] = True  # the dashboard adds Generate + Copy (random 256-bit hex)
+    for link in ('required_unless', 'hidden_when'):
+        if _form_key(raw.get(link)):
+            cleaned[link] = raw[link]
+    initial = str(raw.get('initial') or '')
+    if initial == 'external_id' or (initial.startswith('meta.') and _form_key(initial[5:])):
+        cleaned['initial'] = initial
+    if kind == 'select':
+        declared = raw.get('options') if isinstance(raw.get('options'), dict) else {}
+        options = _select_options(declared)
+        if options is None:
+            return None
+        cleaned['options'] = options
+    return cleaned
+
+
+def _url_safe(field_spec: dict) -> bool:
+    """A field that may appear in a URL: never a password, a generated secret or a key that reads
+    like a credential."""
+    if field_spec['type'] == 'password' or field_spec.get('generate'):
+        return False
+    return not _SECRET_KEY.search(field_spec['key'])
+
+
+def _token_form(m: object) -> dict:
+    declared = getattr(m, 'TOKEN_FORM', None)
+    if not isinstance(declared, dict) or not isinstance(declared.get('fields'), list):
         return {}
-    try:
-        fields = []
-        for f in tf["fields"][:12]:
-            if not isinstance(f, dict) or not _form_key(f.get("key")) or f.get("type") not in _FORM_TYPES:
-                continue
-            o = {"key": f["key"], "type": f["type"], "label": _form_text(f.get("label"), 120) or f["key"],
-                 "hint": _form_text(f.get("hint")), "required": bool(f.get("required")),
-                 "send": f.get("send", True) is not False}
-            if f["type"] in ("text", "password") and f.get("generate") is True:
-                o["generate"] = True     # dashboard adds Generate + Copy (a random 256-bit hex value)
-            for k in ("required_unless", "hidden_when"):
-                if _form_key(f.get(k)):
-                    o[k] = f[k]
-            ini = str(f.get("initial") or "")
-            if ini == "external_id" or (ini.startswith("meta.") and _form_key(ini[5:])):
-                o["initial"] = ini
-            if f["type"] == "select":
-                op = f.get("options") if isinstance(f.get("options"), dict) else {}
-                url = str(op.get("url") or "")
-                if not _FORM_URL.match(url) or any(p in (".", "..") for p in url.split("/")):
-                    continue
-                o["options"] = {
-                    "url": url, "list": _form_key(op.get("list")) or "items",
-                    "value": _form_key(op.get("value")) or "id",
-                    "label": str(op.get("label") or "{" + (_form_key(op.get("value")) or "id") + "}")[:80],
-                    "empty": _form_text(op.get("empty"), 120),
-                    "from": [k for k in (op.get("from") or []) if _form_key(k)][:4],
-                    "fill": {k: v for k, v in (op.get("fill") or {}).items() if _form_key(k) and _form_key(v)},
-                    "button": _form_text(op.get("button"), 60),
-                    "auto_single": bool(op.get("auto_single")),
-                    "network": _form_key(op.get("network")),
-                    "open_connections": op.get("open_connections") is True,
-                }
-            fields.append(o)
-        if not fields:
+
+    def build():
+        cleaned = (_form_field(raw) for raw in declared['fields'][:_MAX_FORM_FIELDS])
+        kept = [item for item in cleaned if item is not None]
+        if not kept:
             return {}
-        # Only fields safe to put in a URL: never a password, a generated secret or a credential-looking key.
-        public = {f["key"] for f in fields
-                  if f["type"] != "password" and not f.get("generate") and not _SECRET_KEY.search(f["key"])}
-        wp = tf.get("webhook_params") if isinstance(tf.get("webhook_params"), dict) else {}
-        return {"fields": fields,
-                "webhook_params": {k: v for k, v in wp.items() if _form_key(k) and v in public}}
-    except Exception as e:  # noqa: BLE001 - a broken form must not take the channel list down
-        print(f"[channels] token form of {getattr(m, '__name__', m)}: {type(e).__name__}: {e}", file=sys.stderr)
-        return {}
+        public = {item['key'] for item in kept if _url_safe(item)}
+        params = declared.get('webhook_params')
+        if not isinstance(params, dict):
+            params = {}
+        query = {param: key for param, key in params.items() if _form_key(param) and key in public}
+        return {'fields': kept, 'webhook_params': query}
+
+    return _guarded('token form', m, build, {})
 
 
-def _account_settings(m) -> List[dict]:
-    fn = getattr(m, "account_settings_spec", None)
-    try:
-        return list(fn()) if callable(fn) else []
-    except Exception as e:      # a broken spec must not take the channel list down
-        print(f"[channels] account settings of {getattr(m, '__name__', m)}: {type(e).__name__}: {e}", file=sys.stderr)
+def _account_settings(m: object) -> list[dict]:
+    describe = getattr(m, 'account_settings_spec', None)
+    if not callable(describe):
         return []
+    return _guarded('account settings', m, lambda: list(describe()), [])
 
 
-async def gui(kenh: str, tk: dict, chat_id: str, text: str, chat_type: str = "private", **extra):
-    """Gửi một tin chữ qua kênh. Trả (ok, lỗi). Kênh không có năng lực -> (False, lý do).
+def _succeeded(outcome) -> bool:
+    return bool(outcome and outcome[0])
 
-    `extra` (hiện chỉ có `mention` của Zalo cá nhân) được chuyển nguyên cho kênh; kênh nào không nhận thì người gọi không truyền."""
-    s = spec(kenh)
-    m = module(kenh)
-    if not s or not m:
+
+def _bilingual(vietnamese: str, english: str) -> str:
+    import localefmt  # lazy: the registry loads early and must not pull settings on import
+
+    return localefmt.chu(vietnamese, english)
+
+
+async def _platform_call(action, *args, **kwargs):
+    """Await one channel module call; an exception becomes (False, "<type>: <message>")."""
+    try:
+        return await action(*args, **kwargs)
+    except Exception as exc:
+        return False, f'{type(exc).__name__}: {exc}'
+
+
+async def gui(kenh: str, tk: dict, chat_id: str, text: str, chat_type: str = 'private', **extra):
+    """Send one text message through a channel. Returns (ok, error); a channel without the
+    capability gives (False, reason).
+
+    `extra` (today only personal Zalo's `mention`) goes to the channel untouched; callers leave it
+    out for a channel that does not take it."""
+    entry, mod = spec(kenh), module(kenh)
+    if not entry or not mod:
         return False, f"kênh '{kenh}' không có trong sổ đăng ký"
-    if not s.nl("tra_loi_tu_naota"):
-        return False, f"{s.nhan} chưa gửi được tin từ Naota"
-    try:
-        kq = await m.gui(tk, str(chat_id), str(text or ""), chat_type or "private", **extra)
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-    if kq and kq[0]:
-        _delivered(chat_id, texts=[str(text or "")])
-    return kq
+    if not entry.nl('tra_loi_tu_naota'):
+        return False, f'{entry.nhan} chưa gửi được tin từ Naota'
+    body = str(text or '')
+    outcome = await _platform_call(mod.gui, tk, str(chat_id), body, chat_type or 'private', **extra)
+    if _succeeded(outcome):
+        _delivered(chat_id, texts=[body])
+    return outcome
 
 
-def can_send_file(channel: str) -> bool:
-    """True when `send_file` can carry an image or file on this channel: the `gui_file` capability AND a module
-    `send_file`. Asked before anything is stored or sent (the inbox route, the `inbox_reply` tool)."""
-    s = spec(channel)
-    return bool(s and s.nl("gui_file") and hasattr(module(channel), "send_file"))
+def can_send_file(channel: str | None) -> bool:
+    """True when `send_file` can carry an image or file here: the `gui_file` capability AND a
+    module `send_file`. Checked before anything is stored or sent (inbox route, `inbox_reply`)."""
+    entry = spec(channel)
+    if not entry or not entry.nl('gui_file'):
+        return False
+    return hasattr(module(channel), 'send_file')
 
 
-async def send_file(kenh: str, tk: dict, chat_id: str, path: str, caption: str = "", chat_type: str = "private"):
-    """Send one image or file through a channel (the inbox's + button). `(ok, error)`.
+async def send_file(
+    kenh: str, tk: dict, chat_id: str, path: str, caption: str = '', chat_type: str = 'private'
+):
+    """Send one image or file through a channel (the inbox's + button). Returns (ok, error).
 
-    Only a channel with the `gui_file` capability AND a module `send_file(tk, chat_id, path, caption, chat_type)`."""
-    import localefmt
-    s = spec(kenh)
-    m = module(kenh)
-    if not s or not m:
-        return False, localefmt.chu(f"kênh '{kenh}' không có trong sổ đăng ký", f"channel '{kenh}' is not in the registry")
+    Needs the `gui_file` capability AND a module `send_file(tk, chat_id, path, caption, chat_type)`."""
+    entry, mod = spec(kenh), module(kenh)
+    if not entry or not mod:
+        return False, _bilingual(
+            f"kênh '{kenh}' không có trong sổ đăng ký", f"channel '{kenh}' is not in the registry"
+        )
     if not can_send_file(kenh):
-        return False, localefmt.chu(f"{s.nhan} chưa gửi được ảnh hay file từ Naota",
-                                    f"{s.nhan} cannot send images or files from Naota yet")
-    try:
-        kq = await m.send_file(tk, str(chat_id), str(path), str(caption or ""), chat_type or "private")
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-    if kq and kq[0]:
-        _delivered(chat_id, files=[str(path)])
-    return kq
+        return False, _bilingual(
+            f'{entry.nhan} chưa gửi được ảnh hay file từ Naota',
+            f'{entry.nhan} cannot send images or files from Naota yet',
+        )
+    target, note = str(path), str(caption or '')
+    outcome = await _platform_call(
+        mod.send_file, tk, str(chat_id), target, note, chat_type or 'private'
+    )
+    if _succeeded(outcome):
+        _delivered(chat_id, files=[target])
+    return outcome
 
 
-def rename_kind(channel: str, chat_type: str) -> str:
-    """How a chat of this type is renamed on its platform: "title", "alias", or "" when only in Naota."""
-    m = module(channel)
-    if not m or not callable(getattr(m, "rename", None)):
-        return ""
-    kinds = getattr(m, "RENAMES", None) or {}
-    ct = "group" if str(chat_type or "") == "group" else "private"
-    return str(kinds.get(ct) or "") if isinstance(kinds, dict) else ""
+def rename_kind(channel: str | None, chat_type: str | None) -> str:
+    """How a chat of this type is renamed on its platform: "title", "alias", or "" (Naota only)."""
+    mod = module(channel)
+    if not mod or not callable(getattr(mod, 'rename', None)):
+        return ''
+    allowed = getattr(mod, 'RENAMES', None) or {}
+    if not isinstance(allowed, dict):
+        return ''
+    side = 'group' if str(chat_type or '') == 'group' else 'private'
+    return str(allowed.get(side) or '')
 
 
-async def rename(kenh: str, tk: dict, chat_id: str, name: str, chat_type: str = "private"):
-    """Rename a chat on its platform. `(ok, error)`; `(False, reason)` when the channel cannot."""
-    import localefmt
+async def rename(kenh: str, tk: dict, chat_id: str, name: str, chat_type: str = 'private'):
+    """Rename a chat on its platform. Returns (ok, error); (False, reason) when the channel
+    cannot."""
     if not rename_kind(kenh, chat_type):
-        return False, localefmt.chu("kênh này không cho đổi tên qua Naota", "this channel does not allow renaming from Naota")
-    try:
-        kq = await module(kenh).rename(tk, str(chat_id), str(name), chat_type or "private")
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
-    return kq if isinstance(kq, tuple) and len(kq) == 2 else (False, "bad reply")
+        return False, _bilingual(
+            'kênh này không cho đổi tên qua Naota',
+            'this channel does not allow renaming from Naota',
+        )
+    renamer = module(kenh).rename
+    outcome = await _platform_call(renamer, tk, str(chat_id), str(name), chat_type or 'private')
+    if isinstance(outcome, tuple) and len(outcome) == 2:
+        return outcome
+    return False, 'bad reply'
 
 
-def _delivered(chat_id, files=(), texts=()) -> None:
-    """What the inbox (or the `inbox_reply` tool through it) just sent into a chat is not sent
-    there again by the end of a turn answering that chat (`delivery_ledger.trim_reply`)."""
-    try:
-        import delivery_ledger
-        delivery_ledger.note(chat_id, files=files, texts=texts)
-    except Exception:      # noqa: BLE001 - the message went out; the record is extra
-        pass
+def _delivered(chat_id: object, files: tuple | list = (), texts: tuple | list = ()):
+    """Record what the inbox (or `inbox_reply` through it) just sent into a chat, so the end of a
+    turn answering that chat does not send it again (`delivery_ledger.trim_reply`)."""
+    # The message already went out; the record is a bonus, so a failure here is ignored.
+    with contextlib.suppress(Exception):
+        ledger = importlib.import_module('delivery_ledger')
+        ledger.note(chat_id, files=files, texts=texts)
 
 
 def reset_cho_test() -> None:
-    """Chỉ cho test: nạp lại sổ (sau khi monkeypatch một module kênh)."""
-    global _DS
-    _DS = None
-    _MOD.clear()
+    """Tests only: rebuild the registry (after monkeypatching a channel module)."""
+    global _registry
+    _registry = None
+    _loaded_modules.clear()

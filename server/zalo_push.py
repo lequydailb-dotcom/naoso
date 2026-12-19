@@ -1,122 +1,138 @@
-"""Live push from naota-zalo: read a personal Zalo account when a message arrives, not on a timer (2026-11-10).
+"""Wake-ups from naota-zalo so a personal Zalo account is read when a message lands, not by polling.
 
-Owner, 10/11/2026: "when a message arrives, send it over; do not scan on a timer, some days there is no message at
-all." naota-zalo receives a message from Zalo in real time, but Naota only learned about it by calling
-`zalo_get_messages` every 20 seconds, per account, all day.
+Background (owner, 2026-11-10): "send it over when a message comes in; no timed scans, some days
+nothing arrives". naota-zalo already hears Zalo in real time, yet Naota used to learn about new
+messages only by calling `zalo_get_messages` for every account every 20 seconds, all day long.
 
-How it works (naota-zalo 1.10.0, `src/mcp/live-push.js`):
-  - `mcp_store.resolved()` gives every stdio `zalo` connection two environment variables: the URL of
-    `POST /zalo/push?conn=<id>` on this machine and a bearer token.
-  - naota-zalo POSTs a wake-up there when its live buffer changes or its Zalo connection goes up or down. No message
-    content travels this way: the read loop still fetches messages through the MCP tool.
-  - The read loop (`zalo_personal_channel._vong`) reads an account at once when a wake-up is pending, and makes NO
-    call to naota-zalo for an account that pushes and has nothing pending. When every account pushes and no turn
-    is on hold the loop does not tick either: it sleeps until `zalo_personal_channel.wake()` (a wake-up, a
-    naota-zalo process that ended, a turn put on hold, a bot or connection change).
+The flow (naota-zalo 1.10.0, `src/mcp/live-push.js`):
+  - `mcp_store.resolved()` hands each stdio `zalo` connection two environment variables: the local
+    URL `POST /zalo/push?conn=<id>` and a bearer token.
+  - naota-zalo posts a wake-up there whenever its live buffer changes or its Zalo link goes up or
+    down. Messages never travel this way; the read loop still fetches them through the MCP tool.
+  - The read loop (`zalo_personal_channel._vong`) reads an account straight away when a wake-up is
+    waiting and leaves a pushing account with nothing waiting completely alone. If every account
+    pushes and no turn is on hold the loop stops ticking and sleeps until
+    `zalo_personal_channel.wake()` (a wake-up, a naota-zalo exit, a held turn, a bot or link change).
 
-What makes an account "pushing" is proof, not configuration: a wake-up that arrived from the MCP session that is
-alive right now (`note` stores that session's epoch). An older naota-zalo ignores the variables and never calls, a
-process that died no longer matches the live session, a Naota bound to an address 127.0.0.1 cannot reach never gets
-the first call: in each case the account simply keeps the timer it has today.
+An account counts as pushing only on evidence: a wake-up from the MCP session that is alive right
+now (`note` keeps that session's epoch). An old naota-zalo that ignores the variables, a process
+that has died, or a Naota bound where 127.0.0.1 cannot reach it never produces that evidence, so the
+account just stays on its timer.
 
-The token is made per server process. A naota-zalo left over from an earlier lifetime carries the old one and is
-refused, so it can never mark the new session as pushing.
-"""
-from __future__ import annotations
+A fresh token is drawn for every server process. A naota-zalo surviving from an earlier run still
+holds the previous token, gets refused, and cannot mark the new session as pushing."""
 
 import hmac
 import os
 import secrets
 import time
-from typing import Dict, Optional
 
-PATH = "/zalo/push"
-EVENTS = ("ready", "messages", "connected", "disconnected")
+PATH = '/zalo/push'
+EVENTS = ('ready', 'messages', 'connected', 'disconnected')
 
-_TOKEN = secrets.token_urlsafe(32)
-# conn_id -> {"epoch": int, "at": float, "seq": int, "pending": bool, "connected": bool | None, "version": str}
-_STATE: Dict[str, dict] = {}
+_BEARER_PREFIX = 'bearer '
+_DEFAULT_PORT = 7777
+_VERSION_MAX = 40
+_PROCESS_TOKEN = secrets.token_urlsafe(32)
+# connection id -> epoch, at, seq, pending, events, connected (bool or None), version
+_by_conn: dict[str, dict] = {}
+
+
+def _key(conn_id) -> str:
+    return str(conn_id or '').strip()
 
 
 def enabled() -> bool:
-    """`NAOTA_ZALO_PUSH=0` turns live push off for the whole machine: nothing is given to naota-zalo and every
-    account is read on the timer as before."""
-    return os.environ.get("NAOTA_ZALO_PUSH", "").strip() != "0"
+    """False when `NAOTA_ZALO_PUSH=0`: then naota-zalo gets nothing and every account polls as before."""
+    switch = os.environ.get('NAOTA_ZALO_PUSH', '')
+    return switch.strip() != '0'
 
 
-def _port() -> int:
-    # Same source as mcp_hub.hub_port, read here so this module imports nothing of Naota (mcp_store imports it).
+def _hub_port() -> int:
+    # Mirrors mcp_hub.hub_port without importing it: mcp_store imports this module.
+    raw = os.getenv('NAOTA_PORT', str(_DEFAULT_PORT))
     try:
-        return int(os.getenv("NAOTA_PORT", "7777"))
+        return int(raw)
     except ValueError:
-        return 7777
+        return _DEFAULT_PORT
 
 
-def env_for(conn_id: str) -> dict:
-    """The two variables for one connection's naota-zalo process, {} when live push is off. The values are the same
-    for the whole life of this server, so they never change the MCP session's identity between two callers."""
-    cid = str(conn_id or "").strip()
-    if not cid or not enabled():
-        return {}
+def env_for(conn_id: str | None) -> dict:
+    """Environment for one connection's naota-zalo, or {} with push off.
+
+    Both values stay fixed for this server's lifetime, so two callers never see different MCP
+    session identities because of them."""
     from urllib.parse import quote
-    return {"NAOTA_ZALO_PUSH_URL": f"http://127.0.0.1:{_port()}{PATH}?conn={quote(cid, safe='')}",
-            "NAOTA_ZALO_PUSH_TOKEN": _TOKEN}
+
+    conn = _key(conn_id)
+    if conn and enabled():
+        url = 'http://127.0.0.1:%d%s?conn=%s' % (_hub_port(), PATH, quote(conn, safe=''))
+        return dict(NAOTA_ZALO_PUSH_URL=url, NAOTA_ZALO_PUSH_TOKEN=_PROCESS_TOKEN)
+    return dict()
 
 
-def token_ok(authorization: str) -> bool:
-    """The Authorization header of a wake-up carries this process's token."""
-    given = str(authorization or "").strip()
-    if given[:7].lower() != "bearer ":
-        return False
-    return hmac.compare_digest(given[7:].strip().encode("utf-8"), _TOKEN.encode("utf-8"))
+def token_ok(authorization: str | None) -> bool:
+    """Does this Authorization header hold the token of the current process?"""
+    header = str(authorization or '').strip()
+    prefix_len = len(_BEARER_PREFIX)
+    offered = header[prefix_len:].strip()
+    return header[:prefix_len].lower() == _BEARER_PREFIX and hmac.compare_digest(
+        offered.encode('utf-8'), _PROCESS_TOKEN.encode('utf-8')
+    )
 
 
-def note(conn_id: str, body: dict, epoch: int, now: Optional[float] = None) -> dict:
-    """Record one wake-up. `epoch`: the MCP session of this connection that is alive now (0 = none). Returns the
-    connection's state."""
-    cid = str(conn_id or "").strip()
-    now = time.time() if now is None else float(now)
-    body = body if isinstance(body, dict) else {}
-    events = [e for e in (body.get("events") or []) if e in EVENTS]
-    st = _STATE.setdefault(cid, {"seq": 0, "connected": None, "version": ""})
-    st["epoch"] = int(epoch or 0)
-    st["at"] = now
-    st["seq"] = int(st.get("seq") or 0) + 1
-    st["pending"] = True
-    st["events"] = events
-    st["version"] = str(body.get("version") or st.get("version") or "")[:40]
-    if isinstance(body.get("connected"), bool):
-        st["connected"] = body["connected"]
-    return dict(st)
+def note(conn_id: str | None, body: dict | None, epoch: int, now: float | None = None) -> dict:
+    """Store one wake-up and return a copy of the connection's state.
+
+    `epoch` identifies the MCP session alive for this connection at this moment (0 when none).
+    """
+    payload = body if isinstance(body, dict) else {}
+    record = _by_conn.setdefault(_key(conn_id), {'seq': 0, 'connected': None, 'version': ''})
+    version = payload.get('version') or record.get('version') or ''
+    record.update(
+        epoch=int(epoch or 0),
+        at=time.time() if now is None else float(now),
+        seq=int(record.get('seq') or 0) + 1,
+        pending=True,
+        events=[name for name in payload.get('events') or [] if name in EVENTS],
+        version=str(version)[:_VERSION_MAX],
+    )
+    link_up = payload.get('connected')
+    if isinstance(link_up, bool):
+        record['connected'] = link_up
+    return dict(record)
 
 
-def active(conn_id: str, epoch: int) -> bool:
-    """This connection's naota-zalo pushes: a wake-up came from the MCP session that is alive now."""
-    st = _STATE.get(str(conn_id or "").strip())
-    return bool(enabled() and st and epoch and int(st.get("epoch") or 0) == int(epoch))
+def active(conn_id: str | None, epoch: int | None) -> bool:
+    """True when the latest wake-up of this connection came from the MCP session alive now."""
+    record = _by_conn.get(_key(conn_id))
+    usable = bool(enabled() and record and epoch)
+    return usable and int(record.get('epoch') or 0) == int(epoch)
 
 
-def pending(conn_id: str) -> bool:
-    return bool((_STATE.get(str(conn_id or "").strip()) or {}).get("pending"))
+def pending(conn_id: str | None) -> bool:
+    record = _by_conn.get(_key(conn_id)) or {}
+    return bool(record.get('pending'))
 
 
-def take(conn_id: str) -> bool:
-    """True when a wake-up is waiting, and marks it taken. Called right BEFORE a read, so a wake-up that arrives
-    while that read runs is pending again when it ends."""
-    st = _STATE.get(str(conn_id or "").strip())
-    if not st or not st.get("pending"):
-        return False
-    st["pending"] = False
-    return True
+def take(conn_id: str | None) -> bool:
+    """Consume a waiting wake-up, reporting whether there was one.
+
+    Call it just BEFORE reading: a wake-up landing during that read stays pending for the next pass."""
+    record = _by_conn.get(_key(conn_id))
+    was_waiting = bool(record and record.get('pending'))
+    if was_waiting:
+        record['pending'] = False
+    return was_waiting
 
 
-def state(conn_id: str) -> dict:
-    return dict(_STATE.get(str(conn_id or "").strip()) or {})
+def state(conn_id: str | None) -> dict:
+    return dict(_by_conn.get(_key(conn_id)) or {})
 
 
-def forget(conn_id: str = "") -> None:
-    """Drop what is known about one connection, or about all of them (tests, a connection that was removed)."""
-    if conn_id:
-        _STATE.pop(str(conn_id).strip(), None)
-    else:
-        _STATE.clear()
+def forget(conn_id: str = '') -> None:
+    """Clear one connection (removed, or in tests), or everything when no id is given."""
+    if not conn_id:
+        _by_conn.clear()
+        return
+    _by_conn.pop(str(conn_id).strip(), None)

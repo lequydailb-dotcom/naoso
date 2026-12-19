@@ -56,7 +56,7 @@ check(
 //     nhảy đi đâu.
 check(
   'CANARY: chèn vào trong #chatArea (đi theo khi khung bị mượn)',
-  /chatArea\.insertBefore\(boc/.test(JS),
+  /area\.insertBefore\(host/.test(JS),
 );
 check(
   'CANARY: dùng position sticky, không phải fixed',
@@ -73,12 +73,12 @@ check(
 //     con thường trực là #chatArea không còn :empty và câu đó biến mất IM LẶNG. Cùng cái bẫy đã
 //     ghi sẵn trong app.js cho #newMsgBtn.
 check('CANARY: câu mời khi khung rỗng vẫn còn trong CSS', /\.transcript:empty::after/.test(CSS));
-check('CANARY: có đường THÁO node ra khi không đủ mốc', /function thaoRa\(/.test(JS));
+check('CANARY: có đường THÁO node ra khi không đủ mốc', /function detach\(/.test(JS));
 check(
   'dưới ngưỡng thì tháo, không để lại node rỗng',
-  /moc\.length < TOI_THIEU\) \{ thaoRa\(\); return; \}/.test(JS),
+  /marks\.length < MIN_MARKS\) return detach\(\);/.test(JS),
 );
-check('1 câu hỏi thì chưa bày thanh ra', /TOI_THIEU = 2/.test(JS));
+check('1 câu hỏi thì chưa bày thanh ra', /MIN_MARKS = 2/.test(JS));
 
 // ============================================================
 // 3. Nhảy tới đúng chỗ ở CẢ HAI trang
@@ -87,7 +87,7 @@ check('1 câu hỏi thì chưa bày thanh ra', /TOI_THIEU = 2/.test(JS));
 // hai getBoundingClientRect thì đúng ở mọi chỗ đứng - đây đúng loại lỗi chỉ lộ ở một trang.
 check(
   'CANARY: cuộn tính bằng hiệu rect, KHÔNG bằng offsetTop',
-  /getBoundingClientRect\(\)\.top - chatArea\.getBoundingClientRect\(\)\.top/.test(JS) &&
+  /getBoundingClientRect\(\)\.top - area\.getBoundingClientRect\(\)\.top/.test(JS) &&
     !/\.offsetTop/.test(JS),
 );
 check(
@@ -104,7 +104,7 @@ check('CANARY: đường ngắm hạ xuống khỏi mép trên', /clientHeight \
 check('đường ngắm có trần, hội thoại câu ngắn không nhảy vọt', /Math\.min\(180,/.test(JS));
 check(
   'cập nhật vạch sáng theo cuộn, có ghìm bằng rAF',
-  /requestAnimationFrame/.test(JS) && /addEventListener\("scroll"/.test(JS),
+  /requestAnimationFrame/.test(JS) && /addEventListener\('scroll'/.test(JS),
 );
 
 // ============================================================
@@ -118,7 +118,7 @@ check(
 // TRONG .cm-ray (cao thật) thì top:50% mới có nghĩa.
 check(
   'CANARY: hộp nằm trong .cm-ray để căn giữa được theo phần trăm',
-  /ray\.innerHTML = rayHtml \+ '<div class="cm-hop"/.test(JS),
+  /rail\.innerHTML = ticks \+ '<div class="cm-hop"/.test(JS),
 );
 check(
   'CANARY: hộp căn giữa theo chiều dọc, ngang hàng chùm vạch',
@@ -133,12 +133,12 @@ check(
   /max-height: min\(420px, calc\(100% - 16px\)\)/.test(CSS),
 );
 // Lớp bảo hiểm thứ hai: chuột người ta đi không thẳng, vòng ra mép rồi vào lại là chuyện thường.
-check('CANARY: đóng có TRỄ, không tắt phựt khi chuột lỡ ra mép', /choDong = setTimeout/.test(JS));
-check('bấm xong thì đóng NGAY, không chờ hết trễ', /dongHop\(true\)/.test(JS));
+check('CANARY: đóng có TRỄ, không tắt phựt khi chuột lỡ ra mép', /closeTimer = setTimeout/.test(JS));
+check('bấm xong thì đóng NGAY, không chờ hết trễ', /closePanel\(true\)/.test(JS));
 // Hộp nay cũng là con của ray, nên đếm vạch bằng ray.children là lẫn nó vào và lệch chỉ số.
 check(
   'CANARY: đếm vạch theo lớp, không theo ray.children',
-  /ray\.querySelectorAll\(["']\.cm-vach["']\)/.test(JS) && !/var vach = ray\.children/.test(JS),
+  /rail\.querySelectorAll\(["']\.cm-vach["']\)/.test(JS) && !/= rail\.children/.test(JS),
 );
 
 // ============================================================
@@ -146,7 +146,7 @@ check(
 // ============================================================
 check(
   'khoảng cách vạch nén dần khi nhiều câu hỏi',
-  /CACH_TOI_THIEU/.test(JS) && /CACH_TOI_DA/.test(JS),
+  /MIN_GAP/.test(JS) && /MAX_GAP/.test(JS),
 );
 check('danh sách có thanh cuộn riêng', /\.cm-hop \{[^}]*overflow-y: auto/.test(CSS));
 check(
@@ -176,7 +176,7 @@ check(
 // một nút mở tấm trượt lên từ đáy, mỗi dòng đủ to để chạm.
 check(
   'CANARY: màn hẹp dựng NÚT chứ không tháo bỏ',
-  /boc\.querySelector\("\.cm-nut"\)\.onclick = moTam/.test(JS),
+  /host\.querySelector\('\.cm-nut'\)\.onclick = openSheet/.test(JS),
 );
 check(
   'CANARY: CSS đổi chế độ chứ không ẩn cả khối',
@@ -184,20 +184,20 @@ check(
     CSS,
   ) && !/#chatMarks \{ display: none; \}/.test(CSS),
 );
-check('mốc màn hẹp khớp trang Trò chuyện (860px)', /HEP = 860/.test(JS));
+check('mốc màn hẹp khớp trang Trò chuyện (860px)', /NARROW_BELOW = 860/.test(JS));
 // Điện thoại không có dãy vạch để nói vị trí bằng hình, nên nút phải nói bằng chữ.
-check("nút nói 'đang ở câu mấy trên tổng mấy'", /\(at \+ 1\) \+ "\/" \+ moc\.length/.test(JS));
+check("nút nói 'đang ở câu mấy trên tổng mấy'", /at \+ 1 \+ '\/' \+ marks\.length/.test(JS));
 // Chặn theo `ray` ở đây là con số trên nút đứng im mãi - sai mà trông vẫn có vẻ chạy.
 check(
   'CANARY: cập nhật vị trí KHÔNG chặn theo dãy vạch',
-  !/if \(!chatArea \|\| !moc\.length \|\| !ray\) return;/.test(JS),
+  !/if \(!area \|\| !marks\.length \|\| !rail\) return;/.test(JS),
 );
 
 // Tấm trượt gắn ở BODY: nó là lớp phủ toàn màn hình, để trong khung chat đang cuộn thì nền mờ
 // chỉ che được đúng phần khung và nó cuộn theo nội dung.
 check(
   'CANARY: tấm trượt gắn vào body, không nhét trong khung chat',
-  /document\.body\.appendChild\(tam\)/.test(JS),
+  /document\.body\.appendChild\(sheet\)/.test(JS),
 );
 check(
   'tấm trượt dán đáy màn hình',
@@ -205,8 +205,8 @@ check(
 );
 // Ba lối thoát: nút X, chạm nền mờ, phím Esc. Thiếu lối nào cũng thành bẫy trên màn nhỏ.
 check('đóng được bằng nút X', /cm-tam-dong/.test(JS));
-check('CANARY: chạm nền mờ cũng đóng', /e\.target === tam/.test(JS));
-check('CANARY: Esc cũng đóng', /e\.key === "Escape" && tam/.test(JS));
+check('CANARY: chạm nền mờ cũng đóng', /e\.target === sheet/.test(JS));
+check('CANARY: Esc cũng đóng', /e\.key === 'Escape' && sheet/.test(JS));
 // Ngón tay cần đích chạm thật, không phải một dòng chữ mảnh.
 check(
   'mỗi dòng cao tối thiểu 44px theo cỡ ngón tay',
@@ -214,14 +214,14 @@ check(
 );
 check('chừa vùng an toàn dưới đáy (thanh gạt Home)', /env\(safe-area-inset-bottom/.test(CSS));
 // Đổi chế độ giữa chừng (xoay máy) phải dựng lại: hai chế độ có cấu trúc node khác hẳn.
-check('CANARY: đổi cỡ màn thì dựng lại chứ không giữ bản cũ', /\(hep \? "m\|" : "d\|"\)/.test(JS));
+check('CANARY: đổi cỡ màn thì dựng lại chứ không giữ bản cũ', /\(narrow \? 'm\|' : 'd\|'\)/.test(JS));
 
 // ============================================================
 // 7. Chữ người dùng gõ là DỮ LIỆU, không phải HTML
 // ============================================================
 check(
   'CANARY: chữ câu hỏi được escape trước khi dựng danh sách',
-  /escHtml\(moc\[i\]\.text\)/.test(JS),
+  /escapeHtml\(mark\.text\)/.test(JS),
 );
 check('có tôn trọng prefers-reduced-motion', /prefers-reduced-motion/.test(CSS));
 
@@ -257,10 +257,10 @@ check(
 })();
 check(
   'rê chuột thì mở có trễ (lướt qua mép phải không bung danh sách), bàn phím mở ngay',
-  /boc\.addEventListener\("mouseenter", henMo\)/.test(JS) &&
-    /choMo = setTimeout\(function \(\) \{ moHop\(\); \}, TRE_MO\)/.test(JS) &&
-    /boc\.addEventListener\("focusin", moHop\)/.test(JS) &&
-    /clearTimeout\(choMo\); dongHop\(\);/.test(JS),
+  /host\.addEventListener\('mouseenter', scheduleOpen\)/.test(JS) &&
+    /openTimer = setTimeout\(function \(\) \{\s*openPanel\(\);\s*\}, OPEN_DELAY\)/.test(JS) &&
+    /host\.addEventListener\('focusin', openPanel\)/.test(JS) &&
+    /clearTimeout\(openTimer\);\s*closePanel\(\);/.test(JS),
 );
 check(
   'CANARY: đang giữ chuột kéo thì dải mốc trong suốt với chuột',
@@ -268,24 +268,24 @@ check(
 );
 check(
   'CANARY: mở danh sách phải xét đang-bôi-đen trước',
-  /function moHop\(e\) \{[\s\S]{0,80}if \(dangBoiDen\(e\)\) return;/.test(JS),
+  /function openPanel\(e\) \{[\s\S]{0,80}if \(isSelecting\(e\) \|\|/.test(JS),
 );
 check('nhận ra đang bôi đen qua nút chuột đang giữ', /e\.buttons !== 0/.test(JS));
-check('và qua vùng chọn chữ chưa rỗng', /sel && !sel\.isCollapsed/.test(JS));
+check('và qua vùng chọn chữ chưa rỗng', /picked && !picked\.isCollapsed/.test(JS));
 // Nghe hẹp ở chatArea thì cú quét ra ngoài khung không bao giờ nhả class -> dải chết hẳn.
 check(
   'CANARY: theo dõi cú kéo ở DOCUMENT, không phải chỉ trong khung chat',
-  /document\.addEventListener\("mouseup"/.test(JS),
+  /document\.addEventListener\(\s*'mouseup'/.test(JS),
 );
 check(
   'bấm vào chính dải mốc KHÔNG bị tính là bôi đen (còn nhảy về câu cũ được)',
-  /boc\.contains\(e\.target\)\) return;/.test(JS),
+  /host\.contains\(e\.target\)\) return;/.test(JS),
 );
 // Gỡ dải mà quên gỡ lề là khung chat chừa chỗ cho một thứ không còn ở đó.
-check('tháo dải thì gỡ luôn lề phải', /classList\.remove\("cm-co-thanh"\)/.test(JS));
+check('tháo dải thì gỡ luôn lề phải', /classList\.remove\('cm-co-thanh'\)/.test(JS));
 check(
   'điện thoại KHÔNG chừa lề (chế độ nút, không có dải)',
-  /toggle\("cm-co-thanh", !hepQua\(\)\)/.test(JS),
+  /toggle\('cm-co-thanh', !isNarrow\(\)\)/.test(JS),
 );
 
 // ============================================================
@@ -295,12 +295,12 @@ check(
 // tới đâu nút đè lên chữ tới đó, trong khi hàng nhãn ngay trên lại thừa chỗ. Nay JS cắm nút
 // vào .panel-acts (màn Naota) hoặc .chatpage-bar (trang Trò chuyện), tìm theo khung đang chứa
 // #chatArea vì node chat bị mượn qua lại giữa hai trang.
-check('có hàm tìm chỗ đứng cho nút điện thoại', /function choNut\(\)/.test(JS));
+check('có hàm tìm chỗ đứng cho nút điện thoại', /function phoneSlot\(\)/.test(JS));
 // The Partners page too, at the end of the partner's name row (.ws-marks-host).
 check(
   'tìm theo KHUNG đang chứa #chatArea, không theo id cố định',
-  /closest\("\.hud-right, \.chatpage-main, \.ws-main"\)/.test(JS) &&
-    /querySelector\("\.panel-label \.panel-acts, \.chatpage-bar, \.ws-marks-host"\)/.test(JS),
+  /closest\('\.hud-right, \.chatpage-main, \.ws-main'\)/.test(JS) &&
+    /querySelector\('\.panel-label \.panel-acts, \.chatpage-bar, \.ws-marks-host'\)/.test(JS),
 );
 check(
   'trang Cộng sự có chỗ cắm nút ở cuối hàng tên, ngoài #wsIdentity (ô đó bị vẽ lại mỗi lần mở chat)',
@@ -310,21 +310,21 @@ check(
 );
 check(
   'CANARY: màn hẹp thì chỗ đứng là hàng nhãn, hết chỗ mới rơi về khung',
-  /var chu = \(hep && choNut\(\)\) \|\| chatArea;/.test(JS),
+  /var slot = \(narrow && phoneSlot\(\)\) \|\| area;/.test(JS),
 );
 check(
   "CANARY: 'đã gắn' xét theo chỗ đứng thật, không mặc định là con của #chatArea",
-  /boc\.parentNode === chu/.test(JS) && !/boc\.parentNode === chatArea/.test(JS),
+  /host\.parentNode === slot/.test(JS) && !/host\.parentNode === area/.test(JS),
 );
 check(
   'ở .panel-acts thì đứng TRƯỚC hai nút phóng to/thu',
-  /classList\.contains\("panel-acts"\)\) chu\.insertBefore\(boc, chu\.firstChild\)/.test(JS),
+  /classList\.contains\('panel-acts'\)\) slot\.insertBefore\(host, slot\.firstChild\)/.test(JS),
 );
 // Nút đứng ngoài khung nên đổi trang phải dựng lại - mà đổi trang không phải childList của
 // #chatArea. Trang Trò chuyện bật/tắt on-chat ở body: nghe đúng cái đó.
 check(
   'CANARY: theo dõi class body để đổi trang cũng dựng lại nút',
-  /observe\(document\.body, \{ attributes: true, attributeFilter: \["class"\] \}\)/.test(JS),
+  /observe\(document\.body, \{\s*attributes: true,\s*attributeFilter: \['class'\],?\s*\}\)/.test(JS),
 );
 // CSS: trong hàng nhãn, khối bọc là ô bình thường (không sticky/cao 0) và nút không tuyệt đối.
 check(

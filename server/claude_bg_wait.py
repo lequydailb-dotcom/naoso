@@ -1,27 +1,28 @@
-"""Keep a Claude Code chat turn open while its background work runs.
+"""Hold a Claude Code chat turn open for as long as its background work keeps running.
 
-Lives in its own module on purpose: `claude_sdk_engine.py` is pinned byte for byte to the source the native trial path
-was qualified with (checked by tests/python/test_plan_limits.py and test_improvement_view_reservations.py), so the wait
-is wired into the owner's chat lane (`claude_warm.py`, the lane every dashboard chat turn takes while the warm pool has
-room) without touching it.
-The plain lane of `claude_sdk_engine.py` (background lanes, a machine with the warm pool off) keeps ending at the first
-ResultMessage until it is qualified again.
+This sits in its own module deliberately. ``claude_sdk_engine.py`` must stay byte-identical to the source the
+native trial path was qualified against (tests/python/test_plan_limits.py and test_improvement_view_reservations.py
+check it), so the wait is plugged into the owner's chat lane instead: ``claude_warm.py``, which every dashboard turn
+uses while the warm pool has room. The plain lane in ``claude_sdk_engine.py`` (background lanes, or a machine with
+the warm pool switched off) still stops at the first ResultMessage until it is qualified again.
 """
 
 from __future__ import annotations
 
 import localefmt
 
+# Without this, a turn that launched background work (a background shell, a sub-agent) would finish at its first
+# ResultMessage: Naota disconnects, Claude Code exits together with its tasks, and the follow-up that should read
+# their results never happens. Windows cannot adopt leftover processes (tien_trinh_nen) to soften the blow. So the
+# turn stays connected while Claude Code reports running tasks, then reads the follow-up turn Claude Code opens on
+# its own, nudging it once if it stays silent.
 
-# A turn that started background work (a background shell, a sub-agent) would otherwise end at its first ResultMessage:
-# Naota disconnects, Claude Code goes away with its tasks, and the follow-up that should read their result never comes.
-# Windows has no adoption of leftover processes (tien_trinh_nen) to soften that. So the turn stays connected while
-# Claude Code reports tasks still running, then reads the follow-up turn Claude Code starts by itself, or nudges it once when it does not.
-BG_WAIT_DEFAULT = '1800'  # NAOTA_CLAUDE_BG_WAIT, seconds; 0 turns the wait off (old behaviour)
-BG_NUDGE_S = 20.0  # tasks done and Claude Code silent this long: Naota asks it to carry on
-BG_MAX_ROUNDS = (
-    5  # a follow-up that starts more background work again: at most this many waits per turn
-)
+# NAOTA_CLAUDE_BG_WAIT in seconds; 0 switches the wait off (the old behaviour)
+BG_WAIT_DEFAULT = '1800'
+# once the tasks are done and Claude Code has been quiet this long, Naota asks it to continue
+BG_NUDGE_S = 20.0
+# a follow-up may start new background work again; a turn waits at most this many times
+BG_MAX_ROUNDS = 5
 BG_NUDGE = (
     '[Naota] Các việc chạy nền của lượt này đã xong. Đọc kết quả của chúng, làm nốt phần việc đang dở rồi báo '
     'kết quả cho người dùng. Đừng bật thêm việc nền mới nếu không thật cần.'
@@ -29,106 +30,118 @@ BG_NUDGE = (
 
 
 class BackgroundWait:
-    """Keep a turn open while Claude Code's background tasks run (see BG_WAIT_DEFAULT). Pure bookkeeping: the read loop
-    asks `due` for its next timeout, tells `observe` every message and `merge` every event, and calls `keep_going` at a
-    ResultMessage. Uses `_CompletionWatch.tasks`, the task ids Claude Code reported started and not yet finished."""
+    """Bookkeeping for keeping a turn open during background tasks (see BG_WAIT_DEFAULT); it does no I/O itself.
+    The read loop asks ``due`` for its next timeout, passes each message to ``observe`` and each event to ``merge``,
+    and calls ``keep_going`` on a ResultMessage. Running tasks come from ``_CompletionWatch.tasks``: the ids Claude
+    Code reported as started and not yet finished."""
 
     def __init__(self, cap, nudge_after=None, max_rounds=None):
-        self.cap = cap
-        self.nudge_after = BG_NUDGE_S if nudge_after is None else nudge_after
-        self.max_rounds = BG_MAX_ROUNDS if max_rounds is None else max_rounds
-        self.deadline = None
-        self.waiting = False
-        self.resumed = False
-        self.nudged = False
-        self.idle_since = None
-        self.rounds = 0
-        self.prior = ''
-        self.last_final = ''
+        self._limit_s = cap
+        self._nudge_delay = BG_NUDGE_S if nudge_after is None else nudge_after
+        self._round_cap = BG_MAX_ROUNDS if max_rounds is None else max_rounds
+        self._stop_at = None
+        self._waits = 0
+        # text of the answer before the current wait, and of the latest final event
+        self._earlier = ''
+        self._latest_final = ''
+        self._reset_round(waiting=False)
+
+    def _reset_round(self, waiting: bool) -> None:
+        self._holding = waiting
+        self._follow_up_seen = False
+        self._nudge_sent = False
+        self._quiet_from = None
+
+    def _may_wait(self, msg, completion) -> bool:
+        if not self._limit_s or getattr(msg, 'is_error', False):
+            return False
+        return bool(completion.tasks) and self._waits < self._round_cap
 
     def keep_going(self, msg, completion, now) -> bool:
-        """At a ResultMessage: True = background tasks are still running, keep reading the next turn."""
-        if (
-            not self.cap
-            or getattr(msg, 'is_error', False)
-            or not completion.tasks
-            or self.rounds >= self.max_rounds
-        ):
-            self.waiting = False
+        """Called on a ResultMessage. True while background tasks still run, so the loop reads the next turn."""
+        if not self._may_wait(msg, completion):
+            self._holding = False
             return False
-        if self.deadline is None:
-            self.deadline = now + self.cap
-        self.rounds += 1
-        completion.deadline = None  # the first answer's end_turn timer must not cut the wait short
-        self.prior = self.last_final
-        self.waiting, self.resumed, self.nudged, self.idle_since = True, False, False, None
+        if self._stop_at is None:
+            self._stop_at = now + self._limit_s
+        self._waits += 1
+        # the first answer's end_turn timer must not cut this wait short
+        completion.deadline = None
+        self._earlier = self._latest_final
+        self._reset_round(waiting=True)
         return True
 
     def due(self, completion, now):
-        """(seconds, reason) the loop should wait at most while waiting, or None. Reasons: "bg" (the overall cap) and
-        "bg_nudge" (tasks are done and Claude Code has said nothing: time to nudge it)."""
-        if not self.waiting:
+        """While waiting, (seconds, reason) for the loop's longest wait, else None. The reason is "bg" for the
+        overall cap or "bg_nudge" when the tasks are done and Claude Code has stayed silent, so it is time to nudge."""
+        if not self._holding:
             return None
-        left = max(0.0, self.deadline - now)
-        if completion.tasks or self.resumed or self.nudged:
-            self.idle_since = None
-            return left, 'bg'
-        if self.idle_since is None:
-            self.idle_since = now
-        nudge = max(0.0, self.idle_since + self.nudge_after - now)
-        return (nudge, 'bg_nudge') if nudge < left else (left, 'bg')
+        remaining = max(0.0, self._stop_at - now)
+        if completion.tasks or self._follow_up_seen or self._nudge_sent:
+            self._quiet_from = None
+            return remaining, 'bg'
+        if self._quiet_from is None:
+            self._quiet_from = now
+        until_nudge = max(0.0, self._quiet_from + self._nudge_delay - now)
+        if until_nudge < remaining:
+            return until_nudge, 'bg_nudge'
+        return remaining, 'bg'
 
     def observe(self, msg) -> bool:
-        """True on the first message of the follow-up turn (the loop puts a paragraph break in the streamed text)."""
-        if not self.waiting or self.resumed:
+        """True for the first message of the follow-up turn (the loop then adds a paragraph break to the stream)."""
+        if not self._holding or self._follow_up_seen:
             return False
         from claude_agent_sdk import AssistantMessage, StreamEvent
 
         if isinstance(msg, StreamEvent):
-            if (msg.event or {}).get('type') == 'ping' or msg.parent_tool_use_id:
-                return False
-        elif not isinstance(msg, AssistantMessage) or msg.parent_tool_use_id:
+            is_ping = (msg.event or {}).get('type') == 'ping'
+            counts = not is_ping and not msg.parent_tool_use_id
+        else:
+            counts = isinstance(msg, AssistantMessage) and not msg.parent_tool_use_id
+        if not counts:
             return False
-        self.resumed = True
+        self._follow_up_seen = True
         return True
 
     def nudge(self) -> None:
-        self.nudged = True
+        self._nudge_sent = True
 
     def merge(self, ev: dict) -> dict:
-        """The follow-up's final carries the first answer too: the chat keeps the LAST final as the saved answer."""
-        if ev.get('type') == 'final':
-            content = str(ev.get('content') or '')
-            if self.prior and content and content != self.prior:
-                ev = dict(ev, content=self.prior + '\n\n' + content)
-            elif self.prior and not content:
-                ev = dict(ev, content=self.prior)
-            self.last_final = str(ev.get('content') or '')
+        """Prefix the follow-up's final with the first answer, because the chat saves the LAST final as the answer."""
+        if ev.get('type') != 'final':
+            return ev
+        content = str(ev.get('content') or '')
+        if self._earlier:
+            if not content:
+                ev = dict(ev, content=self._earlier)
+            elif content != self._earlier:
+                ev = dict(ev, content=f'{self._earlier}\n\n{content}')
+        self._latest_final = str(ev.get('content') or '')
         return ev
 
     def gave_up_text(self) -> str:
-        mins = int((self.cap or 0) // 60)
-        # The process is kept alive for its tasks (claude_warm._linger) and, on POSIX, Naota adopts them at the end of
-        # the turn (tien_trinh_nen): the line saying what it now watches and that it reports back follows this one.
+        minutes = int((self._limit_s or 0) // 60)
+        # The process stays alive for its tasks (claude_warm._linger) and on POSIX Naota adopts them when the turn
+        # ends (tien_trinh_nen), so the line after this one says what is being watched and that a report follows.
         import tien_trinh_nen
 
-        if tien_trinh_nen.POSIX:
+        if not tien_trinh_nen.POSIX:
             return localefmt.chu(
-                f'\n\n_(Naota đã chờ việc chạy nền {mins} phút. Việc vẫn đang chạy tiếp, nên lượt này ngừng chờ để '
-                f'khung chat không bị giữ. NAOTA_CLAUDE_BG_WAIT đổi thời gian chờ.)_',
-                f'\n\n_(Naota waited {mins} minutes for the background work. It is still running, so this turn stops '
-                f'waiting and frees the chat. NAOTA_CLAUDE_BG_WAIT changes the wait.)_',
+                f'\n\n_(Naota đã chờ việc chạy nền {minutes} phút mà chưa xong nên ngừng chờ. Nhắn "làm tiếp" khi '
+                f'muốn xem kết quả; NAOTA_CLAUDE_BG_WAIT đổi thời gian chờ.)_',
+                f'\n\n_(Naota waited {minutes} minutes for the background work and it is still not done, so it '
+                f'stopped waiting. Send "carry on" when you want the result; NAOTA_CLAUDE_BG_WAIT changes the wait.)_',
             )
         return localefmt.chu(
-            f'\n\n_(Naota đã chờ việc chạy nền {mins} phút mà chưa xong nên ngừng chờ. Nhắn "làm tiếp" khi muốn xem '
-            f'kết quả; NAOTA_CLAUDE_BG_WAIT đổi thời gian chờ.)_',
-            f'\n\n_(Naota waited {mins} minutes for the background work and it is still not done, so it stopped '
-            f'waiting. Send "carry on" when you want the result; NAOTA_CLAUDE_BG_WAIT changes the wait.)_',
+            f'\n\n_(Naota đã chờ việc chạy nền {minutes} phút. Việc vẫn đang chạy tiếp, nên lượt này ngừng chờ để '
+            f'khung chat không bị giữ. NAOTA_CLAUDE_BG_WAIT đổi thời gian chờ.)_',
+            f'\n\n_(Naota waited {minutes} minutes for the background work. It is still running, so this turn stops '
+            f'waiting and frees the chat. NAOTA_CLAUDE_BG_WAIT changes the wait.)_',
         )
 
 
 def bg_wait_cap():
-    """Seconds a turn may stay open for background work (None = off)."""
+    """How many seconds a turn may stay open for background work; None when the wait is off."""
     from claude_sdk_engine import tran_watchdog
 
     return tran_watchdog('NAOTA_CLAUDE_BG_WAIT', BG_WAIT_DEFAULT)

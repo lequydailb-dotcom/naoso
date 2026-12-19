@@ -76,12 +76,12 @@ check(
 )
 check(
     'the runtime trace records the channel',
-    'conv_sid or f"{channel}:{chat_id}", brain, channel)' in MAIN_SRC,
+    'trace_key = conv_sid or f"{channel}:{chat_id}"' in MAIN_SRC
+    and '_CONTEXT_RUNTIME.start_turn(trace_key, brain, channel)' in MAIN_SRC,
 )
 check(
     'quality scoring follows the channel too',
-    '(out.get("text") or "") if isinstance(out, dict) else str(out or ""),\n            channel,'
-    in MAIN_SRC,
+    '_record_quality_shadow(runtime_trace, text, answer_text, channel)' in MAIN_SRC,
 )
 # Raising telegram_running on a CLI turn would teach Naota the Telegram file-sending recipe while
 # the asker sits at a terminal: it would promise to send a file nobody ever receives.

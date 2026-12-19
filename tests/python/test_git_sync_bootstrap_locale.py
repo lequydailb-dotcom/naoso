@@ -1,130 +1,157 @@
-"""Regression: bootstrap sync vào remote HOÀN TOÀN RỖNG không được chết vì git
-nói tiếng Việt.
+"""Regression: the first sync into a completely EMPTY remote must survive git speaking Vietnamese.
 
-Bug thật: _sync_brains_locked nhận diện repo-rỗng bằng chuỗi tiếng Anh
-"couldn't find remote ref", nhưng git dịch message theo locale - máy macOS
-đặt ngôn ngữ hệ tiếng Việt thì libintl (git Homebrew) đọc AppleLanguages
-NGAY CẢ KHI env locale trống, stderr thành "không thể tìm thấy tham chiếu
-máy chủ main" và first sync vào repo GitHub mới FAIL ở fetch. Fix: _git() ép
-LC_ALL/LANG/LANGUAGE=C cho riêng subprocess git (xem _git_env). Test này có
-2 tầng: (1) kiểm env _git truyền cho subprocess - có răng trên MỌI máy/CI;
-(2) e2e bootstrap bare repo rỗng dưới env locale tiếng Việt - tái hiện bug
-thật trên máy có bản dịch vi (macOS dev) và pass trivially ở CI không có
-catalog vi. Chạy:
+The real bug: _sync_brains_locked spotted an empty repo by the English text
+"couldn't find remote ref". Git translates its messages, though. On a macOS machine whose system
+language is Vietnamese, libintl (Homebrew git) reads AppleLanguages EVEN WITH an empty locale
+env, so stderr said "không thể tìm thấy tham chiếu máy chủ main" and the first sync into a fresh
+GitHub repo FAILED at fetch. The fix: _git() pins LC_ALL/LANG/LANGUAGE=C for the git subprocess
+only (see _git_env).
+
+Two layers: (1) inspect the env _git hands the subprocess, which bites on EVERY machine and CI;
+(2) end to end, bootstrap an empty bare repo under a Vietnamese locale env. That reproduces the
+real bug where a vi catalog exists (a macOS dev box) and passes trivially on CI without one.
+
+Run with:
     python tests/run.py bootstrap_locale
-Cần git trong PATH. KHÔNG mạng thật."""
+Needs git on PATH. No real network.
+"""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, subprocess, tempfile
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path, see tests/python/_paths.py)
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
 import git_brain as gb  # noqa: E402
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
 if not gb.has_git():
     print('SKIP: máy không có git')
     sys.exit(0)
 
-# ── 1. _git phải ép locale C cho subprocess git (guard trên mọi máy, kể cả
-# CI tiếng Anh) ──
-_seen = {}
-_orig_run = gb.subprocess.run
+LOCALE_VARS = ('LC_ALL', 'LANG', 'LANGUAGE')
 
 
-def _recorder_run(cmd, **kw):
-    _seen['env'] = kw.get('env')
-    return _orig_run(cmd, **kw)
+def locale_snapshot():
+    return {name: os.environ.get(name) for name in LOCALE_VARS}
 
 
-gb.subprocess.run = _recorder_run
+def restore_env(saved):
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
+# Layer 1: _git hands git a C locale (guards every machine, English CI included).
+captured = {}
+real_run = gb.subprocess.run
+
+
+def recording_run(cmd, **kwargs):
+    captured['env'] = kwargs.get('env')
+    return real_run(cmd, **kwargs)
+
+
+gb.subprocess.run = recording_run
 try:
     gb._git(tempfile.gettempdir(), 'version')
 finally:
-    gb.subprocess.run = _orig_run
-env = _seen.get('env')
-expect('_git truyền env riêng cho subprocess', isinstance(env, dict))
-expect('_git ép LC_ALL=C', bool(env) and env.get('LC_ALL') == 'C')
-expect('_git ép LANG=C', bool(env) and env.get('LANG') == 'C')
-expect('_git ép LANGUAGE=C', bool(env) and env.get('LANGUAGE') == 'C')
-# Đo THẬT: env tiến trình app trước và sau lời gọi phải y hệt (bản cũ ghi
-# `... or True`, luôn đúng).
-_earlier = {key: os.environ.get(key) for key in ('LC_ALL', 'LANG', 'LANGUAGE')}
+    gb.subprocess.run = real_run
+
+git_env = captured.get('env')
+check('_git gives the subprocess its own env', isinstance(git_env, dict))
+
+
+def pinned_to_c(var):
+    return bool(git_env) and git_env.get(var) == 'C'
+
+
+check('_git forces LC_ALL=C', pinned_to_c('LC_ALL'))
+check('_git forces LANG=C', pinned_to_c('LANG'))
+check('_git forces LANGUAGE=C', pinned_to_c('LANGUAGE'))
+
+# Measure for REAL that the app's own env is untouched (an old version wrote `... or True`).
+app_env_before = locale_snapshot()
 gb._git(tempfile.gettempdir(), 'version')
-expect(
-    'app KHÔNG bị đổi locale (chỉ subprocess)',
-    {key: os.environ.get(key) for key in ('LC_ALL', 'LANG', 'LANGUAGE')} == _earlier,
-)
+check('the app keeps its locale (only the subprocess changes)', locale_snapshot() == app_env_before)
 
-# ── 2. E2E: bootstrap vào bare repo RỖNG dưới env locale tiếng Việt ──
-SCRATCH = Path(tempfile.mkdtemp(prefix='nt-bootloc-')).resolve()
-REMOTE = SCRATCH / 'remote.git'
-subprocess.run(['git', 'init', '--bare', str(REMOTE)], capture_output=True)
-ADDRESS = 'file:///' + str(REMOTE).replace('\\', '/').lstrip('/')
-TOKEN = 'x'  # file:// không dùng token nhưng sync_brains yêu cầu non-empty
+# Layer 2: end to end, bootstrap into an EMPTY bare repo under a Vietnamese locale.
+workdir = Path(tempfile.mkdtemp(prefix='nt-bootloc-')).resolve()
+remote = workdir / 'remote.git'
+subprocess.run(['git', 'init', '--bare', str(remote)], capture_output=True)
+remote_url = 'file:///' + str(remote).replace('\\', '/').lstrip('/')
+TOKEN = 'x'  # file:// ignores the token, but sync_brains wants a non-empty one
 
-brains = SCRATCH / 'brains'
-mirror = SCRATCH / 'mirror'
-trash = SCRATCH / 'trash'
-(brains / 'Brain A').mkdir(parents=True)
-(brains / 'Brain A' / 'note.md').write_text('xin chào', encoding='utf-8')
+brains_dir = workdir / 'brains'
+mirror_dir = workdir / 'mirror'
+trash_dir = workdir / 'trash'
+brain_a = brains_dir / 'Brain A'
+brain_a.mkdir(parents=True)
+(brain_a / 'note.md').write_text('xin chào', encoding='utf-8')
 
-# Mô phỏng máy tiếng Việt: LANG + LANGUAGE trỏ vi, LC_ALL bỏ trống (đúng
-# điều kiện bug: LC_ALL đặt sẵn giá trị khác lại làm libintl macOS BỎ QUA
-# AppleLanguages - thành ra không tái hiện được). Restore trong finally để
-# phần sau của test không chạy dưới env giả.
-_old = {key: os.environ.get(key) for key in ('LANG', 'LANGUAGE', 'LC_ALL')}
+
+def sync():
+    return gb.sync_brains(
+        str(brains_dir),
+        str(mirror_dir),
+        remote_url,
+        TOKEN,
+        'main',
+        trash_dir=str(trash_dir),
+        protected_names={'Brain Default'},
+    )
+
+
+def remote_files():
+    listing = gb._git(str(remote), 'ls-tree', '-r', '--name-only', 'main')
+    return listing.stdout or ''
+
+
+# Pretend to be a Vietnamese machine: LANG and LANGUAGE point at vi and LC_ALL is unset. That is
+# the exact bug condition; a preset LC_ALL makes macOS libintl IGNORE AppleLanguages and the bug
+# would not show. The env is restored afterwards so the rest of the test runs normally.
+saved_env = locale_snapshot()
 os.environ['LANG'] = 'vi_VN.UTF-8'
 os.environ['LANGUAGE'] = 'vi_VN.UTF-8:vi'
 os.environ.pop('LC_ALL', None)
 try:
-    r1 = gb.sync_brains(
-        str(brains),
-        str(mirror),
-        ADDRESS,
-        TOKEN,
-        'main',
-        trash_dir=str(trash),
-        protected_names={'Brain Default'},
-    )
+    first = sync()
 finally:
-    for key, value in _old.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
+    restore_env(saved_env)
 
-expect('bootstrap repo rỗng: ok', bool(r1.get('ok')))
-expect('bootstrap repo rỗng: đã push', bool(r1.get('pushed')))
-expect('bootstrap repo rỗng: không error', not r1.get('error'))
-ref = gb._git(str(REMOTE), 'rev-parse', 'refs/heads/main')
-expect('remote có branch main sau bootstrap', ref.returncode == 0 and len(ref.stdout.strip()) == 40)
-tree = gb._git(str(REMOTE), 'ls-tree', '-r', '--name-only', 'main')
-expect('file brain nằm trong tree remote', 'Brain A/note.md' in (tree.stdout or ''))
-head = gb._git(str(mirror), 'rev-parse', 'HEAD')
-expect('mirror HEAD khớp remote main', head.stdout.strip() == ref.stdout.strip())
-
-# ── 3. Đường cũ không vỡ: sync lần 2 (remote ĐÃ có ref main) vẫn ok ──
-(brains / 'Brain A' / 'note2.md').write_text('lần hai', encoding='utf-8')
-r2 = gb.sync_brains(
-    str(brains),
-    str(mirror),
-    ADDRESS,
-    TOKEN,
-    'main',
-    trash_dir=str(trash),
-    protected_names={'Brain Default'},
+check('empty-repo bootstrap: ok', bool(first.get('ok')))
+check('empty-repo bootstrap: pushed', bool(first.get('pushed')))
+check('empty-repo bootstrap: no error', not first.get('error'))
+main_ref = gb._git(str(remote), 'rev-parse', 'refs/heads/main')
+remote_head = main_ref.stdout.strip()
+check(
+    'the remote has a main branch after bootstrap',
+    main_ref.returncode == 0 and len(remote_head) == 40,
 )
-expect('sync lần 2 (remote có ref): ok + push', bool(r2.get('ok')) and bool(r2.get('pushed')))
-tree2 = gb._git(str(REMOTE), 'ls-tree', '-r', '--name-only', 'main')
-expect('file mới lên remote ở lần 2', 'Brain A/note2.md' in (tree2.stdout or ''))
+check('the brain file is in the remote tree', 'Brain A/note.md' in remote_files())
+mirror_head = gb._git(str(mirror_dir), 'rev-parse', 'HEAD').stdout.strip()
+check('the mirror HEAD equals remote main', mirror_head == remote_head)
+
+# Layer 3: the usual path still works, a second sync while the remote already has main.
+(brain_a / 'note2.md').write_text('lần hai', encoding='utf-8')
+second = sync()
+check(
+    'second sync (remote has the ref): ok and pushed',
+    bool(second.get('ok')) and bool(second.get('pushed')),
+)
+check('the new file reaches the remote on the second sync', 'Brain A/note2.md' in remote_files())
 
 print()
-print('TẤT CẢ PASS' if not _failures else f'{len(_failures)} FAIL: {_failures}')
-sys.exit(1 if _failures else 0)
+print('TẤT CẢ PASS' if not failed_checks else f'{len(failed_checks)} FAIL: {failed_checks}')
+sys.exit(1 if failed_checks else 0)

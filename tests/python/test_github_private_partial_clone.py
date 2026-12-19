@@ -1,20 +1,21 @@
-"""GitHub in chat: a PRIVATE repo still works after its base branch moves.
+"""GitHub in chat: a PRIVATE repo must keep working once its base branch has moved on.
 
-    python tests/run.py github_private_partial_clone      (no network: local fake GitHub over HTTP; needs git)
+Run with: python tests/run.py github_private_partial_clone
+(offline: a local fake GitHub served over HTTP; git must be installed)
 
-Naota clones with `--filter=blob:none`, so a clone only has the file contents of what was checked
-out when it was made; a later `git fetch` brings commits and trees, not contents. The first
-checkout that needs a newer file makes git fetch that content from origin on its own, in the
-middle of the command. On a private repo that hidden fetch needs the token like any other; without
-it, attaching the repo to a new chat failed with "could not read Username" (owner, 12/11/2026).
+Naota clones with `--filter=blob:none`. The clone therefore only holds file contents for what was
+checked out at clone time; a later `git fetch` brings commits and trees but no new contents. When a
+checkout first needs a newer file, git quietly downloads it from origin in the middle of that
+command. For a private repo that hidden download needs the token like everything else, and without
+it attaching the repo to a new chat failed with "could not read Username" (owner, 12/11/2026).
 
-The other GitHub tests use `file://` remotes, which ignore the filter and never want a token, so
-they could not catch this. Here the remote is served over HTTP and turns away every request that
-lacks the token.
+The other GitHub tests use `file://` remotes, which ignore the filter and never ask for a token,
+so they were blind to this. Here the remote speaks HTTP and turns away any request lacking the
+token.
 
-Each case is a checkout Naota runs by itself:
-  1. Attaching to a new chat after a commit landed on the default branch.
-  2. Moving a chat onto another base branch ("Change branch").
+Each case below is a checkout that Naota performs itself:
+  1. Attaching to a new chat after a commit reached the default branch.
+  2. Moving a chat to a different base branch ("Change branch").
   3. Restarting the chat's branch from the updated base after a merge.
 """
 
@@ -35,121 +36,121 @@ from _fake_github import FakeGitHub, GOOD_TOKEN, git  # noqa: E402
 fake = FakeGitHub()
 os.environ['NAOTA_GITHUB_API'] = fake.url
 
-import github_repos as r  # noqa: E402
-import github_work as w  # noqa: E402
+import github_repos as repos  # noqa: E402
+import github_work as work  # noqa: E402
 
-_failures = []
+failed_checks = []
+
+
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
+
+
 REPO = 'acme/secret'
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
-
-
-def attempt(fn, *a):
-    """'' when the call goes through, otherwise the refusal text."""
+def refusal(action, *args):
+    """Empty string when `action` succeeded, otherwise the RepoError text."""
     try:
-        fn(*a)
-    except r.RepoError as error:
+        action(*args)
+    except repos.RepoError as error:
         return str(error) or 'failed'
     return ''
 
 
-def with_reason(label, failure):
-    return label + (': ' + failure if failure else '')
+def with_reason(label, reason):
+    return label + (': ' + reason if reason else '')
 
 
-def missing_blobs(clone):
-    listing = git(['rev-list', '--objects', '--all', '--missing=print'], clone).stdout
-    return [line for line in listing.splitlines() if line.startswith('?')]
+def absent_objects(clone_dir):
+    listing = git(['rev-list', '--objects', '--all', '--missing=print'], clone_dir).stdout
+    return [row for row in listing.splitlines() if row.startswith('?')]
 
 
-def current_branch(worktree):
-    return git(['rev-parse', '--abbrev-ref', 'HEAD'], worktree).stdout.strip()
+def holds(worktree, name, text=None):
+    target = worktree / name
+    if not target.is_file():
+        return False
+    return text is None or target.read_text() == text
 
 
-BRAIN = tempfile.mkdtemp(prefix='brain-')
-r.connect(GOOD_TOKEN)
+brain_dir = tempfile.mkdtemp(prefix='brain-')
+repos.connect(GOOD_TOKEN)
 fake.add_repo(REPO, files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
 fake.add_branch(REPO, 'dev', 'DEV.md', 'only on dev\n')
-address = fake.serve_private(REPO)
+private_url = fake.serve_private(REPO)
 
-# The fixture really acts like a private repo on github.com.
-anonymous = git(['ls-remote', address], BRAIN, check=False)
-check('the remote refuses a caller without the token', anonymous.returncode != 0)
+# The fake really behaves like a private github.com repo.
+anonymous = git(['ls-remote', private_url], brain_dir, check=False)
+check('a caller without the token is turned away', anonymous.returncode != 0)
 
-r.attach('c1', BRAIN, BRAIN, [REPO])
-first_repo = r.session_repos('c1', BRAIN)[0]
-clone = first_repo['clone']
+repos.attach('c1', brain_dir, brain_dir, [REPO])
+first_repo = repos.session_repos('c1', brain_dir)[0]
+clone_dir = first_repo['clone']
 first_worktree = Path(first_repo['worktree'])
+check('the first chat gets a worktree', (first_worktree / 'src' / 'a.py').read_text() == 'a = 1\n')
+check("the clone is partial (dev's file stayed on GitHub)", len(absent_objects(clone_dir)) == 1)
 check(
-    'the first chat gets its worktree',
-    (first_worktree / 'src' / 'a.py').read_text() == 'a = 1\n',
-)
-check("the clone is a partial one (dev's file was left on GitHub)", len(missing_blobs(clone)) == 1)
-check(
-    "the clone's remote URL carries no token",
-    GOOD_TOKEN not in git(['remote', 'get-url', 'origin'], clone).stdout,
+    'the remote URL stored in the clone has no token',
+    GOOD_TOKEN not in git(['remote', 'get-url', 'origin'], clone_dir).stdout,
 )
 
-# 1. A commit lands on main, then a second chat attaches the same repo.
-fake.push_to_default(REPO, 'NEW.md', 'landed after the clone\n')
-failure = attempt(r.attach, 'c2', BRAIN, BRAIN, [REPO])
-check(with_reason('attaching to a new chat works after the base moved', failure), not failure)
-second_repos = r.session_repos('c2', BRAIN)
-has_worktree = second_repos and second_repos[0].get('worktree')
+# Case 1: a commit reaches main, then a second chat attaches the same repo.
+LATE_TEXT = 'landed after the clone\n'
+fake.push_to_default(REPO, 'NEW.md', LATE_TEXT)
+reason = refusal(repos.attach, 'c2', brain_dir, brain_dir, [REPO])
+check(with_reason('a new chat can attach after the base moved', reason), not reason)
+second_repos = repos.session_repos('c2', brain_dir)
+has_worktree = bool(second_repos) and bool(second_repos[0].get('worktree'))
 second_worktree = Path(second_repos[0]['worktree']) if has_worktree else None
-late_file = second_worktree / 'NEW.md' if second_worktree else None
 check(
-    "the new chat's worktree has the file that landed later",
-    bool(second_worktree)
-    and late_file.is_file()
-    and late_file.read_text() == 'landed after the clone\n',
+    "the new chat's worktree contains the later file",
+    bool(second_worktree) and holds(second_worktree, 'NEW.md', LATE_TEXT),
 )
 
-# 2. "Change branch": the other branch's file contents were never downloaded.
-failure = attempt(r.set_base, 'c1', BRAIN, REPO, 'dev')
-check(with_reason('a chat can move onto another base branch', failure), not failure)
-check("the worktree then holds that branch's file", (first_worktree / 'DEV.md').is_file())
+# Case 2: "Change branch", whose files were never downloaded.
+reason = refusal(repos.set_base, 'c1', brain_dir, REPO, 'dev')
+check(with_reason('a chat can switch to another base branch', reason), not reason)
+check("the worktree then contains that branch's file", holds(first_worktree, 'DEV.md'))
 
-# 3. After a merge the chat's branch starts again from the updated base.
+# Case 3: after a merge, the chat's branch restarts from the updated base.
 fake.push_to_default(REPO, 'MERGED.md', 'the merged work\n')
 if second_worktree:
-    head = git(['rev-parse', 'HEAD'], second_worktree).stdout.strip()
-    w._restart_branch(
+    current_head = git(['rev-parse', 'HEAD'], second_worktree).stdout.strip()
+    work._restart_branch(
         {
             'sid': 'c2',
             'full_name': REPO,
             'worktree': str(second_worktree),
-            'head_sha': head,
+            'head_sha': current_head,
             'base_branch': 'main',
         }
     )
+    branch_now = git(['rev-parse', '--abbrev-ref', 'HEAD'], second_worktree).stdout.strip()
     check(
         'the branch restarts from the updated base',
-        current_branch(second_worktree) == r.session_branch('c2') + '-r2',
+        branch_now == repos.session_branch('c2') + '-r2',
     )
-    check('and the worktree has the merged file', (second_worktree / 'MERGED.md').is_file())
+    check('and the worktree contains the merged file', holds(second_worktree, 'MERGED.md'))
 else:
     check('the branch restarts from the updated base', False)
 
-# The token still never reaches the disk or the model's shell.
-config_text = (Path(clone) / '.git' / 'config').read_text()
+# The token still never lands on disk or in the model's shell.
+git_config = (Path(clone_dir) / '.git' / 'config').read_text()
 check(
-    "the clone's git config holds no token",
-    GOOD_TOKEN not in config_text and 'extraheader' not in config_text.lower(),
+    'the git config of the clone holds no token',
+    GOOD_TOKEN not in git_config and 'extraheader' not in git_config.lower(),
 )
-# The first request is the anonymous ls-remote above, refused on purpose.
 check(
-    'every request git made carried the token',
-    all(carried for _path, carried in fake.git_requests[1:]),
+    'every request git sent carried the token',
+    all(authorised for _path, authorised in fake.git_requests[1:]),
 )
 
 fake.close()
 print()
-if _failures:
-    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
+if failed_checks:
+    print(f'FAIL {len(failed_checks)} test: ' + ', '.join(failed_checks))
     sys.exit(1)
 print('TẤT CẢ PASS')

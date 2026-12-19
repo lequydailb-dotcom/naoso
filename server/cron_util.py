@@ -1,272 +1,323 @@
+"""Standard five-field cron for Naota, with no third-party dependency.
+
+The project keeps its requirements small (no croniter), so this module parses
+"minute hour day-of-month month day-of-week" itself and finds the next run after a given
+moment. reminders.py uses it for recurring jobs: after each run, `cron_next` gives the new
+due_at.
+
+Each field accepts `*`, `*/n`, `a`, `a-b`, `a-b/n` and comma lists of those. Month names
+(jan..dec) and weekday names (sun..sat) work too; weekday 0 and 7 are both Sunday. Macros:
+@hourly @daily @midnight @weekly @monthly @yearly @annually. Like Vixie cron, when both the
+day of month and the weekday are restricted, a day matches if EITHER one does.
+
+Times follow the timezone given by the caller. Naota uses Vietnam time, a fixed UTC+7 with no
+daylight saving, so plain datetime arithmetic is safe.
 """
-cron_util.py - Bộ đọc & tính lịch cron 5 trường cho Naota (KHÔNG phụ thuộc thư viện ngoài).
 
-Vì project giữ dependency tối giản (không có croniter), module này tự parse biểu thức cron
-chuẩn 5 trường "phút giờ ngày-tháng tháng thứ" và tính LẦN CHẠY KẾ TIẾP sau một mốc thời gian.
-Dùng cho nhắc hẹn/job định kỳ (reminders.py): mỗi lần fire xong tính due_at kế tiếp qua cron_next.
-
-Hỗ trợ mỗi trường: '*'  '*/n'  'a'  'a-b'  'a-b/n'  'a,b,c' (kết hợp). Tên tháng (jan..dec) và
-thứ (sun..sat) chấp nhận. dow: 0=Chủ nhật..6=Thứ bảy (7 cũng = Chủ nhật). Macro: @hourly @daily
-@midnight @weekly @monthly @yearly/@annually. Ngữ nghĩa Vixie: nếu CẢ ngày-tháng lẫn thứ đều
-bị giới hạn (khác '*') thì 1 ngày khớp khi khớp MỘT trong hai (OR).
-
-Tính theo timezone truyền vào (Naota dùng giờ VN UTC+7 - offset cố định, không DST nên số học
-datetime an toàn).
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
-from typing import Optional, Set, Tuple
 
-import lang_registry   # tên thứ trong tuần theo ngôn ngữ
+import lang_registry  # weekday names per language
 
 
-def _loi(vi: str, en: str) -> str:
-    """Câu lỗi cron hiện trên màn hình (form nhắc hẹn) theo ngôn ngữ giao diện."""
+def _message(vi: str, en: str) -> str:
+    """A cron error as shown on screen (reminder form), in the interface language."""
     import localefmt
+
     return localefmt.chu(vi, en)
 
-_MONTHS = {m: i for i, m in enumerate(
-    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)}
-_DOWS = {d: i for i, d in enumerate(
-    ["sun", "mon", "tue", "wed", "thu", "fri", "sat"], start=0)}
 
-_MACROS = {
-    "@hourly": "0 * * * *",
-    "@daily": "0 0 * * *",
-    "@midnight": "0 0 * * *",
-    "@weekly": "0 0 * * 0",
-    "@monthly": "0 0 1 * *",
-    "@yearly": "0 0 1 1 *",
-    "@annually": "0 0 1 1 *",
+def _numbered(names: str, first: int) -> dict:
+    return {name: first + offset for offset, name in enumerate(names.split())}
+
+
+_MONTH_NAMES = _numbered('jan feb mar apr may jun jul aug sep oct nov dec', 1)
+_WEEKDAY_NAMES = _numbered('sun mon tue wed thu fri sat', 0)
+
+_DAILY = '0 0 * * *'
+_YEARLY = '0 0 1 1 *'
+_SHORTHANDS = {
+    '@hourly': '0 * * * *',
+    '@daily': _DAILY,
+    '@midnight': _DAILY,
+    '@weekly': '0 0 * * 0',
+    '@monthly': '0 0 1 * *',
+    '@yearly': _YEARLY,
+    '@annually': _YEARLY,
 }
 
-# (lo, hi) hợp lệ cho từng trường: minute, hour, dom, month, dow
-_BOUNDS = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
-
-_MAX_YEARS_AHEAD = 5   # cron không chạy trong 5 năm coi như bất khả thi → lỗi
+# A cron with no run within this many years counts as impossible.
+_HORIZON_YEARS = 5
 
 
-def _parse_atom(atom: str, lo: int, hi: int, names: dict) -> Tuple[Set[int], bool]:
-    """1 phần (giữa các dấu phẩy). Trả (tập giá trị, is_star). Trường cron không có số âm."""
-    atom = atom.strip().lower()
-    if atom == "":
-        raise ValueError(_loi("trường cron rỗng", "empty cron field"))
-    step = 1
-    if "/" in atom:                       # tách bước /n
-        base, _, s = atom.partition("/")
-        if not s.isdigit() or int(s) < 1:
-            raise ValueError(_loi(f"bước cron không hợp lệ: {atom}", f"invalid cron step: {atom}"))
-        step = int(s)
-        atom = base.strip() or "*"
+def _token_value(token: str, names: dict) -> int:
+    token = token.strip().lower()
+    if token in names:
+        return names[token]
+    if not token.isdigit():
+        raise ValueError(
+            _message(f'giá trị cron không hiểu: {token}', f'unrecognized cron value: {token}')
+        )
+    return int(token)
 
-    def _num(tok: str) -> int:
-        tok = tok.strip().lower()
-        if tok in names:
-            return names[tok]
-        if not tok.isdigit():
-            raise ValueError(_loi(f"giá trị cron không hiểu: {tok}", f"unrecognized cron value: {tok}"))
-        return int(tok)
 
-    if atom == "*":
-        start, end, is_star = lo, hi, (step == 1)
-    elif "-" in atom:
-        a, _, b = atom.partition("-")
-        start, end, is_star = _num(a), _num(b), False
+def _split_step(part: str) -> tuple:
+    """("a-b", n) from "a-b/n"; a missing base means "*", no slash means step 1."""
+    if '/' not in part:
+        return part, 1
+    base, _, step_text = part.partition('/')
+    if not step_text.isdigit() or int(step_text) < 1:
+        raise ValueError(_message(f'bước cron không hợp lệ: {part}', f'invalid cron step: {part}'))
+    return base.strip() or '*', int(step_text)
+
+
+def _parse_part(part: str, low: int, high: int, names: dict) -> tuple:
+    """One comma-separated piece of a field: (set of values, covers-everything flag).
+    Cron fields never hold negative numbers, so "-" always means a range."""
+    part = part.strip().lower()
+    if not part:
+        raise ValueError(_message('trường cron rỗng', 'empty cron field'))
+    body, step = _split_step(part)
+    whole = False
+    if body == '*':
+        first, last = low, high
+        whole = step == 1
+    elif '-' in body:
+        left, _, right = body.partition('-')
+        first, last = _token_value(left, names), _token_value(right, names)
     else:
-        v = _num(atom)
-        start, end, is_star = v, (hi if step != 1 else v), False   # "n/step" = n..hi bước step
-    if start > end:
-        raise ValueError(_loi(f"khoảng cron ngược: {atom}", f"reversed cron range: {atom}"))
-    vals = {v for v in range(start, end + 1, step) if lo <= v <= hi}
-    if not vals:
-        raise ValueError(_loi(f"trường cron không có giá trị hợp lệ: {atom}", f"cron field has no valid value: {atom}"))
-    return vals, is_star
+        first = _token_value(body, names)
+        # "n/step" runs from n up to the top of the field.
+        last = first if step == 1 else high
+    if first > last:
+        raise ValueError(_message(f'khoảng cron ngược: {body}', f'reversed cron range: {body}'))
+    values = set(v for v in range(first, last + 1, step) if low <= v <= high)
+    if not values:
+        raise ValueError(
+            _message(
+                f'trường cron không có giá trị hợp lệ: {body}',
+                f'cron field has no valid value: {body}',
+            )
+        )
+    return values, whole
 
 
-def _parse_field(spec: str, lo: int, hi: int, names: dict) -> Tuple[Set[int], bool]:
-    """Cả trường (có thể nhiều phần ngăn bởi ','). is_star = True chỉ khi trường phủ '*'."""
-    out: Set[int] = set()
-    is_star = False
-    for part in (spec.strip().lower() or "*").split(","):
-        vals, st = _parse_atom(part, lo, hi, names)
-        out |= vals
-        is_star = is_star or st
-    return out, is_star
+def _parse_spec(spec: str, low: int, high: int, names: dict) -> tuple:
+    """A whole field, possibly several pieces. The flag is True when any piece is a bare '*'."""
+    merged = set()
+    whole = False
+    for piece in (spec.strip().lower() or '*').split(','):
+        values, piece_whole = _parse_part(piece, low, high, names)
+        merged.update(values)
+        whole = whole or piece_whole
+    return merged, whole
+
+
+def _next_month_start(moment: datetime) -> datetime:
+    rollover = moment.month == 12
+    return moment.replace(
+        year=moment.year + 1 if rollover else moment.year,
+        month=1 if rollover else moment.month + 1,
+        day=1,
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
 
 
 class CronExpr:
-    __slots__ = ("minutes", "hours", "doms", "months", "dows", "dom_star", "dow_star", "raw")
+    __slots__ = ('minutes', 'hours', 'doms', 'months', 'dows', 'dom_star', 'dow_star', 'raw')
 
     def __init__(self, expr: str):
         self.raw = expr.strip()
-        s = self.raw.lower()
-        if s in _MACROS:
-            s = _MACROS[s]
-        fields = s.split()
+        text = self.raw.lower()
+        fields = _SHORTHANDS.get(text, text).split()
         if len(fields) != 5:
-            raise ValueError(_loi("cron phải có 5 trường (phút giờ ngày tháng thứ) hoặc macro @daily...",
-                                  "cron needs 5 fields (minute hour day month weekday) or a macro like @daily..."))
-        self.minutes, _ = _parse_field(fields[0], 0, 59, {})
-        self.hours, _ = _parse_field(fields[1], 0, 23, {})
-        self.doms, self.dom_star = _parse_field(fields[2], 1, 31, {})
-        self.months, _ = _parse_field(fields[3], 1, 12, _MONTHS)
-        dows, self.dow_star = _parse_field(fields[4], 0, 7, _DOWS)
-        self.dows = {0 if d == 7 else d for d in dows}   # 7 → 0 (Chủ nhật)
+            raise ValueError(
+                _message(
+                    'cron phải có 5 trường (phút giờ ngày tháng thứ) hoặc macro @daily...',
+                    'cron needs 5 fields (minute hour day month weekday) or a macro like @daily...',
+                )
+            )
+        minute_spec, hour_spec, dom_spec, month_spec, dow_spec = fields
+        self.minutes = _parse_spec(minute_spec, 0, 59, {})[0]
+        self.hours = _parse_spec(hour_spec, 0, 23, {})[0]
+        self.doms, self.dom_star = _parse_spec(dom_spec, 1, 31, {})
+        self.months = _parse_spec(month_spec, 1, 12, _MONTH_NAMES)[0]
+        weekdays, self.dow_star = _parse_spec(dow_spec, 0, 7, _WEEKDAY_NAMES)
+        # 7 is another name for Sunday.
+        self.dows = {day % 7 for day in weekdays}
 
-    def _day_ok(self, dt: datetime) -> bool:
-        cron_dow = (dt.weekday() + 1) % 7   # Python: Mon=0..Sun=6 → cron: Sun=0..Sat=6
-        dom_hit = dt.day in self.doms
-        dow_hit = cron_dow in self.dows
-        if not self.dom_star and not self.dow_star:
-            return dom_hit or dow_hit      # ngữ nghĩa Vixie: cả hai giới hạn → OR
-        if not self.dom_star:
-            return dom_hit
-        if not self.dow_star:
-            return dow_hit
-        return True
+    def _day_ok(self, moment: datetime) -> bool:
+        # Python counts Monday as 0; cron counts Sunday as 0.
+        weekday_hit = (moment.weekday() + 1) % 7 in self.dows
+        date_hit = moment.day in self.doms
+        if self.dom_star:
+            return True if self.dow_star else weekday_hit
+        if self.dow_star:
+            return date_hit
+        # Both restricted: Vixie cron accepts either.
+        return date_hit or weekday_hit
 
     def next_after(self, after: datetime) -> datetime:
-        """Lần khớp đầu tiên STRICTLY sau 'after' (đã có tzinfo)."""
-        dt = (after + timedelta(minutes=1)).replace(second=0, microsecond=0)
-        limit_year = after.year + _MAX_YEARS_AHEAD
-        while dt.year <= limit_year:
-            if dt.month not in self.months:
-                dt = _first_of_next_month(dt)
-                continue
-            if not self._day_ok(dt):
-                dt = (dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-                continue
-            if dt.hour not in self.hours:
-                dt = (dt + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
-                continue
-            if dt.minute not in self.minutes:
-                dt = (dt + timedelta(minutes=1)).replace(second=0, microsecond=0)
-                continue
-            return dt
-        raise ValueError(_loi(f"cron '{self.raw}' không có lần chạy nào trong {_MAX_YEARS_AHEAD} năm tới",
-                              f"cron '{self.raw}' has no run in the next {_MAX_YEARS_AHEAD} years"))
-
-
-def _first_of_next_month(dt: datetime) -> datetime:
-    y, m = (dt.year + 1, 1) if dt.month == 12 else (dt.year, dt.month + 1)
-    return dt.replace(year=y, month=m, day=1, hour=0, minute=0, second=0, microsecond=0)
+        """The first match strictly later than `after` (which carries a tzinfo)."""
+        moment = (after + timedelta(minutes=1)).replace(second=0, microsecond=0)
+        last_year = after.year + _HORIZON_YEARS
+        while moment.year <= last_year:
+            if moment.month not in self.months:
+                moment = _next_month_start(moment)
+            elif not self._day_ok(moment):
+                moment = (moment + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+            elif moment.hour not in self.hours:
+                moment = (moment + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+            elif moment.minute not in self.minutes:
+                moment = (moment + timedelta(minutes=1)).replace(second=0, microsecond=0)
+            else:
+                return moment
+        raise ValueError(
+            _message(
+                f"cron '{self.raw}' không có lần chạy nào trong {_HORIZON_YEARS} năm tới",
+                f"cron '{self.raw}' has no run in the next {_HORIZON_YEARS} years",
+            )
+        )
 
 
 def validate_cron(expr: str) -> str:
-    """Parse + thử tính 1 lần chạy để bắt biểu thức bất khả thi. Trả biểu thức đã chuẩn hoá
-    (hạ chữ thường). Ném ValueError nếu sai."""
-    ce = CronExpr(expr)
-    ce.next_after(datetime(2000, 1, 1, tzinfo=timezone.utc))
-    return ce.raw.lower()
+    """Parse the expression and look for one run, so an impossible schedule is caught early.
+    Returns the expression lower-cased; raises ValueError when it is wrong."""
+    parsed = CronExpr(expr)
+    parsed.next_after(datetime(2000, 1, 1, tzinfo=timezone.utc))
+    return parsed.raw.lower()
 
 
 def cron_next(expr: str, after_epoch: float, tz: tzinfo) -> float:
-    """Epoch (giây) của lần chạy kế tiếp sau 'after_epoch', tính theo timezone tz."""
-    after = datetime.fromtimestamp(float(after_epoch), tz)
-    return CronExpr(expr).next_after(after).timestamp()
+    """Epoch seconds of the next run after `after_epoch`, computed in timezone `tz`."""
+    start = datetime.fromtimestamp(float(after_epoch), tz)
+    return CronExpr(expr).next_after(start).timestamp()
 
 
-# ── Đọc cron thành lời ────────────────────────────────────────────────────────
-# "0 7 * * *" là thứ chỉ dân kỹ thuật đọc được. Người dùng nhìn thẻ việc mà không biết nó chạy
-# lúc nào thì coi như lịch đó vô hình - nên mọi chỗ hiện cron PHẢI kèm câu tiếng Việt này.
-# Chữ để đọc cron thành lời, theo ngôn ngữ. Tên thứ lấy từ sổ đăng ký ngôn ngữ (nó đã có
-# `weekdays` cho đồng hồ), chỉ các cụm nối là riêng của cron nên khai ở đây.
+# ---- Cron in plain words --------------------------------------------------------------------
+# Only technical people read "0 7 * * *". A task card whose schedule cannot be read is as good
+# as hidden, so every place that shows a cron also shows this sentence.
 #
-# Cron dùng 0 = CHỦ NHẬT, còn `weekdays` của sổ đăng ký theo `datetime.weekday()` tức 0 = THỨ
-# HAI. Lệch một vòng, và quên đổi thì mọi lịch "thứ hai hằng tuần" hiện thành "chủ nhật" - sai
-# im lặng, người dùng chỉ phát hiện khi việc chạy nhầm ngày.
-_CHU_CRON = {
-    "vi": {"moi_ngay": "mỗi ngày", "hang_tuan": "{d} hằng tuần",
-           "hang_thang": "ngày {d} hằng tháng", "trong_thang": " trong tháng ",
-           "moi_phut": "mỗi phút", "moi_phut_trong_gio": "mỗi phút trong giờ {h}",
-           "moi_n_phut": "mỗi {n} phút", "phut_moi_gio": "phút {m:02d} mỗi giờ",
-           "moi_n_gio": "mỗi {n} giờ (phút {m:02d})"},
-    "en": {"moi_ngay": "every day", "hang_tuan": "every {d}",
-           "hang_thang": "day {d} of each month", "trong_thang": " in month ",
-           "moi_phut": "every minute", "moi_phut_trong_gio": "every minute during hour {h}",
-           "moi_n_phut": "every {n} minutes", "phut_moi_gio": "at minute {m:02d} of every hour",
-           "moi_n_gio": "every {n} hours (at minute {m:02d})"},
+# Weekday names come from the language registry (it already has `weekdays` for the clock);
+# only the connecting phrases are cron-specific and live here. Careful: cron counts Sunday as
+# 0, while the registry's `weekdays` follows datetime.weekday() where 0 is MONDAY. Forgetting
+# the shift would print every "each Monday" schedule as Sunday, silently.
+_PHRASES = {
+    'vi': {
+        'daily': 'mỗi ngày',
+        'weekly': '{d} hằng tuần',
+        'monthly': 'ngày {d} hằng tháng',
+        'in_months': ' trong tháng ',
+        'every_minute': 'mỗi phút',
+        'minutes_of_hours': 'mỗi phút trong giờ {h}',
+        'every_n_minutes': 'mỗi {n} phút',
+        'minute_of_hour': 'phút {m:02d} mỗi giờ',
+        'every_n_hours': 'mỗi {n} giờ (phút {m:02d})',
+    },
+    'en': {
+        'daily': 'every day',
+        'weekly': 'every {d}',
+        'monthly': 'day {d} of each month',
+        'in_months': ' in month ',
+        'every_minute': 'every minute',
+        'minutes_of_hours': 'every minute during hour {h}',
+        'every_n_minutes': 'every {n} minutes',
+        'minute_of_hour': 'at minute {m:02d} of every hour',
+        'every_n_hours': 'every {n} hours (at minute {m:02d})',
+    },
 }
 
 
-def _chu(lang: str) -> dict:
-    return _CHU_CRON.get(lang_registry.chuan_hoa(lang) or lang_registry.MAC_DINH,
-                         _CHU_CRON[lang_registry.MAC_DINH])
+def _phrases(lang: str) -> dict:
+    default = lang_registry.MAC_DINH
+    return _PHRASES.get(lang_registry.chuan_hoa(lang) or default, _PHRASES[default])
 
 
-def _ten_thu(d: int, lang: str) -> str:
-    """Tên thứ cho MÃ CRON (0 = chủ nhật). Xem ghi chú về lệch một vòng ở trên."""
-    tuan = lang_registry.get(lang).weekdays
-    if not tuan or len(tuan) != 7:
-        return str(d)
-    return tuan[6 if d == 0 else d - 1]
+def _weekday_name(cron_day: int, lang: str) -> str:
+    """Name of a CRON weekday (0 is Sunday); see the shift warning above."""
+    names = lang_registry.get(lang).weekdays
+    if names and len(names) == 7:
+        return names[(cron_day + 6) % 7]
+    return str(cron_day)
 
 
-def _is_step(vals: Set[int], lo: int, hi: int) -> Optional[int]:
-    """vals có đúng dạng lo, lo+n, lo+2n... phủ hết khoảng? Trả n (bước), None nếu không."""
-    s = sorted(vals)
-    if len(s) < 2 or s[0] != lo:
+def _even_step(values: set, low: int, high: int):
+    """The step n when `values` is exactly low, low+n, low+2n... up to the end of the range;
+    otherwise None."""
+    ordered = sorted(values)
+    if len(ordered) < 2 or ordered[0] != low:
         return None
-    n = s[1] - s[0]
-    if n < 2 or any(b - a != n for a, b in zip(s, s[1:])):
+    gap = ordered[1] - ordered[0]
+    gaps = {after - before for before, after in zip(ordered, ordered[1:])}
+    # A gap of 1 is not a step, and room left for one more value means the series stops early.
+    if gap < 2 or gaps != {gap} or ordered[-1] + gap <= high:
         return None
-    if s[-1] + n <= hi:            # còn chỗ cho một giá trị nữa mà thiếu → không phải bước đều
-        return None
-    return n
+    return gap
 
 
-def _hhmm(h: int, m: int) -> str:
-    return f"{h}:{m:02d}"
+def _joined(numbers) -> str:
+    return ', '.join(str(n) for n in sorted(numbers))
 
 
-def describe_cron(expr: str, lang: str = "") -> str:
-    """Biểu thức cron → câu tiếng Việt ngắn ("7:00 mỗi ngày", "mỗi 30 phút", "9:00 thứ hai
-    hằng tuần"). Dạng lạ/phức tạp thì trả lại chính biểu thức - thà thô còn hơn nói sai giờ.
-    Không bao giờ ném lỗi: đây là chuỗi hiển thị, cron sai đã bị validate_cron bắt từ lúc tạo.
+def _clock_times(hours, minutes) -> str:
+    return ', '.join(f'{h}:{m:02d}' for h in sorted(hours) for m in sorted(minutes))
 
-    Ngôn ngữ chưa có bộ chữ cron thì rơi về tiếng Việt chứ KHÔNG rơi về biểu thức thô: một câu
-    sai ngôn ngữ vẫn đọc được giờ, còn "0 7 * * *" thì không đọc được."""
-    C = _chu(lang)
-    try:
-        ce = CronExpr(expr)
-    except Exception:
-        return str(expr or "").strip()
 
-    # Phạm vi NGÀY: mỗi ngày / các thứ trong tuần / ngày trong tháng.
-    if ce.dom_star and ce.dow_star:
-        scope = C["moi_ngay"]
-    elif ce.dom_star:
-        days = ", ".join(_ten_thu(d, lang) for d in sorted(ce.dows))
-        scope = C["hang_tuan"].format(d=days)
-    elif ce.dow_star:
-        days = ", ".join(str(d) for d in sorted(ce.doms))
-        scope = C["hang_thang"].format(d=days)
+def _day_scope(parsed: CronExpr, words: dict, lang: str):
+    """Which days the cron runs on, in words; None when both day fields are restricted (the
+    either-or rule is too easy to misdescribe)."""
+    if parsed.dom_star:
+        if parsed.dow_star:
+            scope = words['daily']
+        else:
+            day_names = ', '.join(_weekday_name(d, lang) for d in sorted(parsed.dows))
+            scope = words['weekly'].format(d=day_names)
+    elif parsed.dow_star:
+        scope = words['monthly'].format(d=_joined(parsed.doms))
     else:
-        return ce.raw          # vừa giới hạn thứ vừa giới hạn ngày (ngữ nghĩa OR) - đừng diễn giải
-    if len(ce.months) != 12:
-        scope += C["trong_thang"] + ", ".join(str(m) for m in sorted(ce.months))
+        return None
+    if len(parsed.months) < 12:
+        scope += words['in_months'] + _joined(parsed.months)
+    return scope
 
-    # Phạm vi GIỜ/PHÚT.
-    every_min = len(ce.minutes) == 60
-    every_hour = len(ce.hours) == 24
-    if every_min:
-        return C["moi_phut"] if every_hour else C["moi_phut_trong_gio"].format(
-            h=", ".join(str(h) for h in sorted(ce.hours)))
-    min_step = _is_step(ce.minutes, 0, 59)
-    if min_step and every_hour:
-        return C["moi_n_phut"].format(n=min_step)
-    if len(ce.minutes) == 1:
-        mm = next(iter(ce.minutes))
-        if every_hour:
-            return C["phut_moi_gio"].format(m=mm)
-        hour_step = _is_step(ce.hours, 0, 23)
+
+def describe_cron(expr: str, lang: str = '') -> str:
+    """A cron as a short sentence ("7:00 mỗi ngày", "mỗi 30 phút", "9:00 thứ hai hằng tuần").
+    Shapes too odd to phrase come back as the raw expression: better raw than a wrong time.
+    Never raises: this is display text, and validate_cron already rejected bad input.
+
+    A language with no cron phrases falls back to Vietnamese, not to the raw expression: a
+    sentence in the wrong language still tells the time, "0 7 * * *" does not."""
+    words = _phrases(lang)
+    try:
+        parsed = CronExpr(expr)
+    except Exception:
+        return str(expr or '').strip()
+    scope = _day_scope(parsed, words, lang)
+    if scope is None:
+        return parsed.raw
+    all_hours = len(parsed.hours) == 24
+    if len(parsed.minutes) == 60:
+        if all_hours:
+            return words['every_minute']
+        return words['minutes_of_hours'].format(h=_joined(parsed.hours))
+    minute_step = _even_step(parsed.minutes, 0, 59)
+    if all_hours and minute_step:
+        return words['every_n_minutes'].format(n=minute_step)
+    if len(parsed.minutes) == 1:
+        (minute,) = parsed.minutes
+        if all_hours:
+            return words['minute_of_hour'].format(m=minute)
+        hour_step = _even_step(parsed.hours, 0, 23)
         if hour_step:
-            return C["moi_n_gio"].format(n=hour_step, m=mm)
-        times = ", ".join(_hhmm(h, mm) for h in sorted(ce.hours))
-        return f"{times} {scope}"
-    if len(ce.hours) == 1:
-        h = next(iter(ce.hours))
-        times = ", ".join(_hhmm(h, m) for m in sorted(ce.minutes))
-        return f"{times} {scope}"
-    return ce.raw
+            return words['every_n_hours'].format(n=hour_step, m=minute)
+        return f'{_clock_times(parsed.hours, parsed.minutes)} {scope}'
+    if len(parsed.hours) == 1:
+        return f'{_clock_times(parsed.hours, parsed.minutes)} {scope}'
+    return parsed.raw

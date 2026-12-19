@@ -1,25 +1,22 @@
-"""Brain backup on the GitHub account Naota is already signed in to (owner, 20/11/2026).
+"""Link the brain backup to the GitHub account Naota already holds (asked for on 20/11/2026).
 
-The owner: "Naota can sign in to GitHub directly now, but the two-way sync on the Self-learning page is still manual. Once
-GitHub is connected, linking the backup should be easy too." Before this module the backup card wanted a repository URL
-and a fine-grained token made by hand on github.com, even on a machine whose Connections page already showed @login.
+Once the Connections page shows @login, the backup card should not ask for a pasted URL and a
+hand-made token any more. This module gives the card five things:
 
-What it adds:
-  - `effective_token(backup)`: the token the brain sync uses. A backup linked through the GitHub connection
-    (`backup.use_github`) uses that connection's token, so a "Sign in with GitHub" token, which never expires, replaces
-    a fine-grained token that does (a year at most). A backup with only a URL and no token of its own also borrows the
-    connection. A pasted backup token still wins otherwise: whoever set up backup by hand keeps working unchanged.
-  - `repos()`: the PRIVATE repos the connection can push to, newest push first, for the one-tap picker. Public repos
-    are never offered: a brain holds notes, memories and numbers.
-  - `link(full_name)`: point the backup at one of them and switch automatic sync on. The URL comes from GitHub's own
-    `clone_url`, so GitHub Enterprise and the test fake work the same.
-  - `create(name)`: make a new private repo. A classic token with `repo` can; a "Sign in with GitHub" token cannot,
-    because the Naota app does not ask for the Administration permission, so GitHub answers 403. Then the answer
-    carries `manual` with a github.com/new link already filled in (name, private) and, for an app sign-in, the page
-    that lets Naota see the new repo, so the person still never makes a token.
-  - `unlink()`: stop syncing. The repo on GitHub is never touched.
+- `effective_token(section)` / `token_source(section)`: which token a sync really runs on. A backup
+  marked `use_github`, or one with a URL but no token of its own, borrows the connection's token
+  (an app sign-in token never expires). A token pasted by hand keeps priority otherwise, so a manual
+  setup goes on working as before.
+- `repos()`: private repos the connection may push to, in GitHub's order (latest push first).
+  Public repos are left out on purpose: a brain carries notes, memories and figures.
+- `link(full_name)`: save that repo as the backup target and turn automatic sync on. The address
+  is taken from GitHub's `clone_url`, which keeps Enterprise hosts and the test fake working.
+- `create(name)`: open a new private repo. An app sign-in lacks the Administration permission and
+  gets 403, so the reply then carries `manual`: a prefilled github.com/new link plus, for app
+  sign-ins, the page that grants Naota access. Nobody has to make a token by hand.
+- `unlink()`: stop syncing without touching anything on GitHub.
 
-Stdlib plus github_api (httpx). No FastAPI, no main import: testable in isolation.
+Only the standard library and github_api; it never imports main or FastAPI, so tests load it alone.
 """
 
 from __future__ import annotations
@@ -32,227 +29,241 @@ import localefmt
 from github_api import GitHub, GitHubError
 
 DEFAULT_NAME = 'naota-brain-backup'
-_NAME_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
+_REPO_DESCRIPTION = 'Naota brain backup'
+_VALID_REPO_NAME = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
 
 
 class BackupLinkError(Exception):
-    """A failure worth showing as is (already localized, never carries a token)."""
+    """Message safe to show the person as it is: already translated, never holds a token."""
 
 
-def _c(vi: str, en: str) -> str:
-    return localefmt.chu(vi, en)
+def _say(vietnamese: str, english: str) -> str:
+    return localefmt.chu(vietnamese, english)
 
 
-def _cfg():
-    import config as cfgmod
+def _settings_module():
+    # Imported late: config pulls in a lot and the test sets NAOTA_STATE_DIR first.
+    import config
 
-    return cfgmod
-
-
-def _gh():
-    import github_repos
-
-    return github_repos
+    return config
 
 
-def _backup() -> Dict[str, Any]:
-    return dict(_cfg().read_settings().get('backup') or {})
+def _connection():
+    # The GitHub connection module, loaded on first use like config.
+    import github_repos as connection
+
+    return connection
 
 
-def effective_token(b: Dict[str, Any]) -> str:
-    """Token of the brain sync for this `backup` section, "" when there is none."""
-    b = b or {}
-    own = str(b.get('token') or '').strip()
-    if own and not b.get('use_github'):
-        return own
+def _pasted_token(section: Dict[str, Any]) -> str:
+    return str(section.get('token') or '').strip()
+
+
+def _connection_token() -> str:
     try:
-        gh = _gh().token()
+        return _connection().token() or ''
     except Exception:
-        gh = ''
-    return gh or own
+        return ''
 
 
-def token_source(b: Dict[str, Any]) -> str:
-    """ "github" when the sync rides on the GitHub connection, "token" for a pasted backup token, "" for none."""
-    b = b or {}
-    own = str(b.get('token') or '').strip()
-    if own and not b.get('use_github'):
+def _pasted_wins(section: Dict[str, Any]) -> bool:
+    return bool(_pasted_token(section)) and not section.get('use_github')
+
+
+def effective_token(section: Dict[str, Any]) -> str:
+    """The token a sync of this `backup` section would use; empty when nothing is available."""
+    section = section or {}
+    if _pasted_wins(section):
+        return _pasted_token(section)
+    return _connection_token() or _pasted_token(section)
+
+
+def token_source(section: Dict[str, Any]) -> str:
+    """Name the origin of that token: "github", "token" (pasted) or "" when there is none."""
+    section = section or {}
+    if _pasted_wins(section):
         return 'token'
+    if _connection_token():
+        return 'github'
+    return 'token' if _pasted_token(section) else ''
+
+
+def ready(section: Dict[str, Any]) -> bool:
+    """True when a sync can start: the section names a repo and some token exists."""
+    section = section or {}
+    has_repo = bool(str(section.get('repo_url') or '').strip())
+    return has_repo and bool(effective_token(section))
+
+
+def _api() -> GitHub:
+    connection = _connection()
     try:
-        if _gh().token():
-            return 'github'
-    except Exception:
-        pass
-    return 'token' if own else ''
+        return connection.client()
+    except connection.RepoError as exc:
+        raise BackupLinkError(str(exc))
 
 
-def ready(b: Dict[str, Any]) -> bool:
-    """Enough to run a sync: a repository and a token from somewhere."""
-    b = b or {}
-    return bool(str(b.get('repo_url') or '').strip() and effective_token(b))
+def _writable(repo: Dict[str, Any]) -> bool:
+    # GitHub omits `permissions` for some tokens; treat a missing entry as writable.
+    return bool((repo.get('permissions') or {}).get('push', True))
 
 
-def _client() -> GitHub:
-    gh = _gh()
-    try:
-        return gh.client()
-    except gh.RepoError as e:
-        raise BackupLinkError(str(e))
-
-
-def _row(r: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        'full_name': str(r.get('full_name') or ''),
-        'private': bool(r.get('private')),
-        'pushed_at': r.get('pushed_at') or '',
-        'default_branch': r.get('default_branch') or '',
-        'description': (r.get('description') or '')[:140],
-        'can_push': bool((r.get('permissions') or {}).get('push', True)),
-    }
+def _picker_entry(repo: Dict[str, Any]) -> Dict[str, Any]:
+    return dict(
+        full_name=str(repo.get('full_name') or ''),
+        private=bool(repo.get('private')),
+        pushed_at=repo.get('pushed_at') or '',
+        default_branch=repo.get('default_branch') or '',
+        description=(repo.get('description') or '')[:140],
+        can_push=_writable(repo),
+    )
 
 
 def repos() -> List[Dict[str, Any]]:
-    """Private repos the connection can push to, in GitHub's order (last push first)."""
+    """Private, writable repos of the connected account, kept in the order GitHub sends them."""
     try:
-        items = _client().repos()
-    except GitHubError as e:
+        listing = _api().repos()
+    except GitHubError as exc:
         raise BackupLinkError(
-            _c(f'Không lấy được danh sách repository: {e}', f'Could not list repositories: {e}')
+            _say(
+                f'Không lấy được danh sách repository: {exc}', f'Could not list repositories: {exc}'
+            )
         )
-    out = [_row(r) for r in items if isinstance(r, dict) and r.get('private')]
-    return [r for r in out if r['full_name'] and r['can_push']]
+    picked = []
+    for repo in listing:
+        if not isinstance(repo, dict) or not repo.get('private'):
+            continue
+        entry = _picker_entry(repo)
+        if entry['full_name'] and entry['can_push']:
+            picked.append(entry)
+    return picked
 
 
-def _clone_url(r: Dict[str, Any]) -> str:
-    url = str(r.get('clone_url') or '').strip()
-    if url:
-        return url[:-4] if url.startswith('https://') and url.endswith('.git') else url
-    return 'https://github.com/' + str(r.get('full_name') or '')
+def _remote_url(repo: Dict[str, Any]) -> str:
+    clone = str(repo.get('clone_url') or '').strip()
+    if not clone:
+        return 'https://github.com/' + str(repo.get('full_name') or '')
+    if clone.startswith('https://') and clone.endswith('.git'):
+        return clone[: -len('.git')]
+    return clone
 
 
-def _save_link(r: Dict[str, Any]) -> Dict[str, Any]:
-    branch = str(r.get('default_branch') or '').strip() or 'main'
-    _cfg().update_settings(
-        {
-            'backup': {
-                'repo_url': _clone_url(r),
-                'use_github': True,
-                'enabled': True,
-                'branch': branch,
-            }
-        }
-    )
-    return {'full_name': str(r.get('full_name') or ''), 'repo_url': _clone_url(r), 'branch': branch}
+def _store_link(repo: Dict[str, Any]) -> Dict[str, Any]:
+    url = _remote_url(repo)
+    branch = str(repo.get('default_branch') or '').strip() or 'main'
+    section = dict(repo_url=url, use_github=True, enabled=True, branch=branch)
+    _settings_module().update_settings({'backup': section})
+    return dict(full_name=str(repo.get('full_name') or ''), repo_url=url, branch=branch)
 
 
 def link(full_name: str) -> Dict[str, Any]:
-    """Point the backup at a private repo of the connected account and switch automatic sync on."""
-    fn = str(full_name or '').strip().strip('/')
-    if fn.count('/') != 1:
-        raise BackupLinkError(_c('Tên repository không hợp lệ.', 'Invalid repository name.'))
+    """Make `owner/name` (a private repo the account can write to) the backup and turn auto sync on."""
+    wanted = str(full_name or '').strip().strip('/')
+    if wanted.count('/') != 1:
+        raise BackupLinkError(_say('Tên repository không hợp lệ.', 'Invalid repository name.'))
     try:
-        r = _client().repo(fn)
-    except GitHubError as e:
-        if e.status == 404:
+        repo = _api().repo(wanted)
+    except GitHubError as exc:
+        if exc.status != 404:
             raise BackupLinkError(
-                _c(
-                    f'Naota không thấy repository {fn}. Kiểm tra tên, hoặc cho Naota quyền vào repo đó.',
-                    f'Naota cannot see the repository {fn}. Check the name, or give Naota access to it.',
-                )
+                _say(f'Không đọc được repository: {exc}', f'Could not read the repository: {exc}')
             )
         raise BackupLinkError(
-            _c(f'Không đọc được repository: {e}', f'Could not read the repository: {e}')
+            _say(
+                f'Naota không thấy repository {wanted}. Kiểm tra tên, hoặc cho Naota quyền vào repo đó.',
+                f'Naota cannot see the repository {wanted}. Check the name, or give Naota access to it.',
+            )
         )
-    if not r.get('private'):
+    if not repo.get('private'):
         raise BackupLinkError(
-            _c(
+            _say(
                 'Repository này đang công khai. Brain có ghi chú và số liệu riêng, chỉ dùng repository riêng tư.',
                 'This repository is public. A brain holds private notes and numbers: use a private repository.',
             )
         )
-    if not bool((r.get('permissions') or {}).get('push', True)):
+    if not _writable(repo):
         raise BackupLinkError(
-            _c(
+            _say(
                 'Tài khoản này không có quyền ghi vào repository đó.',
                 'This account cannot write to that repository.',
             )
         )
-    return _save_link(r)
+    return _store_link(repo)
 
 
 def manual_steps(name: str = DEFAULT_NAME) -> Dict[str, Any]:
-    """Where to make the repo by hand when the token may not create one: github.com/new already filled in."""
-    gh = _gh()
-    conn = gh.status()
-    web = 'https://github.com'
-    new_url = (
-        f"{web}/new?name={quote(name)}&visibility=private"
-        f"&description={quote('Naota brain backup')}"
+    """Hand-made fallback: a github.com/new form already filled in, plus the access page for app sign-ins."""
+    status = _connection().status()
+    query = '&'.join(
+        (f'name={quote(name)}', 'visibility=private', 'description=' + quote(_REPO_DESCRIPTION))
     )
-    return {
-        'manual': True,
-        'new_url': new_url,
-        'name': name,
-        'install_url': conn.get('install_url') if conn.get('source') == 'app' else '',
-    }
+    from_app = status.get('source') == 'app'
+    return dict(
+        manual=True,
+        new_url='https://github.com/new?' + query,
+        name=name,
+        install_url=status.get('install_url') if from_app else '',
+    )
+
+
+def _name_taken(name: str) -> Dict[str, Any]:
+    # 422 means the account already owns that name, usually the repo another machine created.
+    # Link it when it qualifies; otherwise explain instead of guessing.
+    login = str(_connection().status().get('login') or '')
+    if not login:
+        raise BackupLinkError(
+            _say(
+                f'Tài khoản đã có repository tên {name}. Chọn nó trong danh sách.',
+                f'The account already has a repository named {name}. Pick it from the list.',
+            )
+        )
+    try:
+        linked = link(f'{login}/{name}')
+    except BackupLinkError as why:
+        raise BackupLinkError(
+            _say(
+                f'Tài khoản đã có repository tên {name}. {why}',
+                f'The account already has a repository named {name}. {why}',
+            )
+        )
+    linked['existing'] = True
+    return linked
 
 
 def create(name: str = DEFAULT_NAME) -> Dict[str, Any]:
-    """Make a private repo and link it. Returns the link, or `manual` steps when GitHub refuses to create one."""
-    name = str(name or '').strip() or DEFAULT_NAME
-    if not _NAME_RE.match(name) or name in ('.', '..'):
+    """Open a private repo and link it; answer with `manual` steps when GitHub will not create it."""
+    repo_name = str(name or '').strip() or DEFAULT_NAME
+    if repo_name in ('.', '..') or not _VALID_REPO_NAME.match(repo_name):
         raise BackupLinkError(
-            _c(
+            _say(
                 'Tên repository chỉ gồm chữ, số, dấu chấm, gạch nối và gạch dưới.',
                 'A repository name can only hold letters, digits, dots, hyphens and underscores.',
             )
         )
-    cl = _client()
+    api = _api()
+    body = dict(name=repo_name, private=True, auto_init=False, description=_REPO_DESCRIPTION)
     try:
-        r = cl.post(
-            '/user/repos',
-            json={
-                'name': name,
-                'private': True,
-                'auto_init': False,
-                'description': 'Naota brain backup',
-            },
-        )
-    except GitHubError as e:
-        if e.status == 422:
-            # The name is taken on this account: most often the repo made on another machine. Link it when it is a
-            # private repo this connection can push to; otherwise say so instead of guessing.
-            login = str(_gh().status().get('login') or '')
-            if login:
-                try:
-                    return {**link(f'{login}/{name}'), 'existing': True}
-                except BackupLinkError as le:
-                    raise BackupLinkError(
-                        _c(
-                            f'Tài khoản đã có repository tên {name}. {le}',
-                            f'The account already has a repository named {name}. {le}',
-                        )
-                    )
-            raise BackupLinkError(
-                _c(
-                    f'Tài khoản đã có repository tên {name}. Chọn nó trong danh sách.',
-                    f'The account already has a repository named {name}. Pick it from the list.',
-                )
-            )
-        if e.status in (401, 403, 404):
-            return manual_steps(name)
+        made = api.post('/user/repos', json=body)
+    except GitHubError as exc:
+        if exc.status == 422:
+            return _name_taken(repo_name)
+        if exc.status in (401, 403, 404):
+            return manual_steps(repo_name)
         raise BackupLinkError(
-            _c(
-                f'GitHub không tạo được repository: {e}',
-                f'GitHub could not create the repository: {e}',
+            _say(
+                f'GitHub không tạo được repository: {exc}',
+                f'GitHub could not create the repository: {exc}',
             )
         )
-    if not isinstance(r, dict) or not r.get('full_name'):
-        return manual_steps(name)
-    return {**_save_link(r), 'created': True}
+    if isinstance(made, dict) and made.get('full_name'):
+        linked = _store_link(made)
+        linked['created'] = True
+        return linked
+    return manual_steps(repo_name)
 
 
 def unlink() -> Dict[str, Any]:
-    """Stop syncing: forget the repository and switch automatic sync off. GitHub and the pasted token are untouched."""
-    _cfg().update_settings({'backup': {'repo_url': '', 'use_github': False, 'enabled': False}})
-    return {'unlinked': True}
+    """Forget the repo and switch auto sync off; the repo on GitHub and any pasted token stay as they are."""
+    off = dict(repo_url='', use_github=False, enabled=False)
+    _settings_module().update_settings({'backup': off})
+    return dict(unlinked=True)

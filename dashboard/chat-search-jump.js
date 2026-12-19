@@ -1,97 +1,130 @@
-/* chat-search-jump.js - a chat-history search result opens the chat at the message that matched.
+// chat-search-jump.js: bấm một kết quả tìm trong lịch sử chat thì mở chat ngay tại tin khớp.
+//
+// Trước đây bấm kết quả là mở chat ở tin mới nhất; chat dài thì tin khớp nằm tít phía trên, chủ
+// phải tự cuộn đi tìm. /sessions/search vốn đã trả cho mỗi kết quả thời điểm của tin khớp (`ts`,
+// giây epoch) và một đoạn trích có chữ khớp kẹp giữa >>> và <<<. Nên ở đây:
+//   - mở chat theo cách thường (window.NaotaSessions.open, trang Lập trình có bọc lại), rồi tắt việc
+//     ghim xuống đáy của lần mở đó (NaotaSessions.hold), kẻo một khung hình đến muộn kéo về đáy;
+//   - nạp thêm các trang cũ hơn (NaotaSessions.older) tới khi thấy thời điểm của kết quả: app.js
+//     đóng dấu data-ts lên mỗi tin đã lưu mà nó vẽ;
+//   - chọn tin đã vẽ đúng thời điểm đó, không có thì tin gần nhất trước nó (kết quả rơi vào một
+//     bước công cụ, thứ chat không vẽ, sẽ dừng ở tin ngay trước);
+//   - tô chữ khớp trong tin như khi bấm vào một trích dẫn (quote-jump.js); không thấy chữ (tìm có
+//     thể khớp một từ dài hơn, hoặc đoạn trích không có dấu) thì cuộn tới tin và cho nó nháy.
+// Nạp khi cần (nhóm lười "chatjump" trong index.html): danh sách lịch sử (sessions-ui.js) gọi qua
+// NaotaNapCham.goi. Mọi danh sách lịch sử đều dùng: trang Chat, lịch sử trợ lý ở trang Đối tác và
+// trang Lập trình. Phần thuần (termOf, pick) có test node: tests/js/test_chat_search_jump.js.
+(() => {
+	'use strict';
 
-   Before, a click on a result opened the chat at its newest message: in a long chat the match sat pages up and the
-   owner had to scroll and hunt for it. /sessions/search already returns, per hit, the matched message's time (`ts`,
-   epoch seconds) and a snippet with the matched words between >>> and <<<. So:
+	// Số trang cũ nạp thêm tối đa khi đi tìm kết quả (mỗi trang 30 tin).
+	const MAX_PAGES = 40;
+	// Dấu thời gian có thể đã làm tròn tới mili giây (chat vẽ lại từ bản lưu trong trình duyệt).
+	const ROUNDING = 0.0005;
+	const SAME_INSTANT = 1e-6;
+	const NOT_TEXT =
+		'button, script, style, svg, input, textarea, select, .code-head, [aria-hidden="true"]';
+	const FLASH_CLASS = 'quote-flash';
+	const FLASH_FOR_MS = 2600;
+	const MARKED = />>>([\s\S]*?)<<</;
 
-     - open the chat the usual way (window.NaotaSessions.open, which the Coding page wraps), then stop that open's pin
-       to the bottom (NaotaSessions.hold), or a late animation frame pulls the view back down after the jump;
-     - load older pages (NaotaSessions.older) until the hit's time is drawn: app.js stamps each stored message it draws
-       with data-ts;
-     - pick the drawn message at that time, else the nearest one before it (a hit on a tool step, which the chat does
-       not draw, lands on the message before it);
-     - mark the matched word in it the way a tapped quote marks its source (quote-jump.js); when the word is not found
-       there (the search can match a longer word, or the snippet has no marks), scroll to the message and flash it.
+	// Chữ cần tô: cụm đầu tiên máy chủ đánh dấu trong đoạn trích, không có thì chữ gõ trong ô tìm.
+	const termOf = (snippet, query) => {
+		const marked = MARKED.exec(String(snippet || ''));
+		const fromSnippet = marked ? marked[1].trim() : '';
+		return (fromSnippet || String(query || '')).trim();
+	};
 
-   Loaded on demand (lazy group "chatjump" in index.html): the history list (sessions-ui.js) calls in through
-   NaotaNapCham.goi. Used by every history list: the Chat page, an assistant's history on the Partners page and the
-   Coding page. The pure parts (termOf, pick) are tested with node: tests/js/test_chat_search_jump.js. */
-(function () {
-  "use strict";
+	// Vị trí tin sẽ dừng trong `times` (dấu thời gian các tin, cũ trước): tin đúng thời điểm đó (hai
+	// tin lưu cùng mili giây vẫn phân biệt được), không có thì tin cuối cùng trước nó, nếu kết quả cũ
+	// hơn mọi tin đã vẽ thì tin đầu tiên. Danh sách rỗng trả -1.
+	const pick = (times, want) => {
+		if (times.length === 0) return -1;
+		const stamps = Array.from(times, Number);
+		const exact = stamps.findIndex((stamp) => Math.abs(stamp - want) < SAME_INSTANT);
+		if (exact >= 0) return exact;
+		const latest = want + ROUNDING;
+		return stamps.reduce((landing, stamp, index) => (stamp <= latest ? index : landing), 0);
+	};
 
-  var MAX_PAGES = 40;   // older pages loaded at most while looking for the hit (30 messages each)
-  var EPS = 0.0005;     // a stamped time can be rounded to the millisecond (a chat redrawn from this browser's copy)
-  var SKIP = 'button, script, style, svg, input, textarea, select, .code-head, [aria-hidden="true"]';
-  var FLASH_MS = 2600;
+	function flash(node) {
+		try {
+			node.scrollIntoView({ block: 'center' });
+		} catch (_detached) {
+			// tin đã bị gỡ khỏi trang
+		}
+		node.classList.remove(FLASH_CLASS);
+		// Đọc offsetWidth để hiệu ứng chạy lại khi cùng một tin được nháy hai lần liền.
+		void node.offsetWidth;
+		node.classList.add(FLASH_CLASS);
+		setTimeout(() => node.classList.remove(FLASH_CLASS), FLASH_FOR_MS);
+	}
 
-  // The words to mark: the first ones the server marked in the snippet, else what was typed in the search box.
-  function termOf(snippet, query) {
-    var m = />>>([\s\S]*?)<<</.exec(String(snippet || ""));
-    return ((m && m[1].trim()) || String(query || "")).trim();
-  }
+	const stampOf = (node) => Number(node.dataset.ts);
 
-  // Index of the message to land on in `times` (stamped times, oldest first): the one at exactly that time (two
-  // messages saved in the same millisecond are told apart), else the last one before it, else the first one (the hit
-  // is older than everything drawn). -1 for an empty list.
-  function pick(times, want) {
-    if (!times.length) return -1;
-    var at = 0;
-    for (var i = 0; i < times.length; i++) {
-      if (Math.abs(Number(times[i]) - want) < 1e-6) return i;
-      if (Number(times[i]) <= want + EPS) at = i;
-    }
-    return at;
-  }
+	// Nạp ngược từng trang cũ tới khi tin cũ nhất đã vẽ không mới hơn `want`, hoặc hết trang.
+	async function loadBackTo(sessions, id, want, drawn) {
+		for (let page = 0; page < MAX_PAGES && sessions.older; page += 1) {
+			const shown = drawn();
+			if (shown.length && stampOf(shown[0]) <= want + ROUNDING) return;
+			const more = await sessions.older();
+			if (!more || sessions.current() !== id) return;
+		}
+	}
 
-  function flash(el) {
-    try { el.scrollIntoView({ block: "center" }); } catch (e) { /* detached */ }
-    el.classList.remove("quote-flash");
-    void el.offsetWidth;   // restart the animation when the same message is flashed twice in a row
-    el.classList.add("quote-flash");
-    setTimeout(function () { el.classList.remove("quote-flash"); }, FLASH_MS);
-  }
+	// Thử để quote-jump tô chữ trong tin dừng hoặc hai tin gần nó nhất về thời gian. Chỉ giao cho
+	// quote-jump khi chắc chữ có ở đó, vì lời báo "không tìm thấy" của nó sẽ sai trong trường hợp này.
+	async function markTerm(jumper, term, target, messages, want, area, sessions) {
+		const byDistance = (a, b) => Math.abs(stampOf(a) - want) - Math.abs(stampOf(b) - want);
+		const neighbours = messages.filter((node) => node !== target).sort(byDistance);
+		const candidates = [target, ...neighbours.slice(0, 2)];
+		const rootsOf = (node) => [node.querySelector('.bubble') || node];
+		let located = null;
+		try {
+			located = jumper.locate(candidates, jumper.fold(jumper.visible(term)), rootsOf, NOT_TEXT);
+		} catch (_err) {
+			located = null;
+		}
+		if (!located) return false;
+		return jumper.go({
+			quote: term,
+			candidates: () => candidates,
+			roots: rootsOf,
+			scroller: area,
+			beforeScroll: () => sessions.hold && sessions.hold(),
+			flashClass: FLASH_CLASS,
+		});
+	}
 
-  // Opens chat `id` at the search hit `hit` ({ts, snippet}); `query` is what was typed. Resolves true once it landed.
-  async function openAt(id, hit, query) {
-    var S = window.NaotaSessions;
-    if (!S) return false;
-    await S.open(id);
-    var want = Number(hit && hit.ts) || 0;
-    var area = document.getElementById("chatArea");
-    if (!want || !area || S.current() !== id) return false;
-    if (S.hold) S.hold();
-    var drawn = function () { return Array.prototype.slice.call(area.querySelectorAll(".msg[data-ts]")); };
-    for (var i = 0; i < MAX_PAGES && S.older; i++) {
-      var list = drawn();
-      if (list.length && Number(list[0].dataset.ts) <= want + EPS) break;
-      if (!(await S.older()) || S.current() !== id) break;
-    }
-    if (S.current() !== id) return false;   // the owner opened another chat meanwhile
-    var msgs = drawn();
-    var at = pick(msgs.map(function (el) { return el.dataset.ts; }), want);
-    if (at < 0) return false;
-    var target = msgs[at];
-    var J = window.NaotaQuoteJump, term = termOf(hit && hit.snippet, query);
-    if (J && term) {
-      // The landing message first, then its nearest neighbours in time (the match may be in the one next to it).
-      var near = msgs.filter(function (el) { return el !== target; }).sort(function (a, b) {
-        return Math.abs(Number(a.dataset.ts) - want) - Math.abs(Number(b.dataset.ts) - want);
-      });
-      var cands = [target].concat(near.slice(0, 2));
-      var rootsOf = function (el) { return [el.querySelector(".bubble") || el]; };
-      var found = null;
-      try { found = J.locate(cands, J.fold(J.visible(term)), rootsOf, SKIP); } catch (e) { found = null; }
-      // Hand over to quote-jump only when the words are there: its "not found" note would be wrong here.
-      if (found && await J.go({ quote: term, candidates: function () { return cands; }, roots: rootsOf, scroller: area,
-                                beforeScroll: function () { if (S.hold) S.hold(); }, flashClass: "quote-flash" })) {
-        return true;
-      }
-    }
-    flash(target);
-    return true;
-  }
+	// Mở chat `id` tại kết quả `hit` ({ts, snippet}); `query` là chữ đã gõ. Trả true khi đã tới nơi.
+	const openAt = async (id, hit, query) => {
+		const sessions = window.NaotaSessions;
+		if (!sessions) return false;
+		await sessions.open(id);
+		const want = Number(hit && hit.ts) || 0;
+		const area = document.getElementById('chatArea');
+		if (!want || !area || sessions.current() !== id) return false;
+		if (sessions.hold) sessions.hold();
+		const drawn = () => Array.from(area.querySelectorAll('.msg[data-ts]'));
+		await loadBackTo(sessions, id, want, drawn);
+		// Trong lúc chờ, chủ có thể đã mở chat khác.
+		if (sessions.current() !== id) return false;
+		const messages = drawn();
+		const landing = pick(
+			messages.map((node) => node.dataset.ts),
+			want,
+		);
+		if (landing < 0) return false;
+		const target = messages[landing];
+		const jumper = window.NaotaQuoteJump;
+		const term = termOf(hit && hit.snippet, query);
+		const marked =
+			jumper && term && (await markTerm(jumper, term, target, messages, want, area, sessions));
+		if (!marked) flash(target);
+		return true;
+	};
 
-  var API = { termOf: termOf, pick: pick, openAt: openAt, MAX_PAGES: MAX_PAGES };
-  if (typeof window !== "undefined") window.NaotaChatJump = API;
-  if (typeof module !== "undefined" && module.exports) module.exports = API;
+	const api = { termOf, pick, openAt, MAX_PAGES };
+	if (typeof window !== 'undefined') window.NaotaChatJump = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

@@ -106,7 +106,7 @@ check(
 );
 check(
   'a notice for a team chat loads teams.js and opens it, instead of falling back to the main chat',
-  /window\.NaotaNapCham\.goi\(\["congviec", "teams"\]/.test(read('dashboard/notifications.js')),
+  /window\.NaotaNapCham\.goi\(\['congviec', 'teams'\]/.test(read('dashboard/notifications.js')),
 );
 const ws = read('dashboard/workspace.js');
 check(

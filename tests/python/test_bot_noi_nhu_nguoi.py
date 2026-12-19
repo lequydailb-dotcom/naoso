@@ -342,12 +342,14 @@ async def t_khong_goi_ten_thi_im():
 def t_precheck_hop_dong():
     # Cổng precheck nằm ở `bot_gateway._dispatch` (dùng chung Telegram + Zalo).
     src = (Path(SERVER) / 'bot_gateway.py').read_text(encoding='utf-8')
-    # So trên DÒNG MÃ thật, không so cả file: chuỗi "if chan:" còn nằm trong chú thích kể lại
-    # con bọ, và một test bắt cả chú thích thì cấm luôn việc ghi lại vì sao đã sửa.
+    # So trên DÒNG MÃ thật, không so cả file: chú thích kể lại con bọ "so truthy" vẫn được
+    # phép, một test bắt cả chú thích thì cấm luôn việc ghi lại vì sao đã sửa.
     dong_ma = [d.strip() for d in src.split('\n') if not d.strip().startswith('#')]
     check(
         'cổng precheck so với None, không so truthy (dict rỗng vẫn phải chặn)',
-        'if chan is not None:' in dong_ma and 'if chan:' not in dong_ma,
+        'if verdict is None:' in dong_ma
+        and 'if verdict:' not in dong_ma
+        and 'if not verdict:' not in dong_ma,
     )
     cb = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
     check(

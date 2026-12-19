@@ -588,10 +588,11 @@ def test_main_source_keeps_no_refusal_or_reroute():
     src = (SERVER / 'main.py').read_text(encoding='utf-8')
     assert 'BOT_UNSAFE_CLI' not in src and '"unsupported"' not in src
     body = src[src.index('async def _bot_tra_loi_co_tool(') : src.index('def _agent_turn_pick(')]
-    assert 'cli_khong_tool = prov == "grok-cli"' in body, 'Antigravity bots get their hub tools'
-    disp = src[src.index('elif _muc in chatbot_store.MUC_CO_TOOL:') :]
-    disp = disp[: disp.index('# ===== Hệ Tiết kiệm')]
-    assert disp.count('with _bot_turn_scope(brain, chat_id):') == 2
+    assert 'toolless_cli = prov == "grok-cli"' in body, 'Antigravity bots get their hub tools'
+    disp = src[src.index('bot_level = str(bot.get("muc_quyen")') :]
+    disp = disp[: disp.index('# ---- Token saving outside the dashboard ----')]
+    scoped = disp[disp.index('with _bot_turn_scope(brain, chat_id):') :]
+    assert 'return await _bot_tra_loi_co_tool(' in scoped and 'return await _bot_tra_loi(' in scoped
 
 
 # ---------------------------------------------------------------- the one-shot path's empty turn (owner chats)

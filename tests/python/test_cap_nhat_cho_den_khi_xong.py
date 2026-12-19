@@ -98,13 +98,15 @@ for ten, body in (('trang Cài đặt', SETTINGS), ('trang Tổng quan', OVERVIE
         body.count('window.__naotaUpdating = false'),
     )
 
-i = FRESH.index('function kiemPhienBan')
-seg = FRESH[i : FRESH.index('setInterval(kiemPhienBan', i)]
+i = FRESH.index('function pollVersion')
+seg = FRESH[i : FRESH.index('setInterval(pollVersion', i)]
 check(
     'freshness.js: đang chờ cập nhật thì tải lại luôn, không hỏi',
-    'if (window.__naotaUpdating) { choSanRoiTaiLai(); return; }' in seg
-    and 'location.reload(); return; }' in FRESH[FRESH.index('function choSanRoiTaiLai') :]
-    and seg.index('__naotaUpdating') < seg.index('baoCoBanMoi('),
+    'if (window.__naotaUpdating) reloadWhenServerReady();' in seg
+    and 'const reloadPage = () => location.reload();' in FRESH
+    and 'if (goodRounds >= 2 || giveUp) reloadPage();'
+    in FRESH[FRESH.index('function reloadWhenServerReady') :]
+    and seg.index('__naotaUpdating') < seg.index('offerNewVersion('),
 )
 
 for lang, d in (('vi', VI), ('en', EN)):

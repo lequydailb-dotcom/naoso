@@ -74,11 +74,11 @@ check(
 );
 check(
   'the Connect button opens the same dialog as the Connections page',
-  /NaotaGithubRepos\.connect\(\)/.test(js) && /connect: connect/.test(ghJs),
+  /NaotaGithubRepos\.connect\(\)/.test(js) && /connect: connectFromElsewhere/.test(ghJs),
 );
 check(
   'a sign-in anywhere tells the backup box',
-  (ghJs.match(/announceConnected\(\)/g) || []).length >= 3 &&
+  (ghJs.match(/tellConnected\(\);/g) || []).length >= 3 &&
     /naota:github-connected/.test(consoleJs),
 );
 check(

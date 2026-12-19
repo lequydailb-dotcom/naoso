@@ -1,305 +1,353 @@
-/* Người gác cổng bản cũ: phát hiện trình duyệt đang chạy code KHÔNG khớp với máy chủ.
- *
- * VÌ SAO CÓ FILE NÀY
- * Người dùng báo "up file vẫn không chọn được nhiều file" sau khi bản vá đã lên main và đã
- * cập nhật máy chủ. Hoá ra trình duyệt chạy sessions-ui.js CŨ, trong khi dòng chữ ngay
- * cạnh cái ô đó lại là chữ MỚI - vì hai thứ đi hai đường khác nhau tới trình duyệt:
- *   - từ điển i18n: tải kèm `cache: no-cache`, luôn hỏi lại máy chủ  -> LUÔN mới
- *   - file .js/.css: mang `?v=<phiên bản>` + đóng dấu cache 1 năm immutable -> đứng yên
- *     vĩnh viễn nếu có tầng cache nào bỏ qua phần `?v=`
- * Kết quả là một sự cố CÂM: bản vá "không ăn", người dùng tưởng code sai, người sửa không
- * tài nào tái hiện. Chú thích trong main.root() cho thấy repo đã vấp đúng chuyện này một
- * lần trước đó (console.js đứng yên suốt hàng chục bản mà không ai biết).
- *
- * VÌ SAO KHÔNG CHỈ SO SỐ PHIÊN BẢN
- * Ở đúng ca trên, số phiên bản KHỚP mà nội dung thì cũ. Nên file này so chính NỘI DUNG:
- * server nhúng vào trang crc32 của từng file .js/.css, ở đây tải lại đúng URL ấy (lấy từ
- * cache, không tốn mạng) rồi băm và đối chiếu. Lệch nghĩa là thứ đang chạy không phải thứ
- * máy chủ có.
- *
- * ĐIỂM TỰA: index.html được trả kèm `no-store` nên nó LUÔN mới, kể cả khi mọi file JS
- * quanh nó đã cũ. Khối <script id="naota-fresh"> nằm trong đó vì vậy luôn nói thật.
- * Chính file này cũng nạp KHÔNG kèm `?v=` và được đóng dấu `no-cache` (xem middleware
- * _static_cache_headers) - người gác cổng mà cũ theo thì nó gác cái gì.
- */
+// Stale-copy guard: notices when this browser runs code that no longer matches the server.
+//
+// Why it exists: an owner once reported that a fix "did nothing" although it was merged and
+// the server updated. The browser was still running an old sessions-ui.js while the label
+// next to it was already new, because the two travel differently. Translations are fetched
+// with `cache: no-cache` and are always current; .js/.css files carry `?v=` and a one-year
+// immutable header, so any cache layer that ignores the query keeps them forever. The result
+// is a silent failure nobody can reproduce.
+//
+// Why the version number is not enough: in that very case the version matched and the
+// content did not. So the page embeds the crc32 of every asset, and this file fetches each
+// asset again exactly as the page did (served from cache, no network), hashes it and
+// compares.
+//
+// What it trusts: index.html is sent with `no-store`, so the <script id="naota-fresh"> block
+// inside it is always current. This file itself is loaded without `?v=` and marked
+// `no-cache` (see the static cache middleware), otherwise the guard could go stale too.
 (function () {
-  "use strict";
+	'use strict';
 
-  var CHU_KY_MS = 5 * 60 * 1000;     // nhịp hỏi lại máy chủ xem đã có bản mới chưa
-  var KHOA_DA_TAI = "naota-fresh-reloaded";   // chống vòng lặp tải lại vô tận
-  // vân tay của bộ file đã đo là KHỚP trên máy này. Bộ file không đổi thì lần mở sau khỏi đo lại: đo là tải lại
-  // từ cache và băm từng file (hơn trăm file, gần 4 MB) ngay sau lúc mở trang, việc nặng nhất của một chiếc điện thoại
-  // vào đúng lúc nó đang bận dựng giao diện. Lệch chỉ xảy ra khi bộ file vừa đổi (bản cập nhật), và lúc đó vân tay đổi
-  // theo nên vẫn đo như cũ.
-  var KHOA_DA_DO = "naota-fresh-checked";
+	const POLL_MS = 5 * 60 * 1000;
+	const FIRST_CHECK_DELAY_MS = 1200;
+	const EARLY_CHECK_DELAY_MS = 2500;
+	const EARLY_RETRY_MS = 5000;
+	const EARLY_MAX_TRIES = 24;
+	const READY_GIVE_UP_MS = 90000;
+	const YOUNG_PAGE_MS = 120000;
+	const AUTO_RELOAD_GAP_MS = 30000;
+	// Session flag that stops an endless reload loop.
+	const RELOADED_KEY = 'naota-fresh-reloaded';
+	// Fingerprint of an asset set already verified on this device. Hashing every asset (100+
+	// files, close to 4 MB) right after opening is the heaviest thing a phone does while it
+	// is still building the page, so a known-good set is not hashed again. An update changes
+	// the fingerprint, which brings the check back.
+	const CHECKED_KEY = 'naota-fresh-checked';
+	const VERSION_KEY = 'naota-fresh-version';
+	const AUTO_RELOAD_KEY = 'naota-fresh-autoreload';
+	const BATCH_PREFIX = 'naota.batch.';
 
-  function moc() {
-    var el = document.getElementById("naota-fresh");
-    if (!el) return null;
-    try { return JSON.parse(el.textContent || "{}"); } catch (e) { return null; }
-  }
+	// Run `work`, answering `fallback` if it throws (storage can be blocked, JSON can be bad).
+	const quietly = (work, fallback) => {
+		try {
+			return work();
+		} catch (_) {
+			return fallback;
+		}
+	};
+	const later = (work, ms) => setTimeout(work, ms);
+	const reloadPage = () => location.reload();
 
-  /* crc32 khớp từng bit với zlib.crc32 bên Python (server dùng chính hàm đó).
-   * Không dùng crypto.subtle: nó chỉ có trong ngữ cảnh bảo mật, mà Naota rất hay chạy
-   * trên http:// theo IP của VPS - dùng nó là người gác cổng chết lặng đúng lúc cần nhất. */
-  var BANG = null;
-  function bangCrc() {
-    if (BANG) return BANG;
-    BANG = new Uint32Array(256);
-    for (var i = 0; i < 256; i++) {
-      var c = i;
-      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
-      BANG[i] = c >>> 0;
-    }
-    return BANG;
-  }
+	function readManifest() {
+		const node = document.getElementById('naota-fresh');
+		return node ? quietly(() => JSON.parse(node.textContent || '{}'), null) : null;
+	}
 
-  function crc32(bytes) {
-    var t = bangCrc(), c = 0xFFFFFFFF;
-    for (var i = 0; i < bytes.length; i++) c = t[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
-    c = (c ^ 0xFFFFFFFF) >>> 0;
-    var s = c.toString(16);
-    while (s.length < 8) s = "0" + s;
-    return s;
-  }
+	// Plain table-driven CRC-32, bit for bit the same as Python's zlib.crc32 used by the
+	// server. Web Crypto is avoided on purpose: it only exists in a secure context, and Naota
+	// often runs over plain http:// on a VPS address, where the guard is needed most.
+	let crcTable = null;
+	function getCrcTable() {
+		if (crcTable) return crcTable;
+		crcTable = new Uint32Array(256);
+		for (let n = 0; n < 256; n++) {
+			let value = n;
+			for (let bit = 0; bit < 8; bit++)
+				value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+			crcTable[n] = value >>> 0;
+		}
+		return crcTable;
+	}
 
-  /* Tải một file tĩnh ĐÚNG như trình duyệt đã tải nó lúc dựng trang: KHÔNG ép làm mới, để
-   * nó trả về đúng bản đang nằm trong cache (của trình duyệt hay của proxy). Đây mới là
-   * thứ cần đo - ép làm mới là đo file trên máy chủ, tức là đo nhầm đầu. */
-  function taiNhuTrang(url) {
-    return fetch(url, { credentials: "same-origin" })
-      .then(function (r) { return r.ok ? r.arrayBuffer() : null; })
-      .catch(function () { return null; });
-  }
+	function crc32(bytes) {
+		const table = getCrcTable();
+		let acc = 0xffffffff;
+		for (let i = 0; i < bytes.length; i++) acc = table[(acc ^ bytes[i]) & 0xff] ^ (acc >>> 8);
+		const hex = ((acc ^ 0xffffffff) >>> 0).toString(16);
+		return ('00000000' + hex).slice(-8);
+	}
 
-  /* Trả về danh sách file mà NỘI DUNG đang chạy khác nội dung máy chủ. */
-  function doLech(m) {
-    var ds = Object.keys(m.assets || {});
-    if (!ds.length) return Promise.resolve([]);
-    var ver = encodeURIComponent(m.version || "0");
-    return Promise.all(ds.map(function (rel) {
-      // `?v=` phải TRÙNG KHÍT khoá mà trang đã dùng lúc nạp file, nếu không ta đo một URL
-      // khác - cache miss, tải lại từ máy chủ, tức là đo file TRÊN MÁY CHỦ chứ không phải
-      // file trình duyệt ĐANG CHẠY, đúng cái bẫy mà chú thích taiNhuTrang ở trên cảnh báo.
-      // Server đóng dấu bằng vân tay từng file (xem `root()` trong main.py), nên khoá là
-      // chính crc trong `m.assets`; rơi về số phiên bản cho bản server cũ hơn.
-      var khoa = encodeURIComponent(m.assets[rel] || "") || ver;
-      return taiNhuTrang("/static/" + rel + "?v=" + khoa).then(function (buf) {
-        if (!buf) return null;                       // không đọc được thì im, đừng báo oan
-        return crc32(new Uint8Array(buf)) === m.assets[rel] ? null : rel;
-      });
-    })).then(function (kq) { return kq.filter(Boolean); });
-  }
+	// Fetch an asset the way the page loaded it, with the default cache mode, so the answer
+	// is the copy the browser actually runs. Forcing a refresh would measure the server's
+	// file instead, which is the wrong end.
+	const fetchAsLoaded = (url) =>
+		fetch(url, { credentials: 'same-origin' })
+			.then((response) => (response.ok ? response.arrayBuffer() : null))
+			.catch(() => null);
 
-  // ── Dải báo ───────────────────────────────────────────────────────────────────
-  function veDai(tieuDe, chiTiet, nhanNut, khiBam) {
-    if (document.getElementById("naota-fresh-bar")) return;
-    var css = document.createElement("style");
-    css.textContent =
-      "#naota-fresh-bar{position:fixed;left:50%;transform:translateX(-50%);top:14px;z-index:99999;" +
-      "display:flex;align-items:center;gap:12px;width:min(92vw,720px);box-sizing:border-box;padding:12px 16px;" +
-      "border-radius:12px;border:1px solid var(--yellow,#e0a800);background:var(--bg2,#1b1f2a);" +
-      "color:var(--text,#e8eaf0);font-size:16px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.4)}" +
-      "#naota-fresh-bar .jf-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}" +
-      "#naota-fresh-bar .jf-sub{display:block;margin-top:3px;font-size:14px;opacity:.8}" +
-      // "Tải lại" was near-black on the light theme's dark amber (3.1:1) and
-      // cramped, "Để sau" was grey text with a border at 1.3:1, barely there. Ink now flips with the theme
-      // (--on-accent: white on paper, near-black on dark), and both buttons share one height and padding.
-      "#naota-fresh-bar button{flex:none;cursor:pointer;border-radius:8px;font-size:16px;line-height:1.25;" +
-      "padding:8px 16px;min-height:40px;font-family:inherit;font-weight:600;" +
-      "border:1px solid var(--btn-line,rgba(140,140,160,.5))}" +
-      "#naota-fresh-bar .jf-ok{background:var(--yellow,#e0a800);border-color:var(--yellow,#e0a800);" +
-      "color:var(--on-accent,#1a1a1a);font-weight:700}" +
-      "#naota-fresh-bar .jf-x{background:var(--btn-fill,transparent);color:var(--text,#e8eaf0)}" +
-      "#naota-fresh-bar .jf-x:hover{background:var(--btn-fill-hover,transparent)}" +
-      "@media(max-width:600px){#naota-fresh-bar{flex-wrap:wrap;gap:10px;top:max(12px,env(safe-area-inset-top))}" +
-      "#naota-fresh-bar .jf-txt{flex:1 0 100%}#naota-fresh-bar button{white-space:nowrap}}";
-    var bar = document.createElement("div");
-    bar.id = "naota-fresh-bar";
-    bar.setAttribute("role", "status");
-    var txt = document.createElement("div");
-    txt.className = "jf-txt";
-    txt.textContent = tieuDe;
-    if (chiTiet) {
-      var sub = document.createElement("span");
-      sub.className = "jf-sub";
-      sub.textContent = chiTiet;
-      txt.appendChild(sub);
-    }
-    var ok = document.createElement("button");
-    ok.className = "jf-ok";
-    ok.textContent = nhanNut;
-    ok.onclick = khiBam;
-    var x = document.createElement("button");
-    x.className = "jf-x";
-    x.textContent = window.t("cs.fm_fix_later");
-    x.onclick = function () { bar.remove(); };
-    bar.appendChild(txt); bar.appendChild(ok); bar.appendChild(x);
-    document.head.appendChild(css);
-    document.body.appendChild(bar);
-  }
+	const getJson = (url) =>
+		fetch(url, { credentials: 'same-origin', cache: 'no-store' }).then((response) =>
+			response.ok ? response.json() : null,
+		);
 
-  /* KHÔNG tự tải lại trang. Người dùng có thể đang gõ dở một câu dài, và mất chữ đang gõ vì
-   * một thứ họ không hề bấm là tệ hơn hẳn cái nó chữa. Chỉ hiện dải và để họ bấm. */
-  function baoCoBanMoi(verMoi) {
-    veDai(window.t("fresh.new_ver", { ver: verMoi }),
-          window.t("fresh.new_ver_sub"), window.t("fresh.reload"), function () { location.reload(); });
-  }
+	// Resolves to the assets whose running content differs from what the server holds.
+	function findStaleAssets(manifest) {
+		const assets = manifest.assets || {};
+		const names = Object.keys(assets);
+		if (names.length === 0) return Promise.resolve([]);
+		const versionKey = encodeURIComponent(manifest.version || '0');
+		const checkOne = (name) => {
+			// The `?v=` must be exactly the key the page used, or this is a different URL: a
+			// cache miss that measures the server's copy. The server stamps each asset with its
+			// own crc (see `root()` in main.py); older servers used the version number.
+			const cacheKey = encodeURIComponent(assets[name] || '') || versionKey;
+			return fetchAsLoaded('/static/' + name + '?v=' + cacheKey).then((buffer) => {
+				// Unreadable means unknown, and unknown is never reported as stale.
+				if (!buffer) return null;
+				return crc32(new Uint8Array(buffer)) === assets[name] ? null : name;
+			});
+		};
+		return Promise.all(names.map(checkOne)).then((results) => results.filter(Boolean));
+	}
 
-  function baoChayBanCu(ds, daThuTaiLai) {
-    var ten = ds.slice(0, 3).join(", ")
-      + (ds.length > 3 ? " " + window.t("fresh.more_files", { count: ds.length - 3 }) : "");
-    if (!daThuTaiLai) {
-      veDai(window.t("fresh.stale_title"),
-            window.t("fresh.stale_sub", { ds: ten }), window.t("fresh.reload"), function () {
-              try { sessionStorage.setItem(KHOA_DA_TAI, "1"); } catch (e) { /* noop */ }
-              location.reload();
-            });
-      return;
-    }
-    // Tải lại rồi mà vẫn lệch: cache nằm ngoài tầm với của trang (proxy, CDN). Nói THẲNG
-    // phải làm gì, đừng để người dùng bấm Tải lại mãi mà không hiểu vì sao không đổi.
-    veDai(window.t("fresh.stuck_title"),
-          window.t("fresh.stuck_sub", { phim: "Ctrl+Shift+R", phim_mac: "Cmd+Shift+R", ds: ten }),
-          window.t("common.retry"), function () { location.reload(true); });
-  }
+	// ---- The banner ----------------------------------------------------------------------
+	const BANNER_CSS = [
+		'#naota-fresh-bar{position:fixed;left:50%;transform:translateX(-50%);top:14px;z-index:99999;',
+		'display:flex;align-items:center;gap:12px;width:min(92vw,720px);box-sizing:border-box;padding:12px 16px;',
+		'border-radius:12px;border:1px solid var(--yellow,#e0a800);background:var(--bg2,#1b1f2a);',
+		'color:var(--text,#e8eaf0);font-size:16px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.4)}',
+		'#naota-fresh-bar .jf-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}',
+		'#naota-fresh-bar .jf-sub{display:block;margin-top:3px;font-size:14px;opacity:.8}',
+		// Both buttons share one height; the main one takes the theme's accent ink so it stays
+		// readable on light and dark backgrounds alike.
+		'#naota-fresh-bar button{flex:none;cursor:pointer;border-radius:8px;font-size:16px;line-height:1.25;',
+		'padding:8px 16px;min-height:40px;font-family:inherit;font-weight:600;',
+		'border:1px solid var(--btn-line,rgba(140,140,160,.5))}',
+		'#naota-fresh-bar .jf-ok{background:var(--yellow,#e0a800);border-color:var(--yellow,#e0a800);',
+		'color:var(--on-accent,#1a1a1a);font-weight:700}',
+		'#naota-fresh-bar .jf-x{background:var(--btn-fill,transparent);color:var(--text,#e8eaf0)}',
+		'#naota-fresh-bar .jf-x:hover{background:var(--btn-fill-hover,transparent)}',
+		'@media(max-width:600px){#naota-fresh-bar{flex-wrap:wrap;gap:10px;top:max(12px,env(safe-area-inset-top))}',
+		'#naota-fresh-bar .jf-txt{flex:1 0 100%}#naota-fresh-bar button{white-space:nowrap}}',
+	].join('');
 
-  /* Tải lại trang SAU khi máy chủ đã thật sự lên. Bấm cập nhật xong, trang tải lại 1,5 giây sau khi /version
-   * báo số mới; nếu lúc đó máy chủ hay đường hầm trước nó còn chập chờn thì trang mới mở ra nhận toàn trang lỗi, in mã
-   * khoá thay cho chữ và đứng đó . Hỏi /app-version và từ điển gốc, đủ HAI lần liền đều ra JSON
-   * thì mới tải lại; quá 90 giây vẫn tải lại (i18n/index.js còn tự hồi nếu lần đó vẫn trượt). */
-  function choSanRoiTaiLai() {
-    var batDau = Date.now(), dat = 0;
-    function json(url) {
-      return fetch(url, { credentials: "same-origin", cache: "no-store" })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .catch(function () { return null; });
-    }
-    function thu() {
-      Promise.all([json("/app-version"), json("/static/i18n/vi.json")]).then(function (kq) {
-        dat = (kq[0] && kq[0].version && kq[1]) ? dat + 1 : 0;
-        if (dat >= 2 || Date.now() - batDau > 90000) { location.reload(); return; }
-        setTimeout(thu, 1000);
-      });
-    }
-    thu();
-  }
-  window.NaotaReloadWhenReady = choSanRoiTaiLai;
+	function element(tag, className, text) {
+		const node = document.createElement(tag);
+		if (className) node.className = className;
+		if (text != null) node.textContent = text;
+		return node;
+	}
 
-  // ── Chạy ──────────────────────────────────────────────────────────────────────
-  var m = moc();
-  if (!m) return;              // server chưa nhúng khối này (bản cũ) - im lặng, đừng phá gì
+	function showBanner(title, detail, actionLabel, onAction) {
+		if (document.getElementById('naota-fresh-bar')) return;
+		const style = element('style', '', BANNER_CSS);
+		const banner = element('div');
+		banner.id = 'naota-fresh-bar';
+		banner.setAttribute('role', 'status');
+		const message = element('div', 'jf-txt', title);
+		if (detail) message.appendChild(element('span', 'jf-sub', detail));
+		const action = element('button', 'jf-ok', actionLabel);
+		action.onclick = onAction;
+		const dismiss = element('button', 'jf-x', window.t('cs.fm_fix_later'));
+		dismiss.onclick = () => banner.remove();
+		[message, action, dismiss].forEach((child) => banner.appendChild(child));
+		document.head.appendChild(style);
+		document.body.appendChild(banner);
+	}
 
-  /* Code and styles already
-   * refresh by themselves: every .js/.css URL carries its own content hash, and this page itself is never cached. What
-   * a reload did NOT renew is what Naota keeps in localStorage, which Ctrl+Shift+R does not touch either: the list of
-   * reads each moment batches (fetch-gop.js, keys "naota.batch.*"), recorded by the previous version's code. So the
-   * first page opened on a new version drops them and they are recorded again from this version. This file runs before
-   * fetch-gop.js reads them. */
-  var LAST_VERSION_KEY = "naota-fresh-version";
-  function clearVersionCaches() {
-    try {
-      for (var i = localStorage.length - 1; i >= 0; i--) {
-        var k = localStorage.key(i);
-        if (k && k.indexOf("naota.batch.") === 0) localStorage.removeItem(k);
-      }
-    } catch (e) { /* noop */ }
-  }
-  try {
-    var seenVersion = localStorage.getItem(LAST_VERSION_KEY);
-    if (seenVersion !== m.version) {
-      if (seenVersion) clearVersionCaches();
-      localStorage.setItem(LAST_VERSION_KEY, String(m.version || ""));
-    }
-  } catch (e) { /* noop */ }
+	// Never reload on its own: the owner may be halfway through a long message, and losing it
+	// to something they did not click is worse than the stale code. Offer, let them click.
+	const offerNewVersion = (newVersion) =>
+		showBanner(
+			window.t('fresh.new_ver', { ver: newVersion }),
+			window.t('fresh.new_ver_sub'),
+			window.t('fresh.reload'),
+			reloadPage,
+		);
 
-  // Vân tay của cả bộ file (tên + crc từng file), đo bằng chính crc32 ở trên.
-  var vanTay = "";
-  try {
-    var chuoi = (m.version || "") + "|" + Object.keys(m.assets || {}).sort().map(function (k) { return k + ":" + m.assets[k]; }).join(",");
-    vanTay = crc32(new TextEncoder().encode(chuoi));
-  } catch (e) { vanTay = ""; }
-  function daDo() { try { return !!vanTay && localStorage.getItem(KHOA_DA_DO) === vanTay; } catch (e) { return false; } }
-  function ghiDaDo(ok) {
-    try { if (ok && vanTay) localStorage.setItem(KHOA_DA_DO, vanTay); else localStorage.removeItem(KHOA_DA_DO); } catch (e) { /* noop */ }
-  }
+	function describeFiles(names) {
+		const shown = names.slice(0, 3).join(', ');
+		const hidden = names.length - 3;
+		return hidden > 0 ? shown + ' ' + window.t('fresh.more_files', { count: hidden }) : shown;
+	}
 
-  var daThu = false;
-  try { daThu = sessionStorage.getItem(KHOA_DA_TAI) === "1"; } catch (e) { /* noop */ }
+	function reportStaleCopy(names, alreadyReloaded) {
+		const files = describeFiles(names);
+		const markAndReload = () => {
+			quietly(() => sessionStorage.setItem(RELOADED_KEY, '1'));
+			reloadPage();
+		};
+		// After a reload that did not help, the cache sits outside the page (proxy, CDN): say
+		// exactly what to press instead of offering the same button forever.
+		const stuckKeys = { phim: 'Ctrl+Shift+R', phim_mac: 'Cmd+Shift+R', ds: files };
+		const banner = alreadyReloaded
+			? [
+					window.t('fresh.stuck_title'),
+					window.t('fresh.stuck_sub', stuckKeys),
+					window.t('common.retry'),
+					() => location.reload(true),
+				]
+			: [
+					window.t('fresh.stale_title'),
+					window.t('fresh.stale_sub', { ds: files }),
+					window.t('fresh.reload'),
+					markAndReload,
+				];
+		showBanner(...banner);
+	}
 
-  function kiemNoiDung() {
-    if (daDo()) return;
-    doLech(m).then(function (ds) {
-      ghiDaDo(!ds.length);
-      if (!ds.length) {
-        try { sessionStorage.removeItem(KHOA_DA_TAI); } catch (e) { /* noop */ }
-        return;
-      }
-      console.warn("[naota fresh] running a stale copy of:", ds.join(", "));
-      baoChayBanCu(ds, daThu);
-    });
-  }
+	// Reload only once the server is really back. After an update the page used to reload
+	// 1.5 s after /version changed; if the server or its tunnel was still flapping, the new
+	// page came up broken and showed raw keys. Wait until /app-version and the base dictionary
+	// both answer JSON twice in a row, or 90 s at most (i18n/index.js still recovers by itself
+	// if that last attempt misses).
+	function reloadWhenServerReady() {
+		const waitingSince = Date.now();
+		let goodRounds = 0;
+		const softJson = (url) => getJson(url).catch(() => null);
+		const probe = () =>
+			Promise.all([softJson('/app-version'), softJson('/static/i18n/vi.json')]).then(
+				([version, dictionary]) => {
+					const healthy = version && version.version && dictionary;
+					goodRounds = healthy ? goodRounds + 1 : 0;
+					const giveUp = Date.now() - waitingSince > READY_GIVE_UP_MS;
+					if (goodRounds >= 2 || giveUp) reloadPage();
+					else later(probe, 1000);
+				},
+			);
+		probe();
+	}
+	window.NaotaReloadWhenReady = reloadWhenServerReady;
 
-  // Đo SAU khi trang dựng xong: đây là lưới an toàn, không được làm chậm lúc mở app.
-  if (document.readyState === "complete") setTimeout(kiemNoiDung, 1200);
-  else window.addEventListener("load", function () { setTimeout(kiemNoiDung, 1200); });
+	// ---- Startup -------------------------------------------------------------------------
+	const manifest = readManifest();
+	// Older servers do not embed the block: stay silent and touch nothing.
+	if (!manifest) return;
 
-  /* Máy chủ được cập nhật trong lúc tab đang mở: số phiên bản đổi, còn trang thì vẫn là
-   * trang cũ. Hỏi lại theo nhịp, và hỏi luôn khi người dùng quay lại tab (rất hay là lúc
-   * họ vừa bấm cập nhật ở tab khác). */
-  var daBao = false;
-  function kiemPhienBan() {
-    if (daBao || document.hidden) return;
-    fetch("/app-version", { credentials: "same-origin", cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (d) {
-        if (!d || !d.version || d.version === m.version) return;
-        daBao = true;
-        // Đang chờ ở nút Cập nhật ngay: bản mới đã lên đúng như người dùng vừa bấm, tải lại luôn
-        // chứ đừng hỏi thêm một lần nữa.
-        if (window.__naotaUpdating) { choSanRoiTaiLai(); return; }
-        baoCoBanMoi(d.version);
-      })
-      .catch(function () { /* mất mạng một nhịp không phải chuyện để làm phiền người dùng */ });
-  }
+	// Code and styles renew themselves (every asset URL carries its own hash and the page is
+	// never cached). What a reload does not renew is what Naota keeps in localStorage, and
+	// Ctrl+Shift+R leaves it alone too: the per-moment request batches of fetch-gop.js
+	// ("naota.batch.*"), recorded by the previous version. The first page on a new version
+	// drops them so this version records its own. This file runs before fetch-gop.js.
+	function dropBatchLists() {
+		const doomed = [];
+		for (let index = 0; index < localStorage.length; index++) {
+			const key = localStorage.key(index);
+			if (key && key.startsWith(BATCH_PREFIX)) doomed.push(key);
+		}
+		doomed.forEach((key) => localStorage.removeItem(key));
+	}
+	function noteVersion() {
+		const previous = localStorage.getItem(VERSION_KEY);
+		if (previous !== manifest.version) {
+			if (previous) quietly(dropBatchLists);
+			localStorage.setItem(VERSION_KEY, String(manifest.version || ''));
+		}
+	}
+	quietly(noteVersion);
 
-  setInterval(kiemPhienBan, CHU_KY_MS);
+	// Fingerprint of the whole asset set (names and crcs), hashed with the crc32 above.
+	const setFingerprint = quietly(() => {
+		const assets = manifest.assets || {};
+		const pairs = Object.keys(assets)
+			.sort()
+			.map((name) => name + ':' + assets[name]);
+		const summary = (manifest.version || '') + '|' + pairs.join(',');
+		return crc32(new TextEncoder().encode(summary));
+	}, '');
 
-  /* hỏi phiên bản NGAY sau khi mở, thử lại tới khi máy chủ trả lời. Khi máy chủ không với tới được, sw.js đưa ra
-   * khung trang đã giữ lần trước; khung đó có thể là bản trước một lần cập nhật. Lệch số phiên bản thì: trang vừa mở
-   * (dưới 2 phút), ô chat còn trống và chưa tự tải lại trong 30 giây qua: tải lại luôn; còn lại hiện thanh mời tải lại. */
-  var batDau = Date.now(), KHOA_TU_TAI = "naota-fresh-autoreload";
-  function kiemSom(lan) {
-    fetch("/app-version", { credentials: "same-origin", cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (d) {
-        if (!d || !d.version) { throw new Error("chua"); }
-        if (d.version === m.version || daBao) return;
-        var o = document.getElementById("chatInput");
-        var luc = 0;
-        try { luc = Number(sessionStorage.getItem(KHOA_TU_TAI) || 0); } catch (e) { /* noop */ }
-        if (Date.now() - batDau < 120000 && !(o && o.value.trim()) && Date.now() - luc > 30000) {
-          try { sessionStorage.setItem(KHOA_TU_TAI, String(Date.now())); } catch (e) { /* noop */ }
-          location.reload();
-          return;
-        }
-        daBao = true;
-        baoCoBanMoi(d.version);
-      })
-      .catch(function () { if (lan < 24) setTimeout(function () { kiemSom(lan + 1); }, 5000); });
-  }
-  setTimeout(function () { kiemSom(0); }, 2500);
+	const alreadyVerified = () =>
+		quietly(() => !!setFingerprint && localStorage.getItem(CHECKED_KEY) === setFingerprint, false);
 
-  // Đăng ký service worker cho mọi người (trước đây chỉ khi bật thông báo đẩy), để có đường lùi ở trên. Chỉ chạy trong
-  // ngữ cảnh an toàn (https hay localhost); trên http theo IP thì trình duyệt không cho, bỏ qua lặng lẽ.
-  try {
-    if ("serviceWorker" in navigator && window.isSecureContext) {
-      window.addEventListener("load", function () {
-        setTimeout(function () { navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {}); }, 3000);
-      });
-    }
-  } catch (e) { /* noop */ }
-  document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) kiemPhienBan();
-  });
+	const rememberVerified = (matched) =>
+		quietly(() =>
+			matched && setFingerprint
+				? localStorage.setItem(CHECKED_KEY, setFingerprint)
+				: localStorage.removeItem(CHECKED_KEY),
+		);
+
+	const reloadedBefore = quietly(() => sessionStorage.getItem(RELOADED_KEY) === '1', false);
+
+	function handleCheckResult(stale) {
+		const matched = stale.length === 0;
+		rememberVerified(matched);
+		if (matched) return quietly(() => sessionStorage.removeItem(RELOADED_KEY));
+		console.warn('[naota fresh] running a stale copy of:', stale.join(', '));
+		reportStaleCopy(stale, reloadedBefore);
+	}
+
+	function verifyContent() {
+		if (alreadyVerified()) return;
+		findStaleAssets(manifest).then(handleCheckResult);
+	}
+
+	// The content check is a safety net and runs after the page has loaded, never before.
+	const scheduleContentCheck = () => later(verifyContent, FIRST_CHECK_DELAY_MS);
+	if (document.readyState === 'complete') scheduleContentCheck();
+	else window.addEventListener('load', scheduleContentCheck);
+
+	// The server can be updated while this tab stays open: the version moves on, the page does
+	// not. Ask on a timer, and also whenever the tab becomes visible again (often right after
+	// the owner pressed update in another tab).
+	let announced = false;
+	function pollVersion() {
+		if (announced || document.hidden) return;
+		getJson('/app-version')
+			.then((info) => {
+				if (!info || !info.version || info.version === manifest.version) return;
+				announced = true;
+				// The owner is waiting on Update now: the new version is what they asked for, so
+				// reload through the readiness wait instead of asking again.
+				if (window.__naotaUpdating) reloadWhenServerReady();
+				else offerNewVersion(info.version);
+			})
+			// One missed poll is no reason to bother anyone.
+			.catch(() => {});
+	}
+	setInterval(pollVersion, POLL_MS);
+
+	// Ask for the version right after opening and keep retrying until the server answers.
+	// While the server is unreachable sw.js serves the page shell it kept, which may predate
+	// an update. On a mismatch, a page younger than two minutes with an empty chat box and no
+	// automatic reload in the last 30 s reloads straight away; otherwise it offers.
+	const openedAt = Date.now();
+	function canReloadQuietly() {
+		const chatBox = document.getElementById('chatInput');
+		const typing = !!(chatBox && chatBox.value.trim());
+		const lastAuto = quietly(() => Number(sessionStorage.getItem(AUTO_RELOAD_KEY) || 0), 0);
+		const now = Date.now();
+		return now - openedAt < YOUNG_PAGE_MS && !typing && now - lastAuto > AUTO_RELOAD_GAP_MS;
+	}
+	function earlyVersionCheck(attempt) {
+		getJson('/app-version')
+			.then((info) => {
+				if (!info || !info.version) throw new Error('not_ready');
+				if (info.version === manifest.version || announced) return;
+				if (!canReloadQuietly()) {
+					announced = true;
+					offerNewVersion(info.version);
+				} else {
+					quietly(() => sessionStorage.setItem(AUTO_RELOAD_KEY, String(Date.now())));
+					reloadPage();
+				}
+			})
+			.catch(() => {
+				if (attempt < EARLY_MAX_TRIES) later(() => earlyVersionCheck(attempt + 1), EARLY_RETRY_MS);
+			});
+	}
+	later(() => earlyVersionCheck(0), EARLY_CHECK_DELAY_MS);
+
+	// The service worker is registered for everyone (it used to need push enabled) so the
+	// fallback above exists. Browsers only allow it in a secure context (https or localhost);
+	// on plain http by IP it is skipped without a word.
+	const registerWorker = () =>
+		navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+	quietly(() => {
+		if ('serviceWorker' in navigator && window.isSecureContext) {
+			window.addEventListener('load', () => later(registerWorker, 3000));
+		}
+	});
+	document.addEventListener('visibilitychange', () => {
+		if (!document.hidden) pollVersion();
+	});
 })();

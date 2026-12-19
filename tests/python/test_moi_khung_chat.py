@@ -13,6 +13,7 @@ Yêu cầu: không chỉ trang code mà mọi khung chat đều phải có các 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -78,16 +79,16 @@ check('không biết phiên nào thì không có ngữ cảnh', main._coding_ctx
 _src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'đường dashboard truyền phiên của mọi khung chat (không riêng Coding)',
-    'coding_row=_row0, owner_sid=conv_sid' in _src,
+    'coding_row=t.row, owner_sid=t.sid' in _src,
 )
 check(
     'Telegram: bot của khách KHÔNG nhận ngữ cảnh (terminal không thuộc về người lạ)',
-    '_chu_tg = not bot' in _src
-    and 'owner_sid=(str(conv_sid or f"{channel}-{chat_id}") if _chu_tg else "")' in _src,
+    'owner = not turn.bot' in _src
+    and 'owner_sid=str(turn.conv_sid or f"{turn.channel}-{turn.chat_id}") if owner else ""' in _src,
 )
 check(
     'lượt /plan ở khung chat thường bị hạ xuống suggest',
-    'mode=_muc_quyen_luot_chat(_row0, user_message),' in _src,
+    'mode=_muc_quyen_luot_chat(t.row, t.message),' in _src,
 )
 
 # ---- 2. Hộp công cụ của khung chat thường ----
@@ -141,7 +142,10 @@ check(
 
 # ---- 4. Hoàn tác ở mọi khung chat ----
 _cd = (ROOT / 'dashboard' / 'coding.js').read_text(encoding='utf-8')
-check('menu + của ô soạn tin có mục Hoàn tác', 'id: "undo"' in _cd and 'label: "cp.undo"' in _cd)
+check(
+    'menu + của ô soạn tin có mục Hoàn tác',
+    bool(re.search(r"id: ['\"]undo['\"]", _cd)) and bool(re.search(r"label: ['\"]cp\.undo['\"]", _cd)),
+)
 
 print()
 if _fails:

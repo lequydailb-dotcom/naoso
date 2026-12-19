@@ -505,6 +505,15 @@ def check_dashboard_response_frame():
     check('(8) _do_turn is found', do_turn is not None)
     if do_turn is None:
         return
+    # The turn engine: `_do_turn` builds a `_ChatTurn` and hands it to `_run_chat_turn`, whose helpers sit at
+    # module level from `class _TurnFrames` down to `_chat_socket`. Walk all of it as one body.
+    first = next(n.lineno for n in tree.body if isinstance(n, ast.ClassDef) and n.name == '_TurnFrames')
+    last = next(
+        n.lineno for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == '_chat_socket'
+    )
+    do_turn = ast.Module(
+        body=[do_turn] + [n for n in tree.body if first <= n.lineno < last], type_ignores=[]
+    )
     loops = [node for node in ast.walk(do_turn) if is_claude_query_loop(node)]
     check("(8) the Claude branch's event loop is found", len(loops) == 1)
     if len(loops) == 1:

@@ -1,65 +1,78 @@
-"""The order brains are listed in.
+"""Decide the order in which brains are listed.
 
-Seen on a phone: the brain list came out as "1-..., 3-..., 4-..., 2-..." and
-there was no way to change it. GET /brains sorted by FOLDER name while the list shows the display LABEL (brain_label), so a brain renamed "2-PSC Advisor" kept its folder's place.
+A phone once showed the list as "1-..., 3-..., 4-..., 2-..." with no way to fix it: GET /brains
+sorted by folder while the picker displayed each brain's label, so a brain relabelled
+"2-PSC Advisor" stayed where its folder name put it.
 
-Now:
-- The owner can set the order by hand (the brain picker's Reorder mode). It is stored in settings.json as a list of
-  folder names under "brain_order", so every device that opens this Naota shows the same order.
-- A brain not in that list (new, or never ordered) comes after the ordered ones, sorted by its label the way a person
-  reads it: numbers by value ("2-..." before "10-..."), case and accents ignored.
+The rules now:
+- The owner may arrange brains by hand (Reorder mode in the brain picker). The arrangement is
+  saved in settings.json under "brain_order" as folder names, so all devices agree.
+- Brains missing from that list (new or never arranged) follow the arranged ones, ordered by
+  label the way people read: numbers by value ("2-..." before "10-..."), ignoring case and
+  accents.
 
-The folder name is the key on purpose: it is the brain's address and never changes on a rename, so an order survives
-renaming a brain.
-"""
-
-from __future__ import annotations
+Folder names are the key because a folder is the brain's address and does not change when the
+brain is relabelled, so a saved order survives renames."""
 
 import re
 import unicodedata
 
 SETTINGS_KEY = 'brain_order'
-MAX_ITEMS = 500
-MAX_NAME = 255
+MAX_ITEMS = 500  # names kept in a saved order
+MAX_NAME = 255  # longest folder name accepted
+
+_NUMBER_RUNS = re.compile(r'(\d+)')
+_FORBIDDEN_NAMES = frozenset({'.', '..'})
 
 
-def _fold(s: str) -> str:
-    """Lowercase, no accents ("Đ" -> "d"), so "Ảnh" sorts with "anh"."""
-    s = unicodedata.normalize('NFD', str(s or '')).replace('đ', 'd').replace('Đ', 'd')
-    return ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn').lower()
+def _fold(text: str) -> str:
+    """Lower-case and accent-free ("Đ" becomes "d"), so "Ảnh" sorts next to "anh"."""
+    decomposed = unicodedata.normalize('NFD', str(text or ''))
+    decomposed = decomposed.replace('Đ', 'd').replace('đ', 'd')
+    bare = ''.join(c for c in decomposed if unicodedata.category(c) != 'Mn')
+    return bare.lower()
 
 
-def natural_key(label: str):
-    """Sort key that reads numbers by value: "2-x" < "10-x"."""
-    parts = re.split(r'(\d+)', _fold(label))
-    return [(0, int(p), '') if p.isdigit() else (1, 0, p) for p in parts if p != '']
+def natural_key(label: str) -> list[tuple[int, int, str]]:
+    """Key that compares embedded numbers by value, so "2-x" sorts before "10-x"."""
+    key = []
+    for chunk in _NUMBER_RUNS.split(_fold(label)):
+        if chunk.isdigit():
+            key.append((0, int(chunk), ''))
+        elif chunk:
+            key.append((1, 0, chunk))
+    return key
 
 
-def clean(order) -> list:
-    """A list of distinct folder names, at most MAX_ITEMS, each a plain name (no path separators)."""
-    out, seen = [], set()
-    if not isinstance(order, (list, tuple)):
-        return out
-    for x in order:
-        name = str(x or '').strip()
-        if not name or len(name) > MAX_NAME or '/' in name or '\\' in name or name in ('.', '..'):
-            continue
-        if name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-        if len(out) >= MAX_ITEMS:
-            break
-    return out
-
-
-def sort(brains: list, order) -> list:
-    """Brains (dicts with "name" = folder and "label") in the saved order, the rest by label."""
-    pos = {n: i for i, n in enumerate(clean(order))}
-    ranked = [b for b in brains if b.get('name') in pos]
-    rest = [b for b in brains if b.get('name') not in pos]
-    ranked.sort(key=lambda b: pos[b.get('name')])
-    rest.sort(
-        key=lambda b: (natural_key(b.get('label') or b.get('name') or ''), str(b.get('name') or ''))
+def _usable(name: str) -> bool:
+    return (
+        0 < len(name) <= MAX_NAME
+        and '/' not in name
+        and '\\' not in name
+        and name not in _FORBIDDEN_NAMES
     )
-    return ranked + rest
+
+
+def clean(order: object) -> list[str]:
+    """Distinct plain folder names (no path separators) from `order`, capped at MAX_ITEMS."""
+    if not isinstance(order, list | tuple):
+        return []
+    names = (str(raw or '').strip() for raw in order)
+    distinct = dict.fromkeys(filter(_usable, names))
+    return list(distinct)[:MAX_ITEMS]
+
+
+def _label_key(brain: dict):
+    shown = brain.get('label') or brain.get('name') or ''
+    return natural_key(shown), str(brain.get('name') or '')
+
+
+def sort(brains: list[dict], order: object) -> list[dict]:
+    """Brains (dicts with "name" as folder and "label") in saved order, then the rest by label."""
+    rank = {folder: place for place, folder in enumerate(clean(order))}
+    arranged, others = [], []
+    for brain in brains:
+        (arranged if brain.get('name') in rank else others).append(brain)
+    arranged.sort(key=lambda brain: rank[brain.get('name')])
+    others.sort(key=_label_key)
+    return arranged + others

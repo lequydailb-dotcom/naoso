@@ -17,7 +17,7 @@ function check(name, cond, extra) {
   if (!cond) fails++;
 }
 
-const body = /function prettyModel\(id\) \{[\s\S]*?\n  \}/.exec(mp);
+const body = /function prettyModel\(id\) \{[\s\S]*?\n\t\}/.exec(mp);
 check('prettyModel exists', !!body);
 const pretty = body ? eval('(' + body[0] + ')') : () => '';
 const cases = {
@@ -38,38 +38,40 @@ Object.keys(cases).forEach((id) =>
 
 check(
   'chip text is the model name only, provider and pin move to the tooltip',
-  /mt\.textContent = fb \? chipLabel\(\{ provider: fb\.provider, model: fb\.model \}, runP\) : chipLabel\(eff, p\);/.test(
+  /label\.textContent = chipText\(\s*\{ provider: fallbackRoute\.provider, model: fallbackRoute\.model \},\s*runningProvider,\s*\);/.test(
     mp,
   ) &&
-    !/mt\.textContent = \(p \? provShort/.test(mp) &&
-    /: \(p \? p\.label \+ " · "/.test(mp),
+    /label\.textContent = chipText\(choice, provider\);/.test(mp) &&
+    !/label\.textContent = \(provider \? providerFirstWord/.test(mp) &&
+    /const head = provider\s*\? provider\.label \+ ' · '/.test(mp) &&
+    /label\.title = head \+ pinTooltip\(\);/.test(mp),
 );
 // no model set names the provider's default model when the server knows it, else the provider name stands in.
 check(
   "no model set: the default model's name, else the provider name",
-  /\(state\.defaults \|\| \{\}\)\[eff\.provider\] \? prettyModel\(state\.defaults\[eff\.provider\]\) : \(p \? provShort\(p\.label\) : "Model"\)/.test(
+  /function chipText\(choice, provider\) \{\s*if \(choice\.model\) return prettyModel\(choice\.model\);\s*if \(knownDefault\(choice\.provider\)\) return prettyModel\(settings\.defaults\[choice\.provider\]\);\s*return provider \? providerFirstWord\(provider\.label\) : 'Model';/.test(
     mp,
   ),
 );
 // a fallback card answering takes over the amber dot (is-fallback); a broken pin shows when it does not.
 check(
   'a broken pin still shows, as the dot colour',
-  /classList\.toggle\("is-pin-broken", pinBroken && !fb\)/.test(mp) &&
+  /classList\.toggle\('is-pin-broken', pinFailed && !fallbackRoute\)/.test(mp) &&
     css.includes('.mb-chip.is-pin-broken .mb-dot { background: var(--warn-ink); }'),
 );
 check(
   'the per-session pin stays visible: a pin icon on the chip, in words for screen readers',
-  /chip\.classList\.toggle\("is-pinned", !!sessionPin\)/.test(mp) &&
-    /pin\.hidden = !\(sessionPin \|\| pinBroken\);/.test(mp) &&
-    /pin\.innerHTML = typeof ic === "function" \? ic\("pin"\)/.test(mp) &&
-    /", " \+ window\.t\("mpick\.pin"\)/.test(mp) &&
+  /chip\.classList\.toggle\('is-pinned', !!chatPin\)/.test(mp) &&
+    /icon\.hidden = !\(chatPin \|\| pinFailed\);/.test(mp) &&
+    /icon\.innerHTML = typeof ic === 'function' \? ic\('pin'\)/.test(mp) &&
+    /', ' \+ window\.t\('mpick\.pin'\)/.test(mp) &&
     css.includes('.mb-pin[hidden] { display: none; }') &&
     css.includes('.mb-chip.is-pin-broken .mb-pin { color: var(--warn-ink); }'),
 );
 check(
   'pinning itself is untouched: picking a model still pins it to the open session',
-  /sessionPin = \{ provider: prov, model: model \};/.test(mp) &&
-    /await pinToSession\(sid, prov, model\);/.test(mp),
+  /chatPin = \{ provider: provider, model: model \};/.test(mp) &&
+    /await postChatModel\(chatId, provider, model\);/.test(mp),
 );
 // On a phone too the chip sits in the composer next to the Effort chip, as on a computer (it was once in the top bar). mobile-chat.js no longer moves it, the header keeps + on the right, and the picker, still a
 // child of the card, is never wider than the screen.
@@ -156,9 +158,7 @@ check(
   'scroll hold: a forced jump still goes, and it catches up when the hold ends',
   stayed &&
     hc.area.scrollTop === 2300 &&
-    /st\.wait = null;\s*toBottom\(\);/.test(
-      fs.readFileSync(path.join(D, 'chat-scroll.js'), 'utf8'),
-    ),
+    /retry = null;\s*toBottom\(\);/.test(fs.readFileSync(path.join(D, 'chat-scroll.js'), 'utf8')),
 );
 const dash = String.fromCharCode(0x2014),
   en = String.fromCharCode(0x2013);

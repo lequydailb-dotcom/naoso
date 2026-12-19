@@ -1,26 +1,23 @@
-"""Một dấu "/" trong header Host KHÔNG được lách cổng đăng nhập.
+"""A "/" smuggled into the Host header must NOT get past the login gate.
 
-    python tests/run.py host_header     (KHÔNG mạng)
+Run with: python tests/run.py host_header     (no network)
 
-Bối cảnh: _auth_guard quyết định "đường này có công khai không" bằng
-`request.url.path`. Nhưng Starlette dựng request.url bằng cách NỐI CHUỖI
-"{scheme}://{header Host}{path}" rồi phân tích lại, và nó không kiểm header
-Host một chữ nào (PYSEC-2026-161). Nên:
+Background: _auth_guard decided whether a route is public from `request.url.path`. Starlette,
+however, builds request.url by GLUING "{scheme}://{Host header}{path}" together and parsing it
+again, without validating the Host header at all (PYSEC-2026-161). So:
 
-    GET /agents  kèm  Host: vps-cua-toi.com/static
-    -> request.url.path == "/static/agents"  -> hàng rào thấy tiền tố công khai "/static"
-    -> router vẫn chọn                /agents -> endpoint thật chạy, KHÔNG cần đăng nhập
+    GET /agents  with  Host: vps-cua-toi.com/static
+    -> request.url.path == "/static/agents"  -> the guard sees the public prefix "/static"
+    -> the router still picks          /agents -> the real endpoint runs, NO login needed
 
-Đo thật trên chính app này (uvicorn + socket thô, và cả TestClient): request
-đó trả 200 kèm danh sách trợ lý thay vì 401. Tức mọi Naota mở ra Internet
-(VPS, Docker, bất cứ máy nào đặt mật khẩu) đều bị đọc và ghi API không cần
-đăng nhập, chỉ bằng một header.
+Measured on this very app (uvicorn with a raw socket, and TestClient too): that request answered
+200 with the agent list instead of 401. Every Naota exposed to the Internet (VPS, Docker, any box
+with a password) could have its API read and written with a single header.
 
-Hai lớp canh, test cả hai:
-  1. Hàng rào hỏi scope["path"] (đường dẫn ROUTER dùng), không hỏi url.path.
-  2. Header Host méo bị chặn 400 ngay.
-Kèm một canary: cấm `request.url.path` quay lại trong hai middleware gác
-cổng.
+Two defences, both tested:
+  1. The guard asks scope["path"] (the path the ROUTER uses), not url.path.
+  2. A malformed Host header is rejected with 400 straight away.
+Plus a canary: `request.url.path` must never come back in the two gatekeeping middlewares.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,104 +26,117 @@ import re
 import tempfile
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-hosthdr-')
-os.environ['NAOTA_REQUIRE_LOGIN'] = '1'  # bật cổng đăng nhập mà không cần đặt mật khẩu
+os.environ['NAOTA_REQUIRE_LOGIN'] = '1'  # turns the login gate on without setting a password
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 import web_security  # noqa: E402
 
-_failures = []
+failed_checks = []
 
 
-def expect(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _failures.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
-caller = TestClient(main.app, base_url='http://127.0.0.1:7777')
+client = TestClient(main.app, base_url='http://127.0.0.1:7777')
 
 
-def code(duong, host=None):
-    return caller.get(duong, headers=({'host': host} if host else None)).status_code
+def status_of(path, host=None):
+    headers = {'host': host} if host else None
+    return client.get(path, headers=headers).status_code
 
 
-# == 1) Cổng đăng nhập phải đóng, kể cả khi Host bị nhét đường công khai vào ==
-expect('chưa đăng nhập: GET /agents trả 401', code('/agents') == 401)
+# Part 1: the login gate stays shut, even when Host carries a public path.
+check('not logged in: GET /agents answers 401', status_of('/agents') == 401)
 
-# Đòi ĐÚNG 401, không phải "khác 200": 401 là chữ ký của LỚP MỘT (hàng rào
-# đăng nhập đọc scope["path"]). Lớp hai chặn Host méo trả 400, mà nó nằm SAU
-# _auth_guard trong chồng middleware - nhận 400 nghĩa là lớp một đã mở cửa
-# và chỉ còn lớp hai gánh. Cả hai lớp đều giữ request khỏi endpoint, nhưng
-# test phải đo được từng lớp một.
-for host in (
-    '127.0.0.1:7777/static',  # tiền tố trong _AUTH_PUBLIC_PREFIX
+# Demand exactly 401, not merely "not 200": 401 is the signature of DEFENCE ONE (the login guard
+# reading scope["path"]). Defence two answers 400 for a bad Host and sits AFTER _auth_guard in the
+# middleware stack, so a 400 would mean defence one opened and only defence two held. Both keep
+# the request away from the endpoint, but the test has to measure each one on its own.
+SMUGGLED_HOSTS = (
+    '127.0.0.1:7777/static',  # a prefix listed in _AUTH_PUBLIC_PREFIX
     '127.0.0.1:7777/health',
-    '127.0.0.1:7777/static/..',  # lách bằng đường đi lùi
-    '127.0.0.1:7777/',  # tiền tố là chính "/" trong _AUTH_PUBLIC_EXACT
-    '127.0.0.1:7777/auth/login',
-):  # đường công khai trong _AUTH_PUBLIC_EXACT
-    expect(f'Host {host!r}: /agents vẫn trả 401 (lớp một chặn)', code('/agents', host) == 401)
+    '127.0.0.1:7777/static/..',  # sneaking in with a step back
+    '127.0.0.1:7777/',  # "/" itself, listed in _AUTH_PUBLIC_EXACT
+    '127.0.0.1:7777/auth/login',  # a public route in _AUTH_PUBLIC_EXACT
+)
+for smuggled in SMUGGLED_HOSTS:
+    check(
+        f'Host {smuggled!r}: /agents still answers 401 (defence one holds)',
+        status_of('/agents', smuggled) == 401,
+    )
 
-# Phải là ĐÚNG 401. Nếu chỉ đòi "khác 200" thì ca chưa vá cũng lọt: hàng rào
-# mở ra rồi, endpoint mới là chỗ trả 422 vì thiếu field - đọc vội tưởng đã
-# chặn.
-expect(
-    'Host méo POST /kanban/task trả 401 (chặn ở hàng rào, không phải 422 ở endpoint)',
-    caller.post(
-        '/kanban/task', headers={'host': '127.0.0.1:7777/static'}, json={'title': 'x'}
-    ).status_code
-    == 401,
+# Again exactly 401. Accepting "anything but 200" would let the unpatched case pass: the guard has
+# already opened and the endpoint returns 422 for a missing field, which looks blocked at a glance.
+post_status = client.post(
+    '/kanban/task', headers={'host': '127.0.0.1:7777/static'}, json={'title': 'x'}
+).status_code
+check(
+    'a bad Host on POST /kanban/task gets 401 (stopped at the guard, not a 422 from the endpoint)',
+    post_status == 401,
 )
 
-# == 2) Host méo bị chặn thẳng ở web_security, không chỉ "không lọt" ==
-for xau in (
+# Part 2: web_security rejects a malformed Host outright, not just "does not let it through".
+MALFORMED_HOSTS = (
     '127.0.0.1:7777/static',
     'a.com@evil.com',
     'a.com\\static',
     'a b.com',
     'a.com?x=1',
     'a.com#f',
-):
-    expect(f'host_hop_le({xau!r}) là False', web_security.host_hop_le(xau) is False)
+)
+for bad_host in MALFORMED_HOSTS:
+    check(f'host_hop_le({bad_host!r}) is False', web_security.host_hop_le(bad_host) is False)
 
-for good in ('127.0.0.1:7777', 'localhost', '[::1]:7777', 'naota.example.com', ''):
-    expect(f'host_hop_le({good!r}) là True', web_security.host_hop_le(good) is True)
+for good_host in ('127.0.0.1:7777', 'localhost', '[::1]:7777', 'naota.example.com', ''):
+    check(f'host_hop_le({good_host!r}) is True', web_security.host_hop_le(good_host) is True)
 
-d = web_security.csrf_decision('GET', '127.0.0.1:7777/static', None, True)
-expect('csrf_decision chặn 400 với Host méo', bool(d) and d[0] == 400)
-expect(
-    'csrf_decision vẫn cho qua Host bình thường',
+verdict = web_security.csrf_decision('GET', '127.0.0.1:7777/static', None, True)
+check('csrf_decision rejects a bad Host with 400', bool(verdict) and verdict[0] == 400)
+check(
+    'csrf_decision still lets a normal Host through',
     web_security.csrf_decision('GET', '127.0.0.1:7777', None, True) is None,
 )
 
-# == 3) Đường dẫn bình thường KHÔNG bị khoá nhầm (rào mới không được bắt oan) ==
-expect('/health vẫn mở không cần đăng nhập', code('/health') == 200)
-expect('/auth/status vẫn mở không cần đăng nhập', code('/auth/status') == 200)
-expect('/static/app.js vẫn mở không cần đăng nhập', code('/static/app.js') == 200)
+# Part 3: ordinary public paths are NOT locked by mistake.
+check('/health is still open without login', status_of('/health') == 200)
+check('/auth/status is still open without login', status_of('/auth/status') == 200)
+check('/static/app.js is still open without login', status_of('/static/app.js') == 200)
 
-# == 4) Canary: middleware gác cổng không được đọc lại request.url.path ==
-src = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
+# Part 4, canary: the gatekeeping middlewares never read request.url.path again.
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
 
 
-def than_ham(ten):
-    """Thân hàm, đã BỎ chú thích: comment cố ý nhắc chữ 'url.path' để cảnh báo
-    người sau, đếm cả comment thì canary tự đỏ vì đúng dòng cảnh báo nó muốn
-    có."""
-    m = re.search(r'async def ' + ten + r'\(request.*?\n(?=\n\n)', src, re.S)
-    if not m:
+def function_body(name):
+    """Body of an async middleware with comments REMOVED.
+
+    A comment there deliberately mentions 'url.path' to warn future readers; counting comments
+    would turn the canary red because of the very warning it wants to keep.
+    """
+    found = re.search(r'async def ' + name + r'\(request.*?\n(?=\n\n)', main_source, re.S)
+    if not found:
         return ''
-    return '\n'.join(d.split('#', 1)[0] for d in m.group(0).split('\n'))
+    code_lines = [row.split('#', 1)[0] for row in found.group(0).split('\n')]
+    return '\n'.join(code_lines)
 
 
-for ten in ('_auth_guard', '_csrf_guard'):
-    than = than_ham(ten)
-    expect(f'bóc được thân {ten}', bool(than))
-    expect(f'{ten} KHÔNG dùng request.url.path (phải hỏi duong_dan_router)', 'url.path' not in than)
+for guard_name in ('_auth_guard', '_csrf_guard'):
+    body = function_body(guard_name)
+    check(f'the body of {guard_name} could be extracted', bool(body))
+    check(
+        f'{guard_name} does NOT use request.url.path (it must ask duong_dan_router)',
+        'url.path' not in body,
+    )
 
-expect("duong_dan_router đọc scope['path']", 'scope.get("path")' in src or "scope['path']" in src)
+check(
+    "duong_dan_router reads scope['path']",
+    'scope.get("path")' in main_source or "scope['path']" in main_source,
+)
 
-if _failures:
-    print('\nFAIL:', len(_failures), _failures)
+if failed_checks:
+    print('\nFAIL:', len(failed_checks), failed_checks)
     raise SystemExit(1)
 print('\nOK - host_header_khong_lach_dang_nhap')

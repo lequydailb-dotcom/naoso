@@ -173,7 +173,7 @@ function fresh() {
   const EN = JSON.parse(fs.readFileSync(path.join(ROOT, 'dashboard/i18n/en.json'), 'utf8'));
   check(
     'iPhone gets its own mic-blocked note',
-    /ios \? "dict\.denied_ios" : "dict\.denied"/.test(CD),
+    /ios \? 'dict\.denied_ios' : 'dict\.denied'/.test(CD),
   );
   check(
     "that note names Safari's aA menu in both languages",
@@ -197,7 +197,7 @@ function fresh() {
   );
   check(
     "the composer and the team chat both map 'service' to the Dictation note",
-    /code === "service" \? \(ios \? "dict\.service_ios"/.test(CD) &&
+    /case 'service':\s*return ios \? 'dict\.service_ios'/.test(CD) &&
       /codeVal === 'service'\s*\?\s*isIOS\s*\?\s*'dict\.service_ios'/.test(
         fs.readFileSync(path.join(ROOT, 'dashboard/teams.js'), 'utf8'),
       ),

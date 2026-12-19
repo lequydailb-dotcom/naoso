@@ -1,26 +1,35 @@
-"""Tool gate of a Team Work/Help step: outside actions wait for the owner's approval BEFORE they run.
+"""Tool gate for one Work/Help step of a Team: an outside action waits for the owner first.
 
-A team runs at one of two levels (`teams.work_mode`, the owner's switch on the team settings):
+The owner picks how much a team may do on its own (`teams.work_mode`, on the team settings):
 
-- `gated` (default, every older team too): the step works freely inside its scope (read, write files in
-  the brain and the team folder, read connections); an outside action (a hub tool classed `danger`: send, post, pay,
-  order, delete; a plugin tool needing `full`; a shell command outside the read-only list; a Claude account connector
-  that is not a read) is refused before it runs unless the owner approved that exact call for this step.
-- `full`: the owner lets the team act without asking. Nothing here runs, the step gets the private chat's `full` level.
+- `gated`, the default and the value every older team has: inside its scope the step is free.
+  It may read, write files in the brain and in the team folder, and read connections. An outside
+  action is stopped before it runs unless the owner approved that exact call for this step. Outside
+  means: a hub tool classed `danger` (send, post, pay, order, delete), a plugin tool that needs
+  `full`, a shell command not on the read-only list, or a Claude account connector that is not a read.
+- `full`: the owner trusts the team to act without asking. This module stays out of the way and the
+  step runs at the private chat's `full` level.
 
-One gate per tool step, open while the engine runs. The host binds its id into the turn (`turn_context`, key
-`team_gate`), so the hub finds it from the turn key a CLI engine sends (`X-Naota-Turn`) or from the ContextVar of an
-in-process engine; the Claude engine also gets it directly for its PreToolUse hook. A refused call is recorded (tool,
-exact arguments, fingerprint) and becomes the step's approval request: data the host saw, not the model's words.
+Each tool step opens one gate and closes it when the engine is done. The host puts the gate id into
+the turn (`turn_context`, key `team_gate`). The hub then finds the gate from the turn key a CLI engine
+sends (`X-Naota-Turn`), or from the ContextVar of an engine running in this process. The Claude
+engine also receives the id directly for its PreToolUse hook. A refused call is written down with
+its tool, exact arguments and fingerprint, and that record becomes the approval request. So the
+owner approves what the host saw, not what the model said it would do.
 
-Fail closed: the hub level of a gated step is `gated`, which caps like `auto` (mcp_catalog). A call that reaches the hub
-without a live gate (missing or forged turn key) is simply refused like at `auto`; it never runs at `full`.
+When in doubt the gate refuses. A gated step reaches the hub at level `gated`, which caps like
+`auto` (mcp_catalog). A call with no live gate behind it (turn key missing or forged) is refused the
+way `auto` refuses; it never gets `full`.
 
-What each provider can enforce (`provider_support`): Claude (PreToolUse hook + hub), Codex (own sandbox
-`workspace-write`, no network, + hub with the turn key), API engines (every tool goes through the hub in-process). Grok
-Build denies its shell at `auto` but cannot carry the turn key to the hub (its MCP entry is a shared file per brain), so a
-gated step on Grok works inside scope only and an approved outside action cannot run there. Antigravity has no way to
-stop its own tools before they run at that level: a gated tool step on it is refused with an explanation.
+What each provider can enforce (`provider_support`):
+- Claude: the PreToolUse hook plus the hub.
+- Codex: its own `workspace-write` sandbox without network, plus the hub through the turn key.
+- API engines: every tool call already passes through the hub in this process.
+- Grok Build: its shell is denied at `auto`, but the turn key cannot reach the hub because its MCP
+  entry is one file shared by the brain. A gated step there stays inside scope, and an approved
+  outside action has no way to run.
+- Antigravity: nothing stops its own tools before they run at this level, so a gated tool step on
+  it is refused with an explanation.
 """
 
 from __future__ import annotations
@@ -39,84 +48,54 @@ import turn_context
 
 GATED = 'gated'
 FULL = 'full'
-HUB_MODE = 'gated'  # X-Naota-Mode of a gated step: lists like full, caps like auto, the gate decides the rest
-MAX_BLOCKED = 5  # recorded refusals per step (an approval card lists at most this many actions)
+# X-Naota-Mode of a gated step: tools are listed as at `full`, capped as at `auto`, and the gate
+# decides everything in between.
+HUB_MODE = 'gated'
+# How many refused calls one step keeps; an approval card shows no more actions than this.
+MAX_BLOCKED = 5
 
-# Claude Code native tools a gated step may use without asking: reading, searching, writing files inside the step's
-# folders (checked below), planning and sub-agents (their own tool calls go through this same hook).
+# Claude Code tools a gated step uses without asking: reading, searching, planning, sub-agents
+# (whose own calls come back through this same hook). Writing files is handled separately below.
 NATIVE_FREE = frozenset(
-    {
-        'Read',
-        'Glob',
-        'Grep',
-        'LS',
-        'NotebookRead',
-        'TodoWrite',
-        'TodoRead',
-        'WebSearch',
-        'Task',
-        'Agent',
-        'BashOutput',
-        'KillShell',
-        'KillBash',
-        'ExitPlanMode',
-        'ToolSearch',
-        'ListMcpResourcesTool',
-        'ReadMcpResourceTool',
-    }
+    'Read Glob Grep LS NotebookRead TodoWrite TodoRead WebSearch Task Agent BashOutput '
+    'KillShell KillBash ExitPlanMode ToolSearch ListMcpResourcesTool ReadMcpResourceTool'.split()
 )
 NATIVE_WRITE = frozenset({'Write', 'Edit', 'MultiEdit', 'NotebookEdit'})
-# Claude Code's shell tools. On Windows the shell is `PowerShell`, not `Bash` (seen in practice):
-# before this its call was fingerprinted with every input field (a different `timeout` on the rerun made the approved
-# command "another" command), a declared PowerShell action was fingerprinted as a hub tool, and the card only said
-# "PowerShell". Both shells are now one action per exact command text. PowerShell is never read-only here.
+# Claude Code runs shell commands through `Bash`, or through `PowerShell` on Windows. Both are
+# treated as one action per exact command text: other input fields such as `timeout` differ between
+# runs, and once made an approved command look like a new one on the rerun. PowerShell is never
+# considered read-only here.
 SHELL_TOOLS = frozenset({'Bash', 'PowerShell'})
-# Native tools an `ask_approval` directive may name, fingerprinted like the gate does at call time.
+# Native tools an `ask_approval` directive may name ahead of time; they get the same fingerprint
+# the gate computes when the call really happens.
 NATIVE_DECLARABLE = NATIVE_WRITE | SHELL_TOOLS | frozenset({'WebFetch'})
 LABEL_COMMAND_MAX = 160
-# Shell programs that only read. Narrower than run_command's `auto` list on purpose: python, node, npm and make run any
-# code, which can reach the network, so in a gated team they are outside actions.
-# Review: rg (--pre runs a program), tree (writes an output file), date (-s), file (-C) are out.
-# cd, echo and nl only move around or print; sed only with a print-only script (sed_readonly).
-# sort and uniq only in their reading forms (sort_readonly, uniq_readonly).
+
+# Programs that only read. This list is tighter than run_command's `auto` list on purpose: python,
+# node, npm and make execute arbitrary code, which may reach the network, so a gated team treats
+# them as outside actions. Left out after review: rg (--pre starts a program), tree (can write an
+# output file), date (-s sets the clock), file (-C compiles). cd, echo and nl only move or print.
+# sed, sort and uniq are judged per call (sed_readonly, sort_readonly, uniq_readonly).
 BASH_READ = frozenset(
-    {
-        'ls',
-        'cat',
-        'head',
-        'tail',
-        'wc',
-        'find',
-        'grep',
-        'stat',
-        'du',
-        'diff',
-        'pwd',
-        'which',
-        'basename',
-        'dirname',
-        'realpath',
-        'cut',
-        'jq',
-        'cd',
-        'echo',
-        'nl',
-    }
+    'ls cat head tail wc find grep stat du diff pwd which basename dirname realpath cut jq '
+    'cd echo nl'.split()
 )
-# sort long options that write a file or run a program. GNU accepts any unique prefix (`--out=x`), so a prefix counts.
-_SORT_BAD_LONG = ('--output', '--compress-program', '--temporary-directory')
-# sort short options that do the same: -o FILE, -T DIR (also inside a cluster such as -uo).
-_SORT_BAD_SHORT = frozenset('oT')
-# Programs that stay read-only whatever file names a glob turns into options. sed, find, git, sort and uniq are not.
-_GLOB_SAFE = BASH_READ - {'find'}
-_GIT_READ = frozenset(
-    {'status', 'diff', 'log', 'show', 'ls-files', 'rev-parse', 'describe', 'blame', 'shortlog'}
+# sort long options that write a file or start a program. GNU takes any unique prefix (`--out=x`),
+# so a prefix of one of these is refused as well.
+_SORT_WRITING_OPTIONS = ('--output', '--compress-program', '--temporary-directory')
+# The short forms, -o FILE and -T DIR, also when bundled as in -uo.
+_SORT_WRITING_LETTERS = frozenset('oT')
+# Programs that stay harmless whatever file names a glob expands into. find, sed, git, sort and
+# uniq could be steered by a file named like an option, so they are not here.
+_SAFE_WITH_GLOBS = BASH_READ - {'find'}
+_GIT_READ_COMMANDS = frozenset(
+    'status diff log show ls-files rev-parse describe blame shortlog'.split()
 )
-# git flags that write a file or run a configured program
-_GIT_BAD = ('--output', '--ext-diff', '--textconv', '-o')
-# Paths inside the step's folders whose content runs or configures code: writing them is never "in scope" (a vault plugin
-# loads into the server, Claude/Grok/Codex settings carry hooks, git config runs fsmonitor, Naota/ holds loops and
-# reminders that run on their own).
+# git options that write a file or run a configured helper program.
+_GIT_RISKY_OPTIONS = ('--output', '--ext-diff', '--textconv', '-o')
+# Places in a step folder whose content runs or configures code, so writing there never counts as
+# in scope: plugins load into the server, the engines' settings folders carry hooks, git config can
+# start fsmonitor, and Naota/ holds loops and reminders that run by themselves.
 PROTECTED_PARTS = (
     'plugins',
     '.claude',
@@ -130,42 +109,34 @@ PROTECTED_PARTS = (
     '.naota',
 )
 PROTECTED_FILES = ('.mcp.json', '.mcp_hub.json', 'CLAUDE.md', 'AGENTS.md', 'GEMINI.md')
-_PROTECTED_PARTS_CF = frozenset(x.casefold() for x in PROTECTED_PARTS)
-_PROTECTED_FILES_CF = frozenset(x.casefold() for x in PROTECTED_FILES)
-# git takes any folder holding HEAD, objects/ and refs/ as a repository and runs commands from its config (fsmonitor,
-# diff drivers), so a planted `x/HEAD` plus `x/config` turned `cd x && git status` into running code. git refuses a
-# folder without HEAD, so a file named HEAD anywhere is protected like .git itself.
-_GIT_DIR_MARKER_CF = 'head'
-_FIND_ACT = frozenset(
-    {'-exec', '-execdir', '-delete', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls'}
+_PROTECTED_FOLDERS_FOLDED = frozenset(name.casefold() for name in PROTECTED_PARTS)
+_PROTECTED_NAMES_FOLDED = frozenset(name.casefold() for name in PROTECTED_FILES)
+# Any folder with HEAD, objects/ and refs/ is a repository to git, which then obeys its config
+# (fsmonitor, diff drivers). A planted `x/HEAD` plus `x/config` once turned `cd x && git status`
+# into running code. git ignores a folder without HEAD, so a file called HEAD is protected anywhere.
+_REPOSITORY_MARKER = 'head'
+_FIND_ACTIONS = frozenset(
+    '-exec -execdir -delete -ok -okdir -fprint -fprint0 -fprintf -fls'.split()
 )
-_SHELL_CHARS = set('>|&;<`$\n')
-# (a user's team): a step that only read three files was stopped for approval, because the command
-# chained them (`cd ...; cat -n a; echo ----; sed -n 78,95p b; grep -n "quat\\|gio" c`) and every `;` or `|`, even one
-# inside quotes, counted as an outside action. Commands are now split on these separators outside quotes and each part
-# is checked on its own. Anything else that is not a word (>, <, &, parentheses) still means outside.
-_CHAIN = frozenset({';', '&&', '||', '|'})
-# A line break is refused anywhere; `$` and backticks only where the shell would expand them (_expands).
-_LINE_BREAKS = set('\n\r')
-# Output thrown away is still read-only: `2>/dev/null`, `>/dev/null`, `2>&1`.
+# A team step that only looked at three files was once held for approval: its command chained them
+# with `;` and `|` (`cd ...; cat -n a; echo ----; sed -n 78,95p b; grep -n "x\\|y" c`) and every
+# separator counted as an outside action, even inside quotes. Commands are now cut at these
+# separators (outside quotes) and every piece is judged alone. Any other operator still means outside.
+_COMMAND_SEPARATORS = frozenset({';', '&&', '||', '|'})
+# Line breaks are refused wherever they appear; `$` and backticks only where bash would expand them.
+_NEWLINES = set('\n\r')
+_OPERATOR_CHARS = '();<>|&'
+# Throwing output away keeps a command read-only: `2>/dev/null`, `>/dev/null`, `2>&1`.
 _DISCARD = re.compile(r'(?:(?<=\s)|^)(?:[12]?>\s*/dev/null|2>&1)(?=\s|$|;|&|\|)')
-# sed that only prints: `-n 78,95p`, `-n 5p`, `-n '/x/p'`. Anything else (-i, w, e, s///w) can write or run.
+# A sed script that only prints: `78,95p`, `5p`, `/x/p`. Everything else (-i, w, e, s///w) may
+# write a file or run a command.
 _SED_PRINT = re.compile(r'^(?:\d+(?:,\d+)?|/[^/]*/(?:,/[^/]*/)?)p$')
-_READ_VERBS = (
-    'get',
-    'list',
-    'search',
-    'read',
-    'fetch',
-    'query',
-    'find',
-    'describe',
-    'lookup',
-    'view',
-    'count',
-    'download',
-    'export',
-    'suggest',
+_SED_HARMLESS_FLAGS = ('-n', '--quiet', '--silent', '-E', '-r', '--regexp-extended')
+_SED_SCRIPT_FLAGS = ('-e', '--expression')
+# A connector tool whose last name part starts with one of these verbs only reads.
+_READ_VERBS = tuple(
+    'get list search read fetch query find describe lookup view count download export '
+    'suggest'.split()
 )
 
 BLOCK_NOTE = (
@@ -180,6 +151,8 @@ NO_GATE_NOTE = (
 
 
 class Gate:
+    """State of one open gate: the folders the step may write, and what it was refused or allowed."""
+
     __slots__ = (
         'gate_id',
         'team_id',
@@ -195,7 +168,9 @@ class Gate:
 
     def __init__(self, store, team_id: str, task_id: str, step_id: str):
         self.gate_id = 'tg_' + secrets.token_hex(8)
-        self.team_id, self.task_id, self.step_id = team_id, task_id, step_id
+        self.team_id = team_id
+        self.task_id = task_id
+        self.step_id = step_id
         self.store = store
         self.roots: list = []
         self.blocked: list = []
@@ -203,110 +178,142 @@ class Gate:
         self.lock = threading.Lock()
         self.snap: Optional[dict] = None
 
+    def note_refusal(self, entry: dict) -> None:
+        """Keep a refused call for the approval card, once per fingerprint. Caller holds the lock."""
+        if all(seen['fp'] != entry['fp'] for seen in self.blocked):
+            self.blocked.append(entry)
 
-_GATES: dict = {}
-_LOCK = threading.Lock()
+
+_OPEN_GATES: dict = {}
+_REGISTRY_LOCK = threading.Lock()
 
 
 def open_gate(store, team_id: str, task_id: str, step_id: str) -> Gate:
-    g = Gate(store, team_id, task_id or '', step_id or '')
-    with _LOCK:
-        _GATES[g.gate_id] = g
-    return g
+    gate = Gate(store, team_id, task_id or '', step_id or '')
+    with _REGISTRY_LOCK:
+        _OPEN_GATES[gate.gate_id] = gate
+    return gate
 
 
 def set_roots(gate_id: str, roots: list) -> None:
-    """Folders a gated step may write natively (the team folder, the brain). Set by the host that built the engine."""
-    g = get(gate_id)
-    if g is not None:
-        out = []
-        for r in roots or []:
-            if r:
-                try:
-                    out.append(str(Path(r).expanduser().resolve()))
-                except Exception:  # noqa: BLE001
-                    continue
-        g.roots = out
-        g.snap = protect_snapshot(out)
+    """Record the folders a gated step may write itself (team folder, brain). The host that built
+    the engine calls this, and the protected files in them are fingerprinted right away."""
+    gate = get(gate_id)
+    if gate is None:
+        return
+    resolved = []
+    for root in roots or []:
+        if not root:
+            continue
+        try:
+            resolved.append(str(Path(root).expanduser().resolve()))
+        except Exception:  # noqa: BLE001
+            continue
+    gate.roots = resolved
+    gate.snap = protect_snapshot(resolved)
 
 
 def close_gate(gate_id: str) -> dict:
-    with _LOCK:
-        g = _GATES.pop(gate_id, None)
-    if g is None:
+    with _REGISTRY_LOCK:
+        gate = _OPEN_GATES.pop(gate_id, None)
+    if gate is None:
         return {'blocked': [], 'passed': []}
-    changed = protect_changes(g.roots, g.snap) if g.snap is not None else []
-    with g.lock:
+    changed = [] if gate.snap is None else protect_changes(gate.roots, gate.snap)
+    with gate.lock:
+        # A protected file the step changed is reported like a refused action, so the owner looks
+        # at it before the job goes on.
         for path in changed[:MAX_BLOCKED]:
-            fp = team_approval.fingerprint('protected', 'write', {'path': path})
-            if not any(b['fp'] == fp for b in g.blocked):
-                g.blocked.append(
-                    {
-                        'fp': fp,
-                        'kind': 'protected',
-                        'name': 'write',
-                        'args': {'path': path},
-                        'label': f'đã sửa file chạy mã hay cấu hình: {path} (kiểm tra trước khi cho làm tiếp)',
-                    }
-                )
-        return {'blocked': list(g.blocked), 'passed': list(g.passed), 'protected_changed': changed}
+            args = {'path': path}
+            gate.note_refusal(
+                {
+                    'fp': team_approval.fingerprint('protected', 'write', args),
+                    'kind': 'protected',
+                    'name': 'write',
+                    'args': args,
+                    'label': f'đã sửa file chạy mã hay cấu hình: {path} (kiểm tra trước khi cho làm tiếp)',
+                }
+            )
+        return {
+            'blocked': list(gate.blocked),
+            'passed': list(gate.passed),
+            'protected_changed': changed,
+        }
 
 
 def get(gate_id: Optional[str]) -> Optional[Gate]:
     if not gate_id:
         return None
-    with _LOCK:
-        return _GATES.get(gate_id)
+    with _REGISTRY_LOCK:
+        return _OPEN_GATES.get(gate_id)
 
 
 def current() -> Optional[Gate]:
-    """The gate of the turn this call belongs to, or None (no turn, not a team step, or the turn key was not sent)."""
-    t = turn_context.current()
-    return get((t or {}).get('team_gate'))
+    """Gate of the turn this call runs in. None outside a turn, outside a team step, or when the
+    engine did not send the turn key."""
+    turn = turn_context.current() or {}
+    return get(turn.get('team_gate'))
 
 
 def audit_fields() -> dict:
-    """For the hub's audit line: which Team step a call came from, so the pilot can match every outside call
-    to its approval. Empty outside a gated step."""
-    g = current()
-    if g is None:
+    """Extra fields for the hub's audit line naming the Team step behind a call, so every outside
+    call can be matched with its approval. Empty when no gated step is running."""
+    gate = current()
+    if gate is None:
         return {}
     return {
-        'team_gate': g.gate_id,
-        'team_id': g.team_id,
-        'task_id': g.task_id,
-        'step_id': g.step_id,
+        'team_gate': gate.gate_id,
+        'team_id': gate.team_id,
+        'task_id': gate.task_id,
+        'step_id': gate.step_id,
     }
 
 
+def _short_value(value: Any) -> Any:
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    return str(value)[:600]
+
+
 def _trim(args: Any) -> Any:
-    if isinstance(args, dict):
-        return {
-            str(k)[:80]: (v if isinstance(v, (int, float, bool)) or v is None else str(v)[:600])
-            for k, v in list(args.items())[:20]
-        }
-    return str(args)[:600]
+    """A bounded copy of the arguments to show on the approval card."""
+    if not isinstance(args, dict):
+        return str(args)[:600]
+    first_items = list(args.items())[:20]
+    return {str(key)[:80]: _short_value(value) for key, value in first_items}
+
+
+def _approval_for(gate: Gate, kind: str, name: str, args: Any, fingerprint: str):
+    """The approval id that lets this call through now, or a falsy value."""
+    approval = None
+    if gate.store is not None and gate.step_id:
+        # Consuming the step's approval means the same effect can never happen twice.
+        approval = gate.store.consume_fingerprint(gate.step_id, fingerprint)
+    if approval or gate.store is None or not gate.task_id:
+        return approval
+    if job_wide_read(kind, name, args):
+        # A plain read the owner already approved in some step of this job needs no new card.
+        approval = gate.store.reuse_job_read(gate.team_id, gate.task_id, fingerprint, gate.step_id)
+    return approval
 
 
 def decide(g: Gate, kind: str, name: str, args: Any, label: str) -> tuple:
-    """(True, "") when the owner approved this exact call for this step (the approval's fingerprint is consumed now, so
-    the effect can never happen twice), or approved it as a read for this whole job (`job_wide_read`), else
-    (False, note) and the call is recorded for the approval card."""
-    fp = team_approval.fingerprint(kind, name, args)
-    aid = (
-        g.store.consume_fingerprint(g.step_id, fp) if (g.store is not None and g.step_id) else None
-    )
-    if not aid and g.store is not None and g.task_id and job_wide_read(kind, name, args):
-        # A read the owner approved in another step (or earlier in this one) of the same job: no new card.
-        aid = g.store.reuse_job_read(g.team_id, g.task_id, fp, g.step_id)
+    """Let one call through or stop it.
+
+    (True, "") when the owner approved exactly this call for this step (that approval is used up
+    now) or approved it as a read for the whole job (`job_wide_read`). Otherwise (False, note), and
+    the call is recorded for the approval card."""
+    fingerprint = team_approval.fingerprint(kind, name, args)
+    approval = _approval_for(g, kind, name, args, fingerprint)
     with g.lock:
-        if aid:
-            g.passed.append({'fp': fp, 'approval_id': aid, 'kind': kind, 'name': name})
+        if approval:
+            g.passed.append(
+                {'fp': fingerprint, 'approval_id': approval, 'kind': kind, 'name': name}
+            )
             return True, ''
-        if not any(b['fp'] == fp for b in g.blocked) and len(g.blocked) < MAX_BLOCKED:
-            g.blocked.append(
+        if len(g.blocked) < MAX_BLOCKED:
+            g.note_refusal(
                 {
-                    'fp': fp,
+                    'fp': fingerprint,
                     'kind': kind,
                     'name': str(name)[:120],
                     'args': _trim(args),
@@ -317,592 +324,585 @@ def decide(g: Gate, kind: str, name: str, args: Any, label: str) -> tuple:
 
 
 def hub_check(name: str, args: Any, label: str = '') -> tuple:
-    """For the hub and plugin host, on a call the `gated` level refuses but `full` would allow."""
-    g = current()
-    if g is None:
+    """Called by the hub and the plugin host for a call that `gated` refuses and `full` allows."""
+    gate = current()
+    if gate is None:
         return False, NO_GATE_NOTE
-    return decide(g, 'hub', name, args, label or name)
+    return decide(gate, 'hub', name, args, label or name)
 
 
-# ---- Claude native tools (PreToolUse hook) ----
+# Shell commands seen by Claude's PreToolUse hook ------------------------------------------------
 
 
 def sed_readonly(args: list) -> bool:
-    """sed with print-only scripts and no in-place edit. args: the words after `sed`."""
-    script, files, expect = [], [], False
-    for a in args:
-        if expect:
-            script.append(a)
-            expect = False
-        elif a in ('-n', '--quiet', '--silent', '-E', '-r', '--regexp-extended'):
+    """True for sed that only prints and never edits in place. args: the words after `sed`."""
+    scripts = []
+    script_next = False
+    for word in args:
+        if script_next:
+            scripts.append(word)
+            script_next = False
+        elif word in _SED_HARMLESS_FLAGS:
             continue
-        elif a in ('-e', '--expression'):
-            expect = True
-        elif a.startswith('-'):
-            return False  # -i, --in-place, -f script files, -s ... are out
-        elif not script:
-            script.append(a)
-        else:
-            files.append(a)
-    return bool(script) and not expect and all(_SED_PRINT.match(x.strip()) for x in script)
+        elif word in _SED_SCRIPT_FLAGS:
+            script_next = True
+        elif word.startswith('-'):
+            # -i, --in-place, -f (script file), -s and any other option.
+            return False
+        elif not scripts:
+            scripts.append(word)
+        # Words after the script are input files.
+    if not scripts or script_next:
+        return False
+    return all(_SED_PRINT.match(script.strip()) for script in scripts)
 
 
 def sort_readonly(args: list) -> bool:
-    """sort without an output file, a temporary folder or a compress program. args: the words after `sort`."""
-    for a in args:
-        if a.startswith('--'):
-            name = a.split('=', 1)[0]
-            if len(name) > 2 and any(bad.startswith(name) for bad in _SORT_BAD_LONG):
+    """True for sort with no output file, temp folder or compress program. args: words after `sort`."""
+    for word in args:
+        if word.startswith('--'):
+            option = word.split('=', 1)[0]
+            if len(option) > 2 and any(full.startswith(option) for full in _SORT_WRITING_OPTIONS):
                 return False
-        elif a.startswith('-') and _SORT_BAD_SHORT & set(a[1:]):
-            return False  # -o, -T, -uo, -oFILE; also -to (separator 'o'): stricter than needed
-        elif a[:1] == '/' and '/' not in a[1:] and a[1:2].lower() in ('o', 't'):
-            return (
-                False  # Windows sort.exe /O[UTPUT] and /T[EMPORARY], should a shell reach it first
-            )
+        elif word.startswith('-') and _SORT_WRITING_LETTERS & set(word[1:]):
+            # -o, -T, -uo, -oFILE. Also -to (field separator 'o'), which is stricter than needed.
+            return False
+        elif word[:1] == '/' and '/' not in word[1:] and word[1:2].lower() in ('o', 't'):
+            # Windows sort.exe /O[UTPUT] and /T[EMPORARY], in case a shell finds that one first.
+            return False
     return True
 
 
 def uniq_readonly(args: list) -> bool:
-    """uniq with at most one file: a second one is its output file. args: the words after `uniq`."""
-    files, only_files = 0, False
-    for a in args:
-        if only_files or a == '-' or not a.startswith('-'):
-            files += 1  # a number after -f/-s/-w counts too: stricter than needed
-        elif a == '--':
-            only_files = True
-    return files <= 1
+    """True for uniq with one input file at most: uniq writes to a second file name."""
+    file_count = 0
+    after_double_dash = False
+    for word in args:
+        if after_double_dash or word == '-' or not word.startswith('-'):
+            # The number after -f, -s or -w is counted too, which only makes this stricter.
+            file_count += 1
+        elif word == '--':
+            after_double_dash = True
+    return file_count <= 1
 
 
 def _scan(cmd: str):
-    """Read cmd the way bash quotes it. Return (expands, globs): expands is True for a backtick, a `$` outside single
-    quotes or an unquoted `{` (brace expansion turns one word into options such as `{-o,x}`); globs is True for an
-    unquoted `*`, `?` or `[`. The one `$` accepted outside single quotes is a `$` right before the closing double quote
-    (`grep "^$" f`), which bash keeps as is. A backslash outside single quotes escapes the next character, so `\\'`
-    does not open single quotes (shlex drops quotes, and bash, not shlex, runs the command)."""
-    quote, i, n, globs = '', 0, len(cmd), False
-    while i < n:
-        ch = cmd[i]
+    """Walk the command with bash's quoting rules and return (expands, globs).
+
+    expands: there is a backtick, a `$` outside single quotes, or an unquoted `{` (brace expansion
+    can turn one word into options such as `{-o,x}`). The one `$` allowed outside single quotes is
+    the one right before a closing double quote (`grep "^$" f`), which bash leaves alone.
+    globs: there is an unquoted `*`, `?` or `[`.
+    A backslash outside single quotes escapes the next character, so `\\'` opens no quote. shlex
+    drops quotes, but bash is what runs the command, so its rules are the ones followed here."""
+    quote = ''
+    globs = False
+    position = 0
+    length = len(cmd)
+    while position < length:
+        char = cmd[position]
         if quote == "'":
-            if ch == "'":
+            if char == "'":
                 quote = ''
-        elif ch == '\\':
-            i += 1
-            if i < n and cmd[i] in '$`':
-                return (
-                    True,
-                    globs,
-                )  # an escaped `$` is literal in bash; refused anyway to keep this simple
-        elif ch == '`':
+        elif char == '\\':
+            position += 1
+            if position < length and cmd[position] in '$`':
+                # bash would print an escaped `$` as is; refusing it keeps this check simple.
+                return True, globs
+        elif char == '`':
             return True, globs
-        elif ch == '$':
-            if not (quote == '"' and cmd[i + 1 : i + 2] == '"'):
+        elif char == '$':
+            closes_quote = quote == '"' and cmd[position + 1 : position + 2] == '"'
+            if not closes_quote:
                 return True, globs
-        elif ch == '"':
-            quote = '' if quote else '"'
+        elif char == '"':
+            quote = '"' if not quote else ''
         elif not quote:
-            if ch == "'":
+            if char == "'":
                 quote = "'"
-            elif ch == '{':
+            elif char == '{':
                 return True, globs
-            elif ch in '*?[':
+            elif char in '*?[':
                 globs = True
-        i += 1
+        position += 1
     return False, globs
 
 
-def _expands(cmd: str) -> bool:
-    return _scan(cmd)[0]
+def _git_readonly(argv: list) -> bool:
+    if len(argv) < 2 or argv[1].lower() not in _GIT_READ_COMMANDS:
+        return False
+    return not any(word.startswith(_GIT_RISKY_OPTIONS) for word in argv[2:])
 
 
 def _one_readonly(argv: list) -> bool:
-    # The program must be a bare name. `A=/cat touch x` is an assignment then `touch` for bash, and `./cat` or
-    # `x/cat` may be a file the step wrote itself; basename turned both into `cat`.
-    if any(ch in argv[0] for ch in '/\\='):
+    # Only a bare program name counts. For bash `A=/cat touch x` is an assignment followed by
+    # `touch`, and `./cat` or `x/cat` may be a file this very step wrote; taking the basename would
+    # have read all of them as `cat`.
+    if any(char in argv[0] for char in '/\\='):
         return False
-    prog = argv[0].lower()
-    if prog == 'sed':
+    program = argv[0].lower()
+    if program == 'sed':
         return sed_readonly(argv[1:])
-    if prog == 'sort':
+    if program == 'sort':
         return sort_readonly(argv[1:])
-    if prog == 'uniq':
+    if program == 'uniq':
         return uniq_readonly(argv[1:])
-    if prog not in BASH_READ and prog != 'git':
+    if program == 'git':
+        return _git_readonly(argv)
+    if program not in BASH_READ:
         return False
-    if prog == 'git':
-        return (
-            len(argv) > 1
-            and argv[1].lower() in _GIT_READ
-            and not any(a.startswith(_GIT_BAD) for a in argv[2:])
-        )
-    if prog == 'find' and any(a in _FIND_ACT for a in argv[1:]):
-        return False
+    if program == 'find':
+        return not any(word in _FIND_ACTIONS for word in argv[1:])
     return True
 
 
+def _split_commands(cmd: str):
+    """The command cut into word lists at ; && || |. None when it cannot be read safely or
+    contains another operator (redirection, background, subshell)."""
+    lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    # bash would run what follows a `#` in `cat x# ; touch y`, so shlex must not drop it.
+    lexer.commenters = ''
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    pieces = [[]]
+    for word in words:
+        if word in _COMMAND_SEPARATORS:
+            pieces.append([])
+        elif word and all(char in _OPERATOR_CHARS for char in word):
+            # >, >>, <, &, ( and ): writing, input tricks, background jobs or subshells.
+            return None
+        else:
+            pieces[-1].append(word)
+    return pieces
+
+
 def bash_readonly(command: str) -> bool:
-    cmd = str(command or '').strip()
-    if not cmd or any(ch in _LINE_BREAKS for ch in cmd):
+    text = str(command or '').strip()
+    if not text or any(char in _NEWLINES for char in text):
         return False
-    expands, globs = _scan(cmd)
+    expands, globs = _scan(text)
     if expands:
         return False
-    cmd = _DISCARD.sub(' ', cmd)
-    try:
-        lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        lex.commenters = ''  # `cat x# ; touch y`: bash runs the part shlex would drop as a comment
-        words = list(lex)
-    except ValueError:
+    pieces = _split_commands(_DISCARD.sub(' ', text))
+    if pieces is None:
         return False
-    parts, cur = [], []
-    for w in words:
-        if w in _CHAIN:
-            parts.append(cur)
-            cur = []
-        elif w and all(ch in '();<>|&' for ch in w):
-            return False  # >, >>, <, &, (, ): writes, input tricks, background or subshells
-        else:
-            cur.append(w)
-    parts.append(cur)
-    if globs and not all(p and os.path.basename(p[0]).lower() in _GLOB_SAFE for p in parts):
-        return False  # a file named `-i`, `-delete` or `--output=x` would become an option
-    return all(p and _one_readonly(p) for p in parts)
+    if globs:
+        # A file called `-i`, `-delete` or `--output=x` would turn into an option.
+        for piece in pieces:
+            if not piece or os.path.basename(piece[0]).lower() not in _SAFE_WITH_GLOBS:
+                return False
+    return all(piece and _one_readonly(piece) for piece in pieces)
 
 
 def protected_rel(rel: Any) -> bool:
-    """A path (relative to a step folder) that runs or configures code: plugins/, .claude/, .git/, Naota/..."""
-    # Compared without case and without trailing dots or spaces (2026-11-10): macOS and Windows open `Plugins/`,
-    # `naota/loops` and `claude.md` as the protected folders and file, so an exact match let those spellings through.
-    parts = [x.rstrip('. ').casefold() for x in Path(str(rel or '')).parts if x not in ('', '.')]
-    parts = [x for x in parts if x]
-    if not parts:
+    """True for a path, relative to a step folder, that runs or configures code (plugins/, .claude/,
+    .git/, Naota/ and the like)."""
+    # Compared case-insensitively and without trailing dots or spaces (2026-11-10): Windows and macOS
+    # open `Plugins/`, `naota/loops` or `claude.md` as the protected names, so an exact comparison
+    # let those spellings through.
+    names = []
+    for part in Path(str(rel or '')).parts:
+        if part in ('', '.'):
+            continue
+        folded = part.rstrip('. ').casefold()
+        if folded:
+            names.append(folded)
+    if not names:
         return False
-    return (
-        parts[0] in _PROTECTED_PARTS_CF
-        or parts[-1] in _PROTECTED_FILES_CF
-        or '.git' in parts
-        or parts[-1] == _GIT_DIR_MARKER_CF
-    )
+    if names[0] in _PROTECTED_FOLDERS_FOLDED or names[-1] in _PROTECTED_NAMES_FOLDED:
+        return True
+    return '.git' in names or names[-1] == _REPOSITORY_MARKER
 
 
 def _inside(path: str, roots: list) -> bool:
-    """Inside one of the step folders AND not a protected path there."""
+    """True when the path lies in one of the step folders and is not protected there."""
     if not path or not roots:
         return False
     try:
-        p = Path(path).expanduser().resolve()
+        target = Path(path).expanduser().resolve()
     except Exception:  # noqa: BLE001
         return False
-    for r in roots:
+    for root in roots:
         try:
-            rel = p.relative_to(r)
+            relative = target.relative_to(root)
         except ValueError:
             continue
-        return not protected_rel(rel)
+        return not protected_rel(relative)
     return False
 
 
 def webfetch_free(url: Any) -> bool:
-    """Reading a page is in scope; a URL with a query string or a token-looking path may act (a bot's sendMessage)."""
+    """Reading a page stays in scope. An address with a query string, credentials, or a path that
+    looks like an action or a token may do something (a bot's sendMessage), so it does not."""
     from urllib.parse import urlparse
 
     try:
-        u = urlparse(str(url or ''))
+        parsed = urlparse(str(url or ''))
     except Exception:  # noqa: BLE001
         return False
-    if u.scheme not in ('http', 'https') or u.query or '@' in u.netloc:
+    if parsed.scheme not in ('http', 'https') or parsed.query or '@' in parsed.netloc:
         return False
-    low = u.path.lower()
-    return not any(w in low for w in ('/bot', 'send', 'token', 'webhook', 'hook', 'api/'))
+    path = parsed.path.lower()
+    return all(word not in path for word in ('/bot', 'send', 'token', 'webhook', 'hook', 'api/'))
 
 
 def _native_args(tool: str, inp: dict) -> Any:
-    """What makes two native calls the same action. Shell tools: the command alone (the description, timeout and
-    background flag vary between runs of the same command)."""
+    """The part of a native call that identifies the action. A shell tool is its command text alone,
+    since description, timeout and background flag change between runs of one command."""
+    given = inp or {}
     if tool in SHELL_TOOLS:
-        return {'command': str((inp or {}).get('command') or '')}
+        return {'command': str(given.get('command') or '')}
     if tool == 'WebFetch':
-        # The question asked about a page changes from one step to the next, the page fetched does not.
-        return {'url': str((inp or {}).get('url') or '')}
-    return {k: v for k, v in (inp or {}).items() if k not in ('description',)}
+        # Each step asks something different about a page, but the page itself stays the same.
+        return {'url': str(given.get('url') or '')}
+    return {key: value for key, value in given.items() if key != 'description'}
 
 
-# Words in an address that may make a GET act (a bot's sendMessage, a delete link, an Apps Script /exec,
-# an ntfy publish, a key in the query). Only a fetch of an address with none of them is approved for the whole job.
-# Matching is on the fully percent-decoded, lower-cased path and query; a false match only means the approval stays
-# bound to its step, as before, so the list errs on the side of matching.
-_ACTION_WORDS = (
-    'bot',
-    'send',
-    'token',
-    'webhook',
-    'hook',
-    'delete',
-    'remove',
-    'post',
-    'publish',
-    'order',
-    'pay',
-    'charge',
-    'update',
-    'create',
-    'write',
-    'upload',
-    'submit',
-    'key',
-    'secret',
-    'auth',
-    'password',
-    'login',
-    'logout',
-    'subscribe',
-    'confirm',
-    'approve',
-    'cancel',
-    'reset',
-    'exec',
-    'run',
-    'trigger',
-    'macro',
-    'invoke',
-    'rpc',
-    'graphql',
-    'mutat',
-    'notify',
-    'alert',
-    'message',
-    'mail',
-    'sms',
-    'push',
-    'deploy',
-    'start',
-    'stop',
-    'kill',
-    'fire',
-    'action',
-    'command',
-    'cmd',
-    'callback',
-    'redirect',
+# Words that can make a GET request act when they appear in its address: a bot's sendMessage, a
+# delete link, an Apps Script /exec, an ntfy publish, a key in the query. A fetch is approved for
+# the whole job only when its fully decoded, lower-cased path and query contain none of them. A
+# false hit just keeps the approval tied to its step, so the list leans towards matching.
+_ACTION_WORDS = tuple(
+    'bot send token webhook hook delete remove post publish order pay charge update create '
+    'write upload submit key secret auth password login logout subscribe confirm approve cancel '
+    'reset exec run trigger macro invoke rpc graphql mutat notify alert message mail sms push '
+    'deploy start stop kill fire action command cmd callback redirect'.split()
 )
-# The only query keys a job-wide read may carry: paging, search and display. Any other key (message=, chat_id=,
-# row=, job=...) is what makes a GET endpoint act, so such a fetch stays approved per step.
+# The only query keys a job-wide read may have: paging, searching and display. Any other key
+# (message=, chat_id=, row=, job=...) is how a GET endpoint gets told to do something.
 _NAV_QUERY_KEYS = frozenset(
-    {
-        'page',
-        'p',
-        'q',
-        'query',
-        'search',
-        's',
-        'lang',
-        'hl',
-        'locale',
-        'tab',
-        'sort',
-        'order_by',
-        'limit',
-        'offset',
-        'per_page',
-        'version',
-        'v',
-        'view',
-        'section',
-        'format',
-    }
+    'page p q query search s lang hl locale tab sort order_by limit offset per_page version v '
+    'view section format'.split()
 )
 
 
 def _fully_unquoted(text: str) -> str:
+    """Percent-decode repeatedly (five rounds at most) so double encoding hides nothing."""
     from urllib.parse import unquote
 
-    for _ in range(5):
-        nxt = unquote(text)
-        if nxt == text:
+    rounds = 0
+    while rounds < 5:
+        decoded = unquote(text)
+        if decoded == text:
             break
-        text = nxt
+        text = decoded
+        rounds += 1
     return text
 
 
 def job_wide_read(kind: str, name: str, args: Any) -> bool:
-    """True for an outside call that only reads, so the owner's approval of it holds for every step of the same job
-    (a public page approved in one step was stopped again in the next). Only a native WebFetch of a plain
-    http(s) address qualifies: WebFetch only GETs, the decoded path has no action word, and the query has only paging,
-    search or display keys. Every other call that reaches the gate (hub tools classed write or danger, plugin tools
-    above read-only, shell commands outside the read-only list, file writes, connector actions) may act, so its
-    approval stays bound to its step and is used once."""
+    """True for an outside call that only reads, whose approval then holds for every step of the
+    same job (a public page approved in one step used to be stopped again in the next).
+
+    Only a native WebFetch of a plain http(s) address can qualify: WebFetch only sends GET, the
+    decoded path and query hold no action word, and the query keys are paging, search or display
+    keys. Every other call that reaches the gate (hub tools classed write or danger, plugin tools
+    above read-only, shell commands off the read-only list, file writes, connector actions) may
+    change something, so its approval stays with its own step and is spent once."""
     if kind != 'native' or name != 'WebFetch' or not isinstance(args, dict):
         return False
     from urllib.parse import parse_qsl, urlparse
 
     try:
-        u = urlparse(str(args.get('url') or ''))
+        parsed = urlparse(str(args.get('url') or ''))
     except Exception:  # noqa: BLE001
         return False
-    if (
-        u.scheme not in ('http', 'https')
-        or not u.netloc
-        or '@' in u.netloc
-        or u.params
-        or u.fragment
-    ):
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc or '@' in parsed.netloc:
         return False
-    path = _fully_unquoted(u.path).lower()
-    query = _fully_unquoted(u.query).lower()
-    if any(w in path or w in query for w in _ACTION_WORDS):
+    if parsed.params or parsed.fragment:
         return False
+    path = _fully_unquoted(parsed.path).lower()
+    query = _fully_unquoted(parsed.query).lower()
+    for word in _ACTION_WORDS:
+        if word in path or word in query:
+            return False
     try:
-        keys = [k for k, _ in parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))]
+        pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query))
     except ValueError:
         return False
-    return all(k in _NAV_QUERY_KEYS for k in keys)
+    return all(key in _NAV_QUERY_KEYS for key, _value in pairs)
 
 
 def is_native(tool: str) -> bool:
-    """A tool name an approval request declares that the PreToolUse hook (not the hub) will see at call time."""
-    t = str(tool or '')
-    return t in NATIVE_DECLARABLE or (t.startswith('mcp__') and not t.startswith('mcp__naota__'))
+    """True for a tool named in an approval request that the PreToolUse hook sees at call time,
+    rather than the hub."""
+    name = str(tool or '')
+    if name in NATIVE_DECLARABLE:
+        return True
+    return name.startswith('mcp__') and not name.startswith('mcp__naota__')
 
 
 def short_text(text: Any, n: int = LABEL_COMMAND_MAX) -> str:
-    """One line, whitespace collapsed, cut at `n` characters with an ellipsis."""
-    one = ' '.join(str(text or '').split())
-    return one if len(one) <= n else one[: n - 1].rstrip() + '…'
+    """Text on one line with whitespace squeezed, cut to `n` characters ending in an ellipsis."""
+    line = ' '.join(str(text or '').split())
+    if len(line) <= n:
+        return line
+    return line[: n - 1].rstrip() + '…'
 
 
 def native_label(tool: str, inp: Any) -> str:
-    """What the card's summary line says about one native call: the tool and the command, file or address it acts on,
-    shortened. The full call is kept separately (`call`) for the card's list of exact calls."""
-    d = inp if isinstance(inp, dict) else {}
-    what = (
-        d.get('command')
-        if tool in SHELL_TOOLS
-        else (d.get('file_path') or d.get('notebook_path') or d.get('url') or '')
-    )
-    what = short_text(what)
-    return f'{tool}: {what}' if what else str(tool or '')
+    """Summary line of one native call on the card: the tool plus the shortened command, file or
+    address. The exact call is kept apart (`call`) for the card's full list."""
+    given = inp if isinstance(inp, dict) else {}
+    if tool in SHELL_TOOLS:
+        target = given.get('command')
+    else:
+        target = given.get('file_path') or given.get('notebook_path') or given.get('url') or ''
+    target = short_text(target)
+    if not target:
+        return str(tool or '')
+    return f'{tool}: {target}'
 
 
 def classify_native(tool: str, inp: dict, roots: list) -> str:
-    """'free' (runs) or 'outside' (needs approval)."""
+    """'free' when the call may run now, 'outside' when it needs the owner's approval."""
     name = str(tool or '')
+    given = inp or {}
     if name.startswith('mcp__naota__') or name.startswith('mcp__naota-plugins__'):
-        return 'free'  # the hub and the plugin host apply the gate themselves
-    if name in NATIVE_FREE:
+        # The hub and the plugin host check the gate on their own.
         return 'free'
-    if name in NATIVE_WRITE:
-        path = (inp or {}).get('file_path') or (inp or {}).get('notebook_path') or ''
-        return 'free' if _inside(str(path), roots) else 'outside'
-    if name == 'Bash':
-        return 'free' if bash_readonly((inp or {}).get('command')) else 'outside'
-    if name == 'WebFetch':
-        return 'free' if webfetch_free((inp or {}).get('url')) else 'outside'
-    if name.startswith('mcp__'):
-        last = name.rsplit('__', 1)[-1].lower()
-        return 'free' if last.startswith(_READ_VERBS) else 'outside'
-    return 'outside'
+    if name in NATIVE_FREE:
+        allowed = True
+    elif name in NATIVE_WRITE:
+        target = given.get('file_path') or given.get('notebook_path') or ''
+        allowed = _inside(str(target), roots)
+    elif name == 'Bash':
+        allowed = bash_readonly(given.get('command'))
+    elif name == 'WebFetch':
+        allowed = webfetch_free(given.get('url'))
+    elif name.startswith('mcp__'):
+        allowed = name.rsplit('__', 1)[-1].lower().startswith(_READ_VERBS)
+    else:
+        allowed = False
+    return 'free' if allowed else 'outside'
 
 
 def native_check(gate_id: Optional[str], tool: str, inp: dict) -> tuple:
-    g = get(gate_id)
-    if g is None:
+    gate = get(gate_id)
+    if gate is None:
         return False, NO_GATE_NOTE
-    if classify_native(tool, inp, g.roots) == 'free':
+    if classify_native(tool, inp, gate.roots) == 'free':
         return True, ''
-    args = _native_args(tool, inp)
-    return decide(g, 'native', tool, args, native_label(tool, inp))
+    return decide(gate, 'native', tool, _native_args(tool, inp), native_label(tool, inp))
 
 
-# ---- protected files: fingerprint before a gated step, report what it changed ----
-# Defense in depth for engines whose own file tools are not hooked (Codex in its workspace sandbox): a gated step that
-# changed a file that runs or configures code is stopped for the owner, like a refused action. Naota/ (written by the
-# server itself all the time) and .claude/skills (the server's skill mirror) are left out so the server's own writes
-# never look like the step's.
+# Protected files: fingerprinted before a gated step, compared after it ------------------------
+# A second line of defence for engines whose own file tools have no hook (Codex in its workspace
+# sandbox). A step that changed a file which runs or configures code is held for the owner just
+# like a refused action. Naota/ (rewritten by the server all the time) and .claude/skills (the
+# server's copy of the skills) are skipped so the server's own writes are not blamed on the step.
 
 PROTECT_MAX_FILES = 2000
-_PROTECT_SKIP = ('Naota', '.naota')
-# The server commits the brain on its own (auto-learn, GitHub sync), so files git rewrites on every commit
-# (index, HEAD, refs, logs, COMMIT_EDITMSG...) stopped steps for changes nobody in the team made. Those are left out.
-# Everything else in a git dir stays watched: config and hooks run code, and so can a planted `commondir` or `gitdir`
-# (git then reads config and hooks from the folder it names). The rule is "watch all, skip known noise", never the
-# other way round, so a file git learns to read tomorrow is watched by default. It applies to every git dir inside
-# .git: the main one, each submodule (.git/modules/<x>/) and each linked worktree (.git/worktrees/<x>/).
-_GIT_NOISE_DIRS = frozenset({'objects', 'lfs', 'logs', 'refs', 'rr-cache'})
-_GIT_NOISE_FILES = frozenset(
-    {
-        'index',
-        'HEAD',
-        'ORIG_HEAD',
-        'FETCH_HEAD',
-        'MERGE_HEAD',
-        'MERGE_MSG',
-        'MERGE_MODE',
-        'MERGE_RR',
-        'AUTO_MERGE',
-        'CHERRY_PICK_HEAD',
-        'REVERT_HEAD',
-        'BISECT_LOG',
-        'COMMIT_EDITMSG',
-        'packed-refs',
-        'description',
-        'shallow',
-        'gc.log',
-        'gc.pid',
-    }
+_NOT_FINGERPRINTED = ('Naota', '.naota')
+_SKIPPED_SUBFOLDERS = ('node_modules', '__pycache__', 'objects', 'lfs', 'logs')
+# The server commits the brain by itself (auto-learn, GitHub sync). Files git rewrites at every
+# commit (index, HEAD, refs, logs, COMMIT_EDITMSG...) held steps for changes nobody in the team
+# made, so they are ignored. Everything else in a git dir is still watched: config and hooks run
+# code, and a planted `commondir` or `gitdir` sends git to read config and hooks elsewhere. The rule
+# is to watch everything and skip known churn, never the reverse, so a file git starts reading one
+# day is watched already. This holds for every git dir inside .git: the main one, each submodule
+# (.git/modules/<x>/) and each linked worktree (.git/worktrees/<x>/).
+_GIT_CHURN_FOLDERS = frozenset({'objects', 'lfs', 'logs', 'refs', 'rr-cache'})
+_GIT_CHURN_FILES = frozenset(
+    'index HEAD ORIG_HEAD FETCH_HEAD MERGE_HEAD MERGE_MSG MERGE_MODE MERGE_RR AUTO_MERGE '
+    'CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG COMMIT_EDITMSG packed-refs description shallow '
+    'gc.log gc.pid'.split()
 )
-_GIT_NESTED = ('modules', 'worktrees')
+_NESTED_GIT_KINDS = ('modules', 'worktrees')
+# Subfolders whose presence (with HEAD) marks a folder inside .git as a git dir of its own.
+_GIT_DIR_SUBFOLDERS = frozenset({'objects', 'refs'})
 
 
 def _git_inner(parts: tuple) -> tuple:
-    """Path parts below `.git/` -> the parts below the innermost git dir they sit in (a submodule's or a worktree's)."""
-    i = 0
-    while len(parts) - i > 2 and parts[i] in _GIT_NESTED:
-        nested = parts[i]
-        i += 2
-        if nested == 'worktrees':
+    """Parts of a path under `.git/`, made relative to the innermost git dir holding it (a
+    submodule's or a linked worktree's)."""
+    start = 0
+    while len(parts) - start > 2 and parts[start] in _NESTED_GIT_KINDS:
+        kind = parts[start]
+        start += 2
+        if kind == 'worktrees':
             break
-    return parts[i:]
+    return parts[start:]
 
 
 def _git_noise_dir(rel_parts: tuple) -> bool:
-    """rel_parts: a folder below `.git/`. True for objects/, refs/, logs/... directly in a git dir."""
+    """For a folder under `.git/`: True when it is objects/, refs/, logs/... right in a git dir."""
     inner = _git_inner(rel_parts)
-    return len(inner) == 1 and inner[0] in _GIT_NOISE_DIRS
+    return len(inner) == 1 and inner[0] in _GIT_CHURN_FOLDERS
 
 
 def _git_watched(rel_parts: tuple) -> bool:
-    """rel_parts: a file below `.git/`. False only for files git rewrites on every commit."""
+    """For a file under `.git/`: False only for files git rewrites on every commit."""
     inner = _git_inner(rel_parts)
-    if len(inner) == 1 and (inner[0] in _GIT_NOISE_FILES or inner[0].endswith('.lock')):
+    if len(inner) != 1:
+        return True
+    name = inner[0]
+    return name not in _GIT_CHURN_FILES and not name.endswith('.lock')
+
+
+def _keep_subfolder(relative: Path, folder: str, in_git: bool) -> bool:
+    if in_git:
+        return not _git_noise_dir(relative.parts[1:] + (folder,))
+    if folder in _SKIPPED_SUBFOLDERS:
         return False
-    return True
+    return not (relative == Path('.claude') and folder == 'skills')
 
 
 def _protected_files(root: Path) -> list:
-    out = []
+    found = []
     root = Path(root)
     if not root.is_dir():
-        return out
+        return found
     for name in PROTECTED_PARTS:
-        if name in _PROTECT_SKIP:
+        if name in _NOT_FINGERPRINTED:
             continue
         base = root / name
-        if base.is_dir():
-            is_git = name == '.git'
-            for dp, dns, fns in os.walk(base):
-                rel = Path(dp).relative_to(root)
-                if is_git:
-                    dns[:] = [d for d in dns if not _git_noise_dir(rel.parts[1:] + (d,))]
-                else:
-                    dns[:] = [
-                        d
-                        for d in dns
-                        if d not in ('node_modules', '__pycache__', 'objects', 'lfs', 'logs')
-                        and not (rel == Path('.claude') and d == 'skills')
-                    ]
-                for fn in fns:
-                    if is_git and not _git_watched(rel.parts[1:] + (fn,)):
-                        continue
-                    out.append(Path(dp) / fn)
-                    if len(out) >= PROTECT_MAX_FILES:
-                        return out
-        elif base.is_file():
-            out.append(base)
+        if not base.is_dir():
+            if base.is_file():
+                found.append(base)
+            continue
+        in_git = name == '.git'
+        for folder, subfolders, files in os.walk(base):
+            relative = Path(folder).relative_to(root)
+            subfolders[:] = [sub for sub in subfolders if _keep_subfolder(relative, sub, in_git)]
+            for file_name in files:
+                if in_git and not _git_watched(relative.parts[1:] + (file_name,)):
+                    continue
+                found.append(Path(folder) / file_name)
+                if len(found) >= PROTECT_MAX_FILES:
+                    return found
     for name in PROTECTED_FILES:
-        if (root / name).is_file():
-            out.append(root / name)
-    out.extend(_git_dirs_below(root, PROTECT_MAX_FILES))
-    return out
+        candidate = root / name
+        if candidate.is_file():
+            found.append(candidate)
+    found.extend(_git_dirs_below(root, PROTECT_MAX_FILES))
+    return found
 
 
-# A step whose writes are not hooked (Codex) can plant a git repository anywhere in its folders: a folder holding HEAD,
-# objects/ and refs/, with a config whose fsmonitor or diff driver runs a command, or a nested `.git`. A later step's
-# read-only `git status` there would run it. The whole tree is walked for those, .git folders included (a git dir can
-# hide inside refs/ or objects/, whose churn is not watched), and nothing is skipped by name, so node_modules/ or
-# Naota/ is no hiding place. A symlinked folder is watched as such: os.walk does not follow it and git does.
-# The walk stops after this many entries, which a brain or a project without its build output stays well under.
+# A step whose writes are not hooked (Codex) could plant a repository anywhere in its folders: a
+# folder with HEAD, objects/ and refs/ and a config whose fsmonitor or diff driver runs a command,
+# or a nested `.git`. A read-only `git status` in a later step would then run it. So the whole tree
+# is searched, .git folders included (a git dir can hide in refs/ or objects/, which are not
+# watched for churn), and no folder name is skipped, so node_modules/ or Naota/ hides nothing. A
+# symlinked folder is watched as a link: os.walk does not enter it, but git would.
+# The search stops after this many entries; a brain or a project without build output stays below.
 PLANT_SCAN_MAX = 200000
 _GIT_CONTROL = ('head', 'config', 'commondir', 'gitdir')
 
 
+def _control_files(here: Path, by_folded_name: dict, names) -> list:
+    """Files git reads commands from in a possible git dir: the named ones, plus hooks/ and info/."""
+    picked = [here / by_folded_name[name] for name in names if name in by_folded_name]
+    for sub in ('hooks', 'info'):
+        for folder, _subfolders, files in os.walk(here / sub):
+            picked.extend(Path(folder) / file_name for file_name in files)
+    return picked
+
+
+def _links_to_watch(here: Path, folders: list, files: list) -> list:
+    # A symlinked folder, or a dangling link that could become one later. Links to files (such as
+    # node_modules/.bin) are no way into git and change with every install.
+    watched = []
+    for name in folders + files:
+        entry = here / name
+        if os.path.islink(entry) and (name in folders or not os.path.exists(entry)):
+            watched.append(entry)
+    return watched
+
+
+def _under_churn(below_git: tuple) -> bool:
+    return any(_git_noise_dir(below_git[:depth]) for depth in range(1, len(below_git) + 1))
+
+
 def _git_dirs_below(root: Path, limit: int) -> list:
-    out, seen = [], 0
-
-    def control(here: Path, files_cf: dict, names) -> None:
-        out.extend(here / files_cf[n] for n in names if n in files_cf)
-        for sub in ('hooks', 'info'):
-            for sp, _sd, sf in os.walk(here / sub):
-                out.extend(Path(sp) / f for f in sf)
-
-    for dp, dns, fns in os.walk(root):
-        seen += len(dns) + len(fns)
-        here = Path(dp)
-        rel = here.relative_to(root).parts
-        files_cf = {f.casefold(): f for f in fns}
-        dirs_cf = {d.casefold() for d in dns}
-        # A symlinked folder, or a dangling link that may become one. Links to files (node_modules/.bin) are not git's
-        # way in and change with every install.
-        out.extend(
-            here / x
-            for x in dns + fns
-            if os.path.islink(here / x) and (x in dns or not os.path.exists(here / x))
-        )
-        git_at = next((i for i, x in enumerate(rel) if x.casefold() == '.git'), None)
-        if git_at is None:
-            if 'head' in files_cf:
-                # A folder git could take as a repository: watch the files it reads commands from.
-                control(here, files_cf, _GIT_CONTROL)
-            if '.git' in files_cf and here != root:
-                out.append(here / files_cf['.git'])
+    found = []
+    entries_seen = 0
+    for folder, subfolders, files in os.walk(root):
+        entries_seen += len(subfolders) + len(files)
+        here = Path(folder)
+        relative = here.relative_to(root).parts
+        files_by_folded = {name.casefold(): name for name in files}
+        folded_subfolders = {name.casefold() for name in subfolders}
+        found.extend(_links_to_watch(here, subfolders, files))
+        git_index = None
+        for index, part in enumerate(relative):
+            if part.casefold() == '.git':
+                git_index = index
+                break
+        has_head = 'head' in files_by_folded
+        if git_index is None:
+            if has_head:
+                # git could take this folder for a repository: watch what it reads commands from.
+                found.extend(_control_files(here, files_by_folded, _GIT_CONTROL))
+            if '.git' in files_by_folded and here != root:
+                found.append(here / files_by_folded['.git'])
         else:
-            below = rel[git_at + 1 :]
-            if 'head' in files_cf and ('commondir' in files_cf or {'objects', 'refs'} <= dirs_cf):
-                # A git dir inside a .git: a submodule's, a worktree's, or one hidden in refs/ or objects/. Its HEAD
-                # moves with every commit, so only the files that run commands are watched.
-                control(here, files_cf, _GIT_CONTROL[1:])
-            in_noise = any(_git_noise_dir(below[:i]) for i in range(1, len(below) + 1))
-            if rel[0] != '.git' and not in_noise:
-                # A nested .git (the root one is watched by _protected_files): everything but commit churn.
-                out.extend(here / f for f in fns if _git_watched(below + (f,)))
-        if len(out) >= limit or seen >= PLANT_SCAN_MAX:
+            below_git = relative[git_index + 1 :]
+            if has_head and (
+                'commondir' in files_by_folded or _GIT_DIR_SUBFOLDERS <= folded_subfolders
+            ):
+                # A git dir inside a .git (submodule, worktree, or hidden in refs/ or objects/).
+                # Its HEAD moves at each commit, so only the files that run commands are watched.
+                found.extend(_control_files(here, files_by_folded, _GIT_CONTROL[1:]))
+            if relative[0] != '.git' and not _under_churn(below_git):
+                # A nested .git; the one at the root is watched by _protected_files. Everything in
+                # it counts except commit churn.
+                found.extend(here / name for name in files if _git_watched(below_git + (name,)))
+        if len(found) >= limit or entries_seen >= PLANT_SCAN_MAX:
             break
-    return out[:limit]
+    return found[:limit]
+
+
+def _size_and_time(path: Path):
+    try:
+        info = path.stat()
+    except OSError:
+        try:
+            # A symlink whose target is gone still exists for this purpose.
+            info = path.lstat()
+        except OSError:
+            return None
+    return info.st_size, info.st_mtime_ns
 
 
 def protect_snapshot(roots: list) -> dict:
-    snap = {}
-    for r in roots or []:
-        for p in _protected_files(Path(r)):
-            try:
-                st = p.stat()
-            except OSError:
-                try:
-                    st = p.lstat()  # a symlink whose target is missing still counts as there
-                except OSError:
-                    continue
-            snap[str(p)] = (st.st_size, st.st_mtime_ns)
-    return snap
+    snapshot = {}
+    for root in roots or []:
+        for path in _protected_files(Path(root)):
+            stamp = _size_and_time(path)
+            if stamp is not None:
+                snapshot[str(path)] = stamp
+    return snapshot
 
 
 def protect_changes(roots: list, snap: dict) -> list:
-    """Watched files that changed since `snap`. A file the server itself rewrote (an engine's MCP config, see
-    own_writes.py) is left out, unless someone else changed it as well."""
+    """Watched files that differ from `snap`. A file the server rewrote itself (an engine's MCP
+    config, see own_writes.py) is not reported unless someone else changed it too."""
     now = protect_snapshot(roots)
-    return sorted(
-        p
-        for p in set(now) | set(snap)
-        if now.get(p) != snap.get(p) and not own_writes.settled(p, snap.get(p), now.get(p))
-    )
+    changed = []
+    for path in set(now) | set(snap):
+        before, after = snap.get(path), now.get(path)
+        if before != after and not own_writes.settled(path, before, after):
+            changed.append(path)
+    return sorted(changed)
 
 
-# ---- providers ----
+# Providers ----------------------------------------------------------------------------------
 
-# Same ids as aux_engine (kept literal so this module imports nothing heavy).
+# The ids aux_engine uses, written out here so this module stays light to import.
 CLAUDE = 'anthropic-cli'
 CODEX = 'openai-oauth'
 GROK = 'grok-cli'
 ANTIGRAVITY = 'antigravity-cli'
+
+_SUPPORTED = {'ok': True, 'approved_actions': True, 'reason': ''}
+
+
+def _unsupported(reason: str) -> dict:
+    return {'ok': False, 'approved_actions': False, 'reason': reason}
 
 
 def provider_support(
@@ -912,93 +912,83 @@ def provider_support(
     grok_deny: bool = True,
     api_providers: tuple = (),
 ) -> dict:
-    """{"ok": can run a gated tool step, "approved_actions": an approved outside action can run on it, "reason": ...}."""
-    p = str(provider or CLAUDE)
-    if p == CLAUDE:
-        return {'ok': True, 'approved_actions': True, 'reason': ''}
-    if p == CODEX:
-        if codex_sandbox != 'workspace-write':
-            # The stock Docker image sets NAOTA_CODEX_SANDBOX=off, and the old text gave a Docker + ChatGPT
-            # owner no way to keep Codex. It now names the setting that turns the sandbox back on.
-            from localefmt import chu  # lazy: this module keeps its imports light
+    """Whether a gated tool step can run on this provider: {"ok", "approved_actions" (an approved
+    outside action can run there), "reason"}."""
+    name = str(provider or CLAUDE)
+    if name == CLAUDE:
+        return dict(_SUPPORTED)
+    if name == CODEX:
+        if codex_sandbox == 'workspace-write':
+            return dict(_SUPPORTED)
+        # The standard Docker image sets NAOTA_CODEX_SANDBOX=off. The earlier wording left a Docker
+        # owner on a ChatGPT plan with no way to keep Codex; it now names the setting to change.
+        from localefmt import chu  # imported late to keep this module light
 
-            return {
-                'ok': False,
-                'approved_actions': False,
-                'reason': chu(
-                    'Codex đang chạy không có sandbox riêng (NAOTA_CODEX_SANDBOX=off, mặc định của ảnh '
-                    'Docker) nên Naota không chặn được lệnh máy của nó trước khi chạy. Muốn giữ Codex '
-                    'trên Docker: đặt NAOTA_CODEX_SANDBOX=auto và cho container chạy được sandbox, xem '
-                    'tài liệu Cấu hình env',
-                    'Codex runs without its own sandbox (NAOTA_CODEX_SANDBOX=off, the Docker image '
-                    'default), so Naota cannot stop its shell commands before they run. To keep Codex on '
-                    'Docker, set NAOTA_CODEX_SANDBOX=auto and let the container run the sandbox, see the '
-                    'env configuration guide',
-                ),
-            }
-        return {'ok': True, 'approved_actions': True, 'reason': ''}
-    if p in api_providers:
-        return {'ok': True, 'approved_actions': True, 'reason': ''}
-    if p == GROK:
-        # Review: Grok reads its hub level from a config file shared by the whole brain, which another Grok
-        # turn can rewrite to full while this step runs, and its own Write is not limited to the step folders.
-        return {
-            'ok': False,
-            'approved_actions': False,
-            'reason': (
-                'Grok Build đọc mức quyền từ một file cấu hình dùng chung cho cả bộ não và ghi file không giới '
-                'hạn thư mục, nên Naota không bảo đảm chặn được trước khi chạy'
-            ),
-        }
-    if p == ANTIGRAVITY:
-        return {
-            'ok': False,
-            'approved_actions': False,
-            'reason': 'Antigravity CLI không có cách chặn công cụ của chính nó trước khi chạy ở mức này',
-        }
-    return {
-        'ok': False,
-        'approved_actions': False,
-        'reason': f'{p} chưa được kiểm là chặn được công cụ trước khi chạy',
-    }
+        return _unsupported(
+            chu(
+                'Codex đang chạy không có sandbox riêng (NAOTA_CODEX_SANDBOX=off, mặc định của ảnh '
+                'Docker) nên Naota không chặn được lệnh máy của nó trước khi chạy. Muốn giữ Codex '
+                'trên Docker: đặt NAOTA_CODEX_SANDBOX=auto và cho container chạy được sandbox, xem '
+                'tài liệu Cấu hình env',
+                'Codex runs without its own sandbox (NAOTA_CODEX_SANDBOX=off, the Docker image '
+                'default), so Naota cannot stop its shell commands before they run. To keep Codex on '
+                'Docker, set NAOTA_CODEX_SANDBOX=auto and let the container run the sandbox, see the '
+                'env configuration guide',
+            )
+        )
+    if name in api_providers:
+        return dict(_SUPPORTED)
+    if name == GROK:
+        # Grok takes its hub level from a config file the whole brain shares, which another Grok
+        # turn may switch to full mid-step, and its own Write tool can reach any folder.
+        return _unsupported(
+            'Grok Build đọc mức quyền từ một file cấu hình dùng chung cho cả bộ não và ghi file không giới '
+            'hạn thư mục, nên Naota không bảo đảm chặn được trước khi chạy'
+        )
+    if name == ANTIGRAVITY:
+        return _unsupported(
+            'Antigravity CLI không có cách chặn công cụ của chính nó trước khi chạy ở mức này'
+        )
+    return _unsupported(f'{name} chưa được kiểm là chặn được công cụ trước khi chạy')
+
+
+def _joined(names: list, word: str) -> str:
+    if len(names) == 1:
+        return names[0]
+    return ', '.join(names[:-1]) + f' {word} ' + names[-1]
 
 
 def unsupported_text(reason: str, *, assistant: str = '', choices: tuple = ()) -> str:
-    """Why a gated step was refused, recovery FIRST: the runner keeps 300 characters of it, the job list 200, and the
-    reasons above run long (on Docker the "Try again" part was cut off). `choices`: labels of the connected
-    providers this machine can gate, never the refused one (main._team_gate_choices). Never suggests full mode: that
-    drops the approvals instead of fixing the provider."""
-    from localefmt import chu  # lazy: this module keeps its imports light
+    """Message for a gated step that was refused, with the way out first: the runner keeps only 300
+    characters, the job list 200, and the reasons above are long (on Docker the "Try again" part
+    used to be cut off). `choices` are labels of connected providers this machine can gate, never
+    the refused one (main._team_gate_choices). Full mode is never suggested, since that removes the
+    approvals instead of fixing the provider."""
+    from localefmt import chu  # imported late to keep this module light
 
-    names = [str(c) for c in choices if c][:3]
-    if names:
-        vi_or, en_or = (
-            (names[0], names[0])
-            if len(names) == 1
-            else (
-                ', '.join(names[:-1]) + ' hoặc ' + names[-1],
-                ', '.join(names[:-1]) + ' or ' + names[-1],
-            )
-        )
+    who_vi = assistant or 'trợ lý làm bước này'
+    who_en = assistant or 'the assistant of this step'
+    names = [str(choice) for choice in choices if choice][:3]
+    if not names:
         return chu(
-            'Bước này chưa chạy. Ở trang Cộng sự, đổi model của {vi_who} sang {vi_or} rồi bấm Thử lại. '
+            'Bước này chưa chạy. Chưa có model nào đã kết nối chạy được quyền này: kết nối Claude Code hoặc một API key ở '
+            'trang Models, rồi đổi model của {vi_who} ở trang Cộng sự và bấm Thử lại. '
             "Lý do: nhóm ở quyền 'cần duyệt' mà {reason}.",
-            'This step did not run. On the Partners page, switch {en_who} to {en_or}, then press Try again. '
+            'This step did not run. No connected model can run it with approvals: connect Claude Code or an API key on the '
+            'Models page, switch {en_who} on the Partners page, then press Try again. '
             'Why: the team needs approvals and {reason}.',
-            vi_who=assistant or 'trợ lý làm bước này',
-            en_who=assistant or 'the assistant of this step',
-            vi_or=vi_or,
-            en_or=en_or,
+            vi_who=who_vi,
+            en_who=who_en,
             reason=reason,
         )
     return chu(
-        'Bước này chưa chạy. Chưa có model nào đã kết nối chạy được quyền này: kết nối Claude Code hoặc một API key ở '
-        'trang Models, rồi đổi model của {vi_who} ở trang Cộng sự và bấm Thử lại. '
+        'Bước này chưa chạy. Ở trang Cộng sự, đổi model của {vi_who} sang {vi_or} rồi bấm Thử lại. '
         "Lý do: nhóm ở quyền 'cần duyệt' mà {reason}.",
-        'This step did not run. No connected model can run it with approvals: connect Claude Code or an API key on the '
-        'Models page, switch {en_who} on the Partners page, then press Try again. '
+        'This step did not run. On the Partners page, switch {en_who} to {en_or}, then press Try again. '
         'Why: the team needs approvals and {reason}.',
-        vi_who=assistant or 'trợ lý làm bước này',
-        en_who=assistant or 'the assistant of this step',
+        vi_who=who_vi,
+        en_who=who_en,
+        vi_or=_joined(names, 'hoặc'),
+        en_or=_joined(names, 'or'),
         reason=reason,
     )

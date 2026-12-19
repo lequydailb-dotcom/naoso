@@ -97,12 +97,15 @@ check(
 // ---- every screen goes through the rule ----
 check(
   'the Connections card goes through the rule',
-  /statusState\(st\) === "unknown"/.test(ghJs.slice(ghJs.indexOf('async function loadCard'))),
+  /statusState\(status\) === 'unknown'/.test(ghJs.slice(ghJs.indexOf('async function refreshCard'))),
 );
 check(
   'the composer panel goes through the rule',
-  /statusState\(st\)/.test(
-    ghJs.slice(ghJs.indexOf('function panel(box, menuApi)'), ghJs.indexOf('var ghStatus = null')),
+  /statusState\(status\)/.test(
+    ghJs.slice(
+      ghJs.indexOf('function drawGithubPanel(box, menuApi)'),
+      ghJs.indexOf('let panelStatus = null'),
+    ),
   ),
 );
 check(
@@ -125,10 +128,15 @@ check(
   'the composer panel adds its click handler once, not on every retry',
   (
     ghJs
-      .slice(ghJs.indexOf('function panel(box, menuApi)'), ghJs.indexOf('var ghStatus = null'))
-      .match(/addEventListener\("click"/g) || []
+      .slice(
+        ghJs.indexOf('function drawGithubPanel(box, menuApi)'),
+        ghJs.indexOf('let panelStatus = null'),
+      )
+      .match(/addEventListener\('click'/g) || []
   ).length === 1 &&
-    /function load\(fresh\)/.test(ghJs.slice(ghJs.indexOf('function panel(box, menuApi)'))),
+    /function readStatus\(fresh\)/.test(
+      ghJs.slice(ghJs.indexOf('function drawGithubPanel(box, menuApi)')),
+    ),
 );
 
 // ---- words ----

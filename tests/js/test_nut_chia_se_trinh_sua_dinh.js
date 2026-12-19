@@ -239,9 +239,9 @@ check(
 // hai nút nằm cùng một trình sửa, cách nhau vài chục pixel. Lỗi đã gặp: "icon đổi lại
 // thành icon share em ơi. trùng với icon thêm link mất rồi". Đây là lỗi chỉ thấy bằng mắt trên
 // máy thật, nên phải có test canh - dò icon THẬT mà mỗi bên gọi rồi so, không đọc chay.
-const mShare = /btn\.innerHTML = ic\("([^"]+)"\)/.exec(feSrc);
+const mShare = /btn\.innerHTML = ic\(["']([^"']+)["']\)/.exec(feSrc);
 const ecSrc = fs.readFileSync(path.join(ROOT, 'dashboard', 'editor-cmds.js'), 'utf8');
-const mLink = /\{\s*id:\s*"link"[\s\S]{0,200}?btn:\s*\{\s*icon:\s*"([^"]+)"/.exec(ecSrc);
+const mLink = /\{\s*id:\s*["']link["'][\s\S]{0,200}?btn:\s*\{\s*icon:\s*["']([^"']+)["']/.exec(ecSrc);
 check('đọc được icon của nút Chia sẻ', !!mShare, mShare && mShare[1]);
 check('đọc được icon của lệnh Chèn liên kết', !!mLink, mLink && mLink[1]);
 check(

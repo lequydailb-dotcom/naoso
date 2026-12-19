@@ -86,11 +86,11 @@ check(
 // 2026-11-15: the wiring moved into wireFields, shared by the create form and the edit panel.
 check(
   'typing redraws the picker',
-  js.includes('scope.querySelector("#whWfQ").oninput = drawWorkflows'),
+  /var search = scope\.querySelector\('#whWfQ'\);\s*search\.oninput = drawWorkflows;/.test(js),
 );
 check(
   'saving with no workflow picked is refused in the form',
-  js.includes('tw("wh.need_workflow")'),
+  js.includes("tw('wh.need_workflow')"),
 );
 for (const k of ['wh.wf_search_ph', 'wh.wf_no_match', 'wh.wf_count', 'wh.need_workflow']) {
   check('i18n key ' + k + ' in vi and en', typeof vi[k] === 'string' && typeof en[k] === 'string');

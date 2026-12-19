@@ -406,7 +406,7 @@ _console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 _html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
 check(
     'ui-actions.js và console.js cùng biết trang conversations',
-    '"conversations"' in _js
+    ('"conversations"' in _js or "'conversations'" in _js)
     and "conversations: 'messages-square'" in _console
     and 'renderConversations' in _console,
 )

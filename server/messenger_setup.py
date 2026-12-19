@@ -1,22 +1,24 @@
-"""Messenger setup wizard and health check.
+"""Connecting a Facebook Page to Naota, and checking that the connection still works.
 
-The Messenger channel itself lives in `messenger_bot` and `channels/messenger`. What owners got
-stuck on was everything AROUND it, all of it done by hand on developers.facebook.com:
+The channel code is in `messenger_bot` and `channels/messenger`. Owners rarely
+broke that; they broke the manual setup around it on developers.facebook.com:
 
-  - pasting a USER token where a PAGE token is needed (Graph error 100 on check, error 210 when
-    the bot subscribes the Page or sends a reply);
-  - a short-lived token that dies within the hour;
-  - an app webhook saved without the `messages` field ticked, so Meta never calls Naota and
-    the bot looks healthy while hearing nothing;
-  - a token without `pages_read_engagement` / `pages_manage_metadata`.
+  - a USER token pasted where a PAGE token belongs (Graph error 100 during the
+    check, error 210 once the bot subscribes the Page or replies);
+  - a short-lived token that is dead an hour later;
+  - an app webhook saved without the `messages` field, so Meta never calls
+    Naota and the bot looks fine while hearing nothing;
+  - a token lacking `pages_read_engagement` / `pages_manage_metadata`.
 
-This module turns those steps into API calls. `connect()` takes the four things an owner can
-copy from Meta (Page id, App id, App secret, any user or Page token from Graph API Explorer),
-derives a non-expiring Page token, registers the app webhook with the right fields, subscribes
-the Page and returns the same checklist `check()` produces. `check()` reruns that checklist on
-a saved account, so the dashboard card and the `messenger_check` tool share one source of truth.
+Here those manual steps are Graph API calls. `connect()` needs only what an
+owner can copy from Meta (Page id, App id, App secret and any user or Page
+token from Graph API Explorer). It derives a Page token that never expires,
+registers the app webhook with the right fields, subscribes the Page and ends
+with the same checklist `check()` builds. `check()` runs that checklist again
+for a saved account, so the dashboard card and the `messenger_check` tool read
+the same answer.
 
-Nothing here prints or returns a token. Results carry ids, names, scopes and dates only.
+No token is ever printed or returned: results hold ids, names, scopes and dates.
 """
 
 from __future__ import annotations
@@ -49,25 +51,24 @@ from messenger_bot import (
 )
 
 WEBHOOK_PATH = '/messenger/webhook'
-# What the bot needs at run time. `pages_show_list` is only needed while deriving the Page token,
-# so it is not part of the run-time check.
+# Scopes the bot uses while running. `pages_show_list` matters only while the
+# Page token is being derived, so the run-time check leaves it out.
 REQUIRED_SCOPES = ('pages_messaging', 'pages_manage_metadata', 'pages_read_engagement')
 WEBHOOK_FIELDS = tuple(SUBSCRIBED_FIELDS.split(','))
-# Page comments: reading them and replying under them. Optional, so a warning when missing.
-COMMENT_SCOPES = ('pages_read_user_content', 'pages_manage_engagement')
-# Posting through the Facebook Pages tools on this same connection. Optional, a warning when missing.
-POST_SCOPES = ('pages_manage_posts',)
-# Instagram through the same Page: the linked account, its direct messages and its comments.
+# Optional extras; each one missing is a warning row, never a red one.
+COMMENT_SCOPES = ('pages_read_user_content', 'pages_manage_engagement')  # read and answer comments
+POST_SCOPES = ('pages_manage_posts',)  # post with the Facebook Pages tools on this connection
 IG_SCOPES = ('instagram_basic', 'instagram_manage_messages', 'instagram_manage_comments')
-# Post and Page insights (reach, saves, clicks), asked only when the owner ticks it on the login.
-INSIGHTS_SCOPES = ('read_insights',)
-# Do customers' messages reach Naota: the Page's own inbox, read back and compared with Naota's.
+INSIGHTS_SCOPES = ('read_insights',)  # reach, saves, clicks; ticked on the login when wanted
+# The delivery check: read the Page's own inbox back and compare it with what Naota holds.
 INBOUND_WINDOW_S = 24 * 3600
-INBOUND_GRACE_S = 600  # a message this fresh may still sit in a bot's quiet wait or turn queue
-INBOUND_SKEW_S = 60  # clock difference between Meta and this server
+INBOUND_GRACE_S = 600  # a newer message may still be in a bot's quiet wait or turn queue
+INBOUND_SKEW_S = 60  # tolerated clock gap between Meta and this server
 INBOUND_CONVERSATIONS = 25
 INBOUND_MESSAGES = 10
 INBOUND_FIELDS = f'updated_time,messages.limit({INBOUND_MESSAGES}){{id,created_time,from,message}}'
+
+_GRAPH_TIME_FORMAT = '%Y-%m-%dT%H:%M:%S%z'
 
 
 def _app_token(app_id: str, app_secret: str) -> str:
@@ -75,268 +76,282 @@ def _app_token(app_id: str, app_secret: str) -> str:
 
 
 def _err(d: dict, fallback: str = '') -> str:
-    e = (d or {}).get('error') or {}
-    return _explain_error(e.get('code'), e.get('message') or fallback, e.get('error_subcode'))
+    """Owner-readable text for the Graph error inside response `d`."""
+    error = (d or {}).get('error') or {}
+    message = error.get('message') or fallback
+    return _explain_error(error.get('code'), message, error.get('error_subcode'))
+
+
+def _failure(exc: Exception) -> dict:
+    """A transport failure dressed as a Graph error, so every caller handles one shape."""
+    return {'error': {'message': f'{type(exc).__name__}: {exc}'}}
 
 
 async def _get(client, path: str, params: dict) -> dict:
     try:
-        r = await client.get(f'{GRAPH}/{path}', params=params)
-        META_CLOCK.note(r)
-        return r.json() or {}
-    except Exception as e:
-        return {'error': {'message': f'{type(e).__name__}: {e}'}}
+        response = await client.get(f'{GRAPH}/{path}', params=params)
+        META_CLOCK.note(response)  # every GET answer carries Meta's Date, used for the clock check
+        return response.json() or {}
+    except Exception as exc:
+        return _failure(exc)
 
 
 async def _post(client, path: str, params: dict) -> dict:
     try:
-        r = await client.post(f'{GRAPH}/{path}', params=params)
-        return r.json() or {}
-    except Exception as e:
-        return {'error': {'message': f'{type(e).__name__}: {e}'}}
+        response = await client.post(f'{GRAPH}/{path}', params=params)
+        return response.json() or {}
+    except Exception as exc:
+        return _failure(exc)
+
+
+def _succeeded(d: dict) -> bool:
+    return not d.get('error') and bool(d.get('success'))
+
+
+def _refusal(vi: str, en: str) -> dict:
+    return {'ok': False, 'error': localefmt.chu(vi, en)}
 
 
 async def debug_token(client, token: str, app_id: str = '', app_secret: str = '') -> dict:
-    """Graph's own view of a token: type, app, Page, scopes, expiry. Uses the app token when the
-    app credentials are known, otherwise the token inspects itself."""
+    """What Graph itself says about a token: type, app, Page, scopes, expiry.
+    With app credentials the app token does the inspecting; without them the
+    token inspects itself."""
     inspector = _app_token(app_id, app_secret) if app_id and app_secret else token
-    d = await _get(client, 'debug_token', {'input_token': token, 'access_token': inspector})
-    data = d.get('data') or {}
-    if d.get('error') or not data:
-        return {'ok': False, 'error': _err(d, 'debug_token failed')}
+    answer = await _get(client, 'debug_token', {'input_token': token, 'access_token': inspector})
+    data = answer.get('data') or {}
+    if answer.get('error') or not data:
+        return {'ok': False, 'error': _err(answer, 'debug_token failed')}
+
+    def text(key):
+        return str(data.get(key) or '')
+
+    def stamp(key):
+        return int(data.get(key) or 0)
+
     return {
         'ok': True,
         'valid': bool(data.get('is_valid')),
-        'type': str(data.get('type') or '').upper(),
-        'app_id': str(data.get('app_id') or ''),
-        'profile_id': str(data.get('profile_id') or ''),
-        'user_id': str(data.get('user_id') or ''),
-        'scopes': [str(s) for s in (data.get('scopes') or [])],
-        'expires_at': int(data.get('expires_at') or 0),
-        'data_access_expires_at': int(data.get('data_access_expires_at') or 0),
+        'type': text('type').upper(),
+        'app_id': text('app_id'),
+        'profile_id': text('profile_id'),
+        'user_id': text('user_id'),
+        'scopes': [str(scope) for scope in (data.get('scopes') or [])],
+        'expires_at': stamp('expires_at'),
+        'data_access_expires_at': stamp('data_access_expires_at'),
     }
 
 
-async def page_token_from(client, token: str, page_id: str, app_id: str, app_secret: str) -> dict:
-    """Any token the owner pasted -> a Page token for `page_id`.
+def _token_problem(info: dict, page_id: str, app_id: str) -> Optional[dict]:
+    """Why a pasted token cannot be used for this Page and app, or None if it can."""
+    if not info.get('valid'):
+        return _refusal(
+            'Token đã hết hạn hoặc bị thu hồi. Bấm Generate Access Token trong Graph API Explorer để lấy token mới.',
+            'The token expired or was revoked. Click Generate Access Token in Graph API Explorer for a new one.',
+        )
+    made_in = info.get('app_id')
+    if made_in and info['app_id'] != str(app_id):
+        return _refusal(
+            f'Token này được tạo trong app {made_in}, không phải app {app_id}. Chọn đúng app trong Graph API Explorer rồi tạo lại token.',
+            f'This token was made in app {made_in}, not app {app_id}. Pick the right app in Graph API Explorer and generate it again.',
+        )
+    kind = info.get('type')
+    if kind == 'PAGE':
+        owner = info.get('profile_id')
+        if owner and info['profile_id'] != str(page_id):
+            return _refusal(
+                f'Đây là token của Trang {owner}, không phải Trang {page_id}.',
+                f'This is a token for Page {owner}, not Page {page_id}.',
+            )
+        return None
+    if kind != 'USER':
+        shown = info.get('type') or '?'
+        return _refusal(
+            f'Cần token người dùng hoặc token Trang, đây là token loại {shown}.',
+            f'A user or Page token is needed, this one is of type {shown}.',
+        )
+    return None
 
-    A Page token for the right Page is used as is. A user token is first exchanged for a
-    long-lived one (`fb_exchange_token`); the Page token read from a long-lived user token does
-    not expire, which is what a bot that runs for months needs."""
+
+async def page_token_from(client, token: str, page_id: str, app_id: str, app_secret: str) -> dict:
+    """Turn whatever token the owner pasted into a Page token for `page_id`.
+
+    A Page token for this very Page is kept as it is. A user token is first
+    swapped for a long-lived one (`fb_exchange_token`), because the Page token
+    read through a long-lived user token never expires, and a bot runs for months."""
     info = await debug_token(client, token, app_id, app_secret)
     if not info.get('ok'):
         return {'ok': False, 'error': info.get('error')}
-    if not info.get('valid'):
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Token đã hết hạn hoặc bị thu hồi. Bấm Generate Access Token trong Graph API Explorer để lấy token mới.',
-                'The token expired or was revoked. Click Generate Access Token in Graph API Explorer for a new one.',
-            ),
-        }
-    if info.get('app_id') and info['app_id'] != str(app_id):
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                f"Token này được tạo trong app {info['app_id']}, không phải app {app_id}. Chọn đúng app trong Graph API Explorer rồi tạo lại token.",
-                f"This token was made in app {info['app_id']}, not app {app_id}. Pick the right app in Graph API Explorer and generate it again.",
-            ),
-        }
+    problem = _token_problem(info, page_id, app_id)
+    if problem:
+        return problem
     if info.get('type') == 'PAGE':
-        if info.get('profile_id') and info['profile_id'] != str(page_id):
-            return {
-                'ok': False,
-                'error': localefmt.chu(
-                    f"Đây là token của Trang {info['profile_id']}, không phải Trang {page_id}.",
-                    f"This is a token for Page {info['profile_id']}, not Page {page_id}.",
-                ),
-            }
         return {'ok': True, 'page_token': token, 'source': 'page'}
-    if info.get('type') != 'USER':
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                f"Cần token người dùng hoặc token Trang, đây là token loại {info.get('type') or '?'}.",
-                f"A user or Page token is needed, this one is of type {info.get('type') or '?'}.",
-            ),
-        }
-    ex = await _get(
-        client,
-        'oauth/access_token',
-        {
-            'grant_type': 'fb_exchange_token',
-            'client_id': app_id,
-            'client_secret': app_secret,
-            'fb_exchange_token': token,
-        },
-    )
-    long_user = str(ex.get('access_token') or '')
-    if not long_user:
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Không đổi được sang token dài hạn: ', 'Could not get a long-lived token: '
-            )
-            + _err(ex, 'exchange failed'),
-        }
-    pg = await _get(
+    exchange = {
+        'grant_type': 'fb_exchange_token',
+        'client_id': app_id,
+        'client_secret': app_secret,
+        'fb_exchange_token': token,
+    }
+    swapped = await _get(client, 'oauth/access_token', exchange)
+    long_lived = str(swapped.get('access_token') or '')
+    if not long_lived:
+        intro = localefmt.chu(
+            'Không đổi được sang token dài hạn: ', 'Could not get a long-lived token: '
+        )
+        return {'ok': False, 'error': intro + _err(swapped, 'exchange failed')}
+    page = await _get(
         client,
         str(page_id),
         {
             'fields': 'name,access_token',
-            'access_token': long_user,
-            'appsecret_proof': appsecret_proof(long_user, app_secret),
+            'access_token': long_lived,
+            'appsecret_proof': appsecret_proof(long_lived, app_secret),
         },
     )
-    page_token = str(pg.get('access_token') or '')
-    if not page_token:
-        if pg.get('error'):
-            return {'ok': False, 'error': _err(pg, 'page lookup failed')}
+    page_token = str(page.get('access_token') or '')
+    if page_token:
         return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Tài khoản này không lấy được token của Trang. Khi bấm Generate Access Token, hãy tick đúng Trang và '
-                'cấp quyền pages_show_list, pages_messaging, pages_manage_metadata, pages_read_engagement.',
-                "This account could not get the Page's token. When you click Generate Access Token, tick the right Page "
-                'and grant pages_show_list, pages_messaging, pages_manage_metadata, pages_read_engagement.',
-            ),
+            'ok': True,
+            'page_token': page_token,
+            'source': 'user',
+            'page_name': str(page.get('name') or ''),
         }
-    return {
-        'ok': True,
-        'page_token': page_token,
-        'source': 'user',
-        'page_name': str(pg.get('name') or ''),
-    }
+    if page.get('error'):
+        return {'ok': False, 'error': _err(page, 'page lookup failed')}
+    return _refusal(
+        'Tài khoản này không lấy được token của Trang. Khi bấm Generate Access Token, hãy tick đúng Trang và '
+        'cấp quyền pages_show_list, pages_messaging, pages_manage_metadata, pages_read_engagement.',
+        "This account could not get the Page's token. When you click Generate Access Token, tick the right Page "
+        'and grant pages_show_list, pages_messaging, pages_manage_metadata, pages_read_engagement.',
+    )
+
+
+async def _subscription(client, app_id: str, app_secret: str, target: str) -> dict:
+    """The app's webhook subscription for object `target` (`page` or Instagram)."""
+    listing = await _get(
+        client, f'{app_id}/subscriptions', {'access_token': _app_token(app_id, app_secret)}
+    )
+    if listing.get('error'):
+        return {'ok': False, 'error': _err(listing, 'subscriptions read failed')}
+    for entry in listing.get('data') or []:
+        if entry.get('object') != target:
+            continue
+        names = [
+            str(field.get('name') if isinstance(field, dict) else field)
+            for field in (entry.get('fields') or [])
+        ]
+        return {
+            'ok': True,
+            'found': True,
+            'callback_url': str(entry.get('callback_url') or ''),
+            'active': bool(entry.get('active')),
+            'fields': names,
+        }
+    return {'ok': True, 'found': False, 'callback_url': '', 'active': False, 'fields': []}
 
 
 async def app_webhook(client, app_id: str, app_secret: str) -> dict:
-    """The `page` subscription of the app: callback URL, active flag, fields. {} when none."""
-    d = await _get(
-        client, f'{app_id}/subscriptions', {'access_token': _app_token(app_id, app_secret)}
-    )
-    if d.get('error'):
-        return {'ok': False, 'error': _err(d, 'subscriptions read failed')}
-    for s in d.get('data') or []:
-        if s.get('object') == 'page':
-            fields = [
-                str(f.get('name') if isinstance(f, dict) else f) for f in (s.get('fields') or [])
-            ]
-            return {
-                'ok': True,
-                'found': True,
-                'callback_url': str(s.get('callback_url') or ''),
-                'active': bool(s.get('active')),
-                'fields': fields,
-            }
-    return {'ok': True, 'found': False, 'callback_url': '', 'active': False, 'fields': []}
+    """The app's `page` subscription (callback URL, active flag, fields); found=False when absent."""
+    return await _subscription(client, app_id, app_secret, 'page')
 
 
 async def set_app_webhook(
     client, app_id: str, app_secret: str, callback_url: str, verify_token: str
 ) -> dict:
-    """Register (or overwrite) the app's `page` webhook with the fields the bot needs. Meta calls
-    `callback_url` with the verify token while this request is open, so Naota must be reachable
-    at that address for it to succeed."""
-    base = SUBSCRIBED_FIELDS + ',' + ECHO_FIELD + ',' + REFERRAL_FIELD
-    params = {
+    """Register, or overwrite, the app's `page` webhook with the fields the bot needs.
+    Meta calls `callback_url` with the verify token while this request is still
+    open, so Naota has to be reachable there for it to work."""
+    messaging = SUBSCRIBED_FIELDS + ',' + ECHO_FIELD
+    with_referrals = messaging + ',' + REFERRAL_FIELD
+    with_standby = with_referrals + ',' + STANDBY_FIELD
+    # Most complete first. `feed` (comments), `standby` (chats another app holds)
+    # and `messaging_referrals` (ad clicks) are optional, so a refusal of those
+    # must never cost the message webhook itself.
+    attempts = (
+        with_standby + ',' + FEED_FIELD,
+        with_standby,
+        with_referrals,
+        messaging,
+        SUBSCRIBED_FIELDS,
+    )
+    request = {
         'object': 'page',
         'callback_url': callback_url,
-        'fields': base + ',' + STANDBY_FIELD + ',' + FEED_FIELD,
+        'fields': attempts[0],
         'include_values': 'true',
         'verify_token': verify_token,
         'access_token': _app_token(app_id, app_secret),
     }
-    d = await _post(client, f'{app_id}/subscriptions', params)
-    if not d.get('error') and d.get('success'):
-        return {'ok': True, 'feed': True}
-    # `feed` (comments), `standby` (chats another app holds) and `messaging_referrals` (ad clicks) are optional: never
-    # lose the message webhook over them.
-    for fields in (
-        base + ',' + STANDBY_FIELD,
-        base,
-        SUBSCRIBED_FIELDS + ',' + ECHO_FIELD,
-        SUBSCRIBED_FIELDS,
-    ):
-        d = await _post(client, f'{app_id}/subscriptions', {**params, 'fields': fields})
-        if not d.get('error') and d.get('success'):
-            return {'ok': True, 'feed': False}
-    return {'ok': False, 'error': _err(d, 'webhook setup failed')}
+    for position, fields in enumerate(attempts):
+        answer = await _post(client, f'{app_id}/subscriptions', {**request, 'fields': fields})
+        if _succeeded(answer):
+            return {'ok': True, 'feed': position == 0}
+    return {'ok': False, 'error': _err(answer, 'webhook setup failed')}
 
 
 async def page_subscription(client, page_id: str, page_token: str, app_id: str) -> dict:
-    d = await _get(client, f'{page_id}/subscribed_apps', {'access_token': page_token})
-    if d.get('error'):
-        return {'ok': False, 'error': _err(d, 'subscribed_apps read failed')}
-    for a in d.get('data') or []:
-        if str(a.get('id') or '') == str(app_id):
-            return {
-                'ok': True,
-                'found': True,
-                'fields': [str(f) for f in (a.get('subscribed_fields') or [])],
-            }
-    return {'ok': True, 'found': False, 'fields': []}
+    listing = await _get(client, f'{page_id}/subscribed_apps', {'access_token': page_token})
+    if listing.get('error'):
+        return {'ok': False, 'error': _err(listing, 'subscribed_apps read failed')}
+    apps = listing.get('data') or []
+    ours = next((app for app in apps if str(app.get('id') or '') == str(app_id)), None)
+    if ours is None:
+        return {'ok': True, 'found': False, 'fields': []}
+    subscribed = ours.get('subscribed_fields') or []
+    return {'ok': True, 'found': True, 'fields': [str(field) for field in subscribed]}
 
 
 async def instagram_account(client, page_id: str, page_token: str) -> dict:
-    """The Instagram professional account linked to a Page. {"ok", "id", "username"}; "id" is empty when
-    the Page has none linked."""
-    d = await _get(
+    """The Instagram professional account linked to the Page: {"ok", "id", "username"}.
+    "id" stays empty when nothing is linked."""
+    answer = await _get(
         client,
         str(page_id),
         {'fields': 'instagram_business_account{id,username}', 'access_token': page_token},
     )
-    if d.get('error'):
-        return {'ok': False, 'id': '', 'username': '', 'error': _err(d, 'instagram lookup failed')}
-    ig = d.get('instagram_business_account') or {}
-    return {'ok': True, 'id': str(ig.get('id') or ''), 'username': str(ig.get('username') or '')}
+    if answer.get('error'):
+        failure = _err(answer, 'instagram lookup failed')
+        return {'ok': False, 'id': '', 'username': '', 'error': failure}
+    linked = answer.get('instagram_business_account') or {}
+    return {
+        'ok': True,
+        'id': str(linked.get('id') or ''),
+        'username': str(linked.get('username') or ''),
+    }
 
 
 async def instagram_webhook(client, app_id: str, app_secret: str) -> dict:
-    """The app's `instagram` subscription: {"ok", "found", "callback_url", "active", "fields"}."""
-    d = await _get(
-        client, f'{app_id}/subscriptions', {'access_token': _app_token(app_id, app_secret)}
-    )
-    if d.get('error'):
-        return {'ok': False, 'error': _err(d, 'subscriptions read failed')}
-    for s in d.get('data') or []:
-        if s.get('object') == IG_OBJECT:
-            fields = [
-                str(f.get('name') if isinstance(f, dict) else f) for f in (s.get('fields') or [])
-            ]
-            return {
-                'ok': True,
-                'found': True,
-                'callback_url': str(s.get('callback_url') or ''),
-                'active': bool(s.get('active')),
-                'fields': fields,
-            }
-    return {'ok': True, 'found': False, 'callback_url': '', 'active': False, 'fields': []}
+    """The app's Instagram subscription: {"ok", "found", "callback_url", "active", "fields"}."""
+    return await _subscription(client, app_id, app_secret, IG_OBJECT)
 
 
 async def set_instagram_webhook(
     client, app_id: str, app_secret: str, callback_url: str, verify_token: str
 ) -> dict:
-    """Register the app's `instagram` webhook (messages and comments) on the same address as the Page one."""
-    d = await _post(
-        client,
-        f'{app_id}/subscriptions',
-        {
-            'object': IG_OBJECT,
-            'callback_url': callback_url,
-            'fields': IG_WEBHOOK_FIELDS,
-            'include_values': 'true',
-            'verify_token': verify_token,
-            'access_token': _app_token(app_id, app_secret),
-        },
-    )
-    if d.get('error') or not d.get('success'):
-        return {'ok': False, 'error': _err(d, 'instagram webhook setup failed')}
-    return {'ok': True}
+    """Register the app's Instagram webhook (messages and comments) on the Page webhook's address."""
+    request = {
+        'object': IG_OBJECT,
+        'callback_url': callback_url,
+        'fields': IG_WEBHOOK_FIELDS,
+        'include_values': 'true',
+        'verify_token': verify_token,
+        'access_token': _app_token(app_id, app_secret),
+    }
+    answer = await _post(client, f'{app_id}/subscriptions', request)
+    if _succeeded(answer):
+        return {'ok': True}
+    return {'ok': False, 'error': _err(answer, 'instagram webhook setup failed')}
+
+
+def _missing(wanted, granted) -> list:
+    have = granted or []
+    return [scope for scope in wanted if scope not in have]
 
 
 def instagram_item(ig: dict, scopes, wh: dict) -> dict:
-    """Warning row for Instagram: linked account, permissions, webhook. Never red: the Page works without."""
-    lack = [x for x in IG_SCOPES if x not in (scopes or [])]
+    """Warning row for Instagram (linked account, permissions, webhook). Never red:
+    the Page keeps working without it."""
+    lacking = _missing(IG_SCOPES, scopes)
     if not ig.get('id'):
         return _item(
             'instagram',
@@ -350,14 +365,16 @@ def instagram_item(ig: dict, scopes, wh: dict) -> dict:
                 'with Facebook again on the Meta card and tick Instagram.',
             ),
         )
-    if not (wh or {}).get('found') or not (wh or {}).get('active'):
-        lack.append('webhook instagram')
+    subscription = wh or {}
+    if not subscription.get('found') or not subscription.get('active'):
+        lacking.append('webhook instagram')
+    handle = '@' + ig['username'] if ig.get('username') else ig['id']
+    detail = handle + (' · ' + ', '.join(lacking) if lacking else '')
     return _item(
         'instagram',
-        True if not lack else None,
+        None if lacking else True,
         ('Nhận tin và bình luận Instagram', 'Receives Instagram messages and comments'),
-        ('@' + ig['username'] if ig.get('username') else ig['id'])
-        + (' · ' + ', '.join(lack) if lack else ''),
+        detail,
         (
             'Đăng nhập Facebook lại ở thẻ Kết nối Meta, tick Instagram, cấp đủ quyền rồi bấm Sửa tự động.',
             'Log in with Facebook again on the Meta card, tick Instagram, grant every permission, then click Repair.',
@@ -369,16 +386,12 @@ def instagram_item(ig: dict, scopes, wh: dict) -> dict:
 def _item(
     cid: str, ok, label: tuple, detail: str = '', fix: tuple = ('', ''), auto: bool = False
 ) -> dict:
-    """One row of the checklist. `ok` is True, False, or None for a warning that does not stop
-    the bot. `auto` marks problems the Repair button can fix by itself."""
-    return {
-        'id': cid,
-        'ok': ok,
-        'label': localefmt.chu(*label),
-        'detail': detail,
-        'fix': localefmt.chu(*fix) if fix[0] else '',
-        'auto': auto,
-    }
+    """One checklist row. `ok` is True, False, or None for a warning that does not
+    stop the bot; `auto` marks a problem the Repair button fixes on its own."""
+    row = dict(id=cid, ok=ok, label=localefmt.chu(*label), detail=detail)
+    row['fix'] = localefmt.chu(*fix) if fix[0] else ''
+    row['auto'] = auto
+    return row
 
 
 def _date(ts: int) -> str:
@@ -388,13 +401,19 @@ def _date(ts: int) -> str:
         return ''
 
 
+def _optional_row(cid: str, lacking: list, label: tuple, fix: tuple) -> dict:
+    """Warning row for an optional capability: green when nothing is lacking."""
+    return _item(cid, None if lacking else True, label, ', '.join(lacking), fix)
+
+
 def echoes_item(app_fields) -> dict:
-    """A warning, never a stop: without `message_echoes` the bot still answers, it only never sees what a staff member
-    sends from the Page inbox (a quote, a PDF), so it cannot answer questions about it (2026-11-18)."""
-    has = ECHO_FIELD in (app_fields or [])
+    """Only a warning: without `message_echoes` the bot still replies, but never sees
+    what staff send from the Page inbox (a quote, a PDF), so it cannot answer
+    questions about those (2026-11-18)."""
+    subscribed = ECHO_FIELD in (app_fields or [])
     return _item(
         'webhook_echoes',
-        True if has else None,
+        True if subscribed else None,
         ('Bot thấy tin nhân viên gửi từ Trang', 'The bot sees what staff send from the Page'),
         ECHO_FIELD,
         (
@@ -406,16 +425,15 @@ def echoes_item(app_fields) -> dict:
 
 
 def comments_item(scopes, page_fields) -> dict:
-    """Warning row for Page comments: the permissions and the `feed` subscription. Never red, the
-    inbox and the bot work without comments."""
-    lack = [x for x in COMMENT_SCOPES if x not in (scopes or [])]
+    """Warning row for Page comments: the permissions plus the `feed` subscription.
+    Never red; the inbox and the bot work without comments."""
+    lacking = _missing(COMMENT_SCOPES, scopes)
     if FEED_FIELD not in (page_fields or []):
-        lack.append(FEED_FIELD)
-    return _item(
+        lacking.append(FEED_FIELD)
+    return _optional_row(
         'comments',
-        True if not lack else None,
+        lacking,
         ('Nhận bình luận Trang', 'Receives Page comments'),
-        ', '.join(lack) if lack else '',
         (
             'Đăng nhập Facebook lại ở thẻ Messenger, cấp đủ quyền, rồi bấm Sửa tự động.',
             'Log in with Facebook again on the Messenger card, grant every permission, then click Repair.',
@@ -424,13 +442,11 @@ def comments_item(scopes, page_fields) -> dict:
 
 
 def posts_item(scopes) -> dict:
-    """Warning row for posting to the Page with the Facebook Pages tools. Never red."""
-    lack = [x for x in POST_SCOPES if x not in (scopes or [])]
-    return _item(
+    """Warning row for posting to the Page through the Facebook Pages tools. Never red."""
+    return _optional_row(
         'posts',
-        True if not lack else None,
+        _missing(POST_SCOPES, scopes),
         ('Đăng bài lên Trang', 'Can post to the Page'),
-        ', '.join(lack),
         (
             'Đăng nhập Facebook lại ở thẻ Messenger và đồng ý quyền đăng bài.',
             'Log in with Facebook again on the Messenger card and accept the posting permission.',
@@ -439,13 +455,11 @@ def posts_item(scopes) -> dict:
 
 
 def insights_item(scopes) -> dict:
-    """Warning row for reading post and Page insights. Never red: optional, ticked on the login when wanted."""
-    lack = [x for x in INSIGHTS_SCOPES if x not in (scopes or [])]
-    return _item(
+    """Warning row for post and Page insights. Never red: it is optional, ticked on the login."""
+    return _optional_row(
         'insights',
-        True if not lack else None,
+        _missing(INSIGHTS_SCOPES, scopes),
         ('Đọc số liệu bài viết', 'Reads post insights'),
-        ', '.join(lack),
         (
             'Đăng nhập Facebook lại ở thẻ Kết nối Meta và tick Đọc số liệu bài viết.',
             'Log in with Facebook again on the Meta card and tick Read post insights.',
@@ -454,9 +468,9 @@ def insights_item(scopes) -> dict:
 
 
 def _graph_time(v) -> float:
-    """Graph's "2026-12-09T03:21:11+0000" as epoch seconds, 0 when unreadable."""
+    """Epoch seconds for a Graph time such as "2026-12-09T03:21:11+0000"; 0.0 if unreadable."""
     try:
-        return datetime.strptime(str(v or ''), '%Y-%m-%dT%H:%M:%S%z').timestamp()
+        return datetime.strptime(str(v or ''), _GRAPH_TIME_FORMAT).timestamp()
     except ValueError:
         return 0.0
 
@@ -468,100 +482,119 @@ def _clock(ts) -> str:
         return ''
 
 
+def _customer_message(message, page_id: str, since: float) -> Optional[dict]:
+    """One message of a Page conversation in our shape, or None when it is the
+    Page's own, has no id, or is older than `since`."""
+    sender = (message or {}).get('from') or {}
+    psid = str(sender.get('id') or '')
+    at = _graph_time(message.get('created_time'))
+    if not psid or psid == str(page_id) or not message.get('id') or at < since:
+        return None
+    return {
+        'id': str(message['id']),
+        'psid': psid,
+        'name': str(sender.get('name') or ''),
+        'text': str(message.get('message') or ''),
+        'at': at,
+    }
+
+
 async def page_customer_messages(
     client, page_id: str, page_token: str, app_secret: str = '', since: float = 0.0
 ) -> dict:
-    """The customers' messages since `since` in the Page's own Messenger inbox (Conversations API, the Page's latest
-    chats): {"ok", "messages": [{"id", "psid", "name", "text", "at"}]} or {"ok": False, "error"}."""
-    params = {
+    """Customer messages since `since` in the Page's own Messenger inbox, read from
+    its latest conversations (Conversations API). Returns
+    {"ok", "messages": [{"id", "psid", "name", "text", "at"}]} or {"ok": False, "error"}."""
+    query = {
         'platform': 'messenger',
         'fields': INBOUND_FIELDS,
         'limit': INBOUND_CONVERSATIONS,
         'access_token': page_token,
     }
     if app_secret:
-        params['appsecret_proof'] = appsecret_proof(page_token, app_secret)
-    d = await _get(client, f'{page_id}/conversations', params)
-    if d.get('error'):
-        return {'ok': False, 'error': _err(d, 'conversations read failed')}
-    out = []
-    for conv in d.get('data') or []:
-        if not isinstance(conv, dict) or 0 < _graph_time(conv.get('updated_time')) < since:
+        query['appsecret_proof'] = appsecret_proof(page_token, app_secret)
+    answer = await _get(client, f'{page_id}/conversations', query)
+    if answer.get('error'):
+        return {'ok': False, 'error': _err(answer, 'conversations read failed')}
+    collected = []
+    for conversation in answer.get('data') or []:
+        if not isinstance(conversation, dict):
             continue
-        for m in (conv.get('messages') or {}).get('data') or []:
-            frm = (m or {}).get('from') or {}
-            who, at = str(frm.get('id') or ''), _graph_time(m.get('created_time'))
-            if who and who != str(page_id) and m.get('id') and at >= since:
-                out.append(
-                    {
-                        'id': str(m['id']),
-                        'psid': who,
-                        'name': str(frm.get('name') or ''),
-                        'text': str(m.get('message') or ''),
-                        'at': at,
-                    }
-                )
-    return {'ok': True, 'messages': out}
+        # A known last-update time before `since` means nothing new inside.
+        if 0 < _graph_time(conversation.get('updated_time')) < since:
+            continue
+        for message in (conversation.get('messages') or {}).get('data') or []:
+            shaped = _customer_message(message, page_id, since)
+            if shaped:
+                collected.append(shaped)
+    return {'ok': True, 'messages': collected}
 
 
 def missed_messages(account_id: str, page_msgs, received=(), now: Optional[float] = None) -> list:
-    """Of the Page's customer messages, those that never reached Naota, oldest first: not seen by the running bot,
-    not in the inbox by id, and newer than all the inbox holds from that person (a bot's quiet wait files several
-    messages as one, under the last one's id). Messages younger than INBOUND_GRACE_S may still be on their way."""
+    """The Page's customer messages that never reached Naota, oldest first.
+
+    A message counts as missed when the running bot did not see it, the inbox
+    has no message with its id, and it is newer than everything the inbox holds
+    from that person (a bot's quiet wait files several messages as one, under
+    the last one's id). Anything younger than INBOUND_GRACE_S may still be on
+    its way and is left alone."""
     import conversations
 
     now = time.time() if now is None else float(now)
-    by_chat: dict = {}
-    for m in page_msgs or []:
-        if m['at'] <= now - INBOUND_GRACE_S and m['id'] not in received:
-            by_chat.setdefault(m['psid'], []).append(m)
-    out = []
-    for psid, msgs in by_chat.items():
-        known = (
-            conversations.known_message_ids(CHANNEL, account_id, psid, [m['id'] for m in msgs])
-            or set()
-        )
-        mark = conversations.inbound_mark_at(CHANNEL, account_id, psid)
-        out += [
-            m
-            for m in msgs
-            if m['id'] not in known and (mark is None or mark < m['at'] - INBOUND_SKEW_S)
-        ]
-    return sorted(out, key=lambda m: m['at'])
+    cutoff = now - INBOUND_GRACE_S
+    per_person: dict = {}
+    for message in page_msgs or []:
+        if message['at'] <= cutoff and message['id'] not in received:
+            per_person.setdefault(message['psid'], []).append(message)
+    missed = []
+    for psid, pending in per_person.items():
+        ids = [message['id'] for message in pending]
+        stored = conversations.known_message_ids(CHANNEL, account_id, psid, ids) or set()
+        newest_stored = conversations.inbound_mark_at(CHANNEL, account_id, psid)
+        for message in pending:
+            if message['id'] in stored:
+                continue
+            if newest_stored is None or newest_stored < message['at'] - INBOUND_SKEW_S:
+                missed.append(message)
+    return sorted(missed, key=lambda message: message['at'])
+
+
+def _caught_up_event(account_id: str, message: dict, conversations) -> dict:
+    text = message.get('text') or localefmt.chu(
+        '[Tin có ảnh hoặc tệp, xem trên Trang Facebook]',
+        '[A message with a photo or file, see it on the Facebook Page]',
+    )
+    psid = message['psid']
+    return {
+        'channel': CHANNEL,
+        'account_id': account_id,
+        'external_chat_id': psid,
+        'chat_type': 'private',
+        'sender_type': 'customer',
+        'sender_id': psid,
+        'sender_name': message.get('name', ''),
+        'message_type': conversations.loai_tin_tu_chu(text),
+        'text': text,
+        'external_message_id': message['id'],
+        'created_at': message['at'],
+        'metadata': {'caught_up': True},
+    }
 
 
 def catch_up(account_id: str, missed) -> int:
-    """File missed customer messages in the inbox at the time they were written, unread, with no bot turn: an answer
-    hours late, to a chat staff may have handled, is worse than none. The owner answers them from the inbox. Returns
-    how many were written."""
+    """File the missed customer messages in the inbox, dated when they were written,
+    unread and with no bot turn: a reply hours late, to a chat staff may already
+    have handled, is worse than none. The owner answers them from the inbox.
+    Returns how many were newly written."""
     import conversations
 
-    n = 0
-    for m in missed or []:
-        text = m.get('text') or localefmt.chu(
-            '[Tin có ảnh hoặc tệp, xem trên Trang Facebook]',
-            '[A message with a photo or file, see it on the Facebook Page]',
-        )
-        r = conversations.ghi_su_kien(
-            {
-                'channel': CHANNEL,
-                'account_id': account_id,
-                'external_chat_id': m['psid'],
-                'chat_type': 'private',
-                'sender_type': 'customer',
-                'sender_id': m['psid'],
-                'sender_name': m.get('name', ''),
-                'message_type': conversations.loai_tin_tu_chu(text),
-                'text': text,
-                'external_message_id': m['id'],
-                'created_at': m['at'],
-                'metadata': {'caught_up': True},
-            },
-            late=True,
-        )
-        if r.get('ok') and not r.get('trung'):
-            n += 1
-    return n
+    written = 0
+    for message in missed or []:
+        event = _caught_up_event(account_id, message, conversations)
+        result = conversations.ghi_su_kien(event, late=True)
+        if result.get('ok') and not result.get('trung'):
+            written += 1
+    return written
 
 
 CAUSES_FIX = (
@@ -576,12 +609,36 @@ CLOCK_FIX = (
     'Turn on automatic time sync (NTP) on the server running Naota, for example on Linux: '
     'sudo timedatectl set-ntp true.',
 )
-MISSED_FIX = (
-    'Bấm Sửa tự động để đưa các tin này vào Hộp thư (bot không tự trả lời tin cũ). '
-    + CAUSES_FIX[0],
-    'Click Repair to bring these messages into the inbox (the bot does not answer old messages). '
-    + CAUSES_FIX[1],
+_REPAIR_MISSED = (
+    'Bấm Sửa tự động để đưa các tin này vào Hộp thư (bot không tự trả lời tin cũ). ',
+    'Click Repair to bring these messages into the inbox (the bot does not answer old messages). ',
 )
+MISSED_FIX = tuple(lead + cause for lead, cause in zip(_REPAIR_MISSED, CAUSES_FIX))
+
+_INBOUND_LABEL = ('Tin khách vào tới Naota', 'Customer messages reach Naota')
+_INBOX_UNREADABLE_FIX = (
+    'Naota chưa đọc được hộp thư của Trang để đối chiếu. Đăng nhập Facebook lại ở thẻ Kết nối Meta và cấp '
+    'đủ quyền.',
+    "Naota could not read the Page's inbox to compare. Log in with Facebook again on the "
+    'Meta card and grant every permission.',
+)
+
+
+def _inbound_result(row: dict, missed=None, caught: int = 0) -> dict:
+    return {'item': row, 'missed': [] if missed is None else missed, 'caught_up': caught}
+
+
+def _missed_headline(missed: list) -> str:
+    count, latest = len(missed), missed[-1]
+    when = _clock(latest['at'])
+    sender = latest.get('name')
+    return localefmt.chu(
+        f'{count} tin khách trong 24 giờ qua có trên Trang mà Naota chưa nhận (gần nhất {when}'
+        + (f', của {sender}' if sender else '')
+        + ')',
+        f'{count} customer messages of the last 24 hours are on the Page but never reached Naota (latest '
+        f'{when}' + (f', from {sender}' if sender else '') + ')',
+    )
 
 
 async def inbound_check(
@@ -593,151 +650,99 @@ async def inbound_check(
     repair: bool = False,
     now: Optional[float] = None,
 ) -> dict:
-    """The checklist row that tests real delivery, not just the settings: the customers' messages of
-    the last 24 hours in the Page's own inbox, compared with what Naota received. `repair` files the missed ones in
-    the inbox (`catch_up`). Returns {"item", "missed", "caught_up"}. Never raises."""
+    """The checklist row that tests real delivery rather than settings: customer
+    messages of the last 24 hours in the Page's own inbox, compared with what
+    Naota received. With `repair` the missed ones are filed in the inbox
+    (`catch_up`). Returns {"item", "missed", "caught_up"} and never raises."""
     import channel_accounts
     import conversations
 
-    label = ('Tin khách vào tới Naota', 'Customer messages reach Naota')
     try:
         now = time.time() if now is None else float(now)
-        since = max(
-            now - INBOUND_WINDOW_S,
-            float((channel_accounts.get_account(account_id) or {}).get('created_at') or 0),
-        )
+        account = channel_accounts.get_account(account_id) or {}
+        # Never look further back than the account itself exists.
+        since = max(now - INBOUND_WINDOW_S, float(account.get('created_at') or 0))
         bot = registered().get(str(page_id))
         page = await page_customer_messages(client, page_id, page_token, app_secret, since)
         if not page.get('ok'):
-            return {
-                'item': _item(
-                    'inbound',
-                    None,
-                    label,
-                    page.get('error', ''),
-                    (
-                        'Naota chưa đọc được hộp thư của Trang để đối chiếu. Đăng nhập Facebook lại ở thẻ Kết nối Meta và cấp '
-                        'đủ quyền.',
-                        "Naota could not read the Page's inbox to compare. Log in with Facebook again on the "
-                        'Meta card and grant every permission.',
-                    ),
-                ),
-                'missed': [],
-                'caught_up': 0,
-            }
+            row = _item(
+                'inbound', None, _INBOUND_LABEL, page.get('error', ''), _INBOX_UNREADABLE_FIX
+            )
+            return _inbound_result(row)
+        seen_by_bot = set(getattr(bot, '_seen', None) or ())
         missed = await asyncio.to_thread(
-            missed_messages,
-            account_id,
-            page['messages'],
-            set(getattr(bot, '_seen', None) or ()),
-            now,
+            missed_messages, account_id, page['messages'], seen_by_bot, now
         )
-        last = await asyncio.to_thread(
+        latest = await asyncio.to_thread(
             conversations.last_customer_message_on_account, CHANNEL, account_id
         )
-        caught = await asyncio.to_thread(catch_up, account_id, missed) if repair and missed else 0
-        tail = [
-            localefmt.chu(
-                f'Tin khách gần nhất Naota nhận: {_clock(last)}',
-                f'Latest customer message Naota got: {_clock(last)}',
-            )
-            if last
-            else localefmt.chu('Naota chưa nhận tin khách nào', 'Naota has no customer message yet')
-        ]
+        caught = 0
+        if repair and missed:
+            caught = await asyncio.to_thread(catch_up, account_id, missed)
+        if latest:
+            facts = [
+                localefmt.chu(
+                    f'Tin khách gần nhất Naota nhận: {_clock(latest)}',
+                    f'Latest customer message Naota got: {_clock(latest)}',
+                )
+            ]
+        else:
+            facts = [
+                localefmt.chu('Naota chưa nhận tin khách nào', 'Naota has no customer message yet')
+            ]
         if bot is None:
-            tail.append(
+            facts.append(
                 localefmt.chu(
                     'Chưa có bot nào đang nghe Trang này', 'No bot is listening to this Page'
                 )
             )
-        clock = META_CLOCK.warning()  # read just now from the Page inbox answer's `Date`
-        if clock:
-            tail.append(clock.rstrip('.'))
+        # Meta's clock as read a moment ago from the `Date` of the inbox answer.
+        clock_warning = META_CLOCK.warning()
+        if clock_warning:
+            facts.append(clock_warning.rstrip('.'))
         if caught:
-            head = localefmt.chu(
+            headline = localefmt.chu(
                 f'Đã đưa {caught} tin khách bị lỡ vào Hộp thư, bot không tự trả lời các tin này',
                 f'Brought {caught} missed customer messages into the inbox, the bot does not answer them',
             )
-            return {
-                'item': _item('inbound', None, label, '. '.join([head] + tail), CAUSES_FIX),
-                'missed': missed,
-                'caught_up': caught,
-            }
+            detail = '. '.join([headline] + facts)
+            return _inbound_result(
+                _item('inbound', None, _INBOUND_LABEL, detail, CAUSES_FIX), missed, caught
+            )
         if missed:
-            n, m = len(missed), missed[-1]
-            head = localefmt.chu(
-                f"{n} tin khách trong 24 giờ qua có trên Trang mà Naota chưa nhận (gần nhất {_clock(m['at'])}"
-                + (f", của {m['name']}" if m.get('name') else '')
-                + ')',
-                f"{n} customer messages of the last 24 hours are on the Page but never reached Naota (latest "
-                f"{_clock(m['at'])}" + (f", from {m['name']}" if m.get('name') else '') + ')',
+            detail = '. '.join([_missed_headline(missed)] + facts)
+            row = _item('inbound', False, _INBOUND_LABEL, detail, MISSED_FIX, auto=True)
+            return _inbound_result(row, missed)
+        if clock_warning:
+            return _inbound_result(
+                _item('inbound', None, _INBOUND_LABEL, '. '.join(facts), CLOCK_FIX)
             )
-            return {
-                'item': _item(
-                    'inbound', False, label, '. '.join([head] + tail), MISSED_FIX, auto=True
-                ),
-                'missed': missed,
-                'caught_up': 0,
-            }
-        return {
-            'item': _item(
-                'inbound',
-                None if clock else True,
-                label,
-                '. '.join(tail),
-                CLOCK_FIX if clock else ('', ''),
-            ),
-            'missed': [],
-            'caught_up': 0,
-        }
-    except Exception as e:  # noqa: BLE001 - a check row never breaks the checklist
-        print(f'[messenger inbound check] {type(e).__name__}: {e}', file=sys.stderr)
-        return {
-            'item': _item('inbound', None, label, type(e).__name__),
-            'missed': [],
-            'caught_up': 0,
-        }
+        return _inbound_result(_item('inbound', True, _INBOUND_LABEL, '. '.join(facts)))
+    except Exception as exc:  # noqa: BLE001 - one bad row must not sink the whole checklist
+        print(f'[messenger inbound check] {type(exc).__name__}: {exc}', file=sys.stderr)
+        return _inbound_result(_item('inbound', None, _INBOUND_LABEL, type(exc).__name__))
 
 
-async def run_checks(
-    client,
-    page_id: str,
-    page_token: str,
-    app_secret: str,
-    app_id: str = '',
-    webhook_url: str = '',
-    bot_running: Optional[bool] = None,
-) -> dict:
-    """The full checklist for one Page. Returns {"ok", "app_id", "page_name", "items"}; "ok" is
-    True only when no row is red."""
-    items = []
-    info = await debug_token(client, page_token, app_id, app_secret)
-    if not info.get('ok'):
-        items.append(
-            _item(
-                'token',
-                False,
-                ('Token hợp lệ', 'Token is valid'),
-                info.get('error', ''),
-                ('Kết nối lại bằng một token mới.', 'Connect again with a fresh token.'),
-            )
-        )
-        return {'ok': False, 'app_id': app_id, 'page_name': '', 'items': items}
-    app_id = app_id or info.get('app_id', '')
-    items.append(
+_TOKEN_LABEL = ('Token hợp lệ', 'Token is valid')
+_REPAIR_ONLY = ('Bấm Sửa tự động.', 'Click Repair.')
+
+
+def _token_rows(info: dict, page_id: str) -> list:
+    """Rows about the token itself: valid, a Page token, the right Page, scopes, expiry."""
+    rows = [
         _item(
             'token',
             info['valid'],
-            ('Token hợp lệ', 'Token is valid'),
+            _TOKEN_LABEL,
             '',
             (
                 'Token hết hạn hoặc bị thu hồi. Kết nối lại bằng token mới.',
                 'The token expired or was revoked. Connect again with a new token.',
             ),
         )
-    )
+    ]
     is_page = info['type'] == 'PAGE'
-    items.append(
+    rows.append(
         _item(
             'token_type',
             is_page,
@@ -750,138 +755,169 @@ async def run_checks(
         )
     )
     if is_page:
-        same = not info['profile_id'] or info['profile_id'] == str(page_id)
-        items.append(
+        owner = info['profile_id']
+        rows.append(
             _item(
                 'token_page',
-                same,
+                not owner or owner == str(page_id),
                 ('Token đúng Trang', 'Token matches the Page'),
-                info['profile_id'],
+                owner,
                 (
                     'Token thuộc Trang khác. Kết nối lại với đúng Trang.',
                     'The token belongs to another Page. Connect again with the right Page.',
                 ),
             )
         )
-    missing = [s for s in REQUIRED_SCOPES if s not in info['scopes']]
-    items.append(
+    lacking = ', '.join(_missing(REQUIRED_SCOPES, info['scopes']))
+    rows.append(
         _item(
             'scopes',
-            not missing,
+            not lacking,
             ('Đủ quyền', 'Has the permissions'),
-            ', '.join(missing) if missing else ', '.join(s for s in REQUIRED_SCOPES),
+            lacking or ', '.join(REQUIRED_SCOPES),
             (
-                'Thiếu quyền '
-                + ', '.join(missing)
-                + '. Thêm quyền đó trong Graph API Explorer rồi kết nối lại.',
-                'Missing '
-                + ', '.join(missing)
-                + '. Add it in Graph API Explorer and connect again.',
+                f'Thiếu quyền {lacking}. Thêm quyền đó trong Graph API Explorer rồi kết nối lại.',
+                f'Missing {lacking}. Add it in Graph API Explorer and connect again.',
             ),
         )
     )
-    exp = info['expires_at']
-    items.append(
+    expires = info['expires_at']
+    if expires:
+        rows.append(
+            _item(
+                'expiry',
+                None,
+                ('Không hết hạn', 'Does not expire'),
+                _date(expires),
+                (
+                    'Token sẽ hết hạn. Kết nối lại để có token Trang không hết hạn.',
+                    'The token will expire. Connect again for a non-expiring Page token.',
+                ),
+            )
+        )
+    else:
+        rows.append(_item('expiry', True, ('Không hết hạn', 'Does not expire')))
+    return rows
+
+
+def _webhook_rows(wh: dict, webhook_url: str) -> list:
+    """Rows about the app's `page` webhook: where it points, and which fields it carries."""
+    if not wh.get('ok'):
+        return [
+            _item(
+                'webhook',
+                False,
+                ('Webhook của app', 'App webhook'),
+                wh.get('error', ''),
+                _REPAIR_ONLY,
+                auto=True,
+            )
+        ]
+    callback = wh.get('callback_url', '')
+    trimmed = callback.rstrip('/')
+    points_here = (
+        wh.get('found')
+        and trimmed.endswith(WEBHOOK_PATH)
+        and (not webhook_url or trimmed == webhook_url.rstrip('/'))
+    )
+    subscribed = wh.get('fields', [])
+    lacking = [field for field in WEBHOOK_FIELDS if field not in subscribed]
+    complete = wh.get('found') and not lacking
+    rows = [
         _item(
-            'expiry',
-            True if not exp else None,
-            ('Không hết hạn', 'Does not expire'),
-            '' if not exp else _date(exp),
-            ('', '')
-            if not exp
-            else (
-                'Token sẽ hết hạn. Kết nối lại để có token Trang không hết hạn.',
-                'The token will expire. Connect again for a non-expiring Page token.',
+            'webhook',
+            bool(points_here and wh.get('active')),
+            ('Webhook của app trỏ về Naota', 'App webhook points at Naota'),
+            callback,
+            (
+                'Bấm Sửa tự động để Naota khai lại webhook.',
+                'Click Repair and Naota registers the webhook again.',
             ),
+            auto=True,
+        ),
+        _item(
+            'webhook_fields',
+            complete,
+            ('Webhook nhận tin nhắn', 'Webhook receives messages'),
+            ', '.join(lacking or WEBHOOK_FIELDS),
+            (
+                'Meta chưa gửi tin sang Naota. Bấm Sửa tự động.',
+                'Meta does not forward messages yet. Click Repair.',
+            ),
+            auto=True,
+        ),
+    ]
+    if complete:
+        rows.append(echoes_item(subscribed))
+    return rows
+
+
+def _page_rows(ps: dict, scopes) -> list:
+    """Rows about the Page's own subscription to the app, plus comments."""
+    fields = ps.get('fields', [])
+    lacking = [field for field in WEBHOOK_FIELDS if field not in fields]
+    readable = ps.get('ok')
+    return [
+        _item(
+            'page_sub',
+            bool(readable and ps.get('found') and not lacking),
+            ('Trang gắn với app', 'Page is subscribed to the app'),
+            ', '.join(fields) if readable else ps.get('error', ''),
+            _REPAIR_ONLY,
+            auto=True,
+        ),
+        comments_item(scopes, fields if readable else []),
+    ]
+
+
+async def run_checks(
+    client,
+    page_id: str,
+    page_token: str,
+    app_secret: str,
+    app_id: str = '',
+    webhook_url: str = '',
+    bot_running: Optional[bool] = None,
+) -> dict:
+    """Every checklist row for one Page: {"ok", "app_id", "page_name", "items"}.
+    "ok" holds only when no row is red."""
+    info = await debug_token(client, page_token, app_id, app_secret)
+    if not info.get('ok'):
+        row = _item(
+            'token',
+            False,
+            _TOKEN_LABEL,
+            info.get('error', ''),
+            ('Kết nối lại bằng một token mới.', 'Connect again with a fresh token.'),
         )
-    )
+        return {'ok': False, 'app_id': app_id, 'page_name': '', 'items': [row]}
+    app_id = app_id or info.get('app_id', '')
+    items = _token_rows(info, page_id)
     who = await whoami(client, page_id, page_token, app_secret)
+    secret_ok = bool(who.get('ok'))
     items.append(
         _item(
             'secret',
-            bool(who.get('ok')),
+            secret_ok,
             ('App secret khớp', 'App secret matches'),
-            '' if who.get('ok') else who.get('error', ''),
+            '' if secret_ok else who.get('error', ''),
             (
                 'Lấy lại App secret ở Cài đặt ứng dụng, Thông tin cơ bản của đúng app.',
                 'Copy the App secret again from App settings, Basic of the right app.',
             ),
         )
     )
-    page_name = who.get('bot_name', '') if who.get('ok') else ''
-
     if app_id:
-        wh = await app_webhook(client, app_id, app_secret)
-        if not wh.get('ok'):
-            items.append(
-                _item(
-                    'webhook',
-                    False,
-                    ('Webhook của app', 'App webhook'),
-                    wh.get('error', ''),
-                    ('Bấm Sửa tự động.', 'Click Repair.'),
-                    auto=True,
-                )
-            )
-        else:
-            url = wh.get('callback_url', '')
-            url_ok = (
-                wh.get('found')
-                and url.rstrip('/').endswith(WEBHOOK_PATH)
-                and (not webhook_url or url.rstrip('/') == webhook_url.rstrip('/'))
-            )
-            items.append(
-                _item(
-                    'webhook',
-                    bool(url_ok and wh.get('active')),
-                    ('Webhook của app trỏ về Naota', 'App webhook points at Naota'),
-                    url,
-                    (
-                        'Bấm Sửa tự động để Naota khai lại webhook.',
-                        'Click Repair and Naota registers the webhook again.',
-                    ),
-                    auto=True,
-                )
-            )
-            lack = [f for f in WEBHOOK_FIELDS if f not in wh.get('fields', [])]
-            items.append(
-                _item(
-                    'webhook_fields',
-                    wh.get('found') and not lack,
-                    ('Webhook nhận tin nhắn', 'Webhook receives messages'),
-                    ', '.join(lack) if lack else ', '.join(WEBHOOK_FIELDS),
-                    (
-                        'Meta chưa gửi tin sang Naota. Bấm Sửa tự động.',
-                        'Meta does not forward messages yet. Click Repair.',
-                    ),
-                    auto=True,
-                )
-            )
-            if wh.get('found') and not lack:
-                items.append(echoes_item(wh.get('fields', [])))
-        if is_page:
-            ps = await page_subscription(client, page_id, page_token, app_id)
-            lack = [f for f in WEBHOOK_FIELDS if f not in ps.get('fields', [])]
-            items.append(
-                _item(
-                    'page_sub',
-                    bool(ps.get('ok') and ps.get('found') and not lack),
-                    ('Trang gắn với app', 'Page is subscribed to the app'),
-                    ps.get('error', '') if not ps.get('ok') else ', '.join(ps.get('fields', [])),
-                    ('Bấm Sửa tự động.', 'Click Repair.'),
-                    auto=True,
-                )
-            )
-            items.append(
-                comments_item(info['scopes'], ps.get('fields', []) if ps.get('ok') else [])
-            )
-    items.append(posts_item(info['scopes']))
-    items.append(insights_item(info['scopes']))
+        items += _webhook_rows(await app_webhook(client, app_id, app_secret), webhook_url)
+        if info['type'] == 'PAGE':
+            subscription = await page_subscription(client, page_id, page_token, app_id)
+            items += _page_rows(subscription, info['scopes'])
+    items += [posts_item(info['scopes']), insights_item(info['scopes'])]
     if bot_running is not None:
         items.append(
             _item(
                 'bot',
-                None if not bot_running else True,
+                True if bot_running else None,
                 ('Có bot đang trực', 'A bot is answering'),
                 '',
                 (
@@ -891,9 +927,9 @@ async def run_checks(
             )
         )
     return {
-        'ok': all(i['ok'] is not False for i in items),
+        'ok': not any(row['ok'] is False for row in items),
         'app_id': app_id,
-        'page_name': page_name,
+        'page_name': who.get('bot_name', '') if secret_ok else '',
         'items': items,
     }
 
@@ -907,23 +943,54 @@ async def repair(
     webhook_url: str,
     verify_token: str,
 ) -> dict:
-    """Fix what can be fixed without the owner: the app webhook and the Page subscription."""
-    notes = []
-    if webhook_url.startswith('https://'):
-        r = await set_app_webhook(client, app_id, app_secret, webhook_url, verify_token)
-        if not r.get('ok'):
-            notes.append(r.get('error', ''))
-    else:
-        notes.append(
+    """Fix what needs no owner: the app webhook and the Page's subscription."""
+    problems = []
+    if not webhook_url.startswith('https://'):
+        problems.append(
             localefmt.chu(
                 'Mở Naota bằng địa chỉ HTTPS rồi bấm lại, Meta chỉ gửi tin tới HTTPS.',
                 'Open Naota over its HTTPS address and try again, Meta only calls HTTPS.',
             )
         )
-    s = await subscribe_page(client, page_id, page_token)
-    if not s.get('ok'):
-        notes.append(s.get('error', ''))
-    return {'ok': not notes, 'errors': [n for n in notes if n]}
+    else:
+        hooked = await set_app_webhook(client, app_id, app_secret, webhook_url, verify_token)
+        if not hooked.get('ok'):
+            problems.append(hooked.get('error', ''))
+    subscribed = await subscribe_page(client, page_id, page_token)
+    if not subscribed.get('ok'):
+        problems.append(subscribed.get('error', ''))
+    return {'ok': not problems, 'errors': [problem for problem in problems if problem]}
+
+
+def _input_problem(
+    page_id: str, app_id: str, app_secret: str, token: str, webhook_url
+) -> Optional[dict]:
+    """The first thing wrong with the wizard's input, as its error answer; None when fine."""
+
+    def refuse(step, vi, en):
+        return {'ok': False, 'step': step, 'error': localefmt.chu(vi, en)}
+
+    if not page_id.isdigit() or not app_id.isdigit():
+        return refuse(
+            'input', 'Page ID và App ID phải là dãy số.', 'The Page ID and App ID must be digits.'
+        )
+    if len(app_secret) != 32:
+        return refuse(
+            'input', 'App secret phải đủ 32 ký tự.', 'The App secret must be 32 characters.'
+        )
+    if len(token) < 40:
+        return refuse(
+            'input',
+            'Token quá ngắn, hãy chép lại cả chuỗi EAA...',
+            'The token is too short, copy the whole EAA... string.',
+        )
+    if not str(webhook_url or '').startswith('https://'):
+        return refuse(
+            'https',
+            'Naota cần địa chỉ HTTPS (Cài đặt, Truy cập từ xa) và bạn phải mở Naota bằng địa chỉ đó.',
+            'Naota needs an HTTPS address (Settings, Remote access) and you must open Naota through it.',
+        )
+    return None
 
 
 async def connect(
@@ -935,65 +1002,37 @@ async def connect(
     verify_token: str,
     client=None,
 ) -> dict:
-    """The whole wizard in one call. Returns {"ok", "page_token", "page_name", "check"} or
-    {"ok": False, "error", "step"}. The caller stores the Page token; it is never shown."""
-    page_id, app_id = str(page_id or '').strip(), str(app_id or '').strip()
-    app_secret, token = str(app_secret or '').strip(), str(token or '').strip()
-    if not page_id.isdigit() or not app_id.isdigit():
-        return {
-            'ok': False,
-            'step': 'input',
-            'error': localefmt.chu(
-                'Page ID và App ID phải là dãy số.', 'The Page ID and App ID must be digits.'
-            ),
-        }
-    if len(app_secret) != 32:
-        return {
-            'ok': False,
-            'step': 'input',
-            'error': localefmt.chu(
-                'App secret phải đủ 32 ký tự.', 'The App secret must be 32 characters.'
-            ),
-        }
-    if len(token) < 40:
-        return {
-            'ok': False,
-            'step': 'input',
-            'error': localefmt.chu(
-                'Token quá ngắn, hãy chép lại cả chuỗi EAA...',
-                'The token is too short, copy the whole EAA... string.',
-            ),
-        }
-    if not str(webhook_url or '').startswith('https://'):
-        return {
-            'ok': False,
-            'step': 'https',
-            'error': localefmt.chu(
-                'Naota cần địa chỉ HTTPS (Cài đặt, Truy cập từ xa) và bạn phải mở Naota bằng địa chỉ đó.',
-                'Naota needs an HTTPS address (Settings, Remote access) and you must open Naota through it.',
-            ),
-        }
-    own = client is None
+    """The whole wizard as one call: {"ok", "page_token", "page_name", "check"}, or
+    {"ok": False, "error", "step"}. The caller keeps the Page token; it is never shown."""
+
+    def clean(value):
+        return str(value or '').strip()
+
+    page_id, app_id, app_secret, token = map(clean, (page_id, app_id, app_secret, token))
+    problem = _input_problem(page_id, app_id, app_secret, token, webhook_url)
+    if problem:
+        return problem
+    borrowed = client is not None
     client = client or httpx.AsyncClient(timeout=25)
     try:
-        pt = await page_token_from(client, token, page_id, app_id, app_secret)
-        if not pt.get('ok'):
-            return {'ok': False, 'step': 'token', 'error': pt.get('error', '')}
-        page_token = pt['page_token']
+        derived = await page_token_from(client, token, page_id, app_id, app_secret)
+        if not derived.get('ok'):
+            return {'ok': False, 'step': 'token', 'error': derived.get('error', '')}
+        page_token = derived['page_token']
         who = await whoami(client, page_id, page_token, app_secret)
         if not who.get('ok'):
             return {'ok': False, 'step': 'token', 'error': who.get('error', '')}
-        rep = await repair(
+        fixed = await repair(
             client, page_id, page_token, app_id, app_secret, webhook_url, verify_token
         )
-        chk = await run_checks(client, page_id, page_token, app_secret, app_id, webhook_url)
+        checklist = await run_checks(client, page_id, page_token, app_secret, app_id, webhook_url)
         return {
             'ok': True,
             'page_token': page_token,
             'page_name': who.get('bot_name', ''),
-            'repair_errors': rep.get('errors', []),
-            'check': chk,
+            'repair_errors': fixed.get('errors', []),
+            'check': checklist,
         }
     finally:
-        if own:
+        if not borrowed:
             await client.aclose()

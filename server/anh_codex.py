@@ -1,186 +1,196 @@
-"""anh_codex.py - Đưa ảnh Codex tự vẽ về brain để khung chat hiện được.
+"""Bring pictures that Codex draws on its own into the brain, so the chat can show them.
 
-Vì sao tồn tại (người dùng nhờ làm ảnh công thức 9:16): Codex CLI có
-sẵn skill `imagegen` riêng. Khi được nhờ vẽ, model thường dùng skill đó thay vì tool
-`naota_generate_image`, và Codex lưu ảnh ở `$CODEX_HOME/generated_images/<thread_id>/`, NGOÀI
-brain. Câu trả lời dẫn link `/home/naota/.codex/generated_images/...png`, dashboard chỉ phục vụ
-file trong brain nên link hỏng, ảnh không hiện trong khung chat, và lớp soát link gắn thêm
-dòng "không tìm thấy trong brain". Người dùng phải tự đi lưu ảnh về.
+Codex CLI ships its own `imagegen` skill. Asked to draw (the owner wanted 9:16 recipe cards), the
+model tends to use that skill instead of `naota_generate_image`, and Codex saves the result under
+`$CODEX_HOME/generated_images/<thread_id>/`, outside the brain. The answer then links
+`/home/naota/.codex/generated_images/...png`; the dashboard only serves brain files, so the link
+is dead, the picture never shows, and the link checker adds a "not found in the brain" line. The
+owner had to fetch the files by hand.
 
-Chữa ở tầng code chứ không bằng lời dặn: hết mỗi lượt Codex, chép ảnh mới của đúng thread đó
-(cùng ảnh mà câu trả lời trỏ tới) vào `attachments/` của brain, rồi viết lại câu trả lời thành
-`![...](attachments/...)`. Ảnh vừa vẽ mà câu trả lời quên nhắc cũng được nhúng ở cuối.
+Fixed in code, not in the prompt: after each Codex turn the new pictures of that very thread
+(the ones the answer points at) are copied into the brain's `attachments/`, and the answer is
+rewritten to `![...](attachments/...)`. A fresh picture the answer forgot to mention is embedded
+at the end.
 
-Chỉ đụng tới file ẢNH nằm TRONG thư mục generated_images của Codex: model không thể nhờ đường
-này kéo một file bất kỳ trên máy (vd /etc/passwd) vào brain.
-"""
+Only IMAGE files INSIDE Codex's generated_images folder are ever copied, so the model cannot use
+this path to pull an arbitrary file (say /etc/passwd) into the brain."""
 
 from __future__ import annotations
 
 import os
 import re
-import urllib.parse
+from contextlib import suppress
 from pathlib import Path
-from typing import Optional
+from urllib.parse import unquote
 
 import image_gen
 
-DUOI_ANH = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
-TRAN_ANH_MOI_LUOT = 12  # một lượt vẽ nhiều hơn thế thì lạ, thà thiếu còn hơn ngập brain
-TRAN_BYTE = 40 * 1024 * 1024
+IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+# More pictures than this in one turn is odd; better to miss some than flood the brain.
+MAX_IMAGES_PER_TURN = 12
+MAX_IMAGE_BYTES = 40 * 1024 * 1024
+# Files whose mtime is up to this many seconds before the turn started still count as new.
+_CLOCK_SLACK_S = 2
 
-# Target markdown (ảnh hoặc link). Cùng khuôn với channel_context._MD_LINK_RE, gộp gọn ở đây
-# để module này không phụ thuộc main/channel_context.
-_MD_RE = re.compile(r'(!?)\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|((?:[^\n()]|\([^\n()]*\))*?))\s*\)')
-# Đường dẫn trần có chứa generated_images (POSIX, Windows, ~, file://). Dừng ở khoảng trắng,
-# dấu ngoặc, backtick, nháy: đường dẫn ảnh Codex tự đặt không bao giờ chứa mấy ký tự đó.
-_TRAN_RE = re.compile(
-    r"(?:file:(?://[^/\s`]*)?)?(?:[A-Za-z]:)?[~\w./\\:-]*generated_images[\\/][^\s`\"'()\[\]<>]+?"
-    r'\.(?:png|jpe?g|webp|gif)(?![\w.])',
-    re.IGNORECASE,
-)
+# Markdown link or image target. Same shape as channel_context._MD_LINK_RE, repeated here so this
+# module does not depend on main or channel_context.
+_MD_TARGET = r'\(\s*(?:<([^>\n]+)>|((?:[^\n()]|\([^\n()]*\))*?))\s*\)'
+_MD_RE = re.compile(r'(!?)\[([^\]\n]*)\]' + _MD_TARGET)
+# A bare path through generated_images (POSIX, Windows, ~, file://). It ends at whitespace,
+# brackets, backticks or quotes, none of which appear in the paths Codex picks itself.
+_BARE_PREFIX = r'(?:file:(?://[^/\s`]*)?)?(?:[A-Za-z]:)?[~\w./\\:-]*'
+_BARE_NAME = r"""generated_images[\\/][^\s`"'()\[\]<>]+?\.(?:png|jpe?g|webp|gif)(?![\w.])"""
+_BARE_RE = re.compile(_BARE_PREFIX + _BARE_NAME, re.IGNORECASE)
+_LINK_TITLE = re.compile(r"""\s+(?:"[^"\n]*"|'[^'\n]*')\s*$""")
+_FILE_SCHEME = re.compile(r'^file:(?://[^/]*)?', re.IGNORECASE)
+_DRIVE_AFTER_SLASH = re.compile(r'^/[A-Za-z]:/')
 
 
-def thu_muc_goc() -> Path:
-    """`$CODEX_HOME/generated_images`, mặc định `~/.codex/generated_images` (như Codex tự đọc)."""
-    home = os.getenv('CODEX_HOME')
-    return (Path(home) if home else Path.home() / '.codex') / 'generated_images'
+def _images_root() -> Path:
+    """`$CODEX_HOME/generated_images`, by default `~/.codex/generated_images`, as Codex reads it."""
+    codex_home = os.getenv('CODEX_HOME')
+    base = Path(codex_home) if codex_home else Path.home() / '.codex'
+    return base / 'generated_images'
 
 
-def _giai_duong(raw: str) -> Optional[Path]:
-    """Chuỗi đường dẫn trong câu trả lời → file ảnh CÓ THẬT nằm trong generated_images, hoặc None."""
-    t = str(raw or '').strip().strip('<>').strip('\'"')
-    if not t:
+def _normalized_path_text(raw) -> str:
+    """Path text from an answer with quotes, brackets, file: scheme and %-escapes removed."""
+    text = str(raw or '').strip().strip('<>').strip('\'"')
+    if text.lower().startswith('file:'):
+        text = _FILE_SCHEME.sub('', text)
+    if '%' in text:
+        with suppress(Exception):
+            text = unquote(text)
+    text = text.replace('\\', '/')
+    if _DRIVE_AFTER_SLASH.match(text):
+        text = text[1:]
+    return text
+
+
+def _codex_image(raw: str) -> Path | None:
+    """The REAL image file inside generated_images that `raw` names, or None."""
+    text = _normalized_path_text(raw)
+    if not text or not text.lower().endswith(IMAGE_SUFFIXES):
         return None
-    if t.lower().startswith('file:'):
-        t = re.sub(r'^file:(?://[^/]*)?', '', t, flags=re.IGNORECASE)
-    if '%' in t:
-        try:
-            t = urllib.parse.unquote(t)
-        except Exception:
-            pass
-    t = t.replace('\\', '/')
-    if re.match(r'^/[A-Za-z]:/', t):
-        t = t[1:]
-    if not t.lower().endswith(DUOI_ANH):
-        return None
-    try:
-        goc = thu_muc_goc().resolve()
-        p = Path(t).expanduser()
-        if not p.is_absolute():
-            return None
-        p = p.resolve()
-        p.relative_to(goc)
-        return p if p.is_file() else None
-    except Exception:
-        return None
+    found = None
+    with suppress(Exception):
+        root = _images_root().resolve()
+        candidate = Path(text).expanduser()
+        if candidate.is_absolute():
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file():
+                found = resolved
+    return found
+
+
+def _safe_thread_id(thread_id) -> str:
+    tid = str(thread_id or '').strip()
+    if tid in ('', '.', '..') or '/' in tid or '\\' in tid:
+        return ''
+    return tid
 
 
 def anh_moi_cua_thread(thread_id: str, t0: float) -> list:
-    """Ảnh Codex vẽ trong lượt này: file ảnh trong `generated_images/<thread_id>/` có mtime >= t0.
+    """Pictures Codex drew this turn: image files in `generated_images/<thread_id>/` with mtime >= t0.
 
-    Theo đúng thread chứ không quét cả thư mục: hai phiên Codex chạy song song thì ảnh của
-    phiên này không được lạc sang khung chat của phiên kia."""
-    tid = str(thread_id or '').strip()
-    if not tid or '/' in tid or '\\' in tid or tid in ('.', '..'):
-        return []
-    d = thu_muc_goc() / tid
-    try:
-        ds = [
-            p
-            for p in d.iterdir()
-            if p.is_file() and p.suffix.lower() in DUOI_ANH and p.stat().st_mtime >= float(t0) - 2
-        ]
-    except Exception:
-        return []
-    ds.sort(key=lambda p: p.stat().st_mtime)
-    return ds[:TRAN_ANH_MOI_LUOT]
+    Only that thread's folder is read, never the whole tree, so with two Codex sessions running at
+    once one session's pictures never end up in the other's chat."""
+    fresh = []
+    tid = _safe_thread_id(thread_id)
+    # An unreadable folder (or a bad t0) means no pictures, never an error.
+    with suppress(Exception):
+        if tid:
+            since = float(t0) - _CLOCK_SLACK_S
+            fresh = [
+                item
+                for item in (_images_root() / tid).iterdir()
+                if item.is_file()
+                and item.suffix.lower() in IMAGE_SUFFIXES
+                and item.stat().st_mtime >= since
+            ]
+    fresh.sort(key=lambda item: item.stat().st_mtime)
+    return fresh[:MAX_IMAGES_PER_TURN]
 
 
-def chep_vao_brain(src: Path, vault_root: str) -> Optional[str]:
-    """Chép MỘT ảnh vào attachments/ của brain, trả đường tương đối theo gốc brain.
+def _target_name(src: Path) -> str:
+    raw_name = f'codex-{src.parent.name[:8]}-{src.stem}{src.suffix.lower()}'
+    return re.sub(r'[^\w.-]', '-', raw_name)
 
-    Tên đích cố định theo tên nguồn (`codex-<thread 8 ký tự>-<tên>`), nên chạy lại lượt hay
-    resume cũng không đẻ bản sao thứ hai. PNG đi qua đúng đường gắn nhãn của ảnh Naota tự tạo."""
-    try:
-        vault = Path(vault_root).resolve()
-        adir = image_gen._attachments_dir(vault)
-        ten = f'codex-{src.parent.name[:8]}-{src.stem}{src.suffix.lower()}'
-        ten = re.sub(r'[^\w.-]', '-', ten)
-        dst = adir / ten
-        if not dst.exists():
-            if src.stat().st_size > TRAN_BYTE:
-                return None
-            raw = src.read_bytes()
-            if src.suffix.lower() == '.png':
-                if image_gen._strip_c2pa_on():
-                    raw = image_gen.strip_c2pa_png(raw)
-                raw = image_gen.brand_png(raw)
-            dst.write_bytes(raw)
-        return os.path.relpath(dst, vault).replace(os.sep, '/')
-    except Exception:
-        return None
+
+def _prepared_bytes(src: Path) -> bytes:
+    """The picture's bytes; a PNG goes through the same labelling as Naota's own pictures."""
+    data = src.read_bytes()
+    if src.suffix.lower() != '.png':
+        return data
+    if image_gen._strip_c2pa_on():
+        data = image_gen.strip_c2pa_png(data)
+    return image_gen.brand_png(data)
+
+
+def _copy_into_brain(src: Path, vault_root: str) -> str | None:
+    """Copy ONE picture into the brain's attachments/ and return its path relative to the brain.
+
+    The target name follows the source (`codex-<first 8 of thread>-<name>`), so a rerun or a resumed
+    turn never makes a second copy."""
+    rel = None
+    with suppress(Exception):
+        brain = Path(vault_root).resolve()
+        target = image_gen._attachments_dir(brain) / _target_name(src)
+        fits = target.exists() or src.stat().st_size <= MAX_IMAGE_BYTES
+        if fits and not target.exists():
+            target.write_bytes(_prepared_bytes(src))
+        if fits:
+            rel = os.path.relpath(target, brain).replace(os.sep, '/')
+    return rel
+
+
+def _is_embedded(answer: str, rel: str) -> bool:
+    return re.search(r'!\[[^\]\n]*\]\(' + re.escape(rel) + r'\)', answer) is not None
 
 
 def dua_anh_ve_brain(text: str, thread_id: str, t0: float, vault_root: str):
-    """Viết lại câu trả lời Codex để ảnh nó vẽ hiện ngay trong khung chat.
+    """Rewrite a Codex answer so the pictures it drew show up right in the chat.
 
-    Trả (text_moi, [đường tuyệt đối các ảnh đã đưa vào brain]). Không có ảnh nào thì trả
-    nguyên văn và danh sách rỗng."""
-    text = text or ''
+    Returns (new text, [absolute paths of the pictures now in the brain]); with no picture the
+    text comes back unchanged with an empty list."""
     if not vault_root:
-        return text, []
-    ban_do = {}  # đường nguồn đã resolve → rel trong brain
+        return text or '', []
+    copied: dict = {}  # resolved source path -> path relative to the brain
 
-    def _nhap(p: Path) -> Optional[str]:
-        if p in ban_do:
-            return ban_do[p]
-        rel = chep_vao_brain(p, vault_root)
+    def bring(src: Path) -> str | None:
+        rel = copied.get(src) or _copy_into_brain(src, vault_root)
         if rel:
-            ban_do[p] = rel
+            copied[src] = rel
         return rel
 
-    # 1) Link/ảnh markdown trỏ vào generated_images → ảnh nhúng. Một link thường
-    #    `[Thành phẩm](/…/x.png)` cũng đổi thành ảnh: người dùng nhờ vẽ để XEM, không để bấm.
-    def _md(m):
-        raw = (m.group(3) if m.group(3) is not None else m.group(4)) or ''
-        raw = re.sub(r"""\s+(?:"[^"\n]*"|'[^'\n]*')\s*$""", '', raw.strip())
-        p = _giai_duong(raw)
-        if p is None:
-            return m.group(0)
-        rel = _nhap(p)
+    def embed_link(match):
+        # A plain link `[Result](/.../x.png)` becomes an image too: the owner asked to SEE it.
+        _bang, label, angled, plain = match.groups()
+        target = _LINK_TITLE.sub('', (angled if angled is not None else plain or '').strip())
+        src = _codex_image(target)
+        rel = bring(src) if src is not None else None
         if not rel:
-            return m.group(0)
-        nhan = m.group(2) or p.stem
-        return f'![{nhan}]({rel})'
+            return match.group(0)
+        return f'![{label or src.stem}]({rel})'
 
-    ra = _MD_RE.sub(_md, text)
+    def swap_bare_path(match):
+        # Bare or backticked path: point it into the brain (backticks stay). It is not an
+        # embedded image yet, so the closing step adds one.
+        src = _codex_image(match.group(0))
+        rel = bring(src) if src is not None else None
+        return rel or match.group(0)
 
-    # 2) Đường dẫn trần hoặc trong backtick → đổi thành đường trong brain (giữ backtick nếu có).
-    #    Ảnh ở dạng này chưa được nhúng, nên bước 3 sẽ nhúng thêm ở cuối.
-    def _tran(m):
-        p = _giai_duong(m.group(0))
-        if p is None:
-            return m.group(0)
-        rel = _nhap(p)
-        return rel or m.group(0)
+    answer = _BARE_RE.sub(swap_bare_path, _MD_RE.sub(embed_link, text or ''))
 
-    ra = _TRAN_RE.sub(_tran, ra)
+    # Fresh pictures of this thread that the answer never mentioned still go into the brain.
+    for src in anh_moi_cua_thread(thread_id, t0):
+        with suppress(Exception):
+            bring(src.resolve())
 
-    # 3) Ảnh mới của thread trong lượt này mà câu trả lời không nhắc tới → vẫn đưa về brain.
-    for p in anh_moi_cua_thread(thread_id, t0):
-        try:
-            _nhap(p.resolve())
-        except Exception:
-            continue
-
-    # 4) Ảnh nào chưa có dạng `![..](rel)` trong câu trả lời thì nhúng ở cuối.
-    thieu = [
-        rel
-        for rel in ban_do.values()
-        if not re.search(r'!\[[^\]\n]*\]\(' + re.escape(rel) + r'\)', ra)
-    ]
-    if thieu:
-        ra = ra.rstrip() + '\n\n' + '\n\n'.join(f'![]({rel})' for rel in dict.fromkeys(thieu))
+    rels = list(dict.fromkeys(copied.values()))
+    missing = [rel for rel in rels if not _is_embedded(answer, rel)]
+    if missing:
+        tail = '\n\n'.join(f'![]({rel})' for rel in missing)
+        answer = f'{answer.rstrip()}\n\n{tail}'
     vault = Path(vault_root).resolve()
-    return ra, [str(vault / rel) for rel in dict.fromkeys(ban_do.values())]
+    return answer, [str(vault / rel) for rel in rels]

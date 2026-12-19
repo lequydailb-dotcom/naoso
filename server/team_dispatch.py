@@ -1,20 +1,24 @@
-"""Naota Core giao việc cho một nhóm có sẵn rồi báo kết quả về đúng chỗ đã giao.
+"""Naota Core hands a goal to an existing team, then reports the outcome back where it was asked.
 
-Chủ nói với Naota Core (web chat, Telegram, Zalo...) một mục tiêu; Core chọn nhóm và gọi `naota_team` op=dispatch. Việc đi
-đúng đường của trang Nhóm: một tin giao việc trong khung chat nhóm (`TeamRunner.submit`, `as_job`), nên hàng đợi, trưởng
-nhóm điều phối, nghiệm thu và lịch sử là của nhóm như khi chủ tự gõ. Không có bộ điều phối hay kho thứ hai.
+How it flows: the owner tells Core a goal on any channel (web chat, Telegram, Zalo...). Core picks
+a team and calls `naota_team` op=dispatch. The job enters through the same door as the Teams page,
+a job message in the team chat (`TeamRunner.submit` with `as_job`), so the queue, the leader's
+routing, acceptance and history all belong to the team exactly as if the owner had typed it.
+There is no second scheduler and no second store.
 
-Luật
-====
-- Chỉ chủ (lượt có `la_chu`) hay việc nền chủ đã lên lịch (nhắc hẹn, việc Kanban) được giao. Một bước việc nhóm không được
-  mở việc ở nhóm (tránh vòng nhóm tự giao cho nhau). Nhóm phải thuộc đúng brain của lượt (`_find_team` của plugin).
-- Không đụng cổng duyệt: việc đòi chủ xác nhận nghiệm thu hay duyệt thao tác vẫn dừng ở thẻ của chủ; Core chỉ BÁO.
-- Chống giao trùng: mã đối chiếu (`correlation_id`) thành `client_msg_id` của tin giao việc. Gửi lại cùng mã trả đúng việc
-  cũ, không tạo việc thứ hai.
-- Nơi báo lấy từ lượt đang chạy, không nhận từ model: một mã phiên gõ sai không làm kết quả của nhóm lọt sang khung chat
-  hay brain khác.
-- Báo về khi việc xong, bị huỷ, hay dừng chờ chủ (một lần cho mỗi trạng thái), qua `_notify_owner` nên luôn có một bản
-  trong hòm thư. XONG và ĐẠT là hai chuyện: tin báo nói rõ việc đã qua nghiệm thu hay chưa.
+Rules this module enforces:
+* Who may dispatch: the owner's own turn (`la_chu`) or background work the owner scheduled
+  (reminders, Kanban, pulse). A step running inside a team can never open a team job, so teams
+  cannot loop work onto each other. The plugin's `_find_team` keeps the team inside the turn's brain.
+* Approval gates stay untouched: a job that needs the owner to accept a result or approve an
+  action still stops on the owner's card. Core only reports.
+* Duplicates: the correlation id becomes the job message's `client_msg_id`, so sending the same id
+  again returns the existing job instead of creating another.
+* The report destination comes from the running turn, never from the model, so a mistyped session
+  id cannot leak a team's result into another chat or brain.
+* A report goes out when the job finishes, is cancelled or waits on the owner, once per state,
+  through `_notify_owner`, so the inbox always keeps a copy. Finished and passed are different
+  things, and the message says which one happened.
 """
 
 from __future__ import annotations
@@ -26,373 +30,392 @@ from typing import Optional
 
 import localefmt
 
-TEXT_MAX = 8000  # mục tiêu giao cho nhóm, ký tự
-RESULT_SHOWN = 1500  # phần kết quả kèm trong tin báo
+# Longest goal accepted for one dispatch, in characters.
+TEXT_MAX = 8000
+# How much of the team's result is quoted in the full report.
+RESULT_SHOWN = 1500
+# How many watched jobs one report pass looks at.
 WATCH_LIMIT = 200
-SCHEDULED = (
-    'reminder',
-    'kanban',
-    'pulse',
-)  # việc nền chủ đã lên lịch hay cho phép (Auto): giao việc cho nhóm như chủ
-NO_TURN_BUCKET_S = (
-    1800  # kênh không có mã tin: gửi lại cùng mục tiêu trong 30 phút coi là cùng một lần giao
-)
+# Background channels the owner set up (or allowed in Auto); they dispatch on the owner's behalf.
+SCHEDULED = ('reminder', 'kanban', 'pulse')
+# Channels without a message id: the same goal resent inside this window counts as one dispatch.
+NO_TURN_BUCKET_S = 1800
+
+_SHORT_RESULT = 400
+_MAX_STEPS = 20
+_ID_UNSAFE = re.compile(r'[^A-Za-z0-9_.:-]')
+_OWNER_BLOCKS = ('waiting_user', 'acceptance_review', 'approval_expired', 'rejected')
 
 
 class DispatchError(Exception):
-    pass
+    """A dispatch was refused; the message is shown to the model as the reason."""
 
 
-def _s(v) -> str:
-    return str(v or '').strip()
+def _clean(value) -> str:
+    return str(value or '').strip()
+
+
+def _short_hash(text: str, size: int) -> str:
+    return hashlib.sha1(text.encode('utf-8')).hexdigest()[:size]
+
+
+def _core_meta(task: dict) -> dict:
+    return (task.get('metadata') or {}).get('core') or {}
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) > limit:
+        return text[:limit] + '…'
+    return text
 
 
 def check_caller(turn: Optional[dict]) -> dict:
-    """Người giao việc phải là chủ (hay việc nền chủ đã lên lịch). Trả lượt đó, sai thì `DispatchError`."""
+    """Return the turn when it may dispatch to a team; raise `DispatchError` otherwise."""
     if not turn:
         raise DispatchError(
             'không rõ ai đang giao việc (lượt không có danh tính), nên không giao việc cho nhóm. '
             'Chủ giao ở trang Nhóm trên dashboard.'
         )
-    if turn.get('kenh') == 'team' or turn.get('team_gate'):
+    channel = turn.get('kenh')
+    if channel == 'team' or turn.get('team_gate'):
         raise DispatchError(
-            'một bước việc của nhóm không được mở việc ở nhóm. Chỉ chủ hay Naota Core giao việc cho nhóm.'
+            'một bước việc của nhóm không được mở việc ở nhóm. '
+            'Chỉ chủ hay Naota Core giao việc cho nhóm.'
         )
-    if not turn.get('la_chu') and turn.get('kenh') not in SCHEDULED:
+    owner_or_scheduled = turn.get('la_chu') or channel in SCHEDULED
+    if not owner_or_scheduled:
         raise DispatchError('chỉ chủ mới giao việc cho nhóm được.')
     return turn
 
 
 def report_to(turn: dict) -> str:
-    """Nơi báo kết quả, theo đúng định dạng `owner_chat` của việc nền: web:<phiên> cho dashboard, còn lại là chat_id của
-    lượt (kênh nhắn đã gắn tiền tố zalo:, slack:...; việc nền mang sẵn nơi báo của nó). Rỗng: Naota Core và hòm thư."""
-    if turn.get('kenh') == 'dashboard':
-        sid = _s(turn.get('session_id') or turn.get('chat_id'))
-        return f'web:{sid}' if sid else ''
-    chat = _s(turn.get('chat_id'))
-    return '' if chat in ('', 'default') else chat
+    """Where results go, in the `owner_chat` format of background work.
+
+    The dashboard gets `web:<session>`. Every other channel uses the turn's chat_id, which already
+    carries its prefix (zalo:, slack:...) or, for background work, its own destination. An empty
+    string means Naota Core plus the inbox.
+    """
+    if turn.get('kenh') != 'dashboard':
+        chat_id = _clean(turn.get('chat_id'))
+        if chat_id == 'default':
+            return ''
+        return chat_id
+    session = _clean(turn.get('session_id') or turn.get('chat_id'))
+    if not session:
+        return ''
+    return 'web:' + session
 
 
 def correlation(
     turn: dict, team_id: str, objective: str, given: str = '', now: Optional[float] = None
 ) -> str:
-    """Mã đối chiếu xuyên Core -> nhóm -> Core. Model đưa thì dùng đúng mã đó; không thì suy từ lượt, nên cùng một lượt
-    gọi lại (thử lại sau lỗi mạng) ra cùng mã."""
-    given = re.sub(r'[^A-Za-z0-9_.:-]', '', _s(given))[:80]
-    if given:
-        return given
-    h = hashlib.sha1(f'{team_id}\n{_s(objective)}'.encode('utf-8')).hexdigest()[:10]
-    if turn.get('session_id') and turn.get('message_id'):
-        return f"c-{_s(turn['session_id'])[-16:]}-{int(turn['message_id'])}-{h}"
-    if turn.get('job'):
-        return f"c-{re.sub(r'[^A-Za-z0-9_.:-]', '', _s(turn['job']))[-48:]}-{h}"
-    bucket = int((time.time() if now is None else now) // NO_TURN_BUCKET_S)
-    chat = hashlib.sha1(_s(turn.get('chat_id')).encode('utf-8')).hexdigest()[:8]
-    return f'c-{chat}-{bucket}-{h}'
+    """Correlation id carried Core to team and back.
+
+    An id supplied by the model is used as given (after stripping odd characters). Otherwise it is
+    derived from the turn, so a retry of the same turn after a network error lands on the same id.
+    """
+    supplied = _ID_UNSAFE.sub('', _clean(given))[:80]
+    if supplied:
+        return supplied
+    goal_hash = _short_hash(f'{team_id}\n{_clean(objective)}', 10)
+    session_id, message_id = turn.get('session_id'), turn.get('message_id')
+    if session_id and message_id:
+        return 'c-{}-{}-{}'.format(_clean(session_id)[-16:], int(message_id), goal_hash)
+    job = turn.get('job')
+    if job:
+        return 'c-{}-{}'.format(_ID_UNSAFE.sub('', _clean(job))[-48:], goal_hash)
+    moment = time.time() if now is None else now
+    window = int(moment // NO_TURN_BUCKET_S)
+    chat_hash = _short_hash(_clean(turn.get('chat_id')), 8)
+    return 'c-{}-{}-{}'.format(chat_hash, window, goal_hash)
 
 
-def dispatch(
-    ops, root: str, team: dict, objective: str, turn: dict, assignee: str = '', request_id: str = ''
-) -> dict:
-    """Giao MỘT việc cho nhóm `team`. Kiểm hết TRƯỚC khi tạo việc. Trả {task_id, correlation_id, created, task, report_to,
-    quality, paused}."""
-    objective = _s(objective)
+def _validate_goal(objective: str) -> None:
     if not objective:
         raise DispatchError('thiếu objective (việc cần nhóm làm).')
     if len(objective) > TEXT_MAX:
         raise DispatchError(
             f'objective dài quá {TEXT_MAX} ký tự; tóm lại, phần chi tiết để trong file của brain.'
         )
+
+
+def _pick_mentions(ops, team: dict, assignee: str) -> list:
+    """Who receives the job: the named member, or nobody named (the leader takes it)."""
+    team_name = team['name']
+    if not _clean(assignee):
+        if not team.get('leader_key'):
+            raise DispatchError(
+                f"nhóm '{team_name}' chưa có trưởng nhóm để nhận việc. Truyền assignee (slug một "
+                'thành viên), hoặc đặt trưởng nhóm trước (op=set_leader).'
+            )
+        return []
+    member = ops.member_key(team, assignee)
+    if ops.api.teams().is_active_member(team['team_id'], member):
+        return [member]
+    raise DispatchError(
+        f"'{assignee}' không còn trong nhóm '{team_name}'. Dùng op=get để xem thành viên."
+    )
+
+
+def _quality_on(runner, team_id: str) -> bool:
+    if not runner.quality:
+        return False
+    return bool(runner.quality.policy(team_id).get('enabled'))
+
+
+def dispatch(
+    ops, root: str, team: dict, objective: str, turn: dict, assignee: str = '', request_id: str = ''
+) -> dict:
+    """Hand ONE job to `team`, checking everything before anything is created.
+
+    Returns task_id, correlation_id, created, task, report_to, quality and paused.
+    """
+    goal = _clean(objective)
+    _validate_goal(goal)
     if team['status'] == 'archived':
         raise DispatchError(
             f"nhóm '{team['name']}' đã lưu trữ. Chỉ khi chủ muốn thì mở lại (op=unarchive) rồi giao."
         )
-    mentions = []
-    if _s(assignee):
-        key = ops.member_key(team, assignee)
-        if not ops.api.teams().is_active_member(team['team_id'], key):
-            raise DispatchError(
-                f"'{assignee}' không còn trong nhóm '{team['name']}'. Dùng op=get để xem thành viên."
-            )
-        mentions = [key]
-    elif not team.get('leader_key'):
-        raise DispatchError(
-            f"nhóm '{team['name']}' chưa có trưởng nhóm để nhận việc. Truyền assignee (slug một thành "
-            "viên), hoặc đặt trưởng nhóm trước (op=set_leader)."
-        )
-    cid = correlation(turn, team['team_id'], objective, request_id)
-    dest = report_to(turn)
+    mentions = _pick_mentions(ops, team, assignee)
+    team_id = team['team_id']
+    corr_id = correlation(turn, team_id, goal, request_id)
+    destination = report_to(turn)
     runner = ops.api.runner()
-    sub = runner.submit(
-        team['team_id'],
-        objective,
+    submitted = runner.submit(
+        team_id,
+        goal,
         mentions=mentions,
         as_job=True,
-        client_msg_id=f'core:{cid}',
-        via={'correlation_id': cid, 'kenh': turn.get('kenh')},
+        client_msg_id='core:' + corr_id,
+        via={'correlation_id': corr_id, 'kenh': turn.get('kenh')},
     )
-    task_id = sub.get('task_id')
+    task_id = submitted.get('task_id')
     if not task_id:
         raise DispatchError('nhóm không nhận việc (không tạo được việc).')
     store = ops.deps.task_store()
-    store.team_core_mark(
-        task_id,
-        {
-            'correlation_id': cid,
-            'report_to': dest,
-            'kenh': _s(turn.get('kenh')),
-            'brain': root,
-            'at': time.time(),
-        },
-    )
-    if sub.get('created'):
+    marker = {
+        'correlation_id': corr_id,
+        'report_to': destination,
+        'kenh': _clean(turn.get('kenh')),
+        'brain': root,
+        'at': time.time(),
+    }
+    store.team_core_mark(task_id, marker)
+    created = bool(submitted.get('created'))
+    if created:
         ops.api.kick()
     task = store.get_task(task_id) or {}
     return {
         'task_id': task_id,
-        'correlation_id': cid,
-        'created': bool(sub.get('created')),
+        'correlation_id': corr_id,
+        'created': created,
         'task': task,
-        'report_to': ((task.get('metadata') or {}).get('core') or {}).get('report_to', dest),
-        'quality': bool(runner.quality.policy(team['team_id']).get('enabled'))
-        if runner.quality
-        else False,
+        'report_to': _core_meta(task).get('report_to', destination),
+        'quality': _quality_on(runner, team_id),
         'paused': team['status'] != 'active',
     }
 
 
 def find(ops, team: dict, ref: str) -> dict:
-    """Việc của nhóm theo mã việc (t_...) hay mã đối chiếu."""
-    ref = _s(ref)
-    if not ref:
+    """Look up a team job by job id (t_...) or by correlation id."""
+    wanted = _clean(ref)
+    if not wanted:
         raise DispatchError('thiếu task (mã việc t_... hay mã đối chiếu).')
     store = ops.deps.task_store()
-    task = store.get_task(ref)
-    if not task:
-        task = store.team_core_find(team['team_id'], ref)
-    if not task or task.get('lane') != 'team' or task.get('team_id') != team['team_id']:
-        raise DispatchError(f"không có việc '{ref}' trong nhóm '{team['name']}'.")
-    return task
+    task = store.get_task(wanted) or store.team_core_find(team['team_id'], wanted)
+    belongs = bool(task) and task.get('lane') == 'team' and task.get('team_id') == team['team_id']
+    if belongs:
+        return task
+    raise DispatchError(f"không có việc '{wanted}' trong nhóm '{team['name']}'.")
 
 
-# ───────────── trạng thái và tin báo ─────────────
-
-_OWNER_BLOCKS = ('waiting_user', 'acceptance_review', 'approval_expired', 'rejected')
+# Job state and the report text
 
 
 def verdict(acc: Optional[dict]) -> str:
-    """'pass' (qua nghiệm thu thật), 'pending' (có hợp đồng nhưng chưa đạt), 'none' (nhóm không bật nghiệm thu)."""
+    """Acceptance outcome: 'pass' (truly passed), 'pending' (has a contract, not passed yet), 'none'."""
     if not acc:
         return 'none'
-    return 'pass' if acc.get('completion_valid') else 'pending'
+    if acc.get('completion_valid'):
+        return 'pass'
+    return 'pending'
+
+
+def _done_phase(acc: Optional[dict]) -> tuple:
+    outcome = verdict(acc)
+    if outcome == 'pass':
+        code = 'done_pass'
+        text = localefmt.chu('XONG và ĐẠT nghiệm thu.', 'DONE and PASSED acceptance.')
+    elif outcome == 'pending':
+        code = 'done_unverified'
+        text = localefmt.chu(
+            'Nhóm báo xong, nhưng nghiệm thu CHƯA xác nhận đạt.',
+            'The team reports done, but acceptance has NOT confirmed a pass.',
+        )
+    else:
+        code = 'done'
+        text = localefmt.chu(
+            'Nhóm báo xong (nhóm này không bật nghiệm thu, nên chưa có ai xác nhận đạt).',
+            'The team reports done (this team has no acceptance check, so nobody confirmed a pass).',
+        )
+    return code, text, True, True
+
+
+def _blocked_phase(kind: str, reason: str) -> tuple:
+    why = reason or '-'
+    if kind == 'auto_retry':
+        # Temporary failure the team retries by itself: nothing to tell Core yet.
+        text = localefmt.chu(
+            'Gặp lỗi tạm thời, nhóm sẽ tự chạy lại: {r}',
+            'Hit a temporary error, the team will retry on its own: {r}',
+            r=why,
+        )
+        return 'retrying', text, False, False
+    if kind == 'acceptance_checking':
+        text = localefmt.chu('Đang kiểm nghiệm thu.', 'Acceptance check running.')
+        return 'checking', text, False, False
+    if kind == 'acceptance_failed':
+        text = localefmt.chu(
+            'Nghiệm thu KHÔNG đạt, việc dừng: {r}',
+            'Acceptance FAILED, the job stopped: {r}',
+            r=why,
+        )
+        return 'acceptance_failed', text, True, False
+    if kind in _OWNER_BLOCKS or 'approval' in kind:
+        text = localefmt.chu(
+            'Đang chờ chủ quyết trên thẻ việc ở trang Nhóm (Naota không tự duyệt thay): {r}',
+            'Waiting for the owner on the job card in Teams (Naota never approves for you): {r}',
+            r=reason or kind,
+        )
+        return 'needs_owner', text, True, False
+    text = localefmt.chu(
+        'Việc bị chặn ({k}): {r}',
+        'The job is blocked ({k}): {r}',
+        k=kind or '-',
+        r=why,
+    )
+    return 'blocked', text, True, False
 
 
 def phase(task: dict, acc: Optional[dict], team: Optional[dict] = None) -> tuple:
-    """(mã trạng thái, câu cho người đọc, có báo về không, đã kết thúc chưa)."""
-    st, kind = _s(task.get('status')), _s(task.get('block_kind'))
-    reason = _s(task.get('block_reason'))[:300]
-    if st == 'done':
-        v = verdict(acc)
-        if v == 'pass':
-            return (
-                'done_pass',
-                localefmt.chu('XONG và ĐẠT nghiệm thu.', 'DONE and PASSED acceptance.'),
-                True,
-                True,
-            )
-        if v == 'pending':
-            return (
-                'done_unverified',
-                localefmt.chu(
-                    'Nhóm báo xong, nhưng nghiệm thu CHƯA xác nhận đạt.',
-                    'The team reports done, but acceptance has NOT confirmed a pass.',
-                ),
-                True,
-                True,
-            )
-        return (
-            'done',
-            localefmt.chu(
-                'Nhóm báo xong (nhóm này không bật nghiệm thu, nên chưa có ai xác nhận đạt).',
-                'The team reports done (this team has no acceptance check, so nobody confirmed a pass).',
-            ),
-            True,
-            True,
-        )
-    if st == 'cancelled':
-        return (
-            'cancelled',
-            localefmt.chu('Đã huỷ: {r}', 'Cancelled: {r}', r=reason or '-'),
-            True,
-            True,
-        )
-    if st == 'team_blocked':
-        if kind == 'auto_retry':
-            # a temporary error; the team runs the step again on its own. Not worth a report to Core.
-            return (
-                'retrying',
-                localefmt.chu(
-                    'Gặp lỗi tạm thời, nhóm sẽ tự chạy lại: {r}',
-                    'Hit a temporary error, the team will retry on its own: {r}',
-                    r=reason or '-',
-                ),
-                False,
-                False,
-            )
-        if kind == 'acceptance_checking':
-            return (
-                'checking',
-                localefmt.chu('Đang kiểm nghiệm thu.', 'Acceptance check running.'),
-                False,
-                False,
-            )
-        if kind == 'acceptance_failed':
-            return (
-                'acceptance_failed',
-                localefmt.chu(
-                    'Nghiệm thu KHÔNG đạt, việc dừng: {r}',
-                    'Acceptance FAILED, the job stopped: {r}',
-                    r=reason or '-',
-                ),
-                True,
-                False,
-            )
-        if kind in _OWNER_BLOCKS or 'approval' in kind:
-            return (
-                'needs_owner',
-                localefmt.chu(
-                    'Đang chờ chủ quyết trên thẻ việc ở trang Nhóm (Naota không tự duyệt thay): {r}',
-                    'Waiting for the owner on the job card in Teams (Naota never approves for you): {r}',
-                    r=reason or kind,
-                ),
-                True,
-                False,
-            )
-        return (
-            'blocked',
-            localefmt.chu(
-                'Việc bị chặn ({k}): {r}',
-                'The job is blocked ({k}): {r}',
-                k=kind or '-',
-                r=reason or '-',
-            ),
-            True,
-            False,
-        )
-    if st == 'team_running':
-        return (
-            'running',
-            localefmt.chu('Nhóm đang làm.', 'The team is working on it.'),
-            False,
-            False,
-        )
+    """Describe a job as (state code, sentence for people, worth reporting, finished)."""
+    status = _clean(task.get('status'))
+    if status == 'done':
+        return _done_phase(acc)
+    reason = _clean(task.get('block_reason'))[:300]
+    if status == 'cancelled':
+        text = localefmt.chu('Đã huỷ: {r}', 'Cancelled: {r}', r=reason or '-')
+        return 'cancelled', text, True, True
+    if status == 'team_blocked':
+        return _blocked_phase(_clean(task.get('block_kind')), reason)
+    if status == 'team_running':
+        text = localefmt.chu('Nhóm đang làm.', 'The team is working on it.')
+        return 'running', text, False, False
     if team and team.get('status') == 'paused':
-        return (
-            'queued',
-            localefmt.chu('Đang nằm chờ: nhóm đang tạm dừng.', 'Waiting: the team is paused.'),
-            False,
-            False,
-        )
-    return 'queued', localefmt.chu('Đang chờ tới lượt.', 'Waiting for its turn.'), False, False
+        text = localefmt.chu('Đang nằm chờ: nhóm đang tạm dừng.', 'Waiting: the team is paused.')
+    else:
+        text = localefmt.chu('Đang chờ tới lượt.', 'Waiting for its turn.')
+    return 'queued', text, False, False
+
+
+def _step_rows(ops, task_id) -> list:
+    """Up to 20 steps of the job; a broken step list must not hide the job itself."""
+    try:
+        raw_steps = ops.api.teams().steps(task_id)
+        rows = []
+        for step in raw_steps:
+            rows.append(
+                {
+                    'agent_key': step.get('agent_key') or '',
+                    'kind': step.get('kind') or '',
+                    'status': step.get('status') or '',
+                }
+            )
+    except Exception:  # noqa: BLE001
+        return []
+    return rows[:_MAX_STEPS]
 
 
 def view(ops, team: dict, task: dict) -> dict:
-    acc = ops.api.runner().acceptance_view(team, task['id'])
-    code, line, _, _ = phase(task, acc, team)
-    core = (task.get('metadata') or {}).get('core') or {}
-    steps = []
-    try:
-        steps = [
-            {
-                'agent_key': x.get('agent_key') or '',
-                'kind': x.get('kind') or '',
-                'status': x.get('status') or '',
-            }
-            for x in ops.api.teams().steps(task['id'])
-        ][:20]
-    except Exception:  # noqa: BLE001 - một danh sách bước hỏng không che việc
-        steps = []
+    task_id = task['id']
+    acc = ops.api.runner().acceptance_view(team, task_id)
+    state_code, sentence = phase(task, acc, team)[:2]
     return {
-        'task_id': task['id'],
+        'task_id': task_id,
         'title': task.get('title') or '',
         'status': task.get('status') or '',
         'block_kind': task.get('block_kind') or '',
-        'phase': code,
-        'line': line,
+        'phase': state_code,
+        'line': sentence,
         'verdict': verdict(acc),
         'acceptance_status': (acc or {}).get('status') or '',
-        'correlation_id': core.get('correlation_id') or '',
-        'result': _s(task.get('result')),
-        'steps': steps,
+        'correlation_id': _core_meta(task).get('correlation_id') or '',
+        'result': _clean(task.get('result')),
+        'steps': _step_rows(ops, task_id),
         'team': team['name'],
     }
 
 
 def report_text(team: dict, task: dict, line: str) -> tuple:
-    """(bản đủ cho khung chat web và hòm thư, bản gọn cho Telegram/Zalo)."""
-    cid = ((task.get('metadata') or {}).get('core') or {}).get('correlation_id') or ''
-    head = localefmt.chu(
+    """Two versions of a report: full (web chat and inbox) and short (Telegram, Zalo)."""
+    team_name = team['name']
+    heading = localefmt.chu(
         'Nhóm {n} báo về việc "{t}" (mã {i}):',
         'Team {n} on the job "{t}" ({i}):',
-        n=team['name'],
+        n=team_name,
         t=task.get('title') or '',
         i=task['id'],
     )
-    result = _s(task.get('result'))
-    tail = localefmt.chu(
+    footer = localefmt.chu(
         'Xem đủ ở trang Nhóm, nhóm {n}, tab Việc. Mã đối chiếu: {c}.',
         'Full detail on the Teams page, team {n}, Jobs tab. Correlation id: {c}.',
-        n=team['name'],
-        c=cid,
+        n=team_name,
+        c=_core_meta(task).get('correlation_id') or '',
     )
-    full = '\n'.join(
-        [head, line]
-        + (
-            [''] + [result[:RESULT_SHOWN] + ('…' if len(result) > RESULT_SHOWN else '')]
-            if result and task.get('status') == 'done'
-            else []
-        )
-        + ['', tail]
-    )
-    short = '\n'.join(
-        [head, line]
-        + (
-            [result[:400] + ('…' if len(result) > 400 else '')]
-            if result and task.get('status') == 'done'
-            else []
-        )
-    )
-    return full, short
+    result = _clean(task.get('result'))
+    quote_result = bool(result) and task.get('status') == 'done'
+    full_parts = [heading, line]
+    short_parts = [heading, line]
+    if quote_result:
+        full_parts += ['', _clip(result, RESULT_SHOWN)]
+        short_parts.append(_clip(result, _SHORT_RESULT))
+    full_parts += ['', footer]
+    return '\n'.join(full_parts), '\n'.join(short_parts)
 
 
 def due_reports(api) -> list:
-    """Những tin cần báo về Core lúc này: mỗi việc do Core mở, một tin cho mỗi trạng thái đáng báo chưa báo. Chạy ở luồng
-    phụ (vòng nhóm)."""
+    """Reports owed to Core right now: one per reportable state not yet reported, per Core job.
+
+    Runs on the team loop's worker thread.
+    """
     store = api.deps.task_store()
-    out = []
+    pending = []
     for task in store.team_core_watch(WATCH_LIMIT):
+        task_id = task['id']
         team = api.teams().get(task.get('team_id') or '')
         if not team:
-            store.team_core_said(task['id'], 'team_gone', closed=True)
+            store.team_core_said(task_id, 'team_gone', closed=True)
             continue
-        acc = api.runner().acceptance_view(team, task['id'])
-        code, line, worth, final = phase(task, acc, team)
-        key = f"{code}:{task.get('block_kind') or ''}:{task.get('team_rev') or 0}"
-        meta = task.get('metadata') or {}
-        if not worth or meta.get('core_said') == key:
+        acc = api.runner().acceptance_view(team, task_id)
+        state_code, sentence, worth_reporting, finished = phase(task, acc, team)
+        state_key = '{}:{}:{}'.format(
+            state_code, task.get('block_kind') or '', task.get('team_rev') or 0
+        )
+        already_said = (task.get('metadata') or {}).get('core_said') == state_key
+        if not worth_reporting or already_said:
             continue
-        core = meta.get('core') or {}
-        full, short = report_text(team, task, line)
-        out.append(
+        core = _core_meta(task)
+        full, short = report_text(team, task, sentence)
+        pending.append(
             {
-                'task_id': task['id'],
-                'key': key,
-                'closed': final,
+                'task_id': task_id,
+                'key': state_key,
+                'closed': finished,
                 'report_to': core.get('report_to') or '',
                 'brain': core.get('brain') or team.get('brain_id') or '',
                 'text': full,
                 'short': short,
-                'dedup': f"teamcore:{task['id']}:{key}",
+                'dedup': f'teamcore:{task_id}:{state_key}',
             }
         )
-    return out
+    return pending

@@ -383,9 +383,9 @@ check(
 const ajJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'agent-jobs.js'), 'utf8');
 check(
   'review #3: tab Công việc không vẽ lại khi đang gõ form Giao việc hay đang dùng IME',
-  /function typing\(\)[\s\S]{0,300}st\.ui\.assignOpen \|\| !!host\._ajComposing/.test(ajJs) &&
-    /if \(typing\(\)\) \{ schedule\(\); return; \}/.test(ajJs) &&
-    ajJs.includes('addEventListener("compositionstart"'),
+  /function typing\(\)[\s\S]{0,300}ui\.assignOpen \|\|\s*!!host\._ajComposing/.test(ajJs) &&
+    /if \(typing\(\)\) return schedule\(\);/.test(ajJs) &&
+    ajJs.includes("addEventListener('compositionstart'"),
 );
 const wsJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'workspace.js'), 'utf8');
 check(

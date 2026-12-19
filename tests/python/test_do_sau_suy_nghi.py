@@ -405,7 +405,11 @@ for f, ten in (
     (ROOT / 'dashboard' / 'effort-slider.js', 'trang Models (thanh trượt Effort)'),
 ):
     txt = f.read_text(encoding='utf-8')
-    thieu = [r for r in engine.REASONING_LEVELS if '"%s"' % r not in txt]
+    thieu = [
+        r
+        for r in engine.REASONING_LEVELS
+        if '"%s"' % r not in txt and "'%s'" % r not in txt
+    ]
     check('%s có đủ mọi nấc của server' % ten, not thieu, thieu)
 
 if loi:

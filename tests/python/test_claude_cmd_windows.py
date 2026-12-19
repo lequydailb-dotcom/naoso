@@ -257,7 +257,7 @@ voice_src = (SERVER / 'voice_brain.py').read_text(encoding='utf-8')
 claude_cli_src = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
 check(
     'chat engine (pinned source) reads NAOTA_CLAUDE_CLI before PATH',
-    'os.environ.get("NAOTA_CLAUDE_CLI")' in engine_src and '"_bundled" not in' in engine_src,
+    "os.environ.get('NAOTA_CLAUDE_CLI')" in engine_src and "'_bundled' not in" in engine_src,
 )
 before_factory = claude_cli_src.split('eng = ClaudeSDK(')[0][-600:]
 check(

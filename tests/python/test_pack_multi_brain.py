@@ -171,19 +171,20 @@ finally:
 routes = (ROOT / 'server' / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
     'the add-to-brain route copies from the installed pack folder, nothing downloaded',
-    '@router.post("/packs/add-to-brain")' in routes
-    and 'pack_vault.cai, pid, thu_muc, root' in routes,
+    "@router.post('/packs/add-to-brain')" in routes
+    and 'place = _vault().cai' in routes
+    and 'asyncio.to_thread(place, pid, pack_dir, root)' in routes,
 )
 check('uninstall tells the Auto registry about every brain', 'for root in roots:' in routes)
 inst = (ROOT / 'server' / 'pack_install.py').read_text(encoding='utf-8')
 check(
     'install and update go through cai_moi_brain',
-    'pack_vault.cai_moi_brain(pid, dich, brain_root)' in inst,
+    'pack_vault.cai_moi_brain(pack_id, pack_dir, brain_root)' in inst,
 )
 js = (ROOT / 'dashboard' / 'packs.js').read_text(encoding='utf-8')
 check(
     'the card offers Install in this brain',
-    'act: "addbrain"' in js and '"/packs/add-to-brain"' in js,
+    "act: 'addbrain'" in js and "'/packs/add-to-brain'" in js,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

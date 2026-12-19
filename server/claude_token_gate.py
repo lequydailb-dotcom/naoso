@@ -1,39 +1,39 @@
-"""Xếp hàng đúng LÚC LÀM MỚI token Claude - chống hai lượt chat đá nhau văng đăng nhập.
+"""Queue Claude runs only at the moment the token is refreshed, so two chats never knock each other signed out.
 
-Bệnh (hai người dùng chung một naota)
-------------------------------------------------------------
-Naota chạy NHIỀU tiến trình `claude` song song (xem `_ACTIVE_PROCS` ở claude_cli, và
-`_ACTIVE` ở claude_sdk_engine) mà không có gì xếp hàng chúng lại. Cả đám dùng chung ĐÚNG MỘT
-file `~/.claude/.credentials.json`.
+The problem (two people sharing one Naota)
+------------------------------------------
+Naota starts many ``claude`` processes side by side (``_ACTIVE_PROCS`` in claude_cli, ``_ACTIVE`` in
+claude_sdk_engine) and nothing lines them up. They all read the same single ``~/.claude/.credentials.json``.
 
-Refresh token OAuth là loại DÙNG MỘT LẦN: máy chủ tiêu nó rồi trả về một cặp mới. Nên khi
-access token hết hạn đúng lúc hai người đang cùng chat:
+An OAuth refresh token works once: the server consumes it and returns a fresh pair. So when the access token
+expires while two people are chatting:
 
-  - lượt A làm mới trước  -> tiêu mất refresh token cũ, ghi cặp mới xuống file, chạy tiếp;
-  - lượt B vẫn cầm refresh token CŨ (đọc từ trước) -> máy chủ trả
-    "refresh token was already used. Please log out and sign in again".
+- turn A refreshes first, spends the old refresh token, writes the new pair to the file and carries on;
+- turn B still holds the OLD refresh token it read earlier, and the server answers
+  "refresh token was already used. Please log out and sign in again".
 
-Ai thua thì lượt đó hỏng, còn FILE VẪN LÀNH nên người kia không thấy gì. Đúng cái hình
-"vợ bị văng, chồng dùng bình thường".
+The losing turn fails while the FILE stays healthy, so the other person notices nothing. That is exactly the
+"wife gets signed out, husband is fine" report.
 
-Vì sao vệ sĩ credentials (claude_cli.giu_credentials) không cứu được: nó lo file HỎNG hoặc
-MẤT. Ở đây file lành tuyệt đối - chỉ có một cái token bị tiêu trước. Và nó quét 5 phút một
-lần, quá chậm so với một cuộc đua tính bằng mili giây.
+The credentials guard (claude_cli.giu_credentials) cannot help: it handles a broken or missing file, and here the
+file is perfect, a token was simply spent first. It also scans every five minutes, far too slow for a race decided
+in milliseconds.
 
-Cách chặn
----------
-Chỉ xếp hàng trong ĐÚNG cửa sổ hẹp lúc token sắp/đã hết hạn (đọc `expiresAt` ngay trong file,
-không đụng tới chính token - cùng cách connect_health đang làm). Ngoài cửa sổ đó thì hàm này
-trả về ngay, không tốn gì. Trong cửa sổ: người đầu tiên đi luôn, người tới sau chờ tới khi
-`expiresAt` nhích lên rồi mới chạy, tức là đã cầm token mới.
+The fix
+-------
+Queue only inside the narrow window where the token is about to expire or already has, judged from ``expiresAt``
+in the file (the token itself is never touched, the same rule connect_health follows). Outside that window the
+call returns at once and costs nothing. Inside it the first caller goes ahead and later callers wait until
+``expiresAt`` moves forward, which means they will start with the new token.
 
-KHÔNG dùng khoá giữ suốt lượt: một lượt chat có thể chạy vài phút, giữ khoá cả lượt là biến
-hai người thành xếp hàng nối đuôi. Ở đây chỉ giữ một MỐC THỜI GIAN tự hết hạn, nên không có
-đường nào kẹt vĩnh viễn: kẹt xấu nhất là mọi lượt chờ thêm vài giây rồi vẫn chạy.
+No lock is held for a whole turn: a chat turn can last minutes, and holding a lock that long would make two people
+take turns. Only a self-expiring timestamp is kept, so nothing can stay stuck: the worst case is every turn waiting
+a few extra seconds and then running anyway.
 
-macOS cất token trong Keychain, không có file -> `han_token()` trả 0 -> không xếp hàng, lui
-về đúng hành vi cũ.
+macOS keeps the token in the Keychain with no file, so ``han_token()`` returns 0, nothing is queued and the old
+behaviour stays.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -43,94 +43,114 @@ import threading
 import time
 from pathlib import Path
 
-# Coi là "sắp hết hạn" khi hạn còn dưới ngần này. Rộng hơn thời gian một lượt khởi động
-# `claude` để cuộc đua bị bắt TRƯỚC khi nó xảy ra, chứ không phải sau.
+# "About to expire" means less than this much time left. It is wider than a ``claude`` start-up, so the race is
+# caught BEFORE it happens rather than after.
 CHUAN_BI_S = 120.0
-# Người tới sau chờ tối đa ngần này rồi vẫn chạy. Thà chịu rủi ro đua còn hơn treo lượt chat.
+# A waiting caller gives up waiting after this long and runs anyway: a small race risk beats a frozen chat.
 CHO_TOI_DA_S = 30.0
-# Mốc "đang có người đi trước" tự hết hạn sau ngần này, kể cả khi lượt đó chết giữa chừng.
+# The "someone is already refreshing" mark lapses after this long, even if that turn died midway.
 GIU_TOI_DA_S = 25.0
 NHIP_S = 0.4
 
-_KHOA_BIEN = threading.Lock()
+_MARK_LOCK = threading.Lock()
 _MOC_DI_TRUOC = 0.0
+
+# Newer Claude Code builds print this exact text when they lose the refresh race.
+_RAW_REFRESH_RACE = 'failed to refresh oauth token: another claude code process is refreshing'
+_READ_ERRORS = (OSError, ValueError, TypeError, AttributeError)
 
 
 def duong_cred() -> Path:
-    home = os.environ.get("HOME") or os.path.expanduser("~")
-    return Path(home) / ".claude" / ".credentials.json"
+    home = os.environ.get('HOME') or os.path.expanduser('~')
+    return Path(home).joinpath('.claude', '.credentials.json')
+
+
+def _oauth_block() -> dict:
+    """The ``claudeAiOauth`` part of the credentials file. Raises one of _READ_ERRORS when unreadable."""
+    content = json.loads(duong_cred().read_text(encoding='utf-8')) or {}
+    return content.get('claudeAiOauth') or {}
 
 
 def han_token() -> float:
-    """Hạn của access token, tính bằng epoch GIÂY. 0.0 = không đọc được / không có file.
+    """When the access token expires, in epoch SECONDS; 0.0 when the file is missing or unreadable.
 
-    Chỉ đọc MỖI trường `expiresAt`, không đụng tới accessToken/refreshToken và không gửi
-    chúng đi đâu - đúng ranh giới mà connect_health đã đặt sẵn.
+    Only the ``expiresAt`` field is read. accessToken and refreshToken are neither used nor sent anywhere, the
+    boundary connect_health already drew.
     """
     try:
-        oa = (json.loads(duong_cred().read_text(encoding="utf-8")) or {}).get("claudeAiOauth") or {}
-        exp = float(oa.get("expiresAt") or 0)
-    except (OSError, ValueError, TypeError, AttributeError):
+        expires_ms = float(_oauth_block().get('expiresAt') or 0)
+    except _READ_ERRORS:
         return 0.0
-    # File ghi mili giây (13 chữ số). Chia cho 1000 để về giây.
-    return exp / 1000.0 if exp > 0 else 0.0
+    # the file stores milliseconds (13 digits)
+    if expires_ms <= 0:
+        return 0.0
+    return expires_ms / 1000.0
 
 
 def la_loi_tranh_lam_moi(text: str) -> bool:
-    """Câu lỗi này có phải DẤU VẾT CUỘC ĐUA không - phân biệt với mất đăng nhập THẬT.
+    """Whether an error text is the trace of a refresh RACE rather than a real sign-out.
 
-    Mốc nhận dạng là "already used": nó nói refresh token bị TIÊU TRƯỚC bởi một lượt khác,
-    tức phiên đăng nhập vẫn còn nguyên. Cố ý KHÔNG nhận theo "could not be refreshed" trơn:
-    câu đó cũng là câu của phiên hết hạn THẬT, mà bắt nhầm ca đó thành
-    "chạy lại là được" là giấu mất một lỗi người dùng buộc phải xử lý.
+    The marker is "already used": the refresh token was spent first by another turn, so the login itself is fine.
+    A bare "could not be refreshed" is deliberately NOT matched, because a genuinely expired session says that too,
+    and calling that case "just retry" would hide an error the owner has to fix.
     """
-    return "already used" in (text or "").lower() or la_loi_tho_tranh_lam_moi(text)
-
-
-_DUA_TOKEN_THO = "failed to refresh oauth token: another claude code process is refreshing"
+    if 'already used' in (text or '').lower():
+        return True
+    return la_loi_tho_tranh_lam_moi(text)
 
 
 def la_loi_tho_tranh_lam_moi(text: str) -> bool:
-    """Câu này có phải CHÍNH thông báo lỗi thô của Claude Code bản mới về cuộc đua làm mới token không: toàn bộ kết quả MỞ ĐẦU bằng "Failed to refresh OAuth token: another Claude Code process is
-    refreshing". Neo ở đầu chứ không tìm chuỗi con: một câu trả lời đang GIẢI THÍCH hay trích lỗi đó, hay câu thường có
-    chữ OAuth/refresh, không bị nhận. Siết khuôn không phải bằng chứng hoàn hảo về nguồn văn
-    bản; tín hiệu chính vẫn là is_error có cấu trúc của CLI."""
-    return (text or "").lstrip().lower().startswith(_DUA_TOKEN_THO)
+    """Whether the whole output STARTS with Claude Code's own raw refresh-race message ("Failed to refresh OAuth
+    token: another Claude Code process is refreshing"). Anchored at the start, not a substring search, so a reply
+    that explains or quotes that error, or any sentence mentioning OAuth or refresh, is not taken for it. The tight
+    pattern is no proof of where the text came from; the CLI's structured is_error remains the main signal."""
+    return (text or '').lstrip().lower().startswith(_RAW_REFRESH_RACE)
 
 
 def con_dang_nhap() -> bool:
-    """File credentials còn token không - để phân biệt "đua nhau" với "mất đăng nhập thật"."""
+    """Whether the credentials file still holds a token, which tells a race apart from a real sign-out."""
     try:
-        oa = (json.loads(duong_cred().read_text(encoding="utf-8")) or {}).get("claudeAiOauth") or {}
-        return bool(oa.get("accessToken") or oa.get("refreshToken"))
-    except (OSError, ValueError, TypeError, AttributeError):
+        block = _oauth_block()
+        return bool(block.get('accessToken') or block.get('refreshToken'))
+    except _READ_ERRORS:
         return False
 
 
-async def xep_hang() -> str:
-    """Gọi ngay trước khi khởi chạy một tiến trình `claude`.
+def _leader_mark_expired() -> bool:
+    return time.time() - _MOC_DI_TRUOC >= GIU_TOI_DA_S
 
-    Trả nhãn để test và log đọc được: "" (ngoài cửa sổ, không làm gì) | "di-truoc" |
-    "cho" (đã có token mới, hoặc người đi trước hết lượt giữ) | "het-gio".
-    """
+
+def _claim_leader() -> bool:
+    """Become the caller that refreshes, unless another one did so within GIU_TOI_DA_S."""
     global _MOC_DI_TRUOC
-    han = han_token()
-    if han <= 0:
-        return ""                                   # không đọc được hạn -> giữ nguyên hành vi cũ
-    if han - time.time() > CHUAN_BI_S:
-        return ""                                   # đường nhanh: token còn tốt, không tốn gì
-    with _KHOA_BIEN:
-        di_truoc = (time.time() - _MOC_DI_TRUOC) >= GIU_TOI_DA_S
-        if di_truoc:
-            _MOC_DI_TRUOC = time.time()
-    if di_truoc:
-        return "di-truoc"
-    het = time.time() + CHO_TOI_DA_S
-    while time.time() < het:
+    with _MARK_LOCK:
+        if not _leader_mark_expired():
+            return False
+        _MOC_DI_TRUOC = time.time()
+        return True
+
+
+async def xep_hang() -> str:
+    """Call right before starting a ``claude`` process.
+
+    Returns a label for tests and logs: "" (outside the window, nothing done), "di-truoc" (this caller goes first),
+    "cho" (a new token arrived, or the leader's mark lapsed) or "het-gio" (gave up waiting).
+    """
+    expires_at = han_token()
+    # an unreadable expiry keeps the old behaviour; a token with time left takes the free fast path
+    if expires_at <= 0 or expires_at - time.time() > CHUAN_BI_S:
+        return ''
+    if _claim_leader():
+        return 'di-truoc'
+    give_up_at = time.time() + CHO_TOI_DA_S
+    while time.time() < give_up_at:
         await asyncio.sleep(NHIP_S)
-        if han_token() > han:
-            return "cho"                            # người đi trước đã ghi cặp mới -> đi thôi
-        with _KHOA_BIEN:
-            if (time.time() - _MOC_DI_TRUOC) >= GIU_TOI_DA_S:
-                return "cho"                        # lượt đi trước chết giữa chừng, không chờ nữa
-    return "het-gio"
+        if han_token() > expires_at:
+            # the leader wrote the new pair, so this caller can go
+            return 'cho'
+        with _MARK_LOCK:
+            lapsed = _leader_mark_expired()
+        if lapsed:
+            # the leader died midway; stop waiting for it
+            return 'cho'
+    return 'het-gio'

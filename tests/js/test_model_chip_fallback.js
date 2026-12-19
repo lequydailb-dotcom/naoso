@@ -28,12 +28,12 @@ const sandbox = new Function(
   'window',
   'setTimeout',
   'clearTimeout',
-  'defText',
-  'refreshRoute',
-  'renderBar',
-  'let route = null; let routeTimer = null; const lastRoute = {};\n' +
+  'defaultModelText',
+  'reloadRoute',
+  'drawChips',
+  'let liveRoute = null; let routeRecheck = null; const routeSeen = {};\n' +
     (block ? block[1] : '') +
-    '\nreturn { setRoute, routeLine, routeTags, fallbackTitle, hhmm, get route() { return route; }, get timer() { return routeTimer; } };',
+    '\nreturn { setRoute: applyRoute, routeLine: routeNotice, routeTags: providerRouteTags, fallbackTitle: fallbackTooltip, hhmm: resetClock, get route() { return liveRoute; }, get timer() { return routeRecheck; } };',
 );
 const H = sandbox(
   window,
@@ -140,65 +140,69 @@ check('hh:mm of a reset today', /^\d\d:\d\d$/.test(H.hhmm(Date.now() / 1000)));
 // ---- wiring ----
 check(
   "chip: the running model's name and an amber state while a fallback card answers",
-  /const fb = route && route\.fallback \? route : null;/.test(mp) &&
-    /chip\.classList\.toggle\("is-fallback", !!fb\);/.test(mp) &&
-    /window\.t\("mpick\.fallback_aria"/.test(mp),
+  /const fallbackRoute = liveRoute && liveRoute\.fallback \? liveRoute : null;/.test(mp) &&
+    /chip\.classList\.toggle\('is-fallback', !!fallbackRoute\);/.test(mp) &&
+    /window\.t\('mpick\.fallback_aria'/.test(mp),
 );
 check(
   "chip: the route comes from the chat's meta, or /chat/route for an empty chat",
-  /setRoute\(\(d && d\.route\) \|\| null\);/.test(mp) && /"\/chat\/route"/.test(mp),
+  /applyRoute\(\(meta && meta\.route\) \|\| null\);/.test(mp) && /'\/chat\/route'/.test(mp),
 );
 check(
   'picking a model or following the main one reads the route again',
-  (mp.match(/await refreshRoute\(\); renderBar\(\);/g) || []).length >= 2,
+  /async function chooseModel\([\s\S]*?await reloadRoute\(\);[^\n]*\n\s*drawChips\(\);/.test(mp) &&
+    /async function followDefault\(\) \{[\s\S]*?await fetchChatPin\(\);\s*drawChips\(\);/.test(
+      mp,
+    ) &&
+    /async function fetchChatPin\(\) \{[\s\S]*?applyRoute\(/.test(mp),
 );
 // "the chat that got switched must switch its model too": everything the composer shows follows the
 // model really answering, while the owner's choice stays for when the quota returns.
 check(
   'composer follows the running model: shown() is the fallback card, else the choice',
-  /const shown = \(\) => \(route && route\.fallback \? \{ provider: route\.provider, model: route\.model \|\| "" \} : effective\(\)\);/.test(
+  /const displayedModel = \(\) =>\s*liveRoute && liveRoute\.fallback\s*\? \{ provider: liveRoute\.provider, model: liveRoute\.model \|\| '' \}\s*: chosenModel\(\);/.test(
     mp,
   ),
 );
 check(
   'picker tick, effort lock, Fast bolt, plan ring and /model use the running model',
-  /selected: shown\(\),/.test(mp) &&
-    /const effM = shown\(\);/.test(mp) &&
-    /function renderFast\(\) \{\s*const eff = shown\(\);/.test(mp) &&
-    /function fastTitle\(on\) \{\s*const eff = shown\(\);/.test(mp) &&
-    /hienTai: function \(\) \{\s*const eff = shown\(\);/.test(mp) &&
-    /function effMount\(\) \{[\s\S]{0,300}?const eff = shown\(\);/.test(mp),
+  /selected: displayedModel\(\),/.test(mp) &&
+    /function drawEffortChip\(\) \{[\s\S]{0,120}?const target = displayedModel\(\);/.test(mp) &&
+    /function drawFastMark\(\) \{\s*const target = displayedModel\(\);/.test(mp) &&
+    /function fastTooltip\(on\) \{\s*const target = displayedModel\(\);/.test(mp) &&
+    /hienTai: function \(\) \{\s*const current = displayedModel\(\);/.test(mp) &&
+    /function mountSlider\(\) \{[\s\S]{0,300}?const target = displayedModel\(\);/.test(mp),
 );
 // "Effort cũng theo model dự phòng luôn".
 // a fallback card always shows and runs its own setting, an assistant's chat included; otherwise the
 // window's own effort, then the assistant's level or the card's.
 check(
   "Effort chip and slider show the fallback card's own level, else the window's own, else its default",
-  /const shownEffort = \(\) => \(onFallback\(\) \? route\.reasoning : sessionEff \|\| pendingEff\s*\|\| \(agentEff \? agentEff\.level : state\.reasoning\)\);/.test(
+  /function displayedEffort\(\) \{\s*if \(fallbackHasEffort\(\)\) return liveRoute\.reasoning;\s*return chatEffort \|\| draftEffort \|\| \(agentChat \? agentChat\.level : settings\.reasoning\);/.test(
     mp,
   ) &&
-    /const lvl = shownEffort\(\);/.test(mp) &&
-    /value: shownEffort\(\),/.test(mp),
+    /const wanted = displayedEffort\(\);/.test(mp) &&
+    /value: displayedEffort\(\),/.test(mp),
 );
 check(
   "moving the slider on a fallback saves that card's own effort, not the chosen card's",
-  /async function saveEffort\(v\) \{[\s\S]*?if \(onFallback\(\)\) \{[\s\S]*?saveModel\(\{ profile: \{ provider: pid, reasoning: v \} \}\);[\s\S]*?return;\s*\}[\s\S]*?pinEffort\(sid, v\)/.test(
+  /async function applyEffort\(level\) \{[\s\S]*?if \(fallbackHasEffort\(\)\) \{[\s\S]*?postModelSettings\(\{ profile: \{ provider: pid, reasoning: level \} \}\);[\s\S]*?return;\s*\}[\s\S]*?postChatEffort\(chatId, level\)/.test(
     mp,
-  ) && /onChange: saveEffort,/.test(mp),
+  ) && /onChange: applyEffort,/.test(mp),
 );
 check(
   'the Effort chip says whose level it shows',
-  /window\.t\("mpick\.eff_fallback"/.test(mp) &&
+  /window\.t\('mpick\.eff_fallback'/.test(mp) &&
     vi['mpick.eff_fallback'] &&
     en['mpick.eff_fallback'],
 );
 check(
   'the choice itself is not rewritten by a fallback (only picking a model pins one)',
-  (mp.match(/sessionPin = \{ provider:/g) || []).length === 2 &&
-    !/sessionPin = route/.test(mp) &&
-    !/saveModel\(\{ main: \{ provider: route/.test(mp),
+  (mp.match(/chatPin = \{ provider:/g) || []).length === 2 &&
+    !/chatPin = liveRoute/.test(mp) &&
+    !/postModelSettings\(\{ main: \{ provider: liveRoute/.test(mp),
 );
-check('picker rows carry the route tags', /\+ routeTags\(p\.id\),/.test(mp));
+check('picker rows carry the route tags', /\+ providerRouteTags\(p\.id\),/.test(mp));
 check(
   'app.js hands each route frame to the chip and writes its line',
   /pkt\.type === 'route'/.test(app) &&

@@ -234,7 +234,7 @@ import inspect  # noqa: E402
 src = inspect.getsource(main)
 check(
     'the dashboard agent turn appends the project block too',
-    '+ _agent_project_block(_persona[1], conv_sid)\n' in src,
+    '+ _agent_project_block(slug, self.sid)\n' in src,
 )
 
 # ============================================================

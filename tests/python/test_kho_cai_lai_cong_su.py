@@ -154,12 +154,13 @@ translations = [
 ]
 check(
     'the card explains why it offers Install again',
-    'tw("store.removed_from_brain")' in store_script
+    "tw('store.removed_from_brain')" in store_script
     and 'removed_from_brain' in (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8'),
 )
 check(
     'after install a renamed item is named on screen',
-    'baoDoiTen(d, r)' in store_script and 'tw("store.installed_renamed.row"' in store_script,
+    'announceRenames(d, result)' in store_script
+    and "tw('store.installed_renamed.row'" in store_script,
 )
 check(
     'both languages carry the new strings',

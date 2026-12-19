@@ -232,13 +232,14 @@ check(
 )
 check(
     'the engine reports errors through loi_de_hieu, not a raw f-string',
-    re.search(r'loi_de_hieu\(e, tran_init(, \w+)?\)', query_body) is not None
-    and not re.search(r'"SDK engine: \{type\(e\)', query_body),
+    'self._failure_event(exc, init_limit' in query_body
+    and re.search(r'loi_de_hieu\(exc, init_limit(, \w+)?\)', query_body) is not None
+    and not re.search(r'"SDK engine: \{type\((e|exc)\)', query_body),
 )
 
 client_source = (SERVER / 'mcp_client.py').read_text(encoding='utf-8')
 check('discover_resolved probes in parallel with gather', 'asyncio.gather' in client_source)
-check('each source has its own cap through wait_for', 'asyncio.wait_for(_lay()' in client_source)
+check('each source has its own cap through wait_for', 'asyncio.wait_for(ask()' in client_source)
 
 if _fails:
     print(f'\nFAIL - test_khoi_dong_cham: {len(_fails)} lỗi: {_fails}')

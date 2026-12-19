@@ -568,12 +568,17 @@ def _plugin_gan_nhan():
     src = os.path.join(SERVER, 'plugins_host.py')
     with open(src, encoding='utf-8') as fh:
         s = fh.read()
-    khoi = s.split('tools.append({"fn": fn, "server": "naota"')[-1][:400]
-    for truong in ('"namespace": lp.slug', '"label": lp.name', '"group_desc": lp.description'):
+    body = s.split('\ndef plugin_tools(', 1)[1]
+    khoi = body.split("'server': 'naota',", 1)[1][:400]
+    for truong in (
+        "'namespace': plugin.slug",
+        "'label': plugin.name",
+        "'group_desc': plugin.description",
+    ):
         verify(f'plugin_tools gắn {truong}', truong in khoi)
     verify(
         'LoadedPlugin mang description của manifest',
-        '"description"' in s.split('__slots__')[1][:200],
+        "'description'" in s.split('__slots__')[1][:200],
     )
 
 

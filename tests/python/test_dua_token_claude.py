@@ -161,7 +161,8 @@ expect(
 )
 expect(
     'cuộc đua KHÔNG thắp đèn đỏ mất đăng nhập',
-    'if dua_token:\n                connect_health.engine_run_ok' in engine_source,
+    'if race_only:\n            connect_health.engine_run_ok' in engine_source
+    and "'dua_token': race_only" in engine_source,
 )
 expect('và câu trả về nói rõ phiên không mất', 'Phiên KHÔNG mất' in engine_source)
 
@@ -169,7 +170,7 @@ aux_source = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
 # Background work CANNOT resend, so it must still treat the turn as failed and move to the next
 # brain. It reads the FLAG rather than matching text: the user-facing sentence was rewritten in
 # plain Vietnamese, and a text match would break on the next rewording.
-expect('việc nền nhảy mắt kế tiếp khi gặp cuộc đua', 'ev.get("dua_token")' in aux_source)
+expect('việc nền nhảy mắt kế tiếp khi gặp cuộc đua', "ev.get('dua_token')" in aux_source)
 expect('CANARY: đọc cờ, không khớp chữ tiếng Việt', 'Phiên KHÔNG mất' not in aux_source)
 
 print()

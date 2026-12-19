@@ -111,7 +111,7 @@ check(
     items[0].get('service_tiers') == ['priority'] and items[1].get('service_tiers') == [],
     items,
 )
-codex_models._nho_tiers(items)
+codex_models._remember_tiers(items)
 check(
     'tiers_for reads the cache',
     codex_models.tiers_for('gpt-x') == ['priority'] and codex_models.tiers_for('gpt-y') == [],
@@ -187,11 +187,11 @@ src = open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read()
 check(
     'dashboard and Telegram turns set fast_mode next to the thinking level',
     # The level comes from _session_reasoning (dashboard) and _bot_turn_reasoning (Telegram, bots).
-    'reasoning = _session_reasoning(mcfg,' in src
+    't.reasoning = _session_reasoning(t.mcfg,' in src
     and 'reasoning = _bot_turn_reasoning(mcfg, prov, bot, agent)' in src
-    and src.count('fast_mode.use(mcfg.get("fast") is True') >= 2,
+    and src.count('fast_mode.use(mcfg.get("fast") is True') + src.count('fast_mode.use(t.mcfg.get("fast") is True') >= 2,
 )
-check('Codex call sites apply the tier right after the effort', src.count('_codex_fast(ccli)') >= 2)
+check('Codex call sites apply the tier right after the effort', src.count('_codex_fast(runner)') + src.count('_codex_fast(codex)') >= 2)
 check('Claude Code call sites apply fast right after the effort', src.count('_cli_fast(cli)') >= 2)
 check(
     "customer chatbots do not inherit the owner's bolt",

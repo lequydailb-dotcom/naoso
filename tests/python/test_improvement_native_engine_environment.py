@@ -1,4 +1,8 @@
-"""Actual engine setup must not alter an owned client's sealed environment."""
+"""Engine setup must leave the process environment alone when the client is owned.
+
+The owned transport seals its own environment, so the engine may not set timeouts in
+os.environ first. The legacy default client still gets its startup timeout.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -7,85 +11,78 @@ import os
 import unittest
 from unittest.mock import patch
 
-import test_improvement_claude as fixture
+import test_improvement_claude as claude_fixture
+
+TIMEOUT_VARIABLES = ('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT', 'NAOTA_CLAUDE_INIT_TIMEOUT')
+
+
+class _ClientConstructionReached(Exception):
+    """Stops the query as soon as a client would be built."""
+
+
+def _clear_timeouts():
+    for variable in TIMEOUT_VARIABLES:
+        os.environ.pop(variable, None)
+
+
+def _changed_keys(before, after):
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
 
 
 class EngineEnvironmentTests(unittest.TestCase):
-    setUp = fixture.ProfileTests.setUp
-    profile = fixture.ProfileTests.profile
-    engine = fixture.ProfileTests.engine
+    _profile_tests = claude_fixture.ProfileTests
+    setUp = _profile_tests.setUp
+    profile = _profile_tests.profile
+    engine = _profile_tests.engine
 
-    def test_owned_factory_observes_exact_environment_before_any_connection(self):
-        class ConstructionReached(Exception):
-            pass
+    def run_until_client(self, engine, default_client):
+        async def drive():
+            with (
+                patch.object(engine, 'is_available', return_value=True),
+                patch('claude_agent_sdk.ClaudeSDKClient', side_effect=default_client),
+            ):
+                return [signal async for signal in engine.query('Pinned input')]
 
+        with self.assertRaises(_ClientConstructionReached):
+            asyncio.run(drive())
+
+    def test_owned_factory_observes_exact_environment_before_any_db_conn(self):
         for configured in (None, '900'):
             with self.subTest(configured=configured), patch.dict(os.environ):
-                os.environ.pop('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT', None)
-                os.environ.pop('NAOTA_CLAUDE_INIT_TIMEOUT', None)
+                _clear_timeouts()
                 if configured is not None:
                     os.environ['NAOTA_CLAUDE_INIT_TIMEOUT'] = configured
-                expected, observed = dict(os.environ), []
+                expected = dict(os.environ)
+                seen_by_factory = []
+
+                def owned_factory(options):
+                    seen_by_factory.append(dict(os.environ))
+                    raise _ClientConstructionReached()
+
                 profile = self.profile()
+                profile.create_client = owned_factory
+                self.run_until_client(self.engine(profile), AssertionError('factory bypass'))
 
-                def create_client(options):
-                    observed.append(dict(os.environ))
-                    raise ConstructionReached()
-
-                profile.create_client = create_client
-                engine = self.engine(profile)
-
-                async def run():
-                    with (
-                        patch.object(engine, 'is_available', return_value=True),
-                        patch(
-                            'claude_agent_sdk.ClaudeSDKClient',
-                            side_effect=AssertionError('factory bypass'),
-                        ),
-                    ):
-                        return [event async for event in engine.query('Pinned input')]
-
-                with self.assertRaises(ConstructionReached):
-                    asyncio.run(run())
-                self.assertEqual(len(observed), 1)
-                # Failure output may name changed keys, never ambient values.
-                for snapshot in (observed[0], dict(os.environ)):
-                    changed = sorted(
-                        key
-                        for key in snapshot.keys() | expected.keys()
-                        if snapshot.get(key) != expected.get(key)
-                    )
+                self.assertEqual(len(seen_by_factory), 1)
+                # Neither what the factory saw nor what is left afterwards may differ.
+                for environment in (seen_by_factory[0], dict(os.environ)):
                     self.assertEqual(
-                        changed,
+                        _changed_keys(expected, environment),
                         [],
                         'engine altered environment before owned transport construction',
                     )
 
     def test_legacy_profile_retains_startup_timeout_before_default_constructor(self):
-        class ConstructionReached(Exception):
-            pass
-
         with patch.dict(os.environ):
-            os.environ.pop('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT', None)
-            os.environ.pop('NAOTA_CLAUDE_INIT_TIMEOUT', None)
-            observed = []
+            _clear_timeouts()
+            timeout_seen = []
 
             def default_client(*, options):
-                observed.append(os.environ.get('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT'))
-                raise ConstructionReached()
+                timeout_seen.append(os.environ.get('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT'))
+                raise _ClientConstructionReached()
 
-            engine = self.engine(self.profile())
-
-            async def run():
-                with (
-                    patch.object(engine, 'is_available', return_value=True),
-                    patch('claude_agent_sdk.ClaudeSDKClient', side_effect=default_client),
-                ):
-                    return [event async for event in engine.query('Pinned input')]
-
-            with self.assertRaises(ConstructionReached):
-                asyncio.run(run())
-            self.assertEqual(observed, ['300000'])
+            self.run_until_client(self.engine(self.profile()), default_client)
+            self.assertEqual(timeout_seen, ['300000'])
 
 
 if __name__ == '__main__':

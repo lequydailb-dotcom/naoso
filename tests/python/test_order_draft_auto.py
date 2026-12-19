@@ -253,9 +253,9 @@ check('the store accepts the switch from the form', 'auto_order_draft' in chatbo
 src = (ROOT / 'server' / 'chatbot_store.py').read_text(encoding='utf-8')
 check(
     "a new bot keeps the form's value",
-    '"auto_order_draft": clean_bat(data.get("auto_order_draft"))' in src,
+    "'auto_order_draft': clean_bat(field('auto_order_draft'))" in src,
 )
-check('an edit keeps it', 'b["auto_order_draft"] = clean_bat(v)' in src)
+check('an edit keeps it', "'auto_order_draft': _switch('auto_order_draft')" in src)
 mainsrc = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'creating a bot accepts it',

@@ -229,22 +229,22 @@ const SRC = fsx.readFileSync(
 //     đặt lại mSel = 0. Phải chặn phím điều hướng ở keyup VÀ chỉ lọc lại khi chữ thật sự đổi.
 check(
   'CANARY: keyup bỏ qua phím điều hướng khi menu đang mở',
-  /PHIM_DIEU_HUONG\s*=\s*\{[^}]*ArrowDown[^}]*ArrowUp/.test(SRC) &&
-    /if \(pop && PHIM_DIEU_HUONG\[e\.key\]\) return;/.test(SRC),
+  /MENU_KEYS\s*=\s*\{[^}]*ArrowDown[^}]*ArrowUp/.test(SRC) &&
+    /if \(popup && MENU_KEYS\[ev\.key\]\) return;/.test(SRC),
 );
-check('CANARY: chỉ đặt lại vệt chọn khi chữ lọc ĐỔI', /if \(q === mQuery\) return;/.test(SRC));
+check('CANARY: chỉ đặt lại vệt chọn khi chữ lọc ĐỔI', /if \(typed === menu\.typed\) return;/.test(SRC));
 
 // (b) Chọn "Tiêu đề N" ở dòng trống thì không ra gì. Nguyên nhân: xoá dấu "/" xong text node
 //     rỗng bị trình duyệt dọn, range chết, caret rơi về thẻ bọc -> formatBlock trả true nhưng
 //     không làm gì. Phải bám lại vào node còn sống.
 check(
   "CANARY: đặt lại caret bám node còn sống sau khi xoá '/'",
-  /mNode\.isConnected/.test(SRC) && /khoi && khoi\.isConnected/.test(SRC),
+  /slashNode\.isConnected/.test(SRC) && /parentBlock && parentBlock\.isConnected/.test(SRC),
 );
-check('nhớ khối cha TRƯỚC khi xoá', /var khoi = mNode\.parentNode;/.test(SRC));
+check('nhớ khối cha TRƯỚC khi xoá', /var parentBlock = slashNode\.parentNode;[\s\S]*?deleteContents\(\)/.test(SRC));
 
 // Mục đang chọn phải được kéo vào tầm nhìn vì menu dài hơn khung.
-check('menu kéo mục đang chọn vào tầm nhìn', /scrollIntoView\(\{ block: "nearest" \}\)/.test(SRC));
+check('menu kéo mục đang chọn vào tầm nhìn', /scrollIntoView\(\{ block: 'nearest' \}\)/.test(SRC));
 
 if (fails.length) {
   console.log('\nFAIL - test_editor_cmds: ' + fails.length + ' lỗi: ' + fails.join(', '));

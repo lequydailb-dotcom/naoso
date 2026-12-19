@@ -76,7 +76,7 @@ const load = new Function(
   const slashUrl = '/agents' + '?prompt=0&brain=' + encodeURIComponent('/brains/My Brain');
   check(
     'chat-slash.js still builds the address this test compares with',
-    read('chat-slash.js').indexOf('"?prompt=0&brain="') !== -1,
+    read('chat-slash.js').indexOf("'?prompt=0&brain='") !== -1,
   );
   check(
     'the address is one fetch-gop.js shares',

@@ -248,8 +248,8 @@ const COMP = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), '
   );
   check(
     name + ' mic: writes the box live only on a computer, never the final text early',
-    /var (live|liveEl|liveMode) = !\((D|DOCS|DICTATE|dictate)\.isPhoneUA && \2\.isPhoneUA\(\)\);/.test(src) &&
-      /!final && live|final \|\| !live|finalText \|\|\s*!liveEl|isFinal \|\| !liveMode/.test(src),
+    /var (live|liveEl|liveMode|writesLive) = !\((D|DOCS|DICTATE|dictate|engine)\.isPhoneUA && \2\.isPhoneUA\(\)\);/.test(src) &&
+      /!final && live|final \|\| !live|finalText \|\|\s*!liveEl|isFinal \|\| !liveMode|writesLive && !final/.test(src),
   );
 });
 check(

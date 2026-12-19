@@ -433,7 +433,7 @@ check(
 )
 check(
     'the chat turn picks the Antigravity account to run',
-    '_turn_acc["antigravity-cli"] = _plan_account_apply(acli, "antigravity-cli", mcfg)' in src,
+    't.accounts["antigravity-cli"] = _plan_account_apply(agy, "antigravity-cli", t.mcfg)' in src,
 )
 
 print()

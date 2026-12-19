@@ -1,290 +1,357 @@
-"""Accept incoming friend requests on a personal Zalo account and keep the introduction they carry.
+"""Friend-request intake for a personal Zalo account: accept pending requests and keep the note
+each one carries.
 
-Why this exists. The owner wanted the bot to read the message that comes with a friend request
-("I am Lan, mother of An, class 2K10") and keep it: someone who already introduced themselves must not be asked again,
-someone who did not must be asked. That message only exists while the request is pending. Once the request is accepted
-(on the phone or anywhere else) Zalo drops it, and the chat starts with a bare "you are now friends" line, so neither
-the inbox nor the bot ever saw what the person wrote.
+The owner asked for this so the bot can read what a person wrote when asking to be friends
+("I am Lan, mother of An, class 2K10"): someone who has already introduced themselves should not
+be asked again, someone who has not should be. Zalo only keeps that note while the request is
+pending; once it is accepted anywhere, the chat opens with a plain "you are now friends" line and
+the note is gone for good, so the inbox and the bot would never see it otherwise.
 
-What it does, for each account whose bot on duty has `nhan_ket_ban` switched on (off by default, see chatbot_store):
-  1. ask Zalo for received requests (`friend recommendations`, items with recommType 2) once every `POLL_SECONDS`
-     (one hour: at most 24 calls a day per account, the owner's choice);
-  2. accept the oldest ones (`friend accept`), at most `MAX_PER_ROUND` per round, `ACCEPT_GAP` seconds apart;
-  3. write the introduction into the inbox as that person's first message (a fixed message id per request, so a
-     repeat never writes twice), then hand it to the bot exactly like a message the person sent. The bot's own rules
-     then decide: a complete introduction is acknowledged and not asked again; a partial one or none at all makes the
-     bot ask for what is missing.
+Per account whose bot on duty has `nhan_ket_ban` turned on (off by default, see chatbot_store):
 
-Rules that keep it from hurting the rest of the account (review):
-  - A round runs as its OWN task, one per account at a time (`start_round`), never inside the read loop: the loop also
-    flushes the 5-second customer wait and the owner-silence hold for every account, so a slow Zalo must not pause it.
-    Each CLI call gets `CLI_TIMEOUT` seconds and the whole round `ROUND_TIMEOUT`.
-  - Nothing is accepted outside the bot's active hours (the bot would stay silent and the event would age past
-    `TUOI_TOI_DA`, so the promised turn never comes) or when the bot answers only chosen people (accepting a stranger
-    under the owner's name only to park them in the approval queue). Requests simply stay pending until then.
-  - A failed accept stops the round, and that person is skipped for a while (`FAIL_BACKOFF`, doubling); after
-    `MAX_FAILS` failures they are skipped until Naota restarts. Skipped people do not count toward `MAX_PER_ROUND`,
-    so one refused request never starves the newer ones or makes Zalo calls every round forever.
-  - The CLI commands used here exist in every naota-zalo release (v1.0.0 and later; Naota pins v1.11.0, see
-    `zalo_cli.CLI_PACKAGE`). A CLI that answers "unknown command" anyway pauses intake for `UNSUPPORTED_WAIT`.
+* every `POLL_SECONDS` (an hour, so at most 24 calls a day per account, as the owner chose) the
+  received requests are listed with `friend recommendations` (items of recommType 2);
+* the oldest are accepted with `friend accept`, up to `MAX_PER_ROUND` per round and `ACCEPT_GAP`
+  seconds apart;
+* each note is written to the inbox as that person's first message, under a message id fixed per
+  request so a repeat never writes it twice, and handed to the bot as if the person had sent it.
+  The bot's own rules take it from there: a full introduction is acknowledged, a partial one or a
+  missing one makes the bot ask for the rest.
 
-Everything goes through the same session as the rest of the account (`zalo_cli.run_cli` with the connection's HOME).
+Safeguards so the rest of the account is never harmed:
+
+* A round runs in its own task, at most one per account (`start_round`), never inside the read
+  loop. That loop also releases the 5-second customer wait and the owner-silence hold for every
+  account, so a slow Zalo must not stall it. One CLI call may take `CLI_TIMEOUT` seconds, a whole
+  round `ROUND_TIMEOUT`.
+* Nothing is accepted outside the bot's active hours (the bot would stay silent and the event would
+  grow older than `TUOI_TOI_DA`, so the promised reply would never come), nor when the bot answers
+  only chosen people (that would let a stranger in under the owner's name just to sit in the
+  approval queue). Such requests simply stay pending.
+* The first refused accept ends the round and that person is left alone for `FAIL_BACKOFF`
+  seconds, doubled on each failure; after `MAX_FAILS` failures they are left alone until Naota
+  restarts. People being skipped do not use up `MAX_PER_ROUND`, so one bad request neither blocks
+  the newer ones nor costs a Zalo call every round forever.
+* Both CLI commands exist in every naota-zalo release from v1.0.0 (Naota pins v1.11.0, see
+  `zalo_cli.CLI_PACKAGE`). If the CLI still answers "unknown command", intake pauses for
+  `UNSUPPORTED_WAIT`.
+
+All calls share the account's session (`zalo_cli.run_cli` with the connection's HOME).
 """
+
 from __future__ import annotations
 
 import asyncio
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import suppress
+from typing import Any, Dict, List, Tuple
 
 import conversations
 import localefmt
 import zalo_cli
 
-POLL_SECONDS = 3600        # one check per account per hour: 24 calls a day at most
-CLI_TIMEOUT = 20           # seconds for one CLI call (run_cli defaults to 120, made for file uploads)
-ROUND_TIMEOUT = 120        # hard cap on one whole round
-MAX_PER_ROUND = 10         # requests accepted per round; the rest wait for the next one
-ACCEPT_GAP = 3             # seconds between two accepts, so a burst of requests does not look like a script
-FAIL_BACKOFF = 600         # a refused accept skips that person this long, doubling per failure
-MAX_FAILS = 3              # after this many failures the person is skipped until restart
-UNSUPPORTED_WAIT = 6 * 3600  # the CLI does not know the command: try again this much later
-MAX_INTRO = 500            # characters kept from the request message (untrusted text from a stranger)
-MAX_NAME = 100             # characters kept from the display name
-RECEIVED_REQUEST = 2       # zca-js FriendRecommendationsType.ReceivedFriendRequest
+# One look per account per hour, so no more than 24 calls a day.
+POLL_SECONDS = 3600
+# Seconds allowed for a single CLI call; run_cli's own default of 120 is sized for file uploads.
+CLI_TIMEOUT = 20
+# Hard limit for a whole round.
+ROUND_TIMEOUT = 120
+# Requests accepted in one round; anything beyond waits for the next.
+MAX_PER_ROUND = 10
+# Pause between two accepts so a burst of requests does not look scripted.
+ACCEPT_GAP = 3
+# How long a refused person is skipped, doubling with every further refusal.
+FAIL_BACKOFF = 600
+# Refusals after which the person is skipped until the next restart.
+MAX_FAILS = 3
+# When the CLI does not know a command, wait this long before trying again.
+UNSUPPORTED_WAIT = 6 * 3600
+# Characters kept from the request note (it is untrusted text from a stranger).
+MAX_INTRO = 500
+# Characters kept from the display name.
+MAX_NAME = 100
+# zca-js FriendRecommendationsType.ReceivedFriendRequest.
+RECEIVED_REQUEST = 2
 
-_poll: Dict[str, Dict[str, float]] = {}            # conn_id -> {"next": ts, "gap": seconds}
-_fails: Dict[Tuple[str, str], Dict[str, float]] = {}  # (conn_id, uid) -> {"n": failures, "until": ts}
-_tasks: Dict[str, "asyncio.Task"] = {}              # conn_id -> running round
+# conn_id -> {'next': when the account is due, 'gap': seconds between looks}
+_poll: Dict[str, Dict[str, float]] = {}
+# (conn_id, uid) -> {'n': refusals so far, 'until': skipped until this time}
+_fails: Dict[Tuple[str, str], Dict[str, float]] = {}
+# conn_id -> the round task currently running for it
+_tasks: Dict[str, 'asyncio.Task'] = {}
 
 
-def _bot_cfg(conn_id: str) -> Optional[dict]:
-    import zalo_personal_channel as zc
-    tb = zc._BOTS.get(str(conn_id))
-    fn = getattr(tb, "cfg_fn", None)
-    if not callable(fn):
-        return None
-    return fn() or {}
+def _clock(now: float | None) -> float:
+    return time.time() if now is None else now
 
 
-def why_not(conn_id: str, luc=None) -> str:
-    """Why intake does NOT run for this account right now; "" means it may. Codes: no_bot, off, chosen_only, high_level,
-    off_hours."""
-    import chatbot_store
+def _duty_config(account: str) -> dict | None:
+    """Settings of the bot on duty for this account, or None when there is no such bot."""
+    import zalo_personal_channel as personal
+
+    transport = personal._BOTS.get(str(account))
+    read_config = getattr(transport, 'cfg_fn', None)
+    return (read_config() or {}) if callable(read_config) else None
+
+
+def _audience(config: dict, store) -> str:
+    # Mirrors chatbot_runtime._audience_cua: an absent key means the default, an invalid value
+    # means the narrowest audience.
+    chosen = config['audience'] if 'audience' in config else store.AUDIENCE_DEFAULT
+    return chosen if chosen in store.AUDIENCE else store.AUDIENCE_HEP_NHAT
+
+
+def why_not(conn_id: str, luc: Any = None) -> str:
+    """The reason intake must not run for this account now, or '' when it may.
+
+    One of: no_bot, off, chosen_only, high_level, off_hours."""
+    import chatbot_store as store
+
     try:
-        cfg = _bot_cfg(conn_id)
-    except Exception:      # noqa: BLE001 - a broken bot config must not break the read loop
-        return "no_bot"
-    if cfg is None:
-        return "no_bot"
-    if not chatbot_store.clean_bat(cfg.get("nhan_ket_ban")):
-        return "off"
-    # Same rule as chatbot_runtime._audience_cua: missing key = default, a broken value = the narrowest.
-    aud = cfg.get("audience") if "audience" in cfg else chatbot_store.AUDIENCE_DEFAULT
-    if aud not in chatbot_store.AUDIENCE:
-        aud = chatbot_store.AUDIENCE_HEP_NHAT
-    if aud == "chon":
-        return "chosen_only"
-    # Accepting a request lets a stranger reach this bot. At Can write or Full power (real outside actions) that is a
-    # stranger driving those tools, so intake stays off there (review of #657): lower the bot first.
-    if str(cfg.get("muc_quyen") or "") in chatbot_store.MUC_NANG:
-        return "high_level"
-    if not chatbot_store.trong_gio_truc(cfg.get("gio_truc"), luc):
-        return "off_hours"
-    return ""
+        config = _duty_config(conn_id)
+    except Exception:  # noqa: BLE001 - a broken bot setting must never break the read loop
+        config = None
+    if config is None:
+        return 'no_bot'
+    if not store.clean_bat(config.get('nhan_ket_ban')):
+        return 'off'
+    if _audience(config, store) == 'chon':
+        return 'chosen_only'
+    # An accepted request lets a stranger talk to this bot. At the levels that take real outside
+    # actions that stranger would be steering those tools (review of #657), so the bot has to be
+    # lowered first.
+    if str(config.get('muc_quyen') or '') in store.MUC_NANG:
+        return 'high_level'
+    return '' if store.trong_gio_truc(config.get('gio_truc'), luc) else 'off_hours'
 
 
-def enabled_for(conn_id: str, luc=None) -> bool:
-    """May intake run for this account now (switched on, not 'only chosen people', inside active hours)?"""
-    return not why_not(conn_id, luc)
+def enabled_for(conn_id: str, luc: Any = None) -> bool:
+    """True when intake may run for this account now: turned on, not limited to chosen people,
+    and inside active hours."""
+    return why_not(conn_id, luc) == ''
 
 
-def due(conn_id: str, now: Optional[float] = None) -> bool:
-    now = time.time() if now is None else now
-    return now >= float((_poll.get(str(conn_id)) or {}).get("next") or 0)
+def due(conn_id: str, now: float | None = None) -> bool:
+    entry = _poll.get(str(conn_id)) or {}
+    return _clock(now) >= float(entry.get('next') or 0)
 
 
-def _schedule(conn_id: str, found: bool, now: float, wait: Optional[float] = None) -> None:
-    """Next check of this account: `POLL_SECONDS` from now, or `wait` when given. `found` is kept for callers and logs;
-    the interval is the same either way (an hour is already as quiet as the owner wants)."""
-    st = _poll.setdefault(str(conn_id), {"gap": POLL_SECONDS, "next": 0.0})
-    st["gap"] = POLL_SECONDS
-    st["next"] = now + (POLL_SECONDS if wait is None else wait)
+def _plan_next(account: str, now: float, wait: float | None = None) -> None:
+    """Set when this account is looked at again: `wait` seconds from `now`, or POLL_SECONDS."""
+    entry = _poll.setdefault(str(account), {'gap': POLL_SECONDS, 'next': 0.0})
+    entry['gap'] = POLL_SECONDS
+    entry['next'] = now + (wait if wait is not None else POLL_SECONDS)
 
 
-def skipped(conn_id: str, uid: str, now: Optional[float] = None) -> bool:
-    """Is this person backed off after failed accepts?"""
-    f = _fails.get((str(conn_id), str(uid)))
-    if not f:
+def skipped(conn_id: str, uid: str, now: float | None = None) -> bool:
+    """True while this person is being left alone after refused accepts."""
+    record = _fails.get((str(conn_id), str(uid)))
+    if not record:
         return False
-    if f["n"] >= MAX_FAILS:
-        return True
-    return (time.time() if now is None else now) < f["until"]
+    return record['n'] >= MAX_FAILS or _clock(now) < record['until']
 
 
-def _note_failure(conn_id: str, uid: str, now: float) -> None:
-    f = _fails.setdefault((str(conn_id), str(uid)), {"n": 0, "until": 0.0})
-    f["n"] += 1
-    f["until"] = now + FAIL_BACKOFF * (2 ** (f["n"] - 1))
+def _remember_refusal(account: str, uid: str, when: float) -> None:
+    record = _fails.setdefault((str(account), str(uid)), {'n': 0, 'until': 0.0})
+    record['n'] += 1
+    record['until'] = when + FAIL_BACKOFF * 2 ** (record['n'] - 1)
 
 
-def received_requests(data: Any) -> List[dict]:
-    """Pending requests sent TO this account, as [{uid, name, message, time}], oldest first."""
-    items = (data or {}).get("recommItems") if isinstance(data, dict) else None
-    out = []
-    for it in items or []:
-        d = (it or {}).get("dataInfo") or {}
-        if d.get("recommType") != RECEIVED_REQUEST:
-            continue        # type 1 is Zalo suggesting a friend, not a request
-        uid = str(d.get("userId") or "").strip()
-        if not uid:
-            continue
-        info = d.get("recommInfo") or {}
-        try:
-            t = float(d.get("recommTime") or 0)
-        except (TypeError, ValueError):
-            t = 0.0
-        out.append({
-            "uid": uid,
-            "name": str(d.get("displayName") or d.get("zaloName") or "").strip()[:MAX_NAME],
-            "message": str(info.get("message") or "").strip()[:MAX_INTRO],
-            "time": t,
-        })
-    out.sort(key=lambda r: r["time"])
-    return out
+def _request_time(info: dict) -> float:
+    with suppress(TypeError, ValueError):
+        return float(info.get('recommTime') or 0)
+    return 0.0
 
 
-def intro_text(message: str) -> str:
-    """What lands in the Inbox (and reaches the bot) for one accepted request, in the owner's interface language."""
-    message = str(message or "").strip()[:MAX_INTRO]
-    if message:
-        return localefmt.chu("[Lời nhắn kèm lời mời kết bạn, nick vừa chấp nhận] {msg}",
-                             "[Message sent with the friend request, just accepted] {msg}", msg=message)
-    return localefmt.chu("[Vừa kết bạn, người này không kèm lời nhắn giới thiệu]",
-                         "[Just became friends, this person sent no introduction]")
+def received_requests(data: object) -> List[dict]:
+    """Requests waiting for this account's answer as [{uid, name, message, time}], oldest first."""
+    entries = data.get('recommItems') if isinstance(data, dict) else None
+    pending = []
+    for entry in entries or []:
+        info = (entry or {}).get('dataInfo') or {}
+        uid = str(info.get('userId') or '').strip()
+        # Type 1 is Zalo suggesting someone, not a person asking.
+        if uid and info.get('recommType') == RECEIVED_REQUEST:
+            display = info.get('displayName') or info.get('zaloName') or ''
+            note = (info.get('recommInfo') or {}).get('message') or ''
+            pending.append(
+                {
+                    'uid': uid,
+                    'name': str(display).strip()[:MAX_NAME],
+                    'message': str(note).strip()[:MAX_INTRO],
+                    'time': _request_time(info),
+                }
+            )
+    return sorted(pending, key=lambda request: request['time'])
 
 
-def intro_event(conn: dict, req: dict, now: Optional[float] = None) -> dict:
-    """The introduction as an inbox event, same shape as `zalo_personal_channel.chuan_hoa_tin`."""
-    import zalo_personal_channel as zc
-    now = time.time() if now is None else now
-    stamp = int(req.get("time") or 0) or int(now)
-    msg = str(req.get("message") or "")[:MAX_INTRO]
-    return {
-        "channel": zc.KENH,
-        "account_id": conn["id"],
-        "account_name": conn.get("label") or "Zalo",
-        "bot_id": "",
-        "external_chat_id": req["uid"],
-        "chat_type": "private",
-        "chat_title": "",
-        "sender_type": "customer",
-        "sender_id": req["uid"],
-        "sender_name": str(req.get("name") or "")[:MAX_NAME],
-        "message_type": "text",
-        "text": intro_text(msg),
-        # One id per request: running twice (a retry, a restart) finds the message already there.
-        "external_message_id": f"friendreq-{req['uid']}-{stamp}",
-        "created_at": now,
-        "metadata": {"friend_request": True, "intro": msg},
-    }
+def intro_text(message: str | None) -> str:
+    """The line that reaches the inbox and the bot for one accepted request, in the owner's
+    interface language."""
+    note = str(message or '').strip()[:MAX_INTRO]
+    if not note:
+        return localefmt.chu(
+            '[Vừa kết bạn, người này không kèm lời nhắn giới thiệu]',
+            '[Just became friends, this person sent no introduction]',
+        )
+    return localefmt.chu(
+        '[Lời nhắn kèm lời mời kết bạn, nick vừa chấp nhận] {msg}',
+        '[Message sent with the friend request, just accepted] {msg}',
+        msg=note,
+    )
 
 
-def _unsupported(err: str) -> bool:
-    w = str(err or "").lower()
-    return "unknown command" in w or "unknown option" in w
+def intro_event(conn: dict, req: dict, now: float | None = None) -> dict:
+    """The note as an inbox event, shaped like `zalo_personal_channel.chuan_hoa_tin` output."""
+    import zalo_personal_channel as personal
+
+    received_at = _clock(now)
+    stamp = int(req.get('time') or 0) or int(received_at)
+    note = str(req.get('message') or '')[:MAX_INTRO]
+    person = req['uid']
+    event = dict(
+        channel=personal.KENH,
+        account_id=conn['id'],
+        account_name=conn.get('label') or 'Zalo',
+        bot_id='',
+        external_chat_id=person,
+        chat_type='private',
+        chat_title='',
+        sender_type='customer',
+        sender_id=person,
+        sender_name=str(req.get('name') or '')[:MAX_NAME],
+        message_type='text',
+        text=intro_text(note),
+    )
+    # Fixed per request, so a retry or a restart finds the message already stored.
+    event['external_message_id'] = f'friendreq-{person}-{stamp}'
+    event['created_at'] = received_at
+    event['metadata'] = {'friend_request': True, 'intro': note}
+    return event
 
 
-async def run_once(conn: dict, now: Optional[float] = None) -> Dict[str, Any]:
-    """One round for one account. Returns counts (and `error` when Zalo could not be read). Schedules the next round."""
-    import zalo_personal_channel as zc
-    cid = str(conn["id"])
-    now = time.time() if now is None else now
-    _schedule(cid, False, now, wait=POLL_SECONDS)      # provisional: a round that dies midway is not retried at once
-    home = zalo_cli.home_of(conn)
-    if not home:
-        _schedule(cid, False, now)
-        return {"error": "no session folder"}
-    sess = {"home": home}
-    ok, data, err = await zalo_cli.run_cli(sess, ["friend", "recommendations"], [], timeout=CLI_TIMEOUT)
-    if not ok:
-        if _unsupported(err):
-            _schedule(cid, False, now, wait=UNSUPPORTED_WAIT)
-            return {"error": err, "unsupported": True}
-        _schedule(cid, False, now)
-        return {"error": err}
-    reqs = received_requests(data)
-    todo = [r for r in reqs if not skipped(cid, r["uid"], now)]
-    done = {"pending": len(reqs), "skipped": len(reqs) - len(todo), "accepted": 0, "recorded": 0, "failed": 0}
-    started = time.monotonic()
-    for i, req in enumerate(todo[:MAX_PER_ROUND]):
-        if i:
-            if time.monotonic() - started > ROUND_TIMEOUT / 2:
-                break       # leave the rest for the next round rather than run into the hard cap
+def _cli_lacks_command(error: str) -> bool:
+    text = str(error or '').lower()
+    return any(marker in text for marker in ('unknown command', 'unknown option'))
+
+
+async def _accept_batch(conn: dict, session: dict, batch: List[dict], tally: dict) -> None:
+    """Accept `batch` in order, stopping at the first refusal or when the round runs long."""
+    import zalo_personal_channel as personal
+
+    account = str(conn['id'])
+    began = time.monotonic()
+    for position, request in enumerate(batch):
+        if position > 0:
+            # Better to leave the rest for next time than to hit the hard limit.
+            if time.monotonic() - began > ROUND_TIMEOUT / 2:
+                return
             await asyncio.sleep(ACCEPT_GAP)
-        # The owner may switch it off, or active hours may end, while a round is running.
-        if not enabled_for(cid):
-            break
-        ok, _d, err = await zalo_cli.run_cli(sess, ["friend", "accept"], [req["uid"]], timeout=CLI_TIMEOUT)
-        if not ok:
-            # Stop at the first refusal: a blocked or rate-limited account fails every accept, and hammering it
-            # ten times a round only makes that worse. This person waits; the others get their turn next round.
-            # A timeout lands here too. If Zalo did accept despite it, the request is gone next round and its
-            # message with it, the same as an accept made on the phone.
-            _note_failure(cid, req["uid"], time.time())
-            done["failed"] += 1
-            print(f"[zalo-friend {conn.get('label')}] accept {req['uid']} failed: {err}", file=sys.stderr)
-            break
-        _fails.pop((cid, req["uid"]), None)
-        done["accepted"] += 1
-        ev = intro_event(conn, req)
-        kq = conversations.ghi_su_kien(ev)
-        if kq.get("ok") and not kq.get("trung"):
-            done["recorded"] += 1
-            zc._giao_cho_bot(conn, ev)
-    _schedule(cid, bool(todo), now)
-    return done
+        # The owner can switch intake off, or active hours can end, while a round runs.
+        if not enabled_for(account):
+            return
+        person = request['uid']
+        accepted, _reply, error = await zalo_cli.run_cli(
+            session, ['friend', 'accept'], [person], timeout=CLI_TIMEOUT
+        )
+        if not accepted:
+            # A blocked or rate-limited account refuses every accept, and trying ten times a
+            # round only makes it worse: this person waits and the rest go next round. Timeouts
+            # end up here as well; if Zalo accepted anyway, the request and its note are gone
+            # next round, exactly as when the owner accepts on the phone.
+            _remember_refusal(account, person, time.time())
+            tally['failed'] += 1
+            print(
+                f'[zalo-friend {conn.get("label")}] accept {person} failed: {error}',
+                file=sys.stderr,
+            )
+            return
+        _fails.pop((account, person), None)
+        tally['accepted'] += 1
+        event = intro_event(conn, request)
+        stored = conversations.ghi_su_kien(event)
+        if stored.get('ok') and not stored.get('trung'):
+            tally['recorded'] += 1
+            personal._giao_cho_bot(conn, event)
+
+
+async def run_once(conn: dict, now: float | None = None) -> Dict[str, Any]:
+    """One round for one account. Returns the counts, with `error` when Zalo could not be read,
+    and schedules the next round."""
+    account = str(conn['id'])
+    started = _clock(now)
+    # Provisional, so a round that dies halfway is not retried straight away.
+    _plan_next(account, started, wait=POLL_SECONDS)
+    session = {'home': zalo_cli.home_of(conn)}
+    if not session['home']:
+        _plan_next(account, started)
+        return {'error': 'no session folder'}
+    listed, data, error = await zalo_cli.run_cli(
+        session, ['friend', 'recommendations'], [], timeout=CLI_TIMEOUT
+    )
+    if not listed:
+        if _cli_lacks_command(error):
+            _plan_next(account, started, wait=UNSUPPORTED_WAIT)
+            return {'error': error, 'unsupported': True}
+        _plan_next(account, started)
+        return {'error': error}
+    waiting = received_requests(data)
+    eligible = [request for request in waiting if not skipped(account, request['uid'], started)]
+    tally = dict.fromkeys(('accepted', 'recorded', 'failed'), 0)
+    result = {'pending': len(waiting), 'skipped': len(waiting) - len(eligible), **tally}
+    await _accept_batch(conn, session, eligible[:MAX_PER_ROUND], result)
+    _plan_next(account, started)
+    return result
 
 
 async def _round(conn: dict) -> None:
-    label = conn.get("label")
+    tag = f'[zalo-friend {conn.get("label")}]'
     try:
-        kq = await asyncio.wait_for(run_once(conn), ROUND_TIMEOUT)
-        if kq.get("error") or kq.get("accepted") or kq.get("failed"):
-            print(f"[zalo-friend {label}] {kq}", file=sys.stderr)
+        outcome = await asyncio.wait_for(run_once(conn), ROUND_TIMEOUT)
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
-        print(f"[zalo-friend {label}] round over {ROUND_TIMEOUT}s, stopped", file=sys.stderr)
-    except Exception as e:      # noqa: BLE001 - a side job: log it, never take the read loop down with it
-        print(f"[zalo-friend {label}] error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f'{tag} round over {ROUND_TIMEOUT}s, stopped', file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a side job: log it, never let it stop the read loop
+        print(f'{tag} error: {type(exc).__name__}: {exc}', file=sys.stderr)
+    else:
+        if any(outcome.get(key) for key in ('error', 'accepted', 'failed')):
+            print(f'{tag} {outcome}', file=sys.stderr)
 
 
 def running(conn_id: str) -> bool:
-    t = _tasks.get(str(conn_id))
-    return bool(t) and not t.done()
+    task = _tasks.get(str(conn_id))
+    return task is not None and not task.done()
 
 
-def start_round(conn: dict, now: Optional[float] = None) -> bool:
-    """Called from the read loop after a successful read. Starts a round in its OWN task when one is due and none is
-    running for this account; returns at once either way. True when a round was started."""
-    cid = str(conn.get("id") or "")
-    if not cid or running(cid) or not due(cid, now) or not enabled_for(cid):
+def start_round(conn: dict, now: float | None = None) -> bool:
+    """Called by the read loop after a good read. When a round is due and none is running for the
+    account, start one in its own task. Returns at once either way; True means one was started."""
+    account = str(conn.get('id') or '')
+    ready = account and not running(account) and due(account, now) and enabled_for(account)
+    if not ready:
         return False
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
-    _schedule(cid, False, time.time() if now is None else now, wait=POLL_SECONDS)   # the task sets the real next time
-    t = loop.create_task(_round(dict(conn)))
-    _tasks[cid] = t
-    t.add_done_callback(lambda _t, c=cid: _tasks.pop(c, None) if _tasks.get(c) is _t else None)
+    # The task itself sets the real next time when it finishes.
+    _plan_next(account, _clock(now), wait=POLL_SECONDS)
+    task = loop.create_task(_round(dict(conn)))
+    _tasks[account] = task
+
+    def _forget(finished, key=account):
+        if _tasks.get(key) is finished:
+            _tasks.pop(key, None)
+
+    task.add_done_callback(_forget)
     return True
 
 
 def cancel_all() -> None:
-    """Stop every running round (the read loop is stopping)."""
-    for t in list(_tasks.values()):
-        if not t.done():
-            t.cancel()
+    """Cancel every round still running, because the read loop is shutting down."""
+    for task in list(_tasks.values()):
+        if not task.done():
+            task.cancel()
     _tasks.clear()

@@ -133,9 +133,9 @@ main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 cli_src = (ROOT / 'server' / 'claude_cli.py').read_text(encoding='utf-8')
 check(
     'vòng hạn mức tra danh bạ theo từng nhà',
-    'plan_limits.ten_goi((d.get("codex") or {}).get("goi") or oa.get("plan") or "", "codex")'
-    in main_src
-    and 'plan_limits.ten_goi(grok_k.get("plan") or "", "grok")' in main_src,
+    'codex_plan = (meters.get("codex") or {}).get("goi") or oauth.get("plan") or ""' in main_src
+    and 'plan_limits.ten_goi(codex_plan, "codex")' in main_src
+    and 'plan_limits.ten_goi(grok_auth.get("plan") or "", "grok")' in main_src,
 )
 check(
     'thẻ Models ChatGPT và Grok tra danh bạ',

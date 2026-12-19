@@ -206,13 +206,13 @@ check(
 src_cat = (SERVER / 'mcp_catalog.py').read_text(encoding='utf-8')
 i_load = src_cat.index('def load()')
 i_sau = src_cat.index('def tat_ca()')
-check('việc lọc nằm trong load(), không phải ở chỗ hiển thị', '_da_go()' in src_cat[i_load:i_sau])
-check('tat_ca() KHÔNG lọc (nó phục vụ khu Đã gỡ)', '_da_go()' not in src_cat[i_sau : i_sau + 700])
+check('việc lọc nằm trong load(), không phải ở chỗ hiển thị', '_removed_core()' in src_cat[i_load:i_sau])
+check('tat_ca() KHÔNG lọc (nó phục vụ khu Đã gỡ)', '_removed_core()' not in src_cat[i_sau : i_sau + 700])
 
 src_off = (SERVER / 'core_off.py').read_text(encoding='utf-8')
 check(
     'sổ đã gỡ nằm ở STATE_DIR, không sửa vào cây code',
-    'STORE = STATE_DIR / "core-off.json"' in src_off,
+    'STORE = STATE_DIR / "core-off.json"' in src_off or "STORE = STATE_DIR / 'core-off.json'" in src_off,
 )
 check(
     'ghi bằng tmp + replace (một lần ghi bị cắt không được làm hỏng file)',
@@ -222,7 +222,10 @@ check(
 src_store = (SERVER / 'mcp_store.py').read_text(encoding='utf-8')
 i_res = src_store.index('def resolved(')
 than = src_store[i_res : i_res + 3000]
-check("chốt mồ côi tha 'custom' ra một cách tường minh", 'c["connector_id"] != "custom"' in than)
+check(
+    "chốt mồ côi tha 'custom' ra một cách tường minh",
+    'template is None and connector_id != _CUSTOM' in than and "_CUSTOM = 'custom'" in src_store,
+)
 
 src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('có endpoint gỡ / cài lại', '@app.post("/connect/core-toggle")' in src_main)
@@ -401,12 +404,12 @@ finally:
 _src_packs = (SERVER / 'packs.py').read_text(encoding='utf-8')
 check(
     'trình nạp gói cũng trừ phần đã gỡ khi tính id bị chiếm',
-    'set(mcp_catalog.tat_ca()) - core_off.da_go("connectors")' in _src_packs,
+    "set(catalog) - core_off.da_go('connectors')" in _src_packs,
 )
 
 # Mỗi mục connector trong kho khai id nó cấp, để chỗ giấu thẻ trùng có cái mà so.
 _src_store = (SERVER / 'packs_store.py').read_text(encoding='utf-8')
-check('bộ đọc danh mục giữ lại `provides.connectors`', '"provides"' in _src_store)
+check('bộ đọc danh mục giữ lại `provides.connectors`', "'provides'" in _src_store)
 _src_rt = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
     'kho giấu thẻ trùng với dịch vụ app đang cấp',

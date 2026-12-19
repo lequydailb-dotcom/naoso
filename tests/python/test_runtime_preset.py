@@ -156,11 +156,17 @@ asyncio.run(exercise_endpoint())
 # The buttons sit at the top of the Usage page, no longer on a page of their own in the rail.
 usage_js = (ROOT / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
 check('giao diện có dùng danh sách mức', 'd.danh_sach' in usage_js)
-check('giao diện tô đậm mức đang dùng', 'p.id === d.muc ? " on"' in usage_js)
-check('có gắn sự kiện bấm mức', 'function bindMuc(' in usage_js and '[data-muc]' in usage_js)
+check(
+    'giao diện tô đậm mức đang dùng',
+    'preset.id === d.muc' in usage_js and "(isCurrent ? ' on' : '')" in usage_js,
+)
+check(
+    'có gắn sự kiện bấm mức',
+    'function wireLevelPicker(' in usage_js and "querySelectorAll('[data-muc]')" in usage_js,
+)
 check(
     'bấm xong có phản hồi nhìn thấy được (không im lặng như bản cũ)',
-    'tk-muc-toast' in usage_js and 'state.toast' in usage_js,
+    'tk-muc-toast' in usage_js and 'view.levelToast = toastHtml(' in usage_js,
 )
 # The raw canary table (allocations in basis points, path names, quotas, allowlists) is gone
 # from the screen, not just collapsed: that is operator language. Operators still have

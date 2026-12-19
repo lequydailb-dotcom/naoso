@@ -1,262 +1,394 @@
-/* mcp-form-parse.js - phần THUẦN của form "Tự thêm MCP" trên trang Kết nối.
+/* mcp-form-parse.js
+   DOM-free logic behind the "add your own MCP" form on the Connections page.
 
-   Người dùng thường không tự nghĩ ra cấu hình MCP. Họ COPY từ trang của nhà cung cấp, và mỗi
-   nhà đưa một kiểu: Composio đưa một URL kèm tên header, Cursor/Claude Desktop đưa khối JSON
-   `mcpServers`, trang khác đưa sẵn lệnh `claude mcp add ...` hoặc `npx ...`. Form cũ bắt họ
-   tự dịch những thứ đó sang ô "Header (mỗi dòng)", và chính bước dịch đó là chỗ họ kẹt.
+   People rarely write an MCP config themselves; they copy whatever the provider's page shows. That
+   comes in many shapes: Composio gives a URL plus a header name, Cursor or Claude Desktop give an
+   `mcpServers` JSON block, other docs print a ready `claude mcp add ...` or `npx ...` command. The
+   old form made the user translate all of that into "one header per line", and that translation
+   was exactly where they got stuck.
 
-   File này nhận một cục văn bản dán vào và trả về một bản nháp form:
-     { name, transport: "http"|"sse"|"stdio", url, command, args[], headers{}, env{} }
-   hoặc null nếu không nhận ra.
+   Given a pasted blob, this module returns a draft for the form:
+     { name, transport: "http" | "sse" | "stdio", url, command, args[], headers{}, env{} }
+   or null when the text is not recognised.
 
-   Không đụng DOM, nên test bằng node được: node tests/js/test_form_them_mcp.js
-   KHÔNG dùng ký tự em dash ở bất kỳ đâu. */
+   Tested with node: tests/js/test_form_them_mcp.js. No em dash anywhere in this file. */
 (function () {
-  "use strict";
+	'use strict';
 
-  // Header mà nhà cung cấp hay dùng để nhận API key. Form dùng làm gợi ý cho ô tên header.
-  var HEADER_GOI_Y = ["Authorization", "x-api-key", "x-consumer-api-key", "api-key", "X-Auth-Token"];
+	// Header names providers commonly use for an API key; offered as suggestions for the header box.
+	const HEADER_SUGGESTIONS = [
+		'Authorization',
+		'x-api-key',
+		'x-consumer-api-key',
+		'api-key',
+		'X-Auth-Token',
+	];
 
-  // Nhận ra nhà cung cấp theo tên miền để điền sẵn tên header đúng. Chỉ khai những nhà đã
-  // biết chắc cách họ nhận key; nhà lạ thì để người dùng tự điền theo hướng dẫn của họ.
-  var NHA_CUNG_CAP = [
-    { host: /(^|\.)composio\.dev$/i, ten: "composio", header: "x-consumer-api-key" },
-  ];
+	// Providers recognised by domain so the right key header can be prefilled. Only providers whose
+	// key header is known for sure are listed; for anyone else the user follows their own docs.
+	// Entries keep the {host, ten, header} shape that console.js reads.
+	const KNOWN_PROVIDERS = [
+		{ host: /(^|\.)composio\.dev$/i, ten: 'composio', header: 'x-consumer-api-key' },
+	];
 
-  // Tách một dòng lệnh thành từng tham số, tôn trọng nháy đơn/nháy kép. Split theo dấu cách
-  // như bản cũ thì `--header "Authorization: Bearer x"` vỡ thành ba mảnh.
-  function tachLenh(s) {
-    var out = [], cur = "", q = null, co = false;
-    s = String(s || "").replace(/\\\r?\n/g, " ");
-    for (var i = 0; i < s.length; i++) {
-      var ch = s[i];
-      if (q) {
-        if (ch === q) { q = null; }
-        else if (ch === "\\" && q === '"' && i + 1 < s.length && /["\\$`]/.test(s[i + 1])) { cur += s[++i]; }
-        else cur += ch;
-      } else if (ch === '"' || ch === "'") { q = ch; co = true; }
-      else if (/\s/.test(ch)) { if (cur || co) { out.push(cur); cur = ""; co = false; } }
-      else if (ch === "\\" && i + 1 < s.length) { cur += s[++i]; }
-      else cur += ch;
-    }
-    if (cur || co) out.push(cur);
-    return out;
-  }
+	const RUNNER_NAMES = /^(npx|uvx|node|python3?|bunx|pnpm|dlx|docker|run)$/i;
+	const OPTIONS_WITH_VALUE = ['--scope', '-s', '--client-id', '--callback-port'];
+	const HTTP_TYPES = ['http', 'streamable-http', 'streamablehttp'];
 
-  // Ngược lại của tachLenh: ghép lại thành một dòng hiển thị trong ô lệnh khi SỬA. Tham số có
-  // dấu cách phải được bọc nháy, không thì lưu lại lần nữa là vỡ.
-  function ghepLenh(command, args) {
-    return [command || ""].concat(args || []).filter(function (x, i) { return i > 0 || x; })
-      .map(function (a) {
-        a = String(a);
-        if (a === "") return '""';
-        return /[\s"'\\]/.test(a) ? '"' + a.replace(/(["\\])/g, "\\$1") + '"' : a;
-      }).join(" ");
-  }
+	/* Split a command line into arguments, honouring single and double quotes, so that
+	   `--header "Authorization: Bearer x"` stays one argument instead of three. Backslash-newline
+	   continuations are joined first. */
+	function splitCommand(input) {
+		const line = String(input || '').replace(/\\\r?\n/g, ' ');
+		const parts = [];
+		let token = '';
+		let quote = null;
+		let sawQuote = false;
+		const flush = () => {
+			if (!token && !sawQuote) return;
+			parts.push(token);
+			token = '';
+			sawQuote = false;
+		};
 
-  function hostCua(url) {
-    try { return new URL(url).hostname; } catch (e) { return ""; }
-  }
+		for (let pos = 0; pos < line.length; pos++) {
+			const ch = line[pos];
+			const hasNext = pos + 1 < line.length;
+			if (quote) {
+				const escapedInDouble =
+					ch === '\\' && quote === '"' && hasNext && /["\\$`]/.test(line[pos + 1]);
+				if (ch === quote) quote = null;
+				else if (escapedInDouble) token += line[++pos];
+				else token += ch;
+				continue;
+			}
+			if (ch === '"' || ch === "'") {
+				quote = ch;
+				sawQuote = true;
+			} else if (/\s/.test(ch)) {
+				flush();
+			} else if (ch === '\\' && hasNext) {
+				token += line[++pos];
+			} else {
+				token += ch;
+			}
+		}
+		flush();
+		return parts;
+	}
 
-  function laUrl(s) { return /^https?:\/\/\S+$/i.test(String(s || "").trim()); }
+	// Inverse of splitCommand, for showing a saved command in the edit box. Arguments with spaces
+	// or quotes are wrapped in double quotes, otherwise a second save would break them apart.
+	function joinCommand(command, args) {
+		const quoteArg = (value) => {
+			const text = String(value);
+			if (text === '') return '""';
+			if (!/[\s"'\\]/.test(text)) return text;
+			return '"' + text.replace(/(["\\])/g, '\\$1') + '"';
+		};
+		const words = [command || ''].concat(args || []);
+		// An empty command is dropped, empty arguments are kept as "".
+		return words
+			.filter((word, idx) => idx > 0 || word)
+			.map(quoteArg)
+			.join(' ');
+	}
 
-  // SSE hay HTTP: endpoint SSE gần như luôn kết thúc bằng /sse. Mọi thứ khác đi HTTP (chuẩn
-  // Streamable HTTP hiện hành), vì đoán sai sang SSE thì kết nối treo không báo lỗi gì.
-  function doanTransport(url) {
-    try { return /\/sse\/?$/i.test(new URL(url).pathname) ? "sse" : "http"; }
-    catch (e) { return "http"; }
-  }
+	function hostnameOf(url) {
+		try {
+			return new URL(url).hostname;
+		} catch (err) {
+			return '';
+		}
+	}
 
-  // Tên gợi nhớ tự đặt từ URL khi người dùng chưa đặt: "mcp.composio.dev" → "composio".
-  function tenTuUrl(url) {
-    var h = hostCua(url).replace(/^(www|mcp|api|connect|backend)\./i, "");
-    var p = h.split(".");
-    return (p.length > 1 ? p[p.length - 2] : p[0]) || "";
-  }
+	const isUrl = (text) => /^https?:\/\/\S+$/i.test(String(text || '').trim());
 
-  function nhaCungCap(url) {
-    var h = hostCua(url);
-    for (var i = 0; i < NHA_CUNG_CAP.length; i++) if (NHA_CUNG_CAP[i].host.test(h)) return NHA_CUNG_CAP[i];
-    return null;
-  }
+	// SSE endpoints almost always end in /sse. Everything else is treated as Streamable HTTP, the
+	// current standard, because a wrong SSE guess makes the connection hang without any error.
+	function guessTransport(url) {
+		let path = '';
+		try {
+			path = new URL(url).pathname;
+		} catch (err) {
+			return 'http';
+		}
+		return /\/sse\/?$/i.test(path) ? 'sse' : 'http';
+	}
 
-  function tachHeader(s) {
-    var i = String(s).indexOf(":");
-    if (i < 0) return null;
-    var k = s.slice(0, i).trim(), v = s.slice(i + 1).trim();
-    return k ? [k, v] : null;
-  }
+	// A short default name from the URL: "mcp.composio.dev" becomes "composio".
+	function nameFromUrl(url) {
+		const host = hostnameOf(url).replace(/^(www|mcp|api|connect|backend)\./i, '');
+		const labels = host.split('.');
+		const pick = labels.length > 1 ? labels[labels.length - 2] : labels[0];
+		return pick || '';
+	}
 
-  function nhap() { return { name: "", transport: "http", url: "", command: "", args: [], headers: {}, env: {} }; }
+	function providerFor(url) {
+		const host = hostnameOf(url);
+		return KNOWN_PROVIDERS.find((entry) => entry.host.test(host)) || null;
+	}
 
-  function tuUrl(url) {
-    var d = nhap();
-    d.url = url.trim();
-    d.transport = doanTransport(d.url);
-    d.name = tenTuUrl(d.url);
-    return d;
-  }
+	// "Key: Value" as [key, value]; null without a colon or with an empty key.
+	function parseHeader(raw) {
+		const colon = String(raw).indexOf(':');
+		if (colon < 0) return null;
+		const key = raw.slice(0, colon).trim();
+		return key ? [key, raw.slice(colon + 1).trim()] : null;
+	}
 
-  // `npx mcp-remote <url> --header "K: V"` là cách cũ để nối server HTTP vào client chỉ biết
-  // stdio. Naota nói HTTP trực tiếp được, nên đổi ngược về dạng URL: bớt một tiến trình node
-  // và header nằm trong ô header, sửa được, thay vì chôn trong tham số lệnh.
-  function tuMcpRemote(cmd, args) {
-    var all = [cmd].concat(args || []);
-    var idx = -1;
-    for (var i = 0; i < all.length; i++) if (/^mcp-remote(@.*)?$/.test(all[i])) { idx = i; break; }
-    if (idx < 0) return null;
-    var d = nhap(), rest = all.slice(idx + 1);
-    for (var j = 0; j < rest.length; j++) {
-      var a = rest[j];
-      if (a === "--header" && j + 1 < rest.length) {
-        var h = tachHeader(rest[++j]);
-        if (h) d.headers[h[0]] = h[1];
-      } else if (!d.url && laUrl(a)) d.url = a;
-    }
-    if (!d.url) return null;
-    d.transport = doanTransport(d.url);
-    d.name = tenTuUrl(d.url);
-    return d;
-  }
+	const emptyDraft = () => ({
+		name: '',
+		transport: 'http',
+		url: '',
+		command: '',
+		args: [],
+		headers: {},
+		env: {},
+	});
 
-  // Một mục server trong khối JSON: {url|serverUrl|httpUrl, type, headers} hoặc
-  // {command, args, env}. Trả null nếu không có gì dùng được.
-  function tuMucJson(ten, o) {
-    if (!o || typeof o !== "object") return null;
-    var url = o.url || o.serverUrl || o.httpUrl || "";
-    var d;
-    if (url) {
-      d = nhap();
-      d.url = String(url);
-      var t = String(o.type || o.transport || "").toLowerCase();
-      d.transport = t === "sse" ? "sse" : (t === "http" || t === "streamable-http" || t === "streamablehttp") ? "http" : doanTransport(d.url);
-      Object.keys(o.headers || {}).forEach(function (k) { d.headers[k] = String(o.headers[k]); });
-      d.name = ten || tenTuUrl(d.url);
-      return d;
-    }
-    if (o.command) {
-      var args = Array.isArray(o.args) ? o.args.map(String) : [];
-      var cmd = String(o.command);
-      // "command": "npx -y pkg" (dồn cả lệnh vào một chuỗi) cũng gặp nhiều ngoài đời.
-      if (!args.length && /\s/.test(cmd)) { var p = tachLenh(cmd); cmd = p[0]; args = p.slice(1); }
-      d = tuMcpRemote(cmd, args);
-      if (d) { if (ten) d.name = ten; return d; }
-      d = nhap();
-      d.transport = "stdio";
-      d.command = cmd;
-      d.args = args;
-      Object.keys(o.env || {}).forEach(function (k) { d.env[k] = String(o.env[k]); });
-      d.name = ten || "";
-      return d;
-    }
-    return null;
-  }
+	function stdioDraft(command, args, name) {
+		const draft = emptyDraft();
+		draft.transport = 'stdio';
+		draft.command = command;
+		draft.args = args;
+		draft.name = name;
+		return draft;
+	}
 
-  function tuJson(s) {
-    var o;
-    try { o = JSON.parse(s); } catch (e) {
-      // Người ta hay copy thiếu ngoặc ngoài: `"composio": {...}`. Bọc thêm một lần rồi thử lại.
-      try { o = JSON.parse("{" + s.replace(/,\s*$/, "") + "}"); } catch (e2) { return null; }
-    }
-    if (!o || typeof o !== "object") return null;
-    var goc = o.mcpServers || o.servers || (o.mcp && o.mcp.servers) || o.context_servers || null;
-    if (goc && typeof goc === "object") {
-      var ten = Object.keys(goc)[0];
-      return ten ? tuMucJson(ten, goc[ten]) : null;
-    }
-    var truc = tuMucJson("", o);
-    if (truc) return truc;
-    // Dạng { "ten": { url/command ... } } không có mcpServers bọc ngoài.
-    var k = Object.keys(o);
-    if (k.length === 1 && o[k[0]] && typeof o[k[0]] === "object") return tuMucJson(k[0], o[k[0]]);
-    return null;
-  }
+	function withUrl(draft, url) {
+		draft.url = url;
+		draft.transport = guessTransport(url);
+		draft.name = nameFromUrl(url);
+		return draft;
+	}
 
-  // `claude mcp add [--transport http] [-H "K: V"] [-e K=V] <tên> <url | -- lệnh ...>`
-  // (và `codex mcp add <tên> -- lệnh`). Trang docs của nhiều nhà cung cấp in sẵn dòng này.
-  function tuLenhMcpAdd(tok) {
-    var i = tok.indexOf("add");
-    if (i < 0) return null;
-    var d = nhap(), rest = tok.slice(i + 1), vitri = [], t = "";
-    for (var j = 0; j < rest.length; j++) {
-      var a = rest[j];
-      if (a === "--") { var sau = rest.slice(j + 1); d.command = sau[0] || ""; d.args = sau.slice(1); break; }
-      if (a === "--transport" || a === "-t") { t = (rest[++j] || "").toLowerCase(); continue; }
-      if (/^--transport=/.test(a)) { t = a.split("=")[1].toLowerCase(); continue; }
-      if (a === "--header" || a === "-H") { var h = tachHeader(rest[++j] || ""); if (h) d.headers[h[0]] = h[1]; continue; }
-      if (a === "--env" || a === "-e") {
-        var kv = rest[++j] || "", e = kv.indexOf("=");
-        if (e > 0) d.env[kv.slice(0, e)] = kv.slice(e + 1);
-        continue;
-      }
-      if (a === "--scope" || a === "-s" || a === "--client-id" || a === "--callback-port") { j++; continue; }
-      if (a.charAt(0) === "-") continue;
-      vitri.push(a);
-    }
-    d.name = vitri[0] || "";
-    if (d.command) {
-      var r = tuMcpRemote(d.command, d.args);
-      if (r) { r.name = d.name || r.name; Object.keys(d.headers).forEach(function (k) { r.headers[k] = d.headers[k]; }); return r; }
-      d.transport = "stdio";
-      return d;
-    }
-    if (vitri[1] && laUrl(vitri[1])) {
-      d.url = vitri[1];
-      d.transport = t === "sse" ? "sse" : t === "http" ? "http" : doanTransport(d.url);
-      return d;
-    }
-    return null;
-  }
+	function copyAsStrings(source, target) {
+		for (const key of Object.keys(source || {})) target[key] = String(source[key]);
+	}
 
-  // Cửa vào duy nhất. Thứ tự thử: JSON → URL trần → lệnh `... mcp add` → lệnh chạy thường.
-  function docCauHinh(text) {
-    var s = String(text || "").trim();
-    if (!s) return null;
-    var d = null;
-    if (s.charAt(0) === "{" || s.charAt(0) === '"') d = tuJson(s);
-    else if (laUrl(s)) d = tuUrl(s);
-    else {
-      var tok = tachLenh(s);
-      if (!tok.length) return null;
-      if (tok.length > 2 && tok[1] === "mcp" && tok.indexOf("add") > 1) d = tuLenhMcpAdd(tok);
-      else {
-        d = tuMcpRemote(tok[0], tok.slice(1));
-        if (!d) { d = nhap(); d.transport = "stdio"; d.command = tok[0]; d.args = tok.slice(1); d.name = tenTuLenh(tok); }
-      }
-    }
-    if (!d) return null;
-    // Nhà cung cấp đã biết mà khối dán vào chưa có header key: thêm sẵn một dòng trống đúng
-    // tên, để người dùng chỉ còn việc dán key.
-    if (d.transport !== "stdio" && d.url) {
-      var ncc = nhaCungCap(d.url);
-      if (ncc && !Object.keys(d.headers).length) d.headers[ncc.header] = "";
-    }
-    return d;
-  }
+	/* `npx mcp-remote <url> --header "K: V"` is the old bridge for clients that only speak stdio.
+	   Naota speaks HTTP itself, so this turns it back into a URL draft: one node process less, and
+	   the headers land in the editable header box instead of hiding inside the arguments. */
+	function fromMcpRemote(command, args) {
+		const words = [command].concat(args || []);
+		const at = words.findIndex((word) => /^mcp-remote(@.*)?$/.test(word));
+		if (at < 0) return null;
+		const draft = emptyDraft();
+		const tail = words.slice(at + 1);
+		let url = '';
+		for (let idx = 0; idx < tail.length; idx++) {
+			const word = tail[idx];
+			if (word === '--header' && idx + 1 < tail.length) {
+				idx += 1;
+				const header = parseHeader(tail[idx]);
+				if (header) draft.headers[header[0]] = header[1];
+			} else if (!url && isUrl(word)) {
+				url = word;
+			}
+		}
+		return url ? withUrl(draft, url) : null;
+	}
 
-  // "npx -y @modelcontextprotocol/server-github" → "server-github" → "github".
-  function tenTuLenh(tok) {
-    for (var i = tok.length - 1; i >= 0; i--) {
-      var a = tok[i];
-      if (!a || a.charAt(0) === "-" || /[=\/\\]$/.test(a)) continue;
-      if (/^(npx|uvx|node|python3?|bunx|pnpm|dlx|docker|run)$/i.test(a)) continue;
-      var t = a.replace(/@[^@\/]*$/, "").split("/").pop().replace(/^(mcp-server-|server-)/, "").replace(/-mcp(-server)?$/, "");
-      if (t) return t;
-    }
-    return "";
-  }
+	function transportFromType(declared, url) {
+		const kind = String(declared || '').toLowerCase();
+		if (kind === 'sse') return 'sse';
+		if (HTTP_TYPES.includes(kind)) return 'http';
+		return guessTransport(url);
+	}
 
-  // Header Authorization mà giá trị chỉ là một chuỗi key trần (không có "Bearer ", "Basic "...)
-  // thì gần như chắc chắn người dùng quên tiền tố. Form dùng để nhắc, KHÔNG tự sửa.
-  function thieuBearer(ten, giaTri) {
-    return /^authorization$/i.test(String(ten || "").trim())
-      && !!String(giaTri || "").trim() && !/\s/.test(String(giaTri).trim());
-  }
+	/* One server entry of a JSON config: {url | serverUrl | httpUrl, type, headers} or
+	   {command, args, env}. Null when it holds nothing usable. */
+	function fromJsonEntry(name, entry) {
+		if (!entry || typeof entry !== 'object') return null;
+		const address = entry.url || entry.serverUrl || entry.httpUrl || '';
+		if (address) {
+			const draft = emptyDraft();
+			draft.url = String(address);
+			draft.transport = transportFromType(entry.type || entry.transport, draft.url);
+			copyAsStrings(entry.headers, draft.headers);
+			draft.name = name || nameFromUrl(draft.url);
+			return draft;
+		}
+		if (!entry.command) return null;
 
-  var api = {
-    docCauHinh: docCauHinh, tachLenh: tachLenh, ghepLenh: ghepLenh, doanTransport: doanTransport,
-    nhaCungCap: nhaCungCap, tenTuUrl: tenTuUrl, thieuBearer: thieuBearer, HEADER_GOI_Y: HEADER_GOI_Y,
-  };
-  if (typeof window !== "undefined") window.NaotaMcpParse = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+		let command = String(entry.command);
+		let args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+		// A whole command line packed into "command" ("npx -y pkg") is common in the wild.
+		if (args.length === 0 && /\s/.test(command)) {
+			const pieces = splitCommand(command);
+			command = pieces[0];
+			args = pieces.slice(1);
+		}
+		const bridged = fromMcpRemote(command, args);
+		if (bridged) {
+			if (name) bridged.name = name;
+			return bridged;
+		}
+		const draft = stdioDraft(command, args, name || '');
+		copyAsStrings(entry.env, draft.env);
+		return draft;
+	}
+
+	function parseLenientJson(text) {
+		try {
+			return JSON.parse(text);
+		} catch (err) {
+			// The outer braces often get lost in copying (`"composio": {...}`): wrap once and retry.
+		}
+		try {
+			return JSON.parse('{' + text.replace(/,\s*$/, '') + '}');
+		} catch (err) {
+			return undefined;
+		}
+	}
+
+	function fromJson(text) {
+		const config = parseLenientJson(text);
+		if (!config || typeof config !== 'object') return null;
+
+		const servers =
+			config.mcpServers ||
+			config.servers ||
+			(config.mcp && config.mcp.servers) ||
+			config.context_servers ||
+			null;
+		if (servers && typeof servers === 'object') {
+			const firstName = Object.keys(servers)[0];
+			return firstName ? fromJsonEntry(firstName, servers[firstName]) : null;
+		}
+
+		const direct = fromJsonEntry('', config);
+		if (direct) return direct;
+		// { "name": { url or command ... } } without an mcpServers wrapper.
+		const names = Object.keys(config);
+		const only = names.length === 1 ? config[names[0]] : null;
+		if (only && typeof only === 'object') return fromJsonEntry(names[0], only);
+		return null;
+	}
+
+	/* `claude mcp add [--transport http] [-H "K: V"] [-e K=V] <name> <url | -- command ...>` and
+	   `codex mcp add <name> -- command`, as many providers print them in their docs. */
+	function fromMcpAdd(tokens) {
+		const addAt = tokens.indexOf('add');
+		if (addAt < 0) return null;
+		const draft = emptyDraft();
+		const words = tokens.slice(addAt + 1);
+		const positional = [];
+		let transport = '';
+		let idx = 0;
+		const nextValue = () => words[++idx] || '';
+
+		for (; idx < words.length; idx++) {
+			const word = words[idx];
+			if (word === '--') {
+				const commandLine = words.slice(idx + 1);
+				draft.command = commandLine[0] || '';
+				draft.args = commandLine.slice(1);
+				break;
+			}
+			if (word === '--transport' || word === '-t') {
+				transport = nextValue().toLowerCase();
+			} else if (word.startsWith('--transport=')) {
+				transport = word.split('=')[1].toLowerCase();
+			} else if (word === '--header' || word === '-H') {
+				const header = parseHeader(nextValue());
+				if (header) draft.headers[header[0]] = header[1];
+			} else if (word === '--env' || word === '-e') {
+				const pair = nextValue();
+				const eq = pair.indexOf('=');
+				if (eq > 0) draft.env[pair.slice(0, eq)] = pair.slice(eq + 1);
+			} else if (OPTIONS_WITH_VALUE.includes(word)) {
+				idx += 1;
+			} else if (word.charAt(0) !== '-') {
+				positional.push(word);
+			}
+		}
+
+		draft.name = positional[0] || '';
+		if (draft.command) {
+			const bridged = fromMcpRemote(draft.command, draft.args);
+			if (!bridged) {
+				draft.transport = 'stdio';
+				return draft;
+			}
+			bridged.name = draft.name || bridged.name;
+			Object.assign(bridged.headers, draft.headers);
+			return bridged;
+		}
+		const target = positional[1];
+		if (!target || !isUrl(target)) return null;
+		draft.url = target;
+		draft.transport =
+			transport === 'sse' || transport === 'http' ? transport : guessTransport(target);
+		return draft;
+	}
+
+	// "npx -y @modelcontextprotocol/server-github" gives "github": the last real argument, with its
+	// version, scope and the usual server prefixes or suffixes removed.
+	function nameFromCommand(tokens) {
+		for (let idx = tokens.length - 1; idx >= 0; idx--) {
+			const word = tokens[idx];
+			if (!word || word.charAt(0) === '-' || /[=\/\\]$/.test(word)) continue;
+			if (RUNNER_NAMES.test(word)) continue;
+			const base = word
+				.replace(/@[^@\/]*$/, '')
+				.split('/')
+				.pop()
+				.replace(/^(mcp-server-|server-)/, '')
+				.replace(/-mcp(-server)?$/, '');
+			if (base) return base;
+		}
+		return '';
+	}
+
+	function fromCommandLine(text) {
+		const tokens = splitCommand(text);
+		if (!tokens.length) return null;
+		const isMcpAdd = tokens.length > 2 && tokens[1] === 'mcp' && tokens.indexOf('add') > 1;
+		if (isMcpAdd) return fromMcpAdd(tokens);
+		const rest = tokens.slice(1);
+		return fromMcpRemote(tokens[0], rest) || stdioDraft(tokens[0], rest, nameFromCommand(tokens));
+	}
+
+	// The single entry point. Tried in order: JSON, a bare URL, `... mcp add`, any other command.
+	function parseConfig(text) {
+		const input = String(text || '').trim();
+		if (!input) return null;
+		const lead = input.charAt(0);
+		let draft;
+		if (lead === '{' || lead === '"') draft = fromJson(input);
+		else if (isUrl(input)) draft = withUrl(emptyDraft(), input.trim());
+		else draft = fromCommandLine(input);
+		if (!draft) return null;
+
+		// A known provider and no key header yet: add an empty row with the right header name so
+		// the user only has to paste the key.
+		if (draft.transport !== 'stdio' && draft.url) {
+			const provider = providerFor(draft.url);
+			if (provider && Object.keys(draft.headers).length === 0) draft.headers[provider.header] = '';
+		}
+		return draft;
+	}
+
+	// An Authorization header whose value is a single bare token (no "Bearer ", "Basic "...) almost
+	// certainly lost its scheme prefix. The form warns about it and never changes it itself.
+	function missingScheme(headerName, value) {
+		if (!/^authorization$/i.test(String(headerName || '').trim())) return false;
+		const trimmed = String(value || '').trim();
+		return Boolean(trimmed) && !/\s/.test(trimmed);
+	}
+
+	const api = {
+		docCauHinh: parseConfig,
+		tachLenh: splitCommand,
+		ghepLenh: joinCommand,
+		doanTransport: guessTransport,
+		nhaCungCap: providerFor,
+		tenTuUrl: nameFromUrl,
+		thieuBearer: missingScheme,
+		HEADER_GOI_Y: HEADER_SUGGESTIONS,
+	};
+	if (typeof window !== 'undefined') window.NaotaMcpParse = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

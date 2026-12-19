@@ -117,7 +117,7 @@ def test_catalog_is_not_rechecked_on_every_call_and_invalidate_forces_a_check(mo
         calls['n'] += 1
         return real()
 
-    monkeypatch.setattr(mcp_catalog, '_sig_goi', counted)
+    monkeypatch.setattr(mcp_catalog, '_packs_signature', counted)
     mcp_catalog.invalidate()
     first = mcp_catalog.load()
     for _ in range(50):

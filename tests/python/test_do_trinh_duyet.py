@@ -290,7 +290,7 @@ expect('có ghi lại vì sao (hai thư mục, hai tên binary)', 'headless_shel
 # 5) Không đụng tới thứ có sẵn của máy
 # ============================================================
 
-expect('gỡ chỉ xoá thư mục Naota tải', 'goc = BROWSERS_DIR' in _src)
+expect('gỡ chỉ xoá thư mục Naota tải', 'target = BROWSERS_DIR' in _src)
 expect(
     'vẫn dò Chrome/Edge có sẵn trên máy trước khi bắt tải',
     '_chrome_he_thong()' in _src[_src.index('def duong_dan_chrome') :],

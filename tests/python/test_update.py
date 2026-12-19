@@ -410,7 +410,7 @@ check(
 )
 check(
     'chế độ launchd đổi ca bằng kickstart -k, KHÔNG kill PID + nohup (hết đua bind cổng)',
-    'kickstart' in _upd_src and 'mode == "launchd"' in _upd_src,
+    'kickstart' in _upd_src and "mode == 'launchd'" in _upd_src,
 )
 check(
     'has_launchd_job không bao giờ bật ngoài Mac (Linux CI không được gọi launchctl)',

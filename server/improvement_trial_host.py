@@ -1,4 +1,5 @@
-"""Encrypted host context and revocable source authority, never asserted by trial JSON."""
+"""Host-side trial context: what the host itself observed, stored encrypted, plus a source grant
+the owner can revoke. Nothing in here trusts a claim made by trial JSON."""
 
 from __future__ import annotations
 
@@ -28,129 +29,212 @@ TARGET_FIELDS = (
     'ownership',
 )
 
+# The parts of a stored binding that a fresh observation must reproduce exactly.
+_OBSERVED_KEYS = ('capture', 'engine_config', 'targets', 'fixture_inventory')
+_OWNED_TARGETS = frozenset({'user_protected', 'user_managed'})
+_SOURCE_FIELDS = {'ref', 'root', 'relative', 'required', 'present', 'identity', 'hash'}
+_SNAPSHOT_MANIFEST_KEYS = (
+    'source_ref',
+    'source_version',
+    'timezone',
+    'data_period',
+    'cutoff',
+    'schema',
+    'redaction',
+    'sufficient_source',
+)
 
-def _capture(value):
-    capture = IC._frozen(value)
-    if (
-        isinstance(capture, dict)
-        and type(capture.get('version')) is int
-        and capture['version'] == 2
-    ):
-        from improvement_trial_semantics import validate_capture
 
-        capture = validate_capture(capture)
-        if capture['baseline_context']['coverage'] != 'complete':
-            raise PermissionError('trial_context_incomplete')
-        return capture
-    IC._fields(capture, {'version', 'surface', 'plan_hash', 'sources', 'baseline_context'})
-    if (
-        type(capture['version']) is not int
-        or capture['version'] != 1
-        or not isinstance(capture['surface'], dict)
-        or not capture['surface']
-    ):
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_sync_callable(fn) -> bool:
+    """A plain callable: neither a coroutine function nor an object whose __call__ is one."""
+    if not callable(fn) or inspect.iscoroutinefunction(fn):
+        return False
+    return not inspect.iscoroutinefunction(getattr(fn, '__call__', None))
+
+
+def _check_baseline(baseline) -> None:
+    IC._fields(baseline, {'content', 'hash', 'coverage'})
+    text = baseline['content']
+    if not isinstance(text, str) or not text.strip():
         raise ValueError('invalid_host_context')
-    IC._digest(capture['plan_hash'])
-    context = capture['baseline_context']
-    IC._fields(context, {'content', 'hash', 'coverage'})
-    if (
-        not isinstance(context['content'], str)
-        or not context['content'].strip()
-        or len(context['content'].encode('utf-8')) > MAX_ASSET_BYTES
-        or context['hash'] != hashlib.sha256(context['content'].encode('utf-8')).hexdigest()
-    ):
+    encoded = text.encode('utf-8')
+    if len(encoded) > MAX_ASSET_BYTES or baseline['hash'] != _sha256(encoded):
         raise ValueError('invalid_host_context')
-    if context['coverage'] != 'complete':
+    if baseline['coverage'] != 'complete':
         raise PermissionError('trial_context_incomplete')
-    sources = capture['sources']
-    if not isinstance(sources, list) or not 1 <= len(sources) <= 1000:
+
+
+def _check_sources(sources) -> None:
+    if not (isinstance(sources, list) and 1 <= len(sources) <= 1000):
         raise ValueError('invalid_host_context_sources')
-    refs = set()
+    seen = set()
     for source in sources:
-        IC._fields(source, {'ref', 'root', 'relative', 'required', 'present', 'identity', 'hash'})
+        IC._fields(source, _SOURCE_FIELDS)
         IC._text(source['ref'], 256)
         IC._text(source['root'], 4000)
         IC.output_path(source['relative'])
-        if (
-            source['ref'] in refs
-            or type(source['required']) is not bool
-            or type(source['present']) is not bool
-        ):
+        flags_ok = type(source['required']) is bool and type(source['present']) is bool
+        if source['ref'] in seen or not flags_ok:
             raise ValueError('invalid_host_context_sources')
-        refs.add(source['ref'])
+        seen.add(source['ref'])
         if source['present']:
             IC._digest(source['hash'])
             IC._digest(source['identity'])
-        elif source['required'] or source['hash'] is not None or source['identity'] is not None:
+            continue
+        if source['required'] or source['hash'] is not None or source['identity'] is not None:
             raise ValueError('invalid_host_context_sources')
-    if redact(capture) != capture:
+
+
+def _capture(value):
+    """Freeze and validate what the context doc callback returned."""
+    doc = IC._frozen(value)
+    is_v2 = isinstance(doc, dict) and type(doc.get('version')) is int and doc['version'] == 2
+    if is_v2:
+        from improvement_trial_semantics import validate_capture
+
+        doc = validate_capture(doc)
+        if doc['baseline_context']['coverage'] != 'complete':
+            raise PermissionError('trial_context_incomplete')
+        return doc
+    IC._fields(doc, {'version', 'surface', 'plan_hash', 'sources', 'baseline_context'})
+    version_ok = type(doc['version']) is int and doc['version'] == 1
+    surface = doc['surface']
+    if not version_ok or not isinstance(surface, dict) or not surface:
+        raise ValueError('invalid_host_context')
+    IC._digest(doc['plan_hash'])
+    _check_baseline(doc['baseline_context'])
+    _check_sources(doc['sources'])
+    if redact(doc) != doc:
         raise ValueError('insufficient_source: trial_input_contains_credentials')
-    return capture
+    return doc
+
+
+def _valid_create_request(experiment_id, surface, target_ids, source_refs) -> bool:
+    if not isinstance(experiment_id, str) or not IC._ID.fullmatch(experiment_id):
+        return False
+    if not isinstance(surface, dict) or not surface:
+        return False
+    if not isinstance(target_ids, list) or not 1 <= len(target_ids) <= 100:
+        return False
+    for item in target_ids:
+        if not isinstance(item, str) or not IC._ID.fullmatch(item):
+            return False
+    if len(set(target_ids)) != len(target_ids):
+        return False
+    if not isinstance(source_refs, list) or not 1 <= len(source_refs) <= 1000:
+        return False
+    for ref in source_refs:
+        if not isinstance(ref, str) or not ref.strip() or len(ref) > 256:
+            return False
+    return len(set(source_refs)) == len(source_refs)
+
+
+def _observed_part(bound) -> dict:
+    return {key: bound[key] for key in _OBSERVED_KEYS}
+
+
+def _context_overlaps_targets(sources, targets) -> bool:
+    """Whether a non-discovery context source points at one of the target files.
+
+    A target's body belongs to the variant bundle, never to the shared fixed baseline."""
+    target_paths = {target['canonical_ref'].casefold() for target in targets}
+    for source in sources:
+        path = source.get('relative') or source.get('locator', {}).get('relative', '')
+        if path.casefold() in target_paths and source.get('role') != 'discovery':
+            return True
+    return False
 
 
 class HostContextStore(HostContextRecords):
     def __init__(
         self, assets, *, context_capture, selected_engine, target_observer, fixture_observer
     ):
-        for callback in (context_capture, selected_engine, target_observer, fixture_observer):
-            if (
-                not callable(callback)
-                or inspect.iscoroutinefunction(callback)
-                or inspect.iscoroutinefunction(getattr(callback, '__call__', None))
-            ):
-                raise ValueError('host_trial_dependencies_required')
-        self.assets, self.store, self.blobs = assets, assets.store, assets.blobs
-        self.context_capture, self.selected_engine, self.target_observer = (
-            context_capture,
-            selected_engine,
-            target_observer,
-        )
+        callbacks = (context_capture, selected_engine, target_observer, fixture_observer)
+        if not all(_is_sync_callable(fn) for fn in callbacks):
+            raise ValueError('host_trial_dependencies_required')
+        self.assets = assets
+        self.store = assets.store
+        self.blobs = assets.blobs
+        self.context_capture = context_capture
+        self.selected_engine = selected_engine
+        self.target_observer = target_observer
         self.fixture_observer = fixture_observer
         self._views = None
         revalidate = getattr(context_capture, 'revalidate', None)
-        if revalidate is not None and (
-            not callable(revalidate)
-            or inspect.iscoroutinefunction(revalidate)
-            or inspect.iscoroutinefunction(getattr(revalidate, '__call__', None))
-        ):
+        if revalidate is not None and not _is_sync_callable(revalidate):
             raise ValueError('host_trial_dependencies_required')
 
     def bind_views(self, views):
         from improvement_views import EffectiveViews, _retired
 
-        if (
-            type(views) is not EffectiveViews
-            or views.assets is not self.assets
-            or views.store is not self.store
-            or views.plans.host is not self
-        ):
+        same_store = (
+            type(views) is EffectiveViews
+            and views.assets is self.assets
+            and views.store is self.store
+            and views.plans.host is self
+        )
+        if not same_store:
             raise TypeError('concrete_same_store_views_required')
-        if self._views is not None and self._views is not views and not _retired(self._views):
+        previous = self._views
+        if previous is not None and previous is not views and not _retired(previous):
             raise IM.ConflictError('view_resolver_already_bound')
         self._views = views
 
-    def _targets(self, connection, brain, identifiers):
-        targets = []
-        for identifier in identifiers:
-            row = self.assets._target(connection, brain, identifier)
-            if row['status'] != 'live' or row['ownership'] not in {
-                'user_protected',
-                'user_managed',
-            }:
+    def _targets(self, conn, brain_id, identifiers):
+        """Live, owner-held target rows reduced to TARGET_FIELDS, in the order asked."""
+        picked = []
+        for target_id in identifiers:
+            target = self.assets._target(conn, brain_id, target_id)
+            if target['status'] != 'live' or target['ownership'] not in _OWNED_TARGETS:
                 raise IM.ConflictError('trial_live_target_changed')
-            targets.append({key: row[key] for key in TARGET_FIELDS})
-        return targets
+            picked.append({field: target[field] for field in TARGET_FIELDS})
+        return picked
 
-    def _existing(self, connection, principal, payload):
-        row = connection.execute(
+    def _existing(self, conn, principal, payload):
+        stored = conn.execute(
             'SELECT * FROM improvement_trial_contexts WHERE brain_id=? AND experiment_id=?',
             (_brain(principal), payload['experiment_id']),
         ).fetchone()
-        if row is not None:
-            if row['request_hash'] != IM._hash(payload):
-                raise IM.ConflictError('trial_context_identity_conflict')
-            return self._public(connection, row)
-        return None
+        if stored is None:
+            return None
+        if stored['request_hash'] != IM._hash(payload):
+            raise IM.ConflictError('trial_context_identity_conflict')
+        return self._public(conn, stored)
+
+    def _capture_now(self, principal, surface, targets, frozen_capture, revalidate):
+        """Ask the host for the context again; with a frozen capture, revalidate against it."""
+        if frozen_capture is None or revalidate is None:
+            fresh = self.context_capture(principal, IC._frozen(surface), IC._frozen(targets))
+        else:
+            fresh = revalidate(
+                principal,
+                IC._frozen(surface),
+                IC._frozen(targets),
+                frozen_capture=IC._frozen(frozen_capture),
+            )
+        return _capture(fresh)
+
+    def _observed_targets(self, principal, identifiers, expected):
+        seen = IC._frozen(self.target_observer(principal, identifiers))
+        if not isinstance(seen, list) or len(seen) != len(expected):
+            raise IM.ConflictError('trial_live_target_changed')
+        for target in seen:
+            IC._fields(target, TARGET_FIELDS)
+        seen.sort(key=lambda target: target['id'])
+        if seen != expected:
+            raise IM.ConflictError('trial_live_target_changed')
+        return seen
+
+    def _observed_engine(self):
+        engine = IC._frozen(self.selected_engine())
+        ClaudeTrialAdapter(engine)  # checks the shape only: no process, login or model call
+        if engine['provider'] != 'anthropic-cli' or engine['engine_id'] != 'claude-sdk':
+            raise ValueError('unsupported_trial_configuration')
+        return engine
 
     def _observe(
         self,
@@ -161,105 +245,61 @@ class HostContextStore(HostContextRecords):
         frozen_inventory=None,
         frozen_capture=None,
     ):
+        """Observe targets, engine, context and fixtures as they are right now, and refuse any
+        overlap between the shared context and what the trial is allowed to vary or read."""
         from improvement_trial_sources import validate_inventory
 
         identifiers = [target['id'] for target in expected_targets]
-        targets = IC._frozen(self.target_observer(principal, identifiers))
-        if not isinstance(targets, list) or len(targets) != len(expected_targets):
-            raise IM.ConflictError('trial_live_target_changed')
-        for target in targets:
-            IC._fields(target, TARGET_FIELDS)
-        targets.sort(key=lambda item: item['id'])
-        if targets != expected_targets:
-            raise IM.ConflictError('trial_live_target_changed')
-        engine = IC._frozen(self.selected_engine())
-        ClaudeTrialAdapter(engine)  # Shape only; no subprocess, authentication or inference.
-        if engine['provider'] != 'anthropic-cli' or engine['engine_id'] != 'claude-sdk':
-            raise ValueError('unsupported_trial_configuration')
+        targets = self._observed_targets(principal, identifiers, expected_targets)
+        engine = self._observed_engine()
         revalidate = getattr(self.context_capture, 'revalidate', None)
-        if frozen_capture is not None and revalidate is not None:
-            capture = _capture(
-                revalidate(
-                    principal,
-                    IC._frozen(surface),
-                    IC._frozen(targets),
-                    frozen_capture=IC._frozen(frozen_capture),
-                )
-            )
-        else:
-            capture = _capture(
-                self.context_capture(principal, IC._frozen(surface), IC._frozen(targets))
-            )
+        capture = self._capture_now(principal, surface, targets, frozen_capture, revalidate)
+        pinned = None if frozen_inventory is None else IC._frozen(frozen_inventory)
         inventory = validate_inventory(
-            self.fixture_observer(
-                principal,
-                list(source_refs),
-                frozen_inventory=IC._frozen(frozen_inventory)
-                if frozen_inventory is not None
-                else None,
-            )
+            self.fixture_observer(principal, list(source_refs), frozen_inventory=pinned)
         )
-        if {entry['source_ref'] for entry in inventory} != set(source_refs):
+        if set(source_refs) != {entry['source_ref'] for entry in inventory}:
             raise PermissionError('trial_fixture_scope_unavailable')
-        fixture_hashes = {
-            entry[key] for entry in inventory for key in ('source_hash', 'fixture_hash')
-        }
-        context_hashes = {source['hash'] for source in capture['sources'] if source['present']}
-        # SQL projections use canonical JSON source hashes. Detect exact fixture
-        # text aliases independently of that representation, just as for files.
-        context_hashes.update(
-            hashlib.sha256(source['projection'].encode('utf-8')).hexdigest()
-            for source in capture['sources']
-            if source['present']
-            and source.get('role') == 'protected'
-            and isinstance(source.get('projection'), str)
-        )
-        if context_hashes & fixture_hashes:
+
+        fixture_hashes = set()
+        for entry in inventory:
+            fixture_hashes.add(entry['source_hash'])
+            fixture_hashes.add(entry['fixture_hash'])
+        present = [source for source in capture['sources'] if source['present']]
+        context_hashes = {source['hash'] for source in present}
+        # SQL projections are hashed as canonical JSON, so also hash their exact text: a fixture
+        # that repeats the projection is caught the same way a copied file would be.
+        for source in present:
+            projection = source.get('projection')
+            if source.get('role') == 'protected' and isinstance(projection, str):
+                context_hashes.add(_sha256(projection.encode('utf-8')))
+        if fixture_hashes & context_hashes:
             raise ValueError('trial_case_context_overlap')
         if frozen_inventory is not None and inventory != frozen_inventory:
             raise IM.ConflictError('trial_fixture_permission_changed')
-        # A target body belongs in the variant bundle, never the immutable common baseline.
-        target_refs = {target['canonical_ref'].casefold() for target in targets}
-        if any(
-            (source.get('relative') or source.get('locator', {}).get('relative', '')).casefold()
-            in target_refs
-            and source.get('role') != 'discovery'
-            for source in capture['sources']
-        ):
+        if _context_overlaps_targets(capture['sources'], targets):
             raise ValueError('trial_target_context_overlap')
+        baseline_text = capture['baseline_context']['content']
         for target in targets:
-            raw = self.blobs.read(_brain(principal), target['source_hash']).decode(
-                'utf-8', errors='strict'
-            )
-            if raw and raw in capture['baseline_context']['content']:
+            body = self.blobs.read(_brain(principal), target['source_hash'])
+            body = body.decode('utf-8', errors='strict')
+            if body and body in baseline_text:
                 raise ValueError('trial_target_context_overlap')
+
         if frozen_capture is not None:
-            # Encrypted target reads can outlive an earlier protected-context or
-            # fixture observation. Revalidate actual sources after that slow I/O.
-            if revalidate is not None:
-                final_capture = _capture(
-                    revalidate(
-                        principal,
-                        IC._frozen(surface),
-                        IC._frozen(targets),
-                        frozen_capture=IC._frozen(frozen_capture),
-                    )
-                )
-            else:
-                final_capture = _capture(
-                    self.context_capture(principal, IC._frozen(surface), IC._frozen(targets))
-                )
-            final_inventory = validate_inventory(
+            # Decrypting the targets can take long enough for a protected source or fixture to
+            # change after it was observed, so look at the real sources once more.
+            again = self._capture_now(principal, surface, targets, frozen_capture, revalidate)
+            again_inventory = validate_inventory(
                 self.fixture_observer(
                     principal, list(source_refs), frozen_inventory=IC._frozen(inventory)
                 )
             )
-            if final_capture != capture or final_inventory != inventory:
+            if again != capture or again_inventory != inventory:
                 raise IM.ConflictError('trial_host_authority_changed')
-        if (
-            IC._frozen(self.target_observer(principal, identifiers)) != targets
-            or IC._frozen(self.selected_engine()) != engine
-        ):
+        if IC._frozen(self.target_observer(principal, identifiers)) != targets:
+            raise IM.ConflictError('trial_host_authority_changed')
+        if IC._frozen(self.selected_engine()) != engine:
             raise IM.ConflictError('trial_host_authority_changed')
         return {
             'capture': capture,
@@ -268,24 +308,26 @@ class HostContextStore(HostContextRecords):
             'fixture_inventory': inventory,
         }
 
+    def _settled(self, conn, principal, brain_id, event_key, payload):
+        """The stored answer when this event already ran, or when the experiment already has a
+        context (that answer is then recorded under this event too). None means go on."""
+        earlier = self.assets._replay(conn, brain_id, event_key, 'trial_context_create', payload)
+        if earlier is not None:
+            return earlier
+        stored = self._existing(conn, principal, payload)
+        if stored is not None:
+            self.assets._event(conn, principal, event_key, 'trial_context_create', payload, stored)
+        return stored
+
+    def _enabled_policy(self, conn, brain_id):
+        policy = self.assets._policy(conn, brain_id)
+        if policy['mode'] == 'off':
+            raise PermissionError('improvement_disabled')
+        return policy
+
     def create(self, principal, experiment_id, surface, target_ids, *, source_refs, event_key):
-        brain = _brain(principal)
-        if (
-            not isinstance(experiment_id, str)
-            or not IC._ID.fullmatch(experiment_id)
-            or not isinstance(surface, dict)
-            or not surface
-            or not isinstance(target_ids, list)
-            or not 1 <= len(target_ids) <= 100
-            or any(not isinstance(item, str) or not IC._ID.fullmatch(item) for item in target_ids)
-            or len(set(target_ids)) != len(target_ids)
-            or not isinstance(source_refs, list)
-            or not 1 <= len(source_refs) <= 1000
-            or any(
-                not isinstance(ref, str) or not ref.strip() or len(ref) > 256 for ref in source_refs
-            )
-            or len(set(source_refs)) != len(source_refs)
-        ):
+        brain_id = _brain(principal)
+        if not _valid_create_request(experiment_id, surface, target_ids, source_refs):
             raise ValueError('invalid_host_context_request')
         payload = IC._frozen(
             {
@@ -296,381 +338,338 @@ class HostContextStore(HostContextRecords):
             }
         )
         IM.ensure(self.store)
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(
-                connection, brain, event_key, 'trial_context_create', payload
-            )
-            if replay is not None:
-                return replay
-            existing = self._existing(connection, principal, payload)
-            if existing is not None:
-                self.assets._event(
-                    connection, principal, event_key, 'trial_context_create', payload, existing
-                )
-                return existing
-            policy = self.assets._policy(connection, brain)
-            if policy['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            targets = self._targets(connection, brain, payload['target_ids'])
+        with self.store._Tx(self.store) as conn:
+            settled = self._settled(conn, principal, brain_id, event_key, payload)
+            if settled is not None:
+                return settled
+            policy = self._enabled_policy(conn, brain_id)
+            targets = self._targets(conn, brain_id, payload['target_ids'])
+
+        # Slow observation happens outside any transaction, then is repeated inside the write.
         observed = self._observe(principal, payload['surface'], targets, payload['source_refs'])
         capture = observed['capture']
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(
-                connection, brain, event_key, 'trial_context_create', payload
-            )
-            if replay is not None:
-                return replay
-            existing = self._existing(connection, principal, payload)
-            if existing is not None:
-                self.assets._event(
-                    connection, principal, event_key, 'trial_context_create', payload, existing
-                )
-                return existing
-            current_policy = self.assets._policy(connection, brain)
-            if current_policy['mode'] == 'off':
-                raise PermissionError('improvement_disabled')
-            if (
-                current_policy != policy
-                or self._targets(connection, brain, payload['target_ids']) != targets
-            ):
-                raise IM.ConflictError('trial_host_authority_changed')
-            if (
-                self._observe(
-                    principal,
-                    capture['surface'],
-                    targets,
-                    payload['source_refs'],
-                    observed['fixture_inventory'],
-                    observed['capture'],
-                )
-                != observed
-            ):
-                raise IM.ConflictError('trial_host_authority_changed')
-            scope = {
-                'version': 1,
-                'brain_id': brain,
-                'experiment_id': experiment_id,
-                'surface': capture['surface'],
-                'target_ids': payload['target_ids'],
-                'source_plan_hash': capture['plan_hash'],
-                'source_refs': payload['source_refs'],
-            }
-            grant = {
-                'version': 1,
-                'scope_hash': IM._hash(scope),
-                'sources': capture['sources'],
-                'targets': targets,
-                'engine_config_hash': IM._hash(observed['engine_config']),
-                'baseline_context_hash': IM._hash(capture['baseline_context']),
-                'policy_version': policy['version'],
-                'actor': principal.by,
-                'fixture_inventory': observed['fixture_inventory'],
-            }
-            binding = {**observed, 'scope': scope, 'grant': grant}
-            raw = IM._json(binding).encode('utf-8')
-            if len(raw) > MAX_BINDING_BYTES:
-                raise ValueError('insufficient_source: trial_context_too_large')
-            hashes = [
-                self.blobs.write(brain, raw[offset : offset + MAX_ASSET_BYTES])
-                for offset in range(0, len(raw), MAX_ASSET_BYTES)
-            ]
-            identifier = 'ic_' + secrets.token_hex(12)
-            generations = {item['id']: item['generation'] for item in targets}
-            connection.execute(
-                'INSERT INTO improvement_trial_contexts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (
-                    identifier,
-                    brain,
-                    experiment_id,
-                    IM._hash(payload),
-                    IM._hash(capture['baseline_context']),
-                    hashlib.sha256(raw).hexdigest(),
-                    IM._json(hashes),
-                    IM._hash(scope),
-                    IM._hash(grant),
-                    IM._hash(observed['engine_config']),
-                    policy['version'],
-                    IM._json(generations),
-                    time.time(),
-                ),
-            )
-            connection.execute(
-                "INSERT INTO improvement_trial_context_grants VALUES(?,?,1,'active',NULL)",
-                (identifier, brain),
-            )
-            result = self._public(connection, self._row(connection, brain, experiment_id))
-            self.assets._event(
-                connection, principal, event_key, 'trial_context_create', payload, result
-            )
-            return result
 
-    def _bound(self, connection, principal, request, *, allow_unlinked=False):
-        row, binding, _ = self._bound_with_lineage(
-            connection, principal, request, allow_unlinked=allow_unlinked
+        with self.store._Tx(self.store) as conn:
+            settled = self._settled(conn, principal, brain_id, event_key, payload)
+            if settled is not None:
+                return settled
+            now_policy = self._enabled_policy(conn, brain_id)
+            if (
+                now_policy != policy
+                or self._targets(conn, brain_id, payload['target_ids']) != targets
+            ):
+                raise IM.ConflictError('trial_host_authority_changed')
+            repeat = self._observe(
+                principal,
+                capture['surface'],
+                targets,
+                payload['source_refs'],
+                observed['fixture_inventory'],
+                observed['capture'],
+            )
+            if repeat != observed:
+                raise IM.ConflictError('trial_host_authority_changed')
+            return self._store_context(
+                conn, principal, brain_id, experiment_id, event_key, payload, policy, observed
+            )
+
+    def _store_context(
+        self, conn, principal, brain_id, experiment_id, event_key, payload, policy, observed
+    ):
+        capture = observed['capture']
+        targets = observed['targets']
+        scope = dict(
+            version=1,
+            brain_id=brain_id,
+            experiment_id=experiment_id,
+            surface=capture['surface'],
+            target_ids=payload['target_ids'],
+            source_plan_hash=capture['plan_hash'],
+            source_refs=payload['source_refs'],
         )
-        return row, binding
+        grant = dict(
+            version=1,
+            scope_hash=IM._hash(scope),
+            sources=capture['sources'],
+            targets=targets,
+            engine_config_hash=IM._hash(observed['engine_config']),
+            baseline_context_hash=IM._hash(capture['baseline_context']),
+            policy_version=policy['version'],
+            actor=principal.by,
+            fixture_inventory=observed['fixture_inventory'],
+        )
+        sealed = IM._json(dict(observed, scope=scope, grant=grant)).encode('utf-8')
+        if len(sealed) > MAX_BINDING_BYTES:
+            raise ValueError('insufficient_source: trial_context_too_large')
+        chunk_hashes = []
+        for start in range(0, len(sealed), MAX_ASSET_BYTES):
+            chunk_hashes.append(self.blobs.write(brain_id, sealed[start : start + MAX_ASSET_BYTES]))
+        context_id = 'ic_' + secrets.token_hex(12)
+        generations = {target['id']: target['generation'] for target in targets}
+        row_values = (
+            context_id,
+            brain_id,
+            experiment_id,
+            IM._hash(payload),
+            IM._hash(capture['baseline_context']),
+            _sha256(sealed),
+            IM._json(chunk_hashes),
+            IM._hash(scope),
+            IM._hash(grant),
+            IM._hash(observed['engine_config']),
+            policy['version'],
+            IM._json(generations),
+            time.time(),
+        )
+        conn.execute(
+            'INSERT INTO improvement_trial_contexts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', row_values
+        )
+        conn.execute(
+            "INSERT INTO improvement_trial_context_grants VALUES(?,?,1,'active',NULL)",
+            (context_id, brain_id),
+        )
+        created = self._public(conn, self._row(conn, brain_id, experiment_id))
+        self.assets._event(conn, principal, event_key, 'trial_context_create', payload, created)
+        return created
 
-    def _bound_with_lineage(self, connection, principal, request, *, allow_unlinked=False):
-        brain = _brain(principal)
-        from improvement_experiment_lineage import require_experiment_version
+    def _bound(self, conn, principal, request, *, allow_unlinked=False):
+        ctx_row, bound, _proof = self._bound_with_lineage(
+            conn, principal, request, allow_unlinked=allow_unlinked
+        )
+        return ctx_row, bound
 
-        require_experiment_version(connection, brain, request)
-        proof = None
-        if request.get('version') == 4:
+    def _lineage_proof(self, conn, principal, brain_id, request, need_link):
+        """Lineage proof for the request's protocol version (2, 3 or 4), or None for older ones."""
+        version = request.get('version')
+        if version == 4:
             if self._views is None:
                 raise PermissionError('view_resolver_unavailable')
-            _, proof = self._views.resolve_request(
-                principal, request, connection=connection, require_link=not allow_unlinked
+            _view, proof = self._views.resolve_request(
+                principal, request, connection=conn, require_link=need_link
             )
-        if request.get('version') == 3:
+            return proof
+        if version == 3:
             from improvement_preparation_lineage import load_preparation_lineage
 
-            proof = load_preparation_lineage(
-                connection,
-                brain,
-                request,
-                blobs=self.blobs,
-                current=True,
-                require_link=not allow_unlinked,
+            return load_preparation_lineage(
+                conn, brain_id, request, blobs=self.blobs, current=True, require_link=need_link
             )
-        if request.get('version') == 2:
+        if version == 2:
             if request.get('variant') != 'baseline':
                 raise PermissionError('experiment_candidate_execution_unavailable')
             from improvement_experiment_lineage import load_lineage
 
             proof = load_lineage(
-                connection,
-                brain,
-                request,
-                blobs=self.blobs,
-                current=True,
-                require_link=not allow_unlinked,
+                conn, brain_id, request, blobs=self.blobs, current=True, require_link=need_link
             )
             if proof['comparison']['kind'] != 'tuning':
                 raise PermissionError('experiment_final_execution_unavailable')
-        row = self._row(connection, brain, request['pins']['experiment_id'])
-        if self._grant(connection, row)['status'] != 'active':
+            return proof
+        return None
+
+    def _binding_drifted(self, conn, brain_id, request, ctx_row, bound, policy) -> bool:
+        pins = request['pins']
+        for key in ('scope_hash', 'grant_hash', 'engine_config_hash', 'policy_version'):
+            if pins[key] != ctx_row[key]:
+                return True
+        if request['baseline_context_hash'] != ctx_row['context_hash']:
+            return True
+        if policy['version'] != ctx_row['policy_version']:
+            return True
+        generations = request['target_generations']
+        if generations != json.loads(ctx_row['target_generations_json']):
+            return True
+        if self._targets(conn, brain_id, sorted(generations)) != bound['targets']:
+            return True
+        return request['engine_config'] != bound['engine_config']
+
+    def _bound_with_lineage(self, conn, principal, request, *, allow_unlinked=False):
+        brain_id = _brain(principal)
+        from improvement_experiment_lineage import require_experiment_version
+
+        require_experiment_version(conn, brain_id, request)
+        proof = self._lineage_proof(conn, principal, brain_id, request, not allow_unlinked)
+        ctx_row = self._row(conn, brain_id, request['pins']['experiment_id'])
+        if self._grant(conn, ctx_row)['status'] != 'active':
             raise PermissionError('trial_source_grant_revoked')
-        policy = self.assets._policy(connection, brain)
-        if policy['mode'] == 'off':
-            raise PermissionError('improvement_disabled')
-        binding = self._decode(row)
-        if (
-            any(
-                request['pins'][key] != row[key]
-                for key in ('scope_hash', 'grant_hash', 'engine_config_hash', 'policy_version')
-            )
-            or request['baseline_context_hash'] != row['context_hash']
-            or policy['version'] != row['policy_version']
-            or request['target_generations'] != json.loads(row['target_generations_json'])
-            or self._targets(connection, brain, sorted(request['target_generations']))
-            != binding['targets']
-            or request['engine_config'] != binding['engine_config']
-        ):
+        policy = self._enabled_policy(conn, brain_id)
+        bound = self._decode(ctx_row)
+        if self._binding_drifted(conn, brain_id, request, ctx_row, bound, policy):
             raise IM.ConflictError('trial_host_binding_drift')
         from improvement_trial_sources import authorize_case
 
         authorize_case(
-            connection,
-            brain,
+            conn,
+            brain_id,
             request,
-            binding['fixture_inventory'],
+            bound['fixture_inventory'],
             blobs=self.blobs,
-            baseline_content=binding['capture']['baseline_context']['content'],
+            baseline_content=bound['capture']['baseline_context']['content'],
         )
-        if request.get('version') in (2, 4):
+        version = request.get('version')
+        if version == 2 or version == 4:
             from improvement_experiment_lineage import current_fences
 
-            current_fences(connection, brain, proof)
-        elif request.get('version') == 3:
+            current_fences(conn, brain_id, proof)
+        elif version == 3:
             from improvement_preparation_lineage import current_preparation_fences
 
-            current_preparation_fences(connection, brain, proof)
-        return row, binding, proof
+            current_preparation_fences(conn, brain_id, proof)
+        return ctx_row, bound, proof
 
     def context_loader(self, principal, request):
-        request = IC._frozen(request)
-        with closing(self.store._conn()) as connection:
-            _, binding = self._bound(connection, principal, request)
-            return binding['capture']['baseline_context']
+        frozen = IC._frozen(request)
+        with closing(self.store._conn()) as conn:
+            bound = self._bound(conn, principal, frozen)[1]
+            return bound['capture']['baseline_context']
 
-    def _snapshot_binding(self, connection, principal, experiment_id, source_ref):
-        row = self._row(connection, _brain(principal), experiment_id)
-        if self._grant(connection, row)['status'] != 'active':
+    def _snapshot_binding(self, conn, principal, experiment_id, source_ref):
+        ctx_row = self._row(conn, _brain(principal), experiment_id)
+        if self._grant(conn, ctx_row)['status'] != 'active':
             raise PermissionError('trial_source_grant_revoked')
-        policy = self.assets._policy(connection, row['brain_id'])
-        if policy['mode'] == 'off':
-            raise PermissionError('improvement_disabled')
-        binding = self._decode(row)
-        if policy['version'] != row['policy_version']:
+        policy = self._enabled_policy(conn, ctx_row['brain_id'])
+        bound = self._decode(ctx_row)
+        if policy['version'] != ctx_row['policy_version']:
             raise IM.ConflictError('trial_host_binding_drift')
-        if source_ref not in binding['scope']['source_refs'] or source_ref not in {
-            entry['source_ref'] for entry in binding['fixture_inventory']
+        in_scope = source_ref in bound['scope']['source_refs']
+        if not in_scope or source_ref not in {
+            entry['source_ref'] for entry in bound['fixture_inventory']
         }:
             raise PermissionError('trial_fixture_scope_unavailable')
-        targets = self._targets(
-            connection, row['brain_id'], sorted(json.loads(row['target_generations_json']))
-        )
-        if targets != binding['targets']:
+        pinned_ids = sorted(json.loads(ctx_row['target_generations_json']))
+        if self._targets(conn, ctx_row['brain_id'], pinned_ids) != bound['targets']:
             raise IM.ConflictError('trial_host_binding_drift')
-        return row, binding
+        return ctx_row, bound
 
-    def _snapshot_observe(self, principal, binding):
-        if self._observe(
+    def _reobserve(self, principal, bound, targets):
+        return self._observe(
             principal,
-            binding['capture']['surface'],
-            binding['targets'],
-            binding['scope']['source_refs'],
-            binding['fixture_inventory'],
-            binding['capture'],
-        ) != {
-            key: binding[key]
-            for key in ('capture', 'engine_config', 'targets', 'fixture_inventory')
-        }:
+            bound['capture']['surface'],
+            targets,
+            bound['scope']['source_refs'],
+            bound['fixture_inventory'],
+            bound['capture'],
+        )
+
+    def _snapshot_observe(self, principal, bound):
+        if self._reobserve(principal, bound, bound['targets']) != _observed_part(bound):
             raise IM.ConflictError('trial_host_authority_changed')
 
     def capture_snapshot(self, principal, experiment_id, source_ref, *, event_key):
-        """Capture one host-bound current fixture; no caller-supplied bytes or grants.
+        """Snapshot one fixture the host is bound to, as it is now. The caller supplies neither
+        bytes nor grants.
 
-        Same-event replay returns historical metadata without source I/O, including
-        after revocation. It never refreshes source authority or reactivates a grant.
-        Every new event requires current authority and commits its association in
-        the same transaction as the immutable CaseStore snapshot and inner event.
+        Replaying the same event hands back the stored metadata without touching any source,
+        even after the grant was revoked, and never renews authority or revives a grant. A new
+        event needs authority that is current right now, and its association is committed in
+        one transaction with the immutable CaseStore snapshot and that snapshot's own event.
         """
         from improvement_trial_file_sources import BrainFileFixtures
 
-        brain = _brain(principal)
-        if (
-            not isinstance(experiment_id, str)
-            or not IC._ID.fullmatch(experiment_id)
-            or not isinstance(source_ref, str)
-            or not source_ref.strip()
-            or len(source_ref) > 256
-        ):
+        brain_id = _brain(principal)
+        request_ok = (
+            isinstance(experiment_id, str)
+            and IC._ID.fullmatch(experiment_id)
+            and isinstance(source_ref, str)
+            and source_ref.strip()
+            and len(source_ref) <= 256
+        )
+        if not request_ok:
             raise ValueError('invalid_host_snapshot_request')
         if type(self.fixture_observer) is not BrainFileFixtures:
             raise ValueError('concrete_brain_file_fixtures_required')
         if IM._schema_version(self.store) < 3:
             raise PermissionError('trial_context_unavailable')
         payload = {'experiment_id': experiment_id, 'source_ref': source_ref}
-        with closing(self.store._conn()) as connection:
-            self._row(connection, brain, experiment_id)
-            replay = self.assets._replay(
-                connection, brain, event_key, 'trial_snapshot_capture', payload
+        with closing(self.store._conn()) as conn:
+            self._row(conn, brain_id, experiment_id)
+            earlier = self.assets._replay(
+                conn, brain_id, event_key, 'trial_snapshot_capture', payload
             )
-            if replay is not None:
-                return replay
-            row, binding = self._snapshot_binding(connection, principal, experiment_id, source_ref)
-        self._snapshot_observe(principal, binding)
+            if earlier is not None:
+                return earlier
+            ctx_row, bound = self._snapshot_binding(conn, principal, experiment_id, source_ref)
+        self._snapshot_observe(principal, bound)
         entry = next(
-            entry for entry in binding['fixture_inventory'] if entry['source_ref'] == source_ref
+            item for item in bound['fixture_inventory'] if item['source_ref'] == source_ref
         )
         captured = self.fixture_observer.capture(
             principal, source_ref, expected_entry=IC._frozen(entry)
         )
         IC._fields(captured, {'manifest', 'raw', 'fixture'})
-        expected_manifest = {
-            key: entry[key]
-            for key in (
-                'source_ref',
-                'source_version',
-                'timezone',
-                'data_period',
-                'cutoff',
-                'schema',
-                'redaction',
-                'sufficient_source',
-            )
-        }
-        if (
-            captured['manifest'] != {'version': 1, 'freshness': 'current', **expected_manifest}
-            or not isinstance(captured['raw'], bytes)
-            or not isinstance(captured['fixture'], bytes)
-            or hashlib.sha256(captured['raw']).hexdigest() != entry['source_hash']
-            or hashlib.sha256(captured['fixture']).hexdigest() != entry['fixture_hash']
-        ):
+        wanted_manifest = {'version': 1, 'freshness': 'current'}
+        wanted_manifest.update((key, entry[key]) for key in _SNAPSHOT_MANIFEST_KEYS)
+        raw_bytes, fixture_bytes = captured['raw'], captured['fixture']
+        matches = (
+            captured['manifest'] == wanted_manifest
+            and isinstance(raw_bytes, bytes)
+            and isinstance(fixture_bytes, bytes)
+            and _sha256(raw_bytes) == entry['source_hash']
+            and _sha256(fixture_bytes) == entry['fixture_hash']
+        )
+        if not matches:
             raise IM.ConflictError('trial_fixture_capture_mismatch')
         from improvement_trial_sources import _exclude_baseline_body
 
-        baseline = binding['capture']['baseline_context']['content'].encode('utf-8')
-        for raw in (captured['raw'], captured['fixture']):
-            _exclude_baseline_body(raw, baseline)
-        manifest = {
-            **captured['manifest'],
-            'grant_hash': row['grant_hash'],
-            'captured_at': datetime.now(timezone.utc).isoformat(),
-        }
+        baseline_bytes = bound['capture']['baseline_context']['content'].encode('utf-8')
+        _exclude_baseline_body(raw_bytes, baseline_bytes)
+        _exclude_baseline_body(fixture_bytes, baseline_bytes)
+        manifest = dict(captured['manifest'])
+        manifest['grant_hash'] = ctx_row['grant_hash']
+        manifest['captured_at'] = datetime.now(timezone.utc).isoformat()
         inner_key = 'host-snapshot-' + IM._hash([experiment_id, source_ref, event_key])
-        with self.store._Tx(self.store) as connection:
-            replay = self.assets._replay(
-                connection, brain, event_key, 'trial_snapshot_capture', payload
+        with self.store._Tx(self.store) as conn:
+            earlier = self.assets._replay(
+                conn, brain_id, event_key, 'trial_snapshot_capture', payload
             )
-            if replay is not None:
-                return replay
-            current, current_binding = self._snapshot_binding(
-                connection, principal, experiment_id, source_ref
+            if earlier is not None:
+                return earlier
+            latest_row, latest_binding = self._snapshot_binding(
+                conn, principal, experiment_id, source_ref
             )
-            if current['id'] != row['id'] or current_binding != binding:
+            if latest_row['id'] != ctx_row['id'] or latest_binding != bound:
                 raise IM.ConflictError('trial_host_binding_drift')
-            result = IC.CaseStore(self.assets)._put_snapshot_in(
-                connection,
-                principal,
-                manifest,
-                captured['raw'],
-                captured['fixture'],
-                event_key=inner_key,
+            stored = IC.CaseStore(self.assets)._put_snapshot_in(
+                conn, principal, manifest, raw_bytes, fixture_bytes, event_key=inner_key
             )
-            # Check after blob publication too: a source edit during encryption
-            # cannot publish an authorized association for the now-stale fixture.
-            self._snapshot_observe(principal, binding)
-            self._snapshot_binding(connection, principal, experiment_id, source_ref)
-            result = {
-                **result,
-                'context_id': row['id'],
-                'experiment_id': experiment_id,
-                'source_ref': source_ref,
-            }
+            # Check again after the blobs are published: if a source changed while it was being
+            # encrypted, no authorized association may be written for the stale fixture.
+            self._snapshot_observe(principal, bound)
+            self._snapshot_binding(conn, principal, experiment_id, source_ref)
+            outcome = dict(stored)
+            outcome.update(
+                context_id=ctx_row['id'], experiment_id=experiment_id, source_ref=source_ref
+            )
             self.assets._event(
-                connection, principal, event_key, 'trial_snapshot_capture', payload, result
+                conn, principal, event_key, 'trial_snapshot_capture', payload, outcome
             )
-            return result
+            return outcome
 
     def live_guard(self, principal, request):
-        request = IC._frozen(request)
-        with closing(self.store._conn()) as connection:
-            row, binding = self._bound(connection, principal, request)
-            targets = self._targets(
-                connection, row['brain_id'], sorted(request['target_generations'])
-            )
-        if targets != binding['targets'] or self._observe(
-            principal,
-            binding['capture']['surface'],
-            targets,
-            binding['scope']['source_refs'],
-            binding['fixture_inventory'],
-            binding['capture'],
-        ) != {
-            key: binding[key]
-            for key in ('capture', 'engine_config', 'targets', 'fixture_inventory')
-        }:
+        frozen = IC._frozen(request)
+        with closing(self.store._conn()) as conn:
+            ctx_row, bound = self._bound(conn, principal, frozen)
+            targets = self._targets(conn, ctx_row['brain_id'], sorted(frozen['target_generations']))
+        if targets != bound['targets']:
             raise IM.ConflictError('trial_host_authority_changed')
-        # Recheck revocation/policy after potentially slow source/config I/O.
-        with closing(self.store._conn()) as connection:
-            _, final_binding, proof = self._bound_with_lineage(connection, principal, request)
+        if self._reobserve(principal, bound, targets) != _observed_part(bound):
+            raise IM.ConflictError('trial_host_authority_changed')
+        # Source or config reads may have been slow: check revocation and policy once more.
+        with closing(self.store._conn()) as conn:
+            _row, final_binding, proof = self._bound_with_lineage(conn, principal, frozen)
         if proof is not None:
-            # The final bound pass decrypts fixtures/context. Observe real sources
-            # afterward, then refresh SQL fences without another slow blob read.
+            # That bound pass decrypted fixtures and context. Look at the real sources after it,
+            # then refresh the SQL fences without reading a blob again.
             self._snapshot_observe(principal, final_binding)
-            if request.get('version') == 3:
+            if frozen.get('version') == 3:
                 from improvement_preparation_lineage import (
-                    current_preparation_fences as current_fences,
+                    current_preparation_fences as refresh_fences,
                 )
             else:
-                from improvement_experiment_lineage import current_fences
-            with closing(self.store._conn()) as connection:
-                current_fences(connection, _brain(principal), proof)
-        return {
-            **{key: row[key] for key in ('scope_hash', 'grant_hash', 'engine_config_hash')},
-            'baseline_context_hash': row['context_hash'],
-            'target_generations': request['target_generations'],
-        }
+                from improvement_experiment_lineage import current_fences as refresh_fences
+            with closing(self.store._conn()) as conn:
+                refresh_fences(conn, _brain(principal), proof)
+        guard = {key: ctx_row[key] for key in ('scope_hash', 'grant_hash', 'engine_config_hash')}
+        guard['baseline_context_hash'] = ctx_row['context_hash']
+        guard['target_generations'] = frozen['target_generations']
+        return guard

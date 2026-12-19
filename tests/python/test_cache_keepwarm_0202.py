@@ -110,9 +110,9 @@ src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 # billed to an API key is still never kept warm.
 check(
     'only subscription chats are noted',
-    'if claude_auth.on_plan():\n                                        cli.session_id = _cli_sid'
+    'if claude_auth.on_plan():\n                cli.session_id = run.thread_id'
     in src
-    and '_KEEPWARM.note_turn(conv_sid, cli' in src,
+    and '_KEEPWARM.note_turn(t.sid, cli' in src,
 )
 eng = (ROOT / 'server' / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check(

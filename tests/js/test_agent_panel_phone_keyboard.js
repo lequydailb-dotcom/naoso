@@ -62,19 +62,20 @@ check(
 );
 
 // ---- the flag ----
+// The composer and message-list wiring, up to the call section that follows it.
 const wire = AG.slice(
-  AG.indexOf('  function wire(box, c) {'),
-  AG.indexOf('    // Once the phone keyboard is up'),
+  AG.indexOf('\tfunction wireComposer(box, c, area) {'),
+  AG.indexOf('// ---------------------------------------------------------------- calling the agent'),
 );
 check(
   "the box's focus sets .is-typing on the pane",
-  /ta\.addEventListener\("focus", function \(\) \{ clearTimeout\(box\._typingOff\); box\.classList\.add\("is-typing"\); \}\);/.test(
+  /area\.addEventListener\('focus', function \(\) \{\s*clearTimeout\(box\._typingOff\);\s*box\.classList\.add\('is-typing'\);\s*\}\);/.test(
     wire,
   ),
 );
 check(
   'the flag leaves a moment after the focus, so Send does not move under the finger',
-  /ta\.addEventListener\("blur"[\s\S]{0,160}setTimeout\(function \(\) \{ box\.classList\.remove\("is-typing"\); \}, 300\)/.test(
+  /area\.addEventListener\('blur'[\s\S]{0,160}setTimeout\(function \(\) \{\s*box\.classList\.remove\('is-typing'\);\s*\}, 300\)/.test(
     wire,
   ),
 );
@@ -82,13 +83,14 @@ check(
 // ---- the list follows the newest message ----
 check(
   'the list remembers whether it was read to the end',
-  /msgs\._atEnd = msgs\.scrollHeight - msgs\.scrollTop - msgs\.clientHeight < 80;/.test(wire),
+  /list\._atEnd = list\.scrollHeight - list\.scrollTop - list\.clientHeight < 80;/.test(wire),
 );
 check(
   'when the list gets shorter it stays at the end, unless a reply card is being edited',
-  /new ResizeObserver\(function \(\) \{[\s\S]{0,200}if \(!msgs\._atEnd \|\| \(a && a\.classList && a\.classList\.contains\("ag-edit"\) && msgs\.contains\(a\)\)\) return;\s*msgs\.scrollTop = msgs\.scrollHeight;/.test(
+  /new ResizeObserver\(function \(\) \{[\s\S]{0,200}if \(!list\._atEnd \|\| \(isCardEditor\(active\) && list\.contains\(active\)\)\) return;\s*list\.scrollTop = list\.scrollHeight;/.test(
     wire,
-  ),
+  ) &&
+    /return !!\(node && node\.classList && node\.classList\.contains\('ag-edit'\)\);/.test(AG),
 );
 
 if (fails) {

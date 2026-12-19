@@ -61,20 +61,23 @@ check(
 );
 check(
   "reads the chat's pins from the server",
-  CP.indexOf('"/sessions/" + encodeURIComponent(sid) + "/pins"') !== -1,
+  CP.indexOf("'/sessions/' + encodeURIComponent(sid) + '/pins'") !== -1,
 );
 check(
   'only a chat with a pin gets the bar (the empty-chat hint stays)',
-  /if \(!S\.pins\.length\) \{ if \(b\) b\.remove\(\);/.test(CP),
+  /if \(!state\.pins\.length\) \{\s*if \(bar\) bar\.remove\(\);/.test(CP),
 );
-check('the bar is the first child of #chatArea', /a\.insertBefore\(b, a\.firstChild\)/.test(CP));
+check(
+  'the bar is the first child of #chatArea',
+  /area\.insertBefore\(bar, area\.firstChild\)/.test(CP),
+);
 check(
   'another chat or a redraw is noticed',
-  /new MutationObserver\(onMutate\)\.observe\(a, \{ childList: true \}\)/.test(CP),
+  /new MutationObserver\(onMutate\)\.observe\(area, \{ childList: true \}\)/.test(CP),
 );
 check(
   'a saved pin reads the list again',
-  CP.indexOf('addEventListener("nt-pins-saved"') !== -1 &&
+  CP.indexOf("addEventListener('nt-pins-saved'") !== -1 &&
     APP.indexOf("chatArea.dispatchEvent(new CustomEvent('nt-pins-saved'))") !== -1,
 );
 check(
@@ -83,15 +86,15 @@ check(
 );
 check(
   'unpinning from the bar clears the pin under the answer',
-  /H\.mark\(mid, false\)/.test(CP) && /mark\(msgId, enabled\) \{/.test(APP),
+  /host\.mark\(mid, false\)/.test(CP) && /mark\(msgId, enabled\) \{/.test(APP),
 );
 check(
   'a pin not loaded yet pages back through older messages',
-  /H\.loadOlder\(\)/.test(CP) && /loadOlder: \(\) => loadEarlierMsgs\(\)/.test(APP),
+  /host\.loadOlder\(\)/.test(CP) && /loadOlder: \(\) => loadEarlierMsgs\(\)/.test(APP),
 );
 check(
   'a tap lights the answer up',
-  CP.indexOf('el.classList.add("pin-flash")') !== -1 &&
+  CP.indexOf("node.classList.add('pin-flash')") !== -1 &&
     /\.msg\.pin-flash \.bubble \{ animation: pb-flash/.test(CSS),
 );
 check(

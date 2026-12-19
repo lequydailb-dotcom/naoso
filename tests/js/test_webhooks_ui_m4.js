@@ -82,11 +82,10 @@ for (const lang of ['vi', 'en']) {
 const js = fs.readFileSync(path.join(__dirname, '../../dashboard/webhooks.js'), 'utf8');
 check(
   'Approve/Reject call the approve route with the decision',
-  js.includes(
-    'api("/webhooks/events/approve", { id: x.dataset.ev, action: x.dataset.act, decision: x.dataset.d })',
-  ),
+  js.includes('var body = { id: data.ev, action: data.act, decision: data.d };') &&
+    js.includes("api('/webhooks/events/approve', body)"),
 );
-check('Save sends the signature check too', js.includes('verify: rv.rules'));
+check('Save sends the signature check too', js.includes('verify: verify.rules'));
 
 if (fails) {
   console.log(`\n${fails} FAILED`);

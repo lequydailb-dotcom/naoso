@@ -21,19 +21,23 @@ const check = (ten, ok, them) => {
 
 check(
   'nạp /usage/theo-gio cùng lúc với các nguồn khác',
-  /fetch\("\/usage\/theo-gio"\)/.test(U) && /state\.gio = res\[6\]/.test(U),
+  /fetch\('\/usage\/theo-gio'\)/.test(U) &&
+    /keepWarm, hourly\]\) =>/.test(U) &&
+    /view\.hourly = hourly \|\| null/.test(U),
 );
 check(
   'phần 24 giờ đứng ngay sau ba ô hành động',
-  /heroHtml\(\) \+ act \+ gioHtml\(\) \+ cards/.test(U),
+  /summaryHtml\(\),\s*actions,\s*last24hHtml\(\),\s*statCardsHtml\(/.test(U),
 );
 check(
   'không có dữ liệu thì không vẽ khung rỗng',
-  /if \(!g \|\| !g\.gio_24 \|\| !g\.gio_24\.length\) return "";/.test(U),
+  /if \(!data \|\| !data\.gio_24 \|\| !data\.gio_24\.length\) return '';/.test(U),
 );
 check(
   'ba khối: cửa sổ 5 giờ, token từng giờ, giờ cao điểm',
-  /cuaSoHtml\(g\)/.test(U) && /gio24Html\(g, tong24\)/.test(U) && /nhietHtml\(g\.nhiet_7/.test(U),
+  /windowChartHtml\(data\)/.test(U) &&
+    /hourlyBarsHtml\(data, dayTotal\)/.test(U) &&
+    /heatmapHtml\(data\.nhiet_7/.test(U),
 );
 check(
   'vạch mốc nói rõ là trần tự khai hay mức cao nhất',
@@ -41,14 +45,16 @@ check(
 );
 check(
   'đường đổi màu theo độ gần trần',
-  /tl >= 0\.9 \? "bad" : tl >= 0\.7 \? "warn" : "ok"/.test(U),
+  /const levelClass = \(ratio\) => \(ratio >= 0\.9 \? 'bad' : ratio >= 0\.7 \? 'warn' : 'ok'\);/.test(
+    U,
+  ) && /const tone = mark \? levelClass\(ratio\) : '';/.test(U),
 );
 check(
   'biểu đồ ngày giãn hết bề ngang, nhãn đọc được',
   /\.tk-col\{flex:1 1 0/.test(U) && /\.tk-x\{flex:1 1 0[^}]*font-size:11px/.test(U),
 );
 
-const dung = [...U.matchAll(/t\("(usage\.gio\.[a-z0-9_]+)"/g)].map((m) => m[1]);
+const dung = [...U.matchAll(/'(usage\.gio\.[a-z0-9_]+)'/g)].map((m) => m[1]);
 const thieu = [...new Set(dung)].filter((k) => !(k in VI) || !(k in EN));
 check(
   'mọi khoá usage.gio.* có ở vi và en',

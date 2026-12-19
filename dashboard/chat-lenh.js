@@ -1,724 +1,990 @@
-// chat-lenh.js - lệnh "/" HỆ THỐNG của khung chat web: /help /status /model /brain /retry /usage
-// /tasks /compact /plan /memory /export /goal.
+// chat-lenh.js - runs the SYSTEM "/" commands of the web chat: /help /status /model /brain /retry
+// /usage /tasks /compact /plan /memory /export /goal.
 //
-// Vì sao tách khỏi chat-slash.js: file đó lo NHẬN DIỆN lệnh (parse, menu, route) và phải test được
-// bằng node mà không cần trình duyệt. File này lo CHẠY lệnh - gọi máy chủ, đổi model, tải file - nên
-// dính vào DOM và fetch. Phần định dạng và phần quyết định của /goal vẫn là hàm thuần, xuất ra
-// module.exports để test (tests/js/test_chat_lenh.js), giống chat-ask.js và chat-slash.js.
+// chat-slash.js only RECOGNISES commands (parsing, menu, routing) and must stay testable in plain
+// node. This file EXECUTES them, which means talking to the server, switching models and
+// downloading files, so it needs the DOM and fetch. The formatting helpers and the /goal decision
+// are still pure functions exported through module.exports for tests/js/test_chat_lenh.js.
 //
-// Nguyên tắc: máy chủ Naota tự xử lý, KHÔNG mượn lệnh có sẵn của Claude Code. Sáu engine API,
-// Codex, Grok, Antigravity đều không có /compact hay /plan của Claude Code, nên nếu dựa vào đó thì
-// năng lực đổi theo bộ não - trái với nguyên tắc "năng lực của Naota không đổi theo model".
+// The Naota server does the work itself instead of borrowing Claude Code's built-in commands: the
+// API engines, Codex, Grok and Antigravity have no /compact or /plan of their own, and Naota's
+// abilities must not depend on which brain is selected.
 //
-// Trả lời của lệnh hiện thành một bong bóng CỤC BỘ (appendLenhReply trong app.js): không gửi cho
-// model, không lưu vào hội thoại. Ngoại lệ là /plan, /goal và /retry - ba lệnh này gửi một tin thật.
+// A command's answer is drawn as a LOCAL bubble (appendLenhReply in app.js): it is neither sent to
+// the model nor saved in the conversation. /plan, /goal and /retry are the exceptions, they send
+// a real message.
 (function () {
-  "use strict";
+	'use strict';
 
-  // Trần số vòng của /goal. Model đề xuất "chưa xong", MÃ quyết định có chạy tiếp không - nếu không
-  // có trần thì một mục tiêu không bao giờ đạt được là một vòng lặp đốt token vô hạn.
-  var GOAL_TOI_DA = 5;   // five rounds, then stop and say why (owner request)
-  // 2026-11-16: an owner message typed during a goal buys the goal one more round, never past this hard cap.
-  var GOAL_TRAN = 10;
-  var GOAL_THEM_TOI_DA = 5;   // owner additions a goal keeps (oldest drop first), same as the server block
-  var GOAL_RE = /<!--\s*NAOTA_GOAL:\s*([\s\S]*?)\s*-->/g;
-  // Hidden line the server puts inside the /goal block of an automatic round (lenh_he_thong.GOAL_ROUND_TAG).
-  var ROUND_RE = /<!--\s*NAOTA_GOAL_ROUND:\s*(\{[\s\S]*?\})\s*-->/;
+	// Round limits for /goal. The model only SUGGESTS "not finished yet"; this code decides whether
+	// another round runs, and without a ceiling an unreachable goal would burn tokens forever.
+	var GOAL_TOI_DA = 5; // five rounds, then stop and say why (owner request)
+	// Since 2026-11-16 each owner message typed during a goal buys one more round, never past this.
+	var GOAL_HARD_CEILING = 10;
+	// Owner additions a goal keeps (oldest dropped first), matching the server block.
+	var GOAL_ADDITIONS_KEPT = 5;
+	var GOAL_MARKER_RE = /<!--\s*NAOTA_GOAL:\s*([\s\S]*?)\s*-->/g;
+	// Hidden line the server writes into the block of an automatic round (lenh_he_thong.GOAL_ROUND_TAG).
+	var ROUND_TAG_RE = /<!--\s*NAOTA_GOAL_ROUND:\s*(\{[\s\S]*?\})\s*-->/;
+	var CONTROL_BLOCK_RE = /<!--\s*NAOTA_[A-Z_]+:[\s\S]*?-->/g;
+	var COMBINING_MARKS_RE = /[\u0300-\u036f]/g;
+	var STOP_WORDS = ['clear', 'off', 'stop', 'tat', 'xoa', 'huy'];
+	var HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  // Chữ hiện ra lấy từ từ điển. Trong trình duyệt là window.t; dưới node (test) không có window
-  // nên đọc thẳng vi.json. Tên hàm là tw chứ không phải t vì test_i18n quét mặt chữ các lời gọi tw để
-  // kiểm khoá có thật trong vi.json.
-  function tw(khoa, bien) {
-    if (typeof window !== "undefined" && window.t) return window.t(khoa, bien);
-    try {
-      var v = require("./i18n/vi.json")[khoa];
-      if (v == null) return khoa;
-      return String(v).replace(/\{(\w+)\}/g, function (m, ten) {
-        return (bien && bien[ten] != null) ? String(bien[ten]) : m;
-      });
-    } catch (e) { return khoa; }
-  }
+	// Text comes from the dictionary: window.t in the browser, vi.json read directly under node
+	// (tests have no window). The helper is called `tw`, not `t`, because test_i18n scans the
+	// literal tw(...) calls to make sure every key exists in vi.json.
+	function tw(key, vars) {
+		if (typeof window !== 'undefined' && window.t) return window.t(key, vars);
+		try {
+			var template = require('./i18n/vi.json')[key];
+			if (template == null) return key;
+			return String(template).replace(/\{(\w+)\}/g, function (whole, name) {
+				return vars && vars[name] != null ? String(vars[name]) : whole;
+			});
+		} catch (e) {
+			return key;
+		}
+	}
 
-  // ===================== HÀM THUẦN (test bằng node) =====================
+	// ===================== PURE HELPERS (tested in node) =====================
 
-  // Bóc dòng ẩn NAOTA_GOAL khỏi câu trả lời. Dòng CUỐI thắng; dòng hỏng (JSON sai, thiếu `done`
-  // kiểu boolean) coi như không có - bên gọi khi đó DỪNG chứ không đoán "chưa xong".
-  function tachMucTieu(text) {
-    var s = String(text == null ? "" : text);
-    if (s.indexOf("NAOTA_GOAL") < 0) return { clean: s, goal: null };
-    var goal = null;
-    var clean = s.replace(GOAL_RE, function (_m, j) {
-      goal = null;
-      try {
-        var o = JSON.parse(j);
-        if (o && typeof o.done === "boolean") {
-          goal = { done: o.done, left: String(o.left || "").trim().slice(0, 300) };
-          // "blocked": the model says it cannot go on (missing permission, tool, connection or data).
-          var bl = String(o.blocked || "").trim().slice(0, 300);
-          if (bl && !o.done) goal.blocked = bl;
-        }
-      } catch (e) { /* khối hỏng: bỏ */ }
-      return "";
-    }).replace(/\n{3,}/g, "\n\n").trim();
-    return { clean: clean, goal: goal };
-  }
+	function asText(value) {
+		return String(value == null ? '' : value);
+	}
 
-  // Round info {v, n, left} from the raw text of an automatic /goal round (the saved user message, block
-  // included). Null for anything else, including round 1 (that one is the owner's own /goal message).
-  function docVong(text) {
-    var m = ROUND_RE.exec(String(text == null ? "" : text));
-    if (!m) return null;
-    try {
-      var o = JSON.parse(m[1]);
-      var v = +o.v, n = +o.n;
-      if (!(v >= 2) || !(n >= v)) return null;
-      return { v: v, n: n, left: String(o.left || "").trim().slice(0, 300) };
-    } catch (e) { return null; }
-  }
+	function clip300(value) {
+		return String(value || '')
+			.trim()
+			.slice(0, 300);
+	}
 
-  function escHtml(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+	// Pull the hidden NAOTA_GOAL line out of an answer. The LAST line wins; a broken one (bad JSON,
+	// `done` not a boolean) counts as absent, and the caller then STOPS rather than guess "not done".
+	function tachMucTieu(text) {
+		var raw = asText(text);
+		if (raw.indexOf('NAOTA_GOAL') === -1) return { clean: raw, goal: null };
+		var verdict = null;
+		var stripped = raw.replace(GOAL_MARKER_RE, function (_whole, json) {
+			verdict = null;
+			try {
+				var parsed = JSON.parse(json);
+				if (parsed && typeof parsed.done === 'boolean') {
+					verdict = { done: parsed.done, left: clip300(parsed.left) };
+					// "blocked": the model cannot go on (missing permission, tool, connection or data).
+					var blocker = clip300(parsed.blocked);
+					if (blocker && !parsed.done) verdict.blocked = blocker;
+				}
+			} catch (e) {
+				/* malformed block: ignored */
+			}
+			return '';
+		});
+		return { clean: stripped.replace(/\n{3,}/g, '\n\n').trim(), goal: verdict };
+	}
 
-  // HTML of the collapsible "Naota nudged itself to continue" line. `active`: the goal is still running, so the
-  // Stop goal button can be pressed; otherwise the button shows disabled.
-  function vongHtml(r, active) {
-    if (!r) return "";
-    var left = r.left ? '<div class="goal-round-left">' + escHtml(tw("lenh.goal_round_left", { left: r.left })) + "</div>"
-                      : '<div class="goal-round-left">' + escHtml(tw("lenh.goal_round_noleft_detail")) + "</div>";
-    return '<details class="goal-round"><summary>' + escHtml(tw("lenh.goal_round_line", { v: r.v, n: r.n })) +
-      "</summary>" + left + "</details>" +
-      '<button type="button" class="goal-round-stop"' + (active ? "" : " disabled") + ">" +
-      escHtml(tw("lenh.goal_stop_btn")) + "</button>";
-  }
+	// Round info {v, n, left} of an automatic /goal round, read from its raw saved user message.
+	// Null for anything else, round 1 included (that is the owner's own /goal message).
+	function docVong(text) {
+		var found = ROUND_TAG_RE.exec(asText(text));
+		if (!found) return null;
+		try {
+			var info = JSON.parse(found[1]);
+			var round = +info.v;
+			var limit = +info.n;
+			if (round >= 2 && limit >= round) return { v: round, n: limit, left: clip300(info.left) };
+			return null;
+		} catch (e) {
+			return null;
+		}
+	}
 
-  function chuanSo(s) { return String(s || "").toLowerCase().replace(/\s+/g, " ").trim(); }
+	function escHtml(value) {
+		return asText(value).replace(/[&<>"']/g, function (ch) {
+			return HTML_ENTITIES[ch];
+		});
+	}
 
-  // Sau MỘT vòng của /goal: chạy tiếp hay dừng, và dừng vì sao. `st` = {vong, toiDa, left},
-  // `ket` = {loi, hoiLai, marker}. Thứ tự các cổng là thứ tự an toàn: lỗi và câu hỏi ngược đứng
-  // trước mọi thứ vì lúc đó người dùng đang cần lên tiếng, không phải Naota cần chạy thêm.
-  function quyetDinhVongTiep(st, ket) {
-    ket = ket || {};
-    if (ket.loi) return { act: "dung", ly: "loi" };
-    if (ket.hoiLai) return { act: "dung", ly: "hoi_lai" };
-    var m = ket.marker;
-    if (!m) return { act: "dung", ly: "khong_bao" };
-    // st.moi: the owner added to the goal during this round and the round never read it (2026-11-16). Its "done"
-    // and its "same as last round" were judged without that addition, so one more round runs with it.
-    if (m.done && !st.moi) return { act: "dung", ly: "dat" };
-    // Blocked: only the owner can unblock it, so another round would just repeat the same failure.
-    if (m.blocked) return { act: "dung", ly: "khong_lam_duoc", why: m.blocked };
-    if (st.vong >= st.toiDa) return { act: "dung", ly: "het_vong" };
-    // Hai vòng liền báo Y HỆT phần còn thiếu = không tiến triển: chạy thêm chỉ tốn token.
-    if (!st.moi && st.left && m.left && chuanSo(st.left) === chuanSo(m.left)) {
-      return { act: "dung", ly: "khong_tien_trien", left: m.left };
-    }
-    return { act: "tiep", left: m.left || "" };
-  }
+	// The collapsible "Naota nudged itself to continue" line. `active`: the goal is still running,
+	// so its Stop goal button works; otherwise the button is drawn disabled.
+	function vongHtml(round, active) {
+		if (!round) return '';
+		var detail = round.left
+			? tw('lenh.goal_round_left', { left: round.left })
+			: tw('lenh.goal_round_noleft_detail');
+		var summary = tw('lenh.goal_round_line', { v: round.v, n: round.n });
+		return (
+			'<details class="goal-round"><summary>' +
+			escHtml(summary) +
+			'</summary><div class="goal-round-left">' +
+			escHtml(detail) +
+			'</div></details><button type="button" class="goal-round-stop"' +
+			(active ? '' : ' disabled') +
+			'>' +
+			escHtml(tw('lenh.goal_stop_btn')) +
+			'</button>'
+		);
+	}
 
-  function gonSo(n) {
-    n = +n || 0;
-    if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M";
-    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "k";
-    return String(Math.round(n));
-  }
-  function tien(x) { return "$" + (+x || 0).toFixed(2); }
-  function cat(s, n) { s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+	function normalized(value) {
+		return String(value || '')
+			.toLowerCase()
+			.replace(/\s+/g, ' ')
+			.trim();
+	}
 
-  function dinhDangTrangThai(d) {
-    d = d || {};
-    var model = d.model || tw("lenh.st_default_model");
-    var muc = d.pinned ? tw("lenh.st_pin") : tw("lenh.st_follow");
-    var dong = [tw("lenh.st_title")];
-    dong.push("- " + tw("lenh.st_engine", { nha: d.provider_label || d.provider || "?", model: model, muc: muc }));
-    dong.push("- " + tw("lenh.st_brain", { ten: d.brain || "" }));
-    if (d.msg_count) {
-      var c = tw("lenh.st_chat", { n: d.msg_count });
-      if (d.compact_count) c += ", " + tw("lenh.st_compacted", { n: d.compact_count });
-      dong.push("- " + c);
-    } else {
-      dong.push("- " + tw("lenh.st_chat_none"));
-    }
-    if (d.last_input_tokens) dong.push("- " + tw("lenh.st_ctx", { tok: gonSo(d.last_input_tokens) }));
-    dong.push("- " + (d.running ? tw("lenh.st_busy_yes") : tw("lenh.st_busy_no")));
-    if (d.version) dong.push("- " + tw("lenh.st_version", { v: d.version }));
-    return dong.join("\n");
-  }
+	function stop(reason, extra) {
+		var verdict = { act: 'dung', ly: reason };
+		if (extra) Object.keys(extra).forEach((k) => (verdict[k] = extra[k]));
+		return verdict;
+	}
 
-  function dongDung(nhan, tot) {
-    tot = tot || {};
-    if (!tot.turns) return "- " + tw("lenh.us_none", { nhan: nhan });
-    var chi = (+tot.cost || 0) > 0 ? tw("lenh.us_cost", { tien: tien(tot.cost) }) : "";
-    return "- " + tw("lenh.us_line", {
-      nhan: nhan, luot: tot.turns, vao: gonSo(tot.in), ra: gonSo(tot.out), chi: chi,
-    });
-  }
+	// After ONE /goal round: continue or stop, and why. `st` = {vong, toiDa, left, moi},
+	// `ket` = {loi, hoiLai, marker}. The gates run in safety order: an error or a question back
+	// comes first, because then the owner needs to speak, not Naota to run again.
+	function quyetDinhVongTiep(st, ket) {
+		var outcome = ket || {};
+		if (outcome.loi) return stop('loi');
+		if (outcome.hoiLai) return stop('hoi_lai');
+		var marker = outcome.marker;
+		if (!marker) return stop('khong_bao');
+		// st.moi: the owner added to the goal during this round and the round never read it
+		// (2026-11-16). Its "done" was judged without that addition, so one more round runs.
+		if (marker.done && !st.moi) return stop('dat');
+		// Only the owner can lift a block; another round would just fail the same way.
+		if (marker.blocked) return stop('khong_lam_duoc', { why: marker.blocked });
+		if (st.vong >= st.toiDa) return stop('het_vong');
+		// The same "still missing" two rounds running means no progress, only spent tokens.
+		var sameGap = st.left && marker.left && normalized(st.left) === normalized(marker.left);
+		if (!st.moi && sameGap) return stop('khong_tien_trien', { left: marker.left });
+		return { act: 'tiep', left: marker.left || '' };
+	}
 
-  function dinhDangMucDung(d) {
-    d = d || {};
-    var hn = d.today || {}, tc = d.all_time || {};
-    var dong = [tw("lenh.us_title"), dongDung(tw("lenh.us_today"), hn.total)];
-    (hn.items || []).slice(0, 5).forEach(function (it) {
-      dong.push("  - " + (it.provider || "?") + " " + (it.model || "") + ": "
-        + tw("lenh.us_item", { luot: it.turns || 0, tok: gonSo((it.in || 0) + (it.out || 0)) }));
-    });
-    dong.push(dongDung(tw("lenh.us_all"), tc.total));
-    if (d.openrouter && d.openrouter.remaining != null) {
-      dong.push("- " + tw("lenh.us_or", { tien: tien(d.openrouter.remaining) }));
-    }
-    dong.push("", tw("lenh.us_foot"));
-    return dong.join("\n");
-  }
+	function gonSo(n) {
+		var value = +n || 0;
+		var units = [
+			[1e6, 1e7, 'M'],
+			[1e3, 1e4, 'k'],
+		];
+		for (var i = 0; i < units.length; i++) {
+			var u = units[i];
+			if (value >= u[0]) return (value / u[0]).toFixed(value >= u[1] ? 0 : 1) + u[2];
+		}
+		return String(Math.round(value));
+	}
 
-  function dinhDangViec(d, moi) {
-    d = d || {};
-    moi = moi || 5;
-    var cot = d.columns || {};
-    var dong = [tw("lenh.tk_title")];
-    if (d.orchestration === "off") dong.push(tw("lenh.tk_off"));
-    else if (d.orchestration === "manual") dong.push(tw("lenh.tk_manual"));
-    var nhom = [
-      ["running", tw("lenh.tk_running")],
-      ["blocked", tw("lenh.tk_blocked")],
-      ["review", tw("lenh.tk_review")],
-      ["ready", tw("lenh.tk_queue")],
-      ["todo", tw("lenh.tk_queue")],
-      ["triage", tw("lenh.tk_queue")],
-    ];
-    var co = false;
-    nhom.forEach(function (g) {
-      var ds = cot[g[0]] || [];
-      if (!ds.length) return;
-      co = true;
-      dong.push("", "**" + g[1] + " (" + ds.length + ")**");
-      ds.slice(0, moi).forEach(function (t) { dong.push("- " + cat(t.title || t.id || "?", 70)); });
-      if (ds.length > moi) dong.push("- " + tw("lenh.tk_more", { n: ds.length - moi }));
-    });
-    if (!co) dong.push(tw("lenh.tk_empty"));
-    if (d.completed_24h) dong.push("", tw("lenh.tk_done24", { n: d.completed_24h }));
-    dong.push("", tw("lenh.tk_foot"));
-    return dong.join("\n");
-  }
+	function dollars(amount) {
+		return '$' + (+amount || 0).toFixed(2);
+	}
 
-  // MEMORY.md nằm trong thư mục memory/ và các link trong nó là link TƯƠNG ĐỐI so với thư mục đó,
-  // còn khung chat giải link tương đối theo GỐC brain. Không thêm tiền tố thì mọi link trong bong
-  // bóng trỏ vào hư không.
-  function vaLinkBoNho(md) {
-    return String(md || "").replace(/\]\((?!https?:|mailto:|\/|#)([^)\s]+)\)/g, "](memory/$1)");
-  }
+	function shorten(value, max) {
+		var text = String(value || '');
+		return text.length <= max ? text : text.slice(0, max - 1) + '…';
+	}
 
-  function dinhDangBoNho(d) {
-    d = d || {};
-    var text = String(d.text || "").trim();
-    if (!text) return tw("lenh.mem_empty");
-    var dong = [tw("lenh.mem_title", { ten: d.brain || "" })];
-    if (d.facts) dong.push(tw("lenh.mem_facts", { n: d.facts }));
-    dong.push("", vaLinkBoNho(text));
-    if (d.cat_bot) dong.push("", tw("lenh.mem_cut"));
-    return dong.join("\n");
-  }
+	function dinhDangTrangThai(d) {
+		var info = d || {};
+		var level = info.pinned ? tw('lenh.st_pin') : tw('lenh.st_follow');
+		var engine = tw('lenh.st_engine', {
+			nha: info.provider_label || info.provider || '?',
+			model: info.model || tw('lenh.st_default_model'),
+			muc: level,
+		});
+		var chat = tw('lenh.st_chat_none');
+		if (info.msg_count) {
+			chat = tw('lenh.st_chat', { n: info.msg_count });
+			if (info.compact_count) chat += ', ' + tw('lenh.st_compacted', { n: info.compact_count });
+		}
+		var bullets = [engine, tw('lenh.st_brain', { ten: info.brain || '' }), chat];
+		if (info.last_input_tokens) {
+			bullets.push(tw('lenh.st_ctx', { tok: gonSo(info.last_input_tokens) }));
+		}
+		bullets.push(info.running ? tw('lenh.st_busy_yes') : tw('lenh.st_busy_no'));
+		if (info.version) bullets.push(tw('lenh.st_version', { v: info.version }));
+		return [tw('lenh.st_title')]
+			.concat(
+				bullets.map(function (b) {
+					return '- ' + b;
+				}),
+			)
+			.join('\n');
+	}
 
-  // Bỏ mọi khối điều khiển <!-- NAOTA_...: ... --> khỏi tin của Naota trước khi xuất. Chúng vô
-  // hình trong khung chat nhưng sẽ hiện nguyên hình trong file markdown.
-  function boKhoiDieuKhien(s) {
-    return String(s || "").replace(/<!--\s*NAOTA_[A-Z_]+:[\s\S]*?-->/g, "").replace(/\n{3,}/g, "\n\n").trim();
-  }
+	function usageLine(label, totals) {
+		var sums = totals || {};
+		if (!sums.turns) return '- ' + tw('lenh.us_none', { nhan: label });
+		var spend = (+sums.cost || 0) > 0 ? tw('lenh.us_cost', { tien: dollars(sums.cost) }) : '';
+		var line = tw('lenh.us_line', {
+			nhan: label,
+			luot: sums.turns,
+			vao: gonSo(sums.in),
+			ra: gonSo(sums.out),
+			chi: spend,
+		});
+		return '- ' + line;
+	}
 
-  function dinhDangXuat(sess, gio, lamSachTinNguoi) {
-    sess = sess || {};
-    var sachNguoi = lamSachTinNguoi || function (x) { return x; };
-    var dong = ["# " + (sess.title || "Naota"), "", "_" + tw("lenh.ex_head", { gio: gio || "" }) + "_"];
-    (sess.messages || []).forEach(function (m) {
-      var nguoi = m.role === "user";
-      if (!nguoi && m.role !== "assistant") return;
-      var noi = nguoi ? sachNguoi(m.content || "") : boKhoiDieuKhien(m.content || "");
-      if (!String(noi).trim()) return;
-      dong.push("", "## " + (nguoi ? tw("lenh.ex_you") : "Naota"), "", String(noi).trim());
-    });
-    return dong.join("\n") + "\n";
-  }
+	function dinhDangMucDung(d) {
+		var info = d || {};
+		var today = info.today || {};
+		var lines = [tw('lenh.us_title'), usageLine(tw('lenh.us_today'), today.total)];
+		(today.items || []).slice(0, 5).forEach(function (item) {
+			var tokens = gonSo((item.in || 0) + (item.out || 0));
+			var detail = tw('lenh.us_item', { luot: item.turns || 0, tok: tokens });
+			lines.push('  - ' + (item.provider || '?') + ' ' + (item.model || '') + ': ' + detail);
+		});
+		lines.push(usageLine(tw('lenh.us_all'), (info.all_time || {}).total));
+		var router = info.openrouter;
+		if (router && router.remaining != null) {
+			lines.push('- ' + tw('lenh.us_or', { tien: dollars(router.remaining) }));
+		}
+		lines.push('', tw('lenh.us_foot'));
+		return lines.join('\n');
+	}
 
-  function tenFileXuat(title, ngay) {
-    var slug = String(title || "").normalize("NFD").replace(/[̀-ͯ]/g, "")
-      .replace(/[\u0111\u0110]/g, "d").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-    return "naota-" + (slug || "hoi-thoai") + "-" + (ngay || "") + ".md";
-  }
+	function dinhDangViec(d, moi) {
+		var board = d || {};
+		var perGroup = moi || 5;
+		var columns = board.columns || {};
+		var lines = [tw('lenh.tk_title')];
+		if (board.orchestration === 'off') lines.push(tw('lenh.tk_off'));
+		else if (board.orchestration === 'manual') lines.push(tw('lenh.tk_manual'));
+		var queued = tw('lenh.tk_queue');
+		var groups = [
+			['running', tw('lenh.tk_running')],
+			['blocked', tw('lenh.tk_blocked')],
+			['review', tw('lenh.tk_review')],
+			['ready', queued],
+			['todo', queued],
+			['triage', queued],
+		];
+		var shownAny = false;
+		groups.forEach(function (group) {
+			var tasks = columns[group[0]] || [];
+			if (!tasks.length) return;
+			shownAny = true;
+			lines.push('', '**' + group[1] + ' (' + tasks.length + ')**');
+			tasks.slice(0, perGroup).forEach(function (task) {
+				lines.push('- ' + shorten(task.title || task.id || '?', 70));
+			});
+			var hidden = tasks.length - perGroup;
+			if (hidden > 0) lines.push('- ' + tw('lenh.tk_more', { n: hidden }));
+		});
+		if (!shownAny) lines.push(tw('lenh.tk_empty'));
+		if (board.completed_24h) lines.push('', tw('lenh.tk_done24', { n: board.completed_24h }));
+		lines.push('', tw('lenh.tk_foot'));
+		return lines.join('\n');
+	}
 
-  // Khớp tên theo hai bậc: đúng nguyên tên thì thắng, không thì khớp một phần. Ra nhiều hơn một
-  // thì trả `nhieu` chứ KHÔNG đoán - đổi nhầm brain là làm việc trên bộ nhớ của người khác.
-  function khopTen(ds, q, layTen) {
-    var k = chuanSo(q);
-    var dung = ds.filter(function (x) { return chuanSo(layTen(x)) === k; });
-    var gan = dung.length ? dung : ds.filter(function (x) { return chuanSo(layTen(x)).indexOf(k) !== -1; });
-    if (gan.length === 1) return { hit: gan[0], nhieu: [] };
-    return { hit: null, nhieu: gan };
-  }
+	// MEMORY.md sits in memory/ and its links are relative to that folder, while the chat resolves
+	// relative links from the brain root. Without the prefix every link in the bubble goes nowhere.
+	function vaLinkBoNho(md) {
+		return String(md || '').replace(/\]\((?!https?:|mailto:|\/|#)([^)\s]+)\)/g, '](memory/$1)');
+	}
 
-  function laLenhTat(arg) {
-    var k = chuanSo(arg).normalize("NFD").replace(/[̀-ͯ]/g, "");
-    return ["clear", "off", "stop", "tat", "xoa", "huy"].indexOf(k) !== -1;
-  }
+	function dinhDangBoNho(d) {
+		var info = d || {};
+		var body = String(info.text || '').trim();
+		if (!body) return tw('lenh.mem_empty');
+		var lines = [tw('lenh.mem_title', { ten: info.brain || '' })];
+		if (info.facts) lines.push(tw('lenh.mem_facts', { n: info.facts }));
+		lines.push('', vaLinkBoNho(body));
+		if (info.cat_bot) lines.push('', tw('lenh.mem_cut'));
+		return lines.join('\n');
+	}
 
-  // ===================== PHẦN DOM / MẠNG (chỉ trình duyệt) =====================
+	// Drop every <!-- NAOTA_...: ... --> control block from Naota's messages before export. They are
+	// invisible in the chat but would show up verbatim in the markdown file.
+	function boKhoiDieuKhien(s) {
+		return String(s || '')
+			.replace(CONTROL_BLOCK_RE, '')
+			.replace(/\n{3,}/g, '\n\n')
+			.trim();
+	}
 
-  function chatApi() { return (typeof window !== "undefined" && window.NaotaChatApi) || null; }
-  function ghi(md) { var a = chatApi(); if (a) a.note(md); }
+	function dinhDangXuat(sess, gio, lamSachTinNguoi) {
+		var chat = sess || {};
+		var cleanUser =
+			lamSachTinNguoi ||
+			function (x) {
+				return x;
+			};
+		var out = [
+			'# ' + (chat.title || 'Naota'),
+			'',
+			'_' + tw('lenh.ex_head', { gio: gio || '' }) + '_',
+		];
+		(chat.messages || []).forEach(function (msg) {
+			var fromUser = msg.role === 'user';
+			if (!fromUser && msg.role !== 'assistant') return;
+			var body = fromUser ? cleanUser(msg.content || '') : boKhoiDieuKhien(msg.content || '');
+			var trimmed = String(body).trim();
+			if (!trimmed) return;
+			out.push('', '## ' + (fromUser ? tw('lenh.ex_you') : 'Naota'), '', trimmed);
+		});
+		return out.join('\n') + '\n';
+	}
 
-  async function layJson(url, opt) {
-    var r = await fetch(url, opt);
-    var d = null;
-    try { d = await r.json(); } catch (e) { /* thân rỗng */ }
-    return { ok: r.ok, status: r.status, d: d };
-  }
+	function tenFileXuat(title, ngay) {
+		var slug = String(title || '')
+			.normalize('NFD')
+			.replace(COMBINING_MARKS_RE, '')
+			.replace(/[\u0111\u0110]/g, 'd')
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+|-+$/g, '')
+			.slice(0, 40);
+		return 'naota-' + (slug || 'hoi-thoai') + '-' + (ngay || '') + '.md';
+	}
 
-  function brainHienTai() { var a = chatApi(); return a ? a.brain() : "brain"; }
+	// Name matching in two tiers: an exact name wins, otherwise a partial match. More than one
+	// candidate returns `nhieu` and NEVER a guess: switching to the wrong brain means working on
+	// someone else's memory.
+	function khopTen(ds, q, layTen) {
+		var wanted = normalized(q);
+		var nameOf = function (item) {
+			return normalized(layTen(item));
+		};
+		var candidates = ds.filter(function (item) {
+			return nameOf(item) === wanted;
+		});
+		if (!candidates.length) {
+			candidates = ds.filter(function (item) {
+				return nameOf(item).indexOf(wanted) !== -1;
+			});
+		}
+		return candidates.length === 1
+			? { hit: candidates[0], nhieu: [] }
+			: { hit: null, nhieu: candidates };
+	}
 
-  // Máy chủ là nguồn DUY NHẤT của khối chỉ dẫn (server/lenh_he_thong.py): Telegram dùng chung nó,
-  // nên xin từ đó chứ không chép chữ sang đây rồi để hai bản lệch nhau.
-  async function layKhoi(thamSo) {
-    var fd = new FormData();
-    Object.keys(thamSo).forEach(function (k) { fd.append(k, String(thamSo[k])); });
-    var r = await layJson("/slash/block", { method: "POST", body: fd });
-    return (r.ok && r.d && r.d.block) || "";
-  }
+	function laLenhTat(arg) {
+		var word = normalized(arg).normalize('NFD').replace(COMBINING_MARKS_RE, '');
+		return STOP_WORDS.indexOf(word) !== -1;
+	}
 
-  function lenhHelp() {
-    var ds = window.NaotaSlash ? window.NaotaSlash.buildMenu([], [], []) : [];
-    ds = ds.filter(function (x) { return x.kind === "session" || x.kind === "system"; });
-    var dong = [tw("lenh.help_title")];
-    ds.forEach(function (x) { dong.push("- `/" + x.cmd + "` - " + x.desc); });
-    dong.push("", tw("lenh.help_foot"));
-    ghi(dong.join("\n"));
-  }
+	// ===================== DOM / NETWORK (browser only) =====================
 
-  async function lenhStatus() {
-    var a = chatApi();
-    var r = await layJson("/slash/status?session_id=" + encodeURIComponent(a.sid() || "")
-      + "&brain=" + encodeURIComponent(brainHienTai()));
-    if (!r.ok) return ghi(tw("lenh.err_net"));
-    ghi(dinhDangTrangThai(r.d));
-  }
+	function chatApi() {
+		return (typeof window !== 'undefined' && window.NaotaChatApi) || null;
+	}
 
-  async function lenhModel(arg) {
-    var mb = window.NaotaModelBar;
-    if (!mb) return ghi(tw("lenh.err_net"));
-    if (!arg) {
-      // Bảng chọn nằm ở thanh model dưới khung chat; ẩn (điện thoại, đang thu gọn) thì nói model
-      // hiện tại thay vì im lặng.
-      if (mb.open()) return;
-      var ht = mb.hienTai();
-      return ghi(tw("lenh.model_now", { nha: ht.label, model: ht.model || tw("lenh.st_default_model") }));
-    }
-    var r = await mb.chon(arg);
-    if (r.kind === "one") return ghi(tw("lenh.model_set", { nha: r.label, model: r.model }));
-    if (r.kind === "many") return ghi(tw("lenh.model_many", { q: arg, ds: r.ds.join(", ") }));
-    ghi(tw("lenh.model_none", { q: arg }));
-  }
+	function say(md) {
+		var bridge = chatApi();
+		if (bridge) bridge.note(md);
+	}
 
-  async function lenhBrain(arg) {
-    var sel = document.getElementById("graphSource");
-    var r = await layJson("/brains");
-    var brains = (r.d && r.d.brains) || [];
-    if (!r.ok || !sel) return ghi(tw("lenh.err_net"));
-    var giaTri = function (b) { return b.is_default ? "brain" : "path:" + b.path; };
-    if (!arg) {
-      var dong = [tw("lenh.brain_title")];
-      brains.forEach(function (b) {
-        dong.push("- " + (b.label || b.name) + (giaTri(b) === sel.value ? " " + tw("lenh.brain_cur") : ""));
-      });
-      dong.push("", tw("lenh.brain_hint"));
-      return ghi(dong.join("\n"));
-    }
-    // gõ tên mới (đã đổi) hay tên thư mục cũ đều được.
-    var k = khopTen(brains, arg, function (b) { return b.label || b.name; });
-    if (!k.hit && !k.nhieu.length) k = khopTen(brains, arg, function (b) { return b.name; });
-    if (k.hit) {
-      var v = giaTri(k.hit);
-      sel.value = v;
-      try { localStorage.setItem("naota.graphSource", v); } catch (e) { /* chế độ riêng tư */ }
-      sel.dispatchEvent(new Event("change"));
-      return ghi(tw("lenh.brain_set", { ten: k.hit.label || k.hit.name }));
-    }
-    if (k.nhieu.length) {
-      return ghi(tw("lenh.brain_many", { q: arg, ds: k.nhieu.slice(0, 6).map(function (b) { return b.label || b.name; }).join(", ") }));
-    }
-    ghi(tw("lenh.brain_none", { q: arg }));
-  }
+	async function fetchJson(url, options) {
+		var response = await fetch(url, options);
+		var body = null;
+		try {
+			body = await response.json();
+		} catch (e) {
+			/* empty body */
+		}
+		return { ok: response.ok, status: response.status, d: body };
+	}
 
-  function lenhRetry() {
-    var a = chatApi();
-    var t = a.lastUserText();
-    if (!t) return ghi(tw("lenh.retry_none"));
-    if (a.dangChay(a.sid())) return ghi(tw("lenh.busy"));
-    a.send(t);
-  }
+	function currentBrain() {
+		var bridge = chatApi();
+		return bridge ? bridge.brain() : 'brain';
+	}
 
-  async function lenhUsage() {
-    var r = await layJson("/usage");
-    if (!r.ok) return ghi(tw("lenh.err_net"));
-    ghi(dinhDangMucDung(r.d));
-  }
+	// The instruction block lives ONLY on the server (server/lenh_he_thong.py), which Telegram
+	// shares, so it is requested from there instead of copied here and left to drift.
+	async function fetchBlock(params) {
+		var form = new FormData();
+		Object.keys(params).forEach(function (name) {
+			form.append(name, String(params[name]));
+		});
+		var res = await fetchJson('/slash/block', { method: 'POST', body: form });
+		return (res.ok && res.d && res.d.block) || '';
+	}
 
-  async function lenhTasks() {
-    var r = await layJson("/kanban?brain=" + encodeURIComponent(brainHienTai()));
-    if (!r.ok) return ghi(tw("lenh.err_net"));
-    ghi(dinhDangViec(r.d));
-  }
+	function runHelp() {
+		var menu = window.NaotaSlash ? window.NaotaSlash.buildMenu([], [], []) : [];
+		var lines = [tw('lenh.help_title')];
+		menu.forEach(function (item) {
+			if (item.kind === 'session' || item.kind === 'system') {
+				lines.push('- `/' + item.cmd + '` - ' + item.desc);
+			}
+		});
+		lines.push('', tw('lenh.help_foot'));
+		say(lines.join('\n'));
+	}
 
-  async function lenhCompact() {
-    var a = chatApi();
-    var sid = a.sid();
-    if (!sid) return ghi(tw("lenh.cp_none"));
-    var r = await layJson("/sessions/" + encodeURIComponent(sid) + "/compact", { method: "POST" });
-    var d = r.d || {};
-    if (r.status === 404) return ghi(tw("lenh.cp_none"));
-    if (r.status === 409) return ghi(tw("lenh.cp_busy"));
-    if (!r.ok) return ghi(tw("lenh.err_net"));
-    var nha = d.provider || "";
-    if (d.ok) {
-      if (d.cach === "tom_tat") return ghi(tw("lenh.cp_summary", { n: d.da_nen || 0 }));
-      if (d.cach === "xoay_mach") return ghi(tw("lenh.cp_rotate", { nha: nha }));
-      if (d.cach === "khong_co_mach") return ghi(tw("lenh.cp_nothread"));
-      return ghi(tw("lenh.cp_already"));
-    }
-    if (d.ly_do === "ngan") return ghi(tw("lenh.cp_short", { n: d.so_tin || 0 }));
-    if (d.ly_do === "khong_ho_tro") return ghi(tw("lenh.cp_unsupported", { nha: nha }));
-    ghi(tw("lenh.cp_fail"));
-  }
+	async function runStatus() {
+		var bridge = chatApi();
+		var query =
+			'?session_id=' +
+			encodeURIComponent(bridge.sid() || '') +
+			'&brain=' +
+			encodeURIComponent(currentBrain());
+		var res = await fetchJson('/slash/status' + query);
+		say(res.ok ? dinhDangTrangThai(res.d) : tw('lenh.err_net'));
+	}
 
-  async function lenhPlan(arg) {
-    if (!arg) return ghi(tw("lenh.plan_need"));
-    var khoi = await layKhoi({ kind: "plan" });
-    if (!khoi) return ghi(tw("lenh.err_net"));
-    chatApi().send(arg, { prefix: khoi });
-  }
+	async function runModel(arg) {
+		var bar = window.NaotaModelBar;
+		if (!bar) return say(tw('lenh.err_net'));
+		if (!arg) {
+			// The picker lives in the model bar under the chat; when it is hidden (phone, collapsed)
+			// say which model is in use instead of doing nothing.
+			if (bar.open()) return;
+			var current = bar.hienTai();
+			var model = current.model || tw('lenh.st_default_model');
+			return say(tw('lenh.model_now', { nha: current.label, model: model }));
+		}
+		var picked = await bar.chon(arg);
+		if (picked.kind === 'one') {
+			say(tw('lenh.model_set', { nha: picked.label, model: picked.model }));
+		} else if (picked.kind === 'many') {
+			say(tw('lenh.model_many', { q: arg, ds: picked.ds.join(', ') }));
+		} else {
+			say(tw('lenh.model_none', { q: arg }));
+		}
+	}
 
-  async function lenhMemory() {
-    var r = await layJson("/slash/memory?brain=" + encodeURIComponent(brainHienTai()));
-    if (!r.ok) return ghi(tw("lenh.err_net"));
-    ghi(dinhDangBoNho(r.d));
-  }
+	function brainLabel(b) {
+		return b.label || b.name;
+	}
 
-  // Download one chat as a .md file. Returns the file name, or "" when the chat has no message to export. Shared by
-  // /export (the chat on screen) and "Export as .md" in the history menu (any chat).
-  async function xuatHoiThoai(sid) {
-    if (!sid) return "";
-    var a = chatApi();
-    var r = await layJson("/sessions/" + encodeURIComponent(sid));
-    if (!r.ok || !r.d || !(r.d.messages || []).length) return "";
-    var ngay = new Date().toISOString().slice(0, 10);
-    var md = dinhDangXuat(r.d, new Date().toLocaleString(), a && a.sach);
-    var ten = tenFileXuat(r.d.title, ngay);
-    var url = URL.createObjectURL(new Blob([md], { type: "text/markdown;charset=utf-8" }));
-    var link = document.createElement("a");
-    link.href = url; link.download = ten;
-    document.body.appendChild(link); link.click(); link.remove();
-    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-    return ten;
-  }
+	async function runBrain(arg) {
+		var picker = document.getElementById('graphSource');
+		var res = await fetchJson('/brains');
+		var brains = (res.d && res.d.brains) || [];
+		if (!res.ok || !picker) return say(tw('lenh.err_net'));
+		var optionValue = function (b) {
+			return b.is_default ? 'brain' : 'path:' + b.path;
+		};
+		if (!arg) {
+			var lines = [tw('lenh.brain_title')];
+			brains.forEach(function (b) {
+				var mark = optionValue(b) === picker.value ? ' ' + tw('lenh.brain_cur') : '';
+				lines.push('- ' + brainLabel(b) + mark);
+			});
+			lines.push('', tw('lenh.brain_hint'));
+			return say(lines.join('\n'));
+		}
+		// Either the display name (maybe renamed) or the old folder name works.
+		var match = khopTen(brains, arg, brainLabel);
+		if (!match.hit && match.nhieu.length === 0) {
+			match = khopTen(brains, arg, function (b) {
+				return b.name;
+			});
+		}
+		if (match.hit) {
+			var chosen = optionValue(match.hit);
+			picker.value = chosen;
+			try {
+				localStorage.setItem('naota.graphSource', chosen);
+			} catch (e) {
+				/* private mode */
+			}
+			picker.dispatchEvent(new Event('change'));
+			return say(tw('lenh.brain_set', { ten: brainLabel(match.hit) }));
+		}
+		if (match.nhieu.length) {
+			var names = match.nhieu.slice(0, 6).map(brainLabel).join(', ');
+			return say(tw('lenh.brain_many', { q: arg, ds: names }));
+		}
+		say(tw('lenh.brain_none', { q: arg }));
+	}
 
-  async function lenhExport() {
-    var a = chatApi();
-    var ten = await xuatHoiThoai(a.sid());
-    if (!ten) return ghi(tw("lenh.ex_none"));
-    ghi(tw("lenh.ex_done", { ten: ten }));
-  }
+	function runRetry() {
+		var bridge = chatApi();
+		var lastText = bridge.lastUserText();
+		if (!lastText) return say(tw('lenh.retry_none'));
+		if (bridge.dangChay(bridge.sid())) return say(tw('lenh.busy'));
+		bridge.send(lastText);
+	}
 
-  // ---- /goal ----
-  // mỗi hội thoại một mục tiêu, giữ trong kho của chat-goal.js (thanh mục tiêu vẽ từ đó). Rời chat
-  // thì mục tiêu CHỜ chứ không tắt; nó chỉ chạy tiếp khi chat của nó đang mở (vòng tự động là trình duyệt
-  // gửi tin vào khung đang xem). Bấm Dừng thì TẠM DỪNG, bấm chạy tiếp trên thanh là đi tiếp.
-  // 2026-11-16 (owner): typing while the goal runs no longer pauses it. The message joins the goal: the running round
-  // reads it at its next step (steer, goal mode), and every later round carries it in its block (g.them).
-  function kho() {
-    if (typeof window !== "undefined" && window.NaotaGoals) return window.NaotaGoals;
-    try { return require("./chat-goal.js"); } catch (e) { return null; }
-  }
-  var choId = null;   // mục tiêu vừa đặt trong chat mới, chờ id phiên của tin đầu
-  function sidHienTai() { var a = chatApi(); return a ? (a.sid() || null) : null; }
-  function mucTieuCua(sid) { var k = kho(); return (k && sid) ? k.theoSid(sid) : null; }
-  function mucTieuHienTai() { return mucTieuCua(sidHienTai()); }
+	async function runUsage() {
+		var res = await fetchJson('/usage');
+		say(res.ok ? dinhDangMucDung(res.d) : tw('lenh.err_net'));
+	}
 
-  // Every path that ends a goal goes through here. The Stop goal buttons on the round lines grey out when
-  // the goal ended belongs to the chat on screen (no argument: the goal of the chat on screen, if any).
-  function ketThucMucTieu(g) {
-    var k = kho();
-    g = g || mucTieuHienTai();
-    var hienTai = !g || g.sid === sidHienTai();
-    if (g && k) k.xoa(g.id);
-    if (typeof document === "undefined" || !hienTai) return;
-    var btns = document.querySelectorAll(".goal-round-stop");
-    for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
-  }
+	async function runTasks() {
+		var res = await fetchJson('/kanban?brain=' + encodeURIComponent(currentBrain()));
+		say(res.ok ? dinhDangViec(res.d) : tw('lenh.err_net'));
+	}
 
-  async function lenhGoal(arg) {
-    var cu = mucTieuHienTai();
-    if (laLenhTat(arg)) {
-      if (cu) { ketThucMucTieu(cu); return ghi(tw("lenh.goal_stopped")); }
-      return ghi(tw("lenh.goal_none"));
-    }
-    if (!arg) {
-      if (cu) {
-        return ghi(tw(cu.state === "paused" ? "lenh.goal_status_paused" : "lenh.goal_status",
-          { dk: cat(cu.dk, 120), v: cu.vong, n: cu.toiDa }));
-      }
-      return ghi(tw("lenh.goal_need", { n: GOAL_TOI_DA }));
-    }
-    var khoi = await layKhoi({ kind: "goal", dk: arg, vong: 1, toi_da: GOAL_TOI_DA });
-    if (!khoi) return ghi(tw("lenh.err_net"));
-    // Một mục tiêu mới trong chat đã có mục tiêu thì thay cái cũ (kho chỉ giữ một mục tiêu mỗi chat).
-    if (cu) ketThucMucTieu(cu);
-    var o = { sid: sidHienTai(), brain: brainHienTai(), dk: arg, toiDa: GOAL_TOI_DA };
-    // Chat mới chưa có id: mục tiêu vào kho khi app.js báo id của tin đầu (daGui).
-    if (o.sid) kho().them(o); else choId = o;
-    ghi(tw("lenh.goal_start", { dk: cat(arg, 120), n: GOAL_TOI_DA }));
-    chatApi().send(arg, { prefix: khoi, goal: true });
-  }
+	function compactSuccessText(info, provider) {
+		switch (info.cach) {
+			case 'tom_tat':
+				return tw('lenh.cp_summary', { n: info.da_nen || 0 });
+			case 'xoay_mach':
+				return tw('lenh.cp_rotate', { nha: provider });
+			case 'khong_co_mach':
+				return tw('lenh.cp_nothread');
+			default:
+				return tw('lenh.cp_already');
+		}
+	}
 
-  // app.js gọi ngay sau khi biết id phiên của tin vừa gửi: mục tiêu đặt trong chat MỚI (chưa có id) nhận
-  // id của phiên đó.
-  function daGui(sid, opts) {
-    if (choId && opts && opts.goal && sid) { choId.sid = sid; kho().them(choId); }
-    choId = null;
-  }
+	async function runCompact() {
+		var sid = chatApi().sid();
+		if (!sid) return say(tw('lenh.cp_none'));
+		var res = await fetchJson('/sessions/' + encodeURIComponent(sid) + '/compact', {
+			method: 'POST',
+		});
+		var info = res.d || {};
+		if (res.status === 404) return say(tw('lenh.cp_none'));
+		if (res.status === 409) return say(tw('lenh.cp_busy'));
+		if (!res.ok) return say(tw('lenh.err_net'));
+		var provider = info.provider || '';
+		if (info.ok) return say(compactSuccessText(info, provider));
+		if (info.ly_do === 'ngan') return say(tw('lenh.cp_short', { n: info.so_tin || 0 }));
+		if (info.ly_do === 'khong_ho_tro') return say(tw('lenh.cp_unsupported', { nha: provider }));
+		say(tw('lenh.cp_fail'));
+	}
 
-  // Fold one owner message into goal `g`: kept for every later round (newest last), and one more round allowed.
-  function themVaoMucTieu(g, text) {
-    var s = String(text || "").replace(/\s+/g, " ").trim().slice(0, 300);
-    if (!s) return;
-    g.them = (g.them || []).concat([s]).slice(-GOAL_THEM_TOI_DA);
-    g.toiDa = Math.min(GOAL_TRAN, Math.max(g.toiDa, g.vong + 1));
-  }
+	async function runPlan(arg) {
+		if (!arg) return say(tw('lenh.plan_need'));
+		var block = await fetchBlock({ kind: 'plan' });
+		if (!block) return say(tw('lenh.err_net'));
+		chatApi().send(arg, { prefix: block });
+	}
 
-  // The owner typed while a round of the goal is RUNNING (app.js sent it to that round as a goal steer). The goal
-  // goes on: the round reads it at its next step, and later rounds carry it. Until the round reads it (boSungDaDoc),
-  // its "done" does not end the goal. False when no goal runs in that chat.
-  function gopBoSung(sid, text) {
-    var g = mucTieuCua(sid);
-    if (!g || g.state !== "running") return false;
-    themVaoMucTieu(g, text);
-    g.moi = true;
-    kho().luu();
-    return true;
-  }
+	async function runMemory() {
+		var res = await fetchJson('/slash/memory?brain=' + encodeURIComponent(currentBrain()));
+		say(res.ok ? dinhDangBoNho(res.d) : tw('lenh.err_net'));
+	}
 
-  // steer_read of chat `sid`: the running round took the owner's message in, so its verdict covers it.
-  function boSungDaDoc(sid) {
-    var g = mucTieuCua(sid);
-    if (g) g.moi = false;
-  }
+	function downloadText(fileName, text) {
+		var url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+		var anchor = document.createElement('a');
+		anchor.href = url;
+		anchor.download = fileName;
+		document.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+		setTimeout(function () {
+			URL.revokeObjectURL(url);
+		}, 4000);
+	}
 
-  // The owner typed while the goal runs but NO round is running (between rounds, or the goal waits): their message
-  // goes as a normal turn. The goal joins it in and its next round goes right after that turn (hetLuot), no pause.
-  function chenNgang(sid, text) {
-    var g = mucTieuCua(sid);
-    if (!g || g.state !== "running") return;
-    themVaoMucTieu(g, text);
-    g.tiepNgay = true;
-    g.xongLuot = false;
-    kho().luu();
-    ghi(tw("lenh.goal_merged"));
-  }
+	// Download one chat as a .md file; returns the file name, or "" when there is nothing to
+	// export. Used by /export (the chat on screen) and by "Export as .md" in the history menu.
+	async function xuatHoiThoai(sid) {
+		if (!sid) return '';
+		var bridge = chatApi();
+		var res = await fetchJson('/sessions/' + encodeURIComponent(sid));
+		if (!res.ok || !res.d || !(res.d.messages || []).length) return '';
+		var day = new Date().toISOString().slice(0, 10);
+		var markdown = dinhDangXuat(res.d, new Date().toLocaleString(), bridge && bridge.sach);
+		var fileName = tenFileXuat(res.d.title, day);
+		downloadText(fileName, markdown);
+		return fileName;
+	}
 
-  // Nút Dừng của khung chat (stopCurrent): lượt bị cắt giữa chừng, mục tiêu tạm dừng chứ không mất.
-  function tamDungVi(sid) {
-    var a = chatApi();
-    var g = mucTieuCua(sid === undefined ? sidHienTai() : sid);
-    if (!g || g.state !== "running") return;
-    kho().tamDung(g);
-    if (a && a.dangChay(g.sid)) g.catNgang = true;
-    else { g.tiepNgay = true; g.xongLuot = false; }
-    kho().luu();
-    ghi(tw("lenh.goal_paused"));
-  }
+	async function runExport() {
+		var fileName = await xuatHoiThoai(chatApi().sid());
+		say(fileName ? tw('lenh.ex_done', { ten: fileName }) : tw('lenh.ex_none'));
+	}
 
-  // Nút "Tắt mục tiêu" trên dòng nhắc của một vòng: tắt hẳn mục tiêu của chat đang mở.
-  function dungMucTieu() {
-    var g = mucTieuHienTai();
-    if (!g) return;
-    ketThucMucTieu(g);
-    ghi(tw("lenh.goal_stopped"));
-  }
+	// ---- /goal ----
+	// One goal per chat, stored by chat-goal.js (which also draws the goal bar). Leaving the chat
+	// makes the goal WAIT rather than stop: it only advances while its chat is open, because the
+	// automatic round is the browser sending a message into the chat on screen. Stop PAUSES it, and
+	// the resume button on the bar carries on.
+	// Since 2026-11-16 (owner) typing during a goal no longer pauses it. The message joins the goal:
+	// the running round reads it at its next step (steer, goal mode) and every later round carries it
+	// in its block (g.them).
+	function goalStore() {
+		if (typeof window !== 'undefined' && window.NaotaGoals) return window.NaotaGoals;
+		try {
+			return require('./chat-goal.js');
+		} catch (e) {
+			return null;
+		}
+	}
 
-  // Câu trả lời của một vòng đã về: ghi nhận marker + có chip hỏi ngược không. Việc QUYẾT ĐỊNH để
-  // hetLuot làm, vì lúc này lượt chưa đóng (turn_done chưa tới).
-  function ghiNhan(sid, marker, hoiLai) {
-    var g = mucTieuCua(sid);
-    if (g && sid) g.ket = { marker: marker, hoiLai: !!hoiLai };
-  }
-  function baoLoi(sid) {
-    var g = mucTieuCua(sid);
-    if (g && sid) g.ket = { loi: true };
-  }
+	// A goal set in a brand new chat, waiting for the session id of its first message.
+	var goalAwaitingSession = null;
 
-  async function tiepVong(g) {
-    var k = kho(), a = chatApi();
-    if (!k || k.theoId(g.id) !== g || g.state !== "running" || !a) return;
-    // Rời chat, hoặc có lượt khác vừa chạy trong lúc chờ: để lần sau.
-    if (a.sid() !== g.sid || a.dangChay(g.sid)) { g.tiepNgay = true; return; }
-    // Trần vòng giữ cả khi vòng sau đi thẳng (sau tạm dừng, sau tải lại trang) không qua quyetDinhVongTiep.
-    if (g.vong >= g.toiDa) { ketThucMucTieu(g); return ghi(tw("lenh.goal_max", { n: g.toiDa })); }
-    g.vong += 1;
-    var khoi = await layKhoi({ kind: "goal", dk: g.dk, vong: g.vong, toi_da: g.toiDa, left: g.left || "",
-                               them: JSON.stringify(g.them || []) });
-    if (k.theoId(g.id) !== g || g.state !== "running") { g.vong -= 1; g.tiepNgay = true; return; }   // xoá hay dừng lúc chờ khối
-    if (!khoi) { ketThucMucTieu(g); return ghi(tw("lenh.err_net")); }
-    // Left the chat, or the owner sent a message while the block loaded (its turn runs now): go after that turn.
-    if (a.sid() !== g.sid || a.dangChay(g.sid)) { g.vong -= 1; g.tiepNgay = true; return; }
-    g.moi = false;   // this round's block carries every owner addition
-    k.luu();
-    // No local note here: the round message itself is drawn as the collapsible round line (app.js).
-    a.send(tw("lenh.goal_cont"), { prefix: khoi, goal: true });
-  }
+	function currentSid() {
+		var bridge = chatApi();
+		return bridge ? bridge.sid() || null : null;
+	}
 
-  // Quyết định sau một vòng đã đóng, và ghi câu dừng vào ĐÚNG chat của mục tiêu (gọi khi chat đó đang mở).
-  function apDung(g) {
-    var qd = quyetDinhVongTiep(g, g.ket);
-    g.ket = null;
-    g.xongLuot = false;
-    if (qd.act === "tiep") {
-      g.left = qd.left;
-      if (g.state === "running") setTimeout(function () { tiepVong(g); }, 300);
-      else g.tiepNgay = true;
-      kho().luu();
-      return;
-    }
-    ketThucMucTieu(g);
-    var v = g.vong, n = g.toiDa;
-    if (qd.ly === "dat") return ghi(tw("lenh.goal_done", { v: v }));
-    if (qd.ly === "khong_lam_duoc") return ghi(tw("lenh.goal_blocked", { why: qd.why || "" }));
-    if (qd.ly === "het_vong") return ghi(tw("lenh.goal_max", { n: n }));
-    if (qd.ly === "khong_tien_trien") return ghi(tw("lenh.goal_stuck", { left: qd.left || "" }));
-    if (qd.ly === "hoi_lai") return ghi(tw("lenh.goal_ask"));
-    if (qd.ly === "loi") return ghi(tw("lenh.goal_err"));
-    ghi(tw("lenh.goal_unknown", { v: v }));
-  }
+	function goalOf(sid) {
+		var store = goalStore();
+		return store && sid ? store.theoSid(sid) : null;
+	}
 
-  // Thử đi tiếp mục tiêu `g`: chỉ khi nó đang chạy, chat của nó đang mở và không có lượt nào đang chạy.
-  function thuTiep(g) {
-    var a = chatApi();
-    if (!g || g.state !== "running" || !a || a.sid() !== g.sid || a.dangChay(g.sid)) return;
-    if (g.tiepNgay) {
-      g.tiepNgay = false;
-      g.xongLuot = false;
-      g.ket = null;
-      setTimeout(function () { tiepVong(g); }, 300);
-      return;
-    }
-    if (g.xongLuot) apDung(g);
-  }
+	function currentGoal() {
+		return goalOf(currentSid());
+	}
 
-  // turn_done của phiên `sid` (chat nào cũng vậy, kể cả chat đang chạy nền): vòng vừa đóng.
-  function hetLuot(sid) {
-    var g = mucTieuCua(sid);
-    var a = chatApi();
-    if (!g || !sid || !a) return;
-    if (g.catNgang) {        // lượt bị cắt: kết quả dở dang không dùng để quyết định
-      g.catNgang = false; g.ket = null; g.tiepNgay = true; g.xongLuot = false;
-      kho().luu();
-      return;
-    }
-    // Waiting to go to the next round (the turn that just ended was the owner's message): go now if it runs.
-    if (g.tiepNgay) { g.ket = null; thuTiep(g); return; }
-    g.xongLuot = true;
-    if (a.dangChay(sid)) return;                // đã có lượt mới chạy (tin chen ngang)
-    // Tạm dừng nhưng chat đang mở: vẫn quyết định ngay, để "đã đạt" hay "không làm được" được báo liền.
-    if (g.state === "paused" && a.sid() === sid) return apDung(g);
-    thuTiep(g);
-  }
+	function isRunning(goal) {
+		return Boolean(goal) && goal.state === 'running';
+	}
 
-  // Nút trên thanh mục tiêu (chat-goal.js).
-  function goalAct(act, id) {
-    var k = kho();
-    var g = k && k.theoId(id);
-    if (!g) return;
-    var s = (typeof window !== "undefined") && window.NaotaSessions;
-    if (act === "del") {
-      var cuaChatNay = g.sid === sidHienTai();
-      ketThucMucTieu(g);
-      if (cuaChatNay) ghi(tw("lenh.goal_deleted"));
-      return;
-    }
-    if (act === "pause") { k.tamDung(g); k.luu(); return; }
-    if (act === "resume") {
-      k.chayLai(g); k.luu();
-      if (g.sid !== sidHienTai() && s) { s.open(g.sid); return; }   // mở chat của nó, sessions-changed đi tiếp
-      thuTiep(g);
-      return;
-    }
-    if (act === "open" && g.sid !== sidHienTai() && s) s.open(g.sid);
-  }
+	// Every path that ends a goal comes here. With no argument it ends the goal of the chat on
+	// screen. When the ended goal belongs to the chat on screen, its Stop goal buttons grey out.
+	function ketThucMucTieu(g) {
+		var store = goalStore();
+		var goal = g || currentGoal();
+		var onScreen = !goal || goal.sid === currentSid();
+		if (goal && store) store.xoa(goal.id);
+		if (typeof document === 'undefined' || !onScreen) return;
+		var stopButtons = document.querySelectorAll('.goal-round-stop');
+		for (var i = 0; i < stopButtons.length; i++) stopButtons[i].disabled = true;
+	}
 
-  async function chay(cmd, arg) {
-    arg = String(arg || "").trim();
-    try {
-      switch (cmd) {
-        case "help": return lenhHelp();
-        case "status": return await lenhStatus();
-        case "model": return await lenhModel(arg);
-        case "brain": return await lenhBrain(arg);
-        case "retry": return lenhRetry();
-        case "usage": return await lenhUsage();
-        case "tasks": return await lenhTasks();
-        case "compact": return await lenhCompact();
-        case "plan": return await lenhPlan(arg);
-        case "memory": return await lenhMemory();
-        case "export": return await lenhExport();
-        case "goal": return await lenhGoal(arg);
-        default: return;
-      }
-    } catch (e) {
-      ghi(tw("lenh.err_net"));
-    }
-  }
+	async function runGoal(arg) {
+		var existing = currentGoal();
+		if (laLenhTat(arg)) {
+			if (!existing) return say(tw('lenh.goal_none'));
+			ketThucMucTieu(existing);
+			return say(tw('lenh.goal_stopped'));
+		}
+		if (!arg) {
+			if (!existing) return say(tw('lenh.goal_need', { n: GOAL_TOI_DA }));
+			var progress = { dk: shorten(existing.dk, 120), v: existing.vong, n: existing.toiDa };
+			if (existing.state === 'paused') return say(tw('lenh.goal_status_paused', progress));
+			return say(tw('lenh.goal_status', progress));
+		}
+		var block = await fetchBlock({ kind: 'goal', dk: arg, vong: 1, toi_da: GOAL_TOI_DA });
+		if (!block) return say(tw('lenh.err_net'));
+		// The store keeps one goal per chat, so a new goal replaces the old one.
+		if (existing) ketThucMucTieu(existing);
+		var goal = { sid: currentSid(), brain: currentBrain(), dk: arg, toiDa: GOAL_TOI_DA };
+		// A new chat has no id yet: the goal is stored once app.js reports the first message's id.
+		if (goal.sid) goalStore().them(goal);
+		else goalAwaitingSession = goal;
+		say(tw('lenh.goal_start', { dk: shorten(arg, 120), n: GOAL_TOI_DA }));
+		chatApi().send(arg, { prefix: block, goal: true });
+	}
 
-  var api = {
-    GOAL_TOI_DA: GOAL_TOI_DA,
-    tachMucTieu: tachMucTieu,
-    quyetDinhVongTiep: quyetDinhVongTiep,
-    gonSo: gonSo,
-    dinhDangTrangThai: dinhDangTrangThai,
-    dinhDangMucDung: dinhDangMucDung,
-    dinhDangViec: dinhDangViec,
-    dinhDangBoNho: dinhDangBoNho,
-    dinhDangXuat: dinhDangXuat,
-    tenFileXuat: tenFileXuat,
-    vaLinkBoNho: vaLinkBoNho,
-    khopTen: khopTen,
-    laLenhTat: laLenhTat,
-    boKhoiDieuKhien: boKhoiDieuKhien,
-    chay: chay,
-    daGui: daGui,
-    chenNgang: chenNgang,
-    gopBoSung: gopBoSung,
-    boSungDaDoc: boSungDaDoc,
-    dungMucTieu: dungMucTieu,
-    ghiNhan: ghiNhan,
-    baoLoi: baoLoi,
-    hetLuot: hetLuot,
-    tamDungVi: tamDungVi,
-    goalAct: goalAct,
-    // Mục tiêu của chat đang mở (hoặc của `sid`) có đang CHẠY không: app.js dùng để biết gõ chữ lúc này là
-    // chen ngang một vòng tự động.
-    dangCoMucTieu: function (sid) {
-      var g = mucTieuCua(sid === undefined ? sidHienTai() : sid);
-      return !!(g && g.state === "running");
-    },
-    docVong: docVong,
-    vongHtml: vongHtml,
-    xuatHoiThoai: xuatHoiThoai,
-    ketThucMucTieu: ketThucMucTieu,
-  };
+	// app.js calls this as soon as the session id of the message just sent is known: a goal set in
+	// a NEW chat (no id yet) takes that session's id.
+	function daGui(sid, opts) {
+		if (goalAwaitingSession && opts && opts.goal && sid) {
+			goalAwaitingSession.sid = sid;
+			goalStore().them(goalAwaitingSession);
+		}
+		goalAwaitingSession = null;
+	}
 
-  if (typeof window !== "undefined") {
-    window.NaotaLenh = api;
-    // Mở lại chat có mục tiêu đang chờ thì nó chạy tiếp.
-    window.addEventListener("naota:sessions-changed", function () {
-      var k = kho(), sid = sidHienTai();
-      if (k && sid) thuTiep(k.theoSid(sid));
-    });
-  }
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	// Fold one owner message into a goal: kept for every later round (newest last), and one more
+	// round allowed, within the hard ceiling.
+	function absorbAddition(goal, text) {
+		var addition = String(text || '')
+			.replace(/\s+/g, ' ')
+			.trim()
+			.slice(0, 300);
+		if (!addition) return;
+		goal.them = (goal.them || []).concat([addition]).slice(-GOAL_ADDITIONS_KEPT);
+		goal.toiDa = Math.min(GOAL_HARD_CEILING, Math.max(goal.toiDa, goal.vong + 1));
+	}
+
+	// The owner typed while a round is RUNNING (app.js sent it to that round as a goal steer). The
+	// goal goes on: the round reads it next step and later rounds carry it. Until the round has read
+	// it (boSungDaDoc) its "done" cannot end the goal. False when no goal runs in that chat.
+	function gopBoSung(sid, text) {
+		var goal = goalOf(sid);
+		if (!isRunning(goal)) return false;
+		absorbAddition(goal, text);
+		goal.moi = true;
+		goalStore().luu();
+		return true;
+	}
+
+	// steer_read for chat `sid`: the running round took the owner's message in.
+	function boSungDaDoc(sid) {
+		var goal = goalOf(sid);
+		if (goal) goal.moi = false;
+	}
+
+	// The owner typed while the goal runs but NO round is running (between rounds, or the goal is
+	// waiting): the message goes as a normal turn, the goal absorbs it and its next round follows
+	// that turn straight away (hetLuot), without pausing.
+	function chenNgang(sid, text) {
+		var goal = goalOf(sid);
+		if (!isRunning(goal)) return;
+		absorbAddition(goal, text);
+		goal.tiepNgay = true;
+		goal.xongLuot = false;
+		goalStore().luu();
+		say(tw('lenh.goal_merged'));
+	}
+
+	// The chat's Stop button (stopCurrent): the turn is cut short and the goal pauses, not lost.
+	function tamDungVi(sid) {
+		var bridge = chatApi();
+		var goal = goalOf(sid === undefined ? currentSid() : sid);
+		if (!isRunning(goal)) return;
+		var store = goalStore();
+		store.tamDung(goal);
+		if (bridge && bridge.dangChay(goal.sid)) {
+			goal.catNgang = true;
+		} else {
+			goal.tiepNgay = true;
+			goal.xongLuot = false;
+		}
+		store.luu();
+		say(tw('lenh.goal_paused'));
+	}
+
+	// "Stop goal" on a round's reminder line: ends the goal of the open chat for good.
+	function dungMucTieu() {
+		var goal = currentGoal();
+		if (!goal) return;
+		ketThucMucTieu(goal);
+		say(tw('lenh.goal_stopped'));
+	}
+
+	// A round's answer arrived: remember its marker and whether it asked a question back. The
+	// DECISION waits for hetLuot, because the turn is not closed yet (turn_done has not come).
+	function ghiNhan(sid, marker, hoiLai) {
+		var goal = goalOf(sid);
+		if (goal && sid) goal.ket = { marker: marker, hoiLai: !!hoiLai };
+	}
+
+	function baoLoi(sid) {
+		var goal = goalOf(sid);
+		if (goal && sid) goal.ket = { loi: true };
+	}
+
+	// True while the goal's chat is on screen with no turn running in it.
+	function chatIsFree(bridge, goal) {
+		return bridge.sid() === goal.sid && !bridge.dangChay(goal.sid);
+	}
+
+	async function nextRound(goal) {
+		var store = goalStore();
+		var bridge = chatApi();
+		var stillOurs = function () {
+			return store.theoId(goal.id) === goal && goal.state === 'running';
+		};
+		if (!store || !stillOurs() || !bridge) return;
+		// Chat left, or another turn started meanwhile: try again later.
+		if (!chatIsFree(bridge, goal)) {
+			goal.tiepNgay = true;
+			return;
+		}
+		// The ceiling holds even when a round starts directly (after a pause or a page reload)
+		// without passing through quyetDinhVongTiep.
+		if (goal.vong >= goal.toiDa) {
+			ketThucMucTieu(goal);
+			return say(tw('lenh.goal_max', { n: goal.toiDa }));
+		}
+		goal.vong += 1;
+		var block = await fetchBlock({
+			kind: 'goal',
+			dk: goal.dk,
+			vong: goal.vong,
+			toi_da: goal.toiDa,
+			left: goal.left || '',
+			them: JSON.stringify(goal.them || []),
+		});
+		// Deleted or stopped while the block was loading.
+		if (!stillOurs()) {
+			goal.vong -= 1;
+			goal.tiepNgay = true;
+			return;
+		}
+		if (!block) {
+			ketThucMucTieu(goal);
+			return say(tw('lenh.err_net'));
+		}
+		// Chat left, or the owner sent a message while the block loaded: go after that turn.
+		if (!chatIsFree(bridge, goal)) {
+			goal.vong -= 1;
+			goal.tiepNgay = true;
+			return;
+		}
+		goal.moi = false; // this round's block carries every owner addition
+		store.luu();
+		// No local note: app.js draws the round message itself as the collapsible round line.
+		bridge.send(tw('lenh.goal_cont'), { prefix: block, goal: true });
+	}
+
+	function scheduleRound(goal) {
+		setTimeout(function () {
+			nextRound(goal);
+		}, 300);
+	}
+
+	function stopMessage(verdict, goal) {
+		switch (verdict.ly) {
+			case 'dat':
+				return tw('lenh.goal_done', { v: goal.vong });
+			case 'khong_lam_duoc':
+				return tw('lenh.goal_blocked', { why: verdict.why || '' });
+			case 'het_vong':
+				return tw('lenh.goal_max', { n: goal.toiDa });
+			case 'khong_tien_trien':
+				return tw('lenh.goal_stuck', { left: verdict.left || '' });
+			case 'hoi_lai':
+				return tw('lenh.goal_ask');
+			case 'loi':
+				return tw('lenh.goal_err');
+			default:
+				return tw('lenh.goal_unknown', { v: goal.vong });
+		}
+	}
+
+	// Decide after a closed round and write the stop sentence into the goal's OWN chat (only called
+	// while that chat is open).
+	function settleRound(goal) {
+		var verdict = quyetDinhVongTiep(goal, goal.ket);
+		goal.ket = null;
+		goal.xongLuot = false;
+		if (verdict.act === 'tiep') {
+			goal.left = verdict.left;
+			if (goal.state === 'running') scheduleRound(goal);
+			else goal.tiepNgay = true;
+			goalStore().luu();
+			return;
+		}
+		ketThucMucTieu(goal);
+		say(stopMessage(verdict, goal));
+	}
+
+	// Try to move goal `goal` on: only when it runs, its chat is open and no turn is running.
+	function tryAdvance(goal) {
+		var bridge = chatApi();
+		if (!isRunning(goal) || !bridge || !chatIsFree(bridge, goal)) return;
+		if (goal.tiepNgay) {
+			goal.tiepNgay = false;
+			goal.xongLuot = false;
+			goal.ket = null;
+			scheduleRound(goal);
+		} else if (goal.xongLuot) {
+			settleRound(goal);
+		}
+	}
+
+	// turn_done of session `sid` (any chat, background ones included): a round just closed.
+	function hetLuot(sid) {
+		var goal = goalOf(sid);
+		var bridge = chatApi();
+		if (!goal || !sid || !bridge) return;
+		if (goal.catNgang) {
+			// The turn was cut: its half result must not drive a decision.
+			goal.catNgang = false;
+			goal.ket = null;
+			goal.tiepNgay = true;
+			goal.xongLuot = false;
+			goalStore().luu();
+			return;
+		}
+		// Waiting to start the next round (the turn that ended was the owner's message): go now.
+		if (goal.tiepNgay) {
+			goal.ket = null;
+			tryAdvance(goal);
+			return;
+		}
+		goal.xongLuot = true;
+		// A new turn is already running (a message typed in between).
+		if (bridge.dangChay(sid)) return;
+		// Paused with its chat open: decide right away so "done" or "blocked" is reported at once.
+		if (goal.state === 'paused' && bridge.sid() === sid) return settleRound(goal);
+		tryAdvance(goal);
+	}
+
+	// Buttons on the goal bar (chat-goal.js).
+	function goalAct(act, id) {
+		var store = goalStore();
+		var goal = store && store.theoId(id);
+		if (!goal) return;
+		var sessions = typeof window !== 'undefined' && window.NaotaSessions;
+		var elsewhere = goal.sid !== currentSid();
+		switch (act) {
+			case 'del':
+				ketThucMucTieu(goal);
+				if (!elsewhere) say(tw('lenh.goal_deleted'));
+				return;
+			case 'pause':
+				store.tamDung(goal);
+				store.luu();
+				return;
+			case 'resume':
+				store.chayLai(goal);
+				store.luu();
+				// Open its chat; the sessions-changed event then moves it on.
+				if (elsewhere && sessions) sessions.open(goal.sid);
+				else tryAdvance(goal);
+				return;
+			case 'open':
+				if (elsewhere && sessions) sessions.open(goal.sid);
+				return;
+		}
+	}
+
+	var COMMANDS = {
+		help: runHelp,
+		status: runStatus,
+		model: runModel,
+		brain: runBrain,
+		retry: runRetry,
+		usage: runUsage,
+		tasks: runTasks,
+		compact: runCompact,
+		plan: runPlan,
+		memory: runMemory,
+		export: runExport,
+		goal: runGoal,
+	};
+
+	async function chay(cmd, arg) {
+		var text = String(arg || '').trim();
+		if (!Object.prototype.hasOwnProperty.call(COMMANDS, cmd)) return;
+		try {
+			return await COMMANDS[cmd](text);
+		} catch (e) {
+			say(tw('lenh.err_net'));
+		}
+	}
+
+	var api = {
+		GOAL_TOI_DA,
+		tachMucTieu,
+		quyetDinhVongTiep,
+		gonSo,
+		dinhDangTrangThai,
+		dinhDangMucDung,
+		dinhDangViec,
+		dinhDangBoNho,
+		dinhDangXuat,
+		tenFileXuat,
+		vaLinkBoNho,
+		khopTen,
+		laLenhTat,
+		boKhoiDieuKhien,
+		chay,
+		daGui,
+		chenNgang,
+		gopBoSung,
+		boSungDaDoc,
+		dungMucTieu,
+		ghiNhan,
+		baoLoi,
+		hetLuot,
+		tamDungVi,
+		goalAct,
+		// Whether the goal of the open chat (or of `sid`) is RUNNING: app.js uses it to know that
+		// typing now cuts into an automatic round.
+		dangCoMucTieu: function (sid) {
+			return isRunning(goalOf(sid === undefined ? currentSid() : sid));
+		},
+		docVong,
+		vongHtml,
+		xuatHoiThoai,
+		ketThucMucTieu,
+	};
+
+	if (typeof window !== 'undefined') {
+		window.NaotaLenh = api;
+		// Reopening a chat whose goal is waiting lets it carry on.
+		window.addEventListener('naota:sessions-changed', function () {
+			var store = goalStore();
+			var sid = currentSid();
+			if (store && sid) tryAdvance(store.theoSid(sid));
+		});
+	}
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

@@ -117,8 +117,8 @@ expect(
 expect(
     'đường tắt dọn CẢ BA mạch bằng một lệnh',
     # The turn may hand the call to a worker thread (performance stage 3): same call, same args.
-    'store.clear_native_threads(conv_sid)' in code
-    or 'asyncio.to_thread(store.clear_native_threads, conv_sid)' in code,
+    't.store.clear_native_threads(t.sid)' in code
+    or 'asyncio.to_thread(t.store.clear_native_threads, t.sid)' in code,
 )
 expect(
     'không còn ai gọi set_cli_session_id với chuỗi rỗng để XOÁ',

@@ -77,7 +77,7 @@ check(
 )
 check(
     'lỗi thường vẫn đẩy câu lỗi về chat (câu người đọc, không in tên lớp ngoại lệ)',
-    'Chưa làm được việc này' in body and 'viec["status"] = "failed"' in body,
+    'Chưa làm được việc này' in body and 'card_state["status"] = "failed"' in body,
 )
 check(
     'gạch tên trong sổ việc ở finally (mọi đường ra)',
@@ -198,7 +198,7 @@ check(
 )
 check(
     'mọi đường ra đều đóng thẻ (xong / lỗi / quá hạn / bị huỷ)',
-    len(re.findall(r'_dong_the\(', body)) >= 5,
+    len(re.findall(r'close_card\(', body)) >= 5,
 )
 check(
     'hỏng thì đóng bằng block, xong mới complete',

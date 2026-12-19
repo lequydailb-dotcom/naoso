@@ -129,12 +129,12 @@ check(
 );
 check(
   'a team chat adds one repo and detaches one repo, never the whole list',
-  /"\/repos", \{ brain: brain, add: name \}/.test(tgJs) &&
-    /"\/detach", \{ brain: brain, full_name: name, force: force \? "1" : "" \}/.test(tgJs),
+  /["']\/repos["']\), \{ brain: brain, add: name \}/.test(tgJs) &&
+    /\{ brain: brain, full_name: name, force: force \? ["']1["'] : ["']["'] \}/.test(tgJs),
 );
 check(
   'a project or an assistant still saves its list of names',
-  /saveList\(names\(\)\.filter\(/.test(tgJs) && /saveList\(names\(\)\.concat\(/.test(tgJs),
+  /store\(\s*chosen\(\)\.filter\(/.test(tgJs) && /store\(now\.indexOf\(name\) < 0 \? now\.concat\(\[name\]\)/.test(tgJs),
 );
 check(
   'the team repo chip has an X like the folder chip',

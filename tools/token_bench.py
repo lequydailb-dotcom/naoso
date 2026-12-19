@@ -1,24 +1,28 @@
-"""Token bench: how many characters a turn sends to the model, before and after a saving (2026-11-17).
+"""Measure the characters one chat turn sends to the model, with and without the token savings.
 
-    python tools/token_bench.py                 # all three parts
-    python tools/token_bench.py --only loop     # just the tool loop scenarios (no data of this machine)
-    python tools/token_bench.py --json out.json # also write the numbers as JSON
-    python tools/token_bench.py --state-dir /path/to/state --brains /path/to/brains
+Usage:
 
-Owner, 17/11/2026: save tokens without hurting answers, and show numbers before and after. Three parts:
+    python tools/token_bench.py                 # every section
+    python tools/token_bench.py --only loop     # only the scripted tool loops (needs no local data)
+    python tools/token_bench.py --json out.json # also save the figures as JSON
+    python tools/token_bench.py --state-dir <state folder> --brains <brains folder>
 
-  1. loop: fixed tool-loop scenarios run through the REAL engine loop (engine.openai_chat_with_mcp) against a fake
-     model on localhost, once with the tool-result savings on and once off. Deterministic, no key, no network. The
-     number is the sum of every request body the model received in the turn (each round resends the whole
-     conversation, so this is what input tokens follow). One scenario has data that changes between two identical
-     calls: its saving must stay 0, which shows that no stale result is ever reused.
-  2. machine: read-only figures from this machine's own logs, to compare one week with the next: input tokens per
-     turn by provider (runtime.db, the turns Naota itself measured) and what the tool result meter kept out of the
-     conversation (tool_result_sizes.jsonl). Nothing is written.
-  3. skills: how large the installed skills are, and how many are over the 12,000-character limit of the on-demand
-     skill path (those fall back to the full skill list and are loaded whole). Input for the next saving step.
+Asked for by the owner on 17/11/2026: cut tokens without making answers worse, and prove it with
+before/after figures. The report has three sections.
 
-The quality side (do answers stay as good?) is tools/quality_eval.py.
+  loop     Scripted tool sequences driven through the real engine loop (engine.openai_chat_with_mcp)
+           against a stand-in model served on localhost. Each runs twice: savings off, then on. No key,
+           no network, same result every run. The figure is the total size of every request body the
+           model got during the turn, because each round resends the whole conversation and input
+           tokens track that. One sequence changes its data between two identical calls; it must show
+           zero references, proving a stale result is never handed back.
+  machine  Read-only figures from this machine's logs, for week-on-week comparison: input tokens per
+           turn grouped by provider (runtime.db) and what the tool result meter kept out of the
+           conversation (tool_result_sizes.jsonl). Nothing gets written.
+  skills   Sizes of the installed skills and how many exceed the 12,000-character cap of on-demand
+           skill loading (those are loaded whole through the full skill list instead).
+
+Answer quality is checked separately by tools/quality_eval.py.
 """
 
 from __future__ import annotations
@@ -36,86 +40,125 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / 'server'
-SKILL_ON_DEMAND_LIMIT = 12_000  # lazy_skill_runtime max_body_chars default
+# Same number as the max_body_chars default in lazy_skill_runtime.
+SKILL_ON_DEMAND_LIMIT = 12_000
+
+SKIPPED_DIRS = frozenset({'.git', 'node_modules', 'third_party', '.venv'})
+SAVING_SWITCHES = ('NAOTA_RESULT_REPEAT_REFS', 'NAOTA_TOOL_RESULT_SHAPING')
 
 
-# ───────────────────────── 1. tool loop scenarios ─────────────────────────
-DOC_A = 'Weekly sales report\n' + ''.join(
-    f'Order {i:04d}: 2 items, 245.000 VND, shipped\n' for i in range(150)
+# Section 1: scripted tool loops
+
+REPORT_DOC = 'Weekly sales report\n' + ''.join(
+    f'Order {n:04d}: 2 items, 245.000 VND, shipped\n' for n in range(150)
 )
-DOC_B = 'Supplier notes\n' + ''.join(
-    f'Supplier {i:03d}: pays in 30 days, contact by phone\n' for i in range(90)
+SUPPLIER_DOC = 'Supplier notes\n' + ''.join(
+    f'Supplier {n:03d}: pays in 30 days, contact by phone\n' for n in range(90)
 )
-ORDERS = {
+PLUGIN_ORDERS = {
     'orders': [
         {
-            'id': 1000 + i,
+            'id': 1000 + n,
             'customer': 'Nguyễn Thị Hồng',
             'note': 'giao buổi chiều',
-            'total': 245000 + i * 1000,
+            'total': 245000 + 1000 * n,
             'items': [{'sku': 'NM-500', 'qty': 2}],
         }
-        for i in range(40)
+        for n in range(40)
     ]
 }
 
 
-def _scenarios():
-    """(name, explanation, tool calls in order: (tool, args)) - the model then answers."""
-    return [
-        (
-            'reread',
-            'reads report A, then notes B, then report A again, then answers',
-            [
-                ('read_doc', {'path': 'a.md'}),
-                ('read_doc', {'path': 'b.md'}),
-                ('read_doc', {'path': 'a.md'}),
-            ],
-        ),
-        (
-            'reread_twice',
-            'reads report A three times while working through notes B',
-            [
-                ('read_doc', {'path': 'a.md'}),
-                ('read_doc', {'path': 'b.md'}),
-                ('read_doc', {'path': 'a.md'}),
-                ('read_doc', {'path': 'b.md'}),
-                ('read_doc', {'path': 'a.md'}),
-            ],
-        ),
-        (
-            'changed_data',
-            'lists orders, creates one, lists again (the list changed: nothing may be reused)',
-            [('list_orders', {}), ('create_order', {'sku': 'NM-500'}), ('list_orders', {})],
-        ),
-        (
-            'plugin_json',
-            'a plugin returns 40 orders as indented, escaped JSON, then two more steps',
-            [('plugin_orders', {}), ('read_doc', {'path': 'b.md'}), ('read_doc', {'path': 'a.md'})],
-        ),
-    ]
+def _read(path: str) -> tuple[str, dict]:
+    return ('read_doc', {'path': path})
 
 
-class _Model(BaseHTTPRequestHandler):
-    plan: list = []
-    seen: list = []
-    last: str = ''
+SCENARIOS = (
+    {
+        'name': 'reread',
+        'what': 'reads report A, then notes B, then report A again, then answers',
+        'calls': [_read('a.md'), _read('b.md'), _read('a.md')],
+    },
+    {
+        'name': 'reread_twice',
+        'what': 'reads report A three times while working through notes B',
+        'calls': [_read('a.md'), _read('b.md'), _read('a.md'), _read('b.md'), _read('a.md')],
+    },
+    {
+        'name': 'changed_data',
+        'what': 'lists orders, creates one, lists again (the list changed: nothing may be reused)',
+        'calls': [('list_orders', {}), ('create_order', {'sku': 'NM-500'}), ('list_orders', {})],
+    },
+    {
+        'name': 'plugin_json',
+        'what': 'a plugin returns 40 orders as indented, escaped JSON, then two more steps',
+        'calls': [('plugin_orders', {}), _read('b.md'), _read('a.md')],
+    },
+)
 
-    def log_message(self, *a):
-        pass
+
+class _FakeModel(BaseHTTPRequestHandler):
+    """Replays queued chat completion replies and records the size of each request body."""
+
+    replies: list = []
+    body_sizes: list = []
+    last_body: str = ''
+
+    def log_message(self, *_args):
+        return
 
     def do_POST(self):
-        raw = self.rfile.read(int(self.headers['Content-Length'])).decode('utf-8')
-        type(self).seen.append(len(raw))
-        type(self).last = raw
-        out = json.dumps(type(self).plan.pop(0), ensure_ascii=False).encode()
+        length = int(self.headers['Content-Length'])
+        body = self.rfile.read(length).decode('utf-8')
+        cls = type(self)
+        cls.body_sizes.append(len(body))
+        cls.last_body = body
+        payload = json.dumps(cls.replies.pop(0), ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(out)))
+        self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
-        self.wfile.write(out)
+        self.wfile.write(payload)
+
+
+def _tool_call_reply(index: int, tool: str, args: dict) -> dict:
+    call = {
+        'id': f'c{index}',
+        'type': 'function',
+        'function': {'name': tool, 'arguments': json.dumps(args)},
+    }
+    message = {'role': 'assistant', 'content': '', 'tool_calls': [call]}
+    return {'choices': [{'message': message}]}
+
+
+def _script_replies(calls) -> list[dict]:
+    """One reply per tool call, then a closing text answer that carries usage."""
+    replies = [_tool_call_reply(index, tool, args) for index, (tool, args) in enumerate(calls)]
+    replies.append(
+        {
+            'choices': [{'message': {'role': 'assistant', 'content': 'Done.'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        }
+    )
+    return replies
+
+
+def _set_savings(enabled: bool, shaper) -> None:
+    for switch in SAVING_SWITCHES:
+        if enabled:
+            os.environ.pop(switch)
+        else:
+            os.environ[switch] = '0'
+    # The shaper caches its switch for a few seconds, so make it look again.
+    shaper.settings(force=True)
+
+
+def _percent_saved(before: int, after: int) -> float:
+    if not before:
+        return 0.0
+    return round((before - after) * 100 / before, 1)
 
 
 def _run_loop_scenarios() -> list[dict]:
@@ -127,271 +170,303 @@ def _run_loop_scenarios() -> list[dict]:
     import tool_result_reuse  # noqa: E402
     import tool_result_shaper  # noqa: E402
 
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), _Model)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    engine.OPENAI_URL = f'http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions'
+    server = ThreadingHTTPServer(('127.0.0.1', 0), _FakeModel)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    engine.OPENAI_URL = f'http://127.0.0.1:{port}/v1/chat/completions'
 
-    state = {'orders': 3}
+    store = {'orders': 3}
 
-    async def read_doc(args):
-        return DOC_A if args.get('path') == 'a.md' else DOC_B
+    async def read_doc(arguments):
+        if arguments.get('path') == 'a.md':
+            return REPORT_DOC
+        return SUPPLIER_DOC
 
-    async def list_orders(args):
-        return json.dumps(
-            {'orders': [{'id': i, 'status': 'new'} for i in range(state['orders'])] * 20},
-            ensure_ascii=False,
-        )
+    async def list_orders(_args):
+        listing = [{'id': n, 'status': 'new'} for n in range(store['orders'])] * 20
+        return json.dumps({'orders': listing}, ensure_ascii=False)
 
-    async def create_order(args):
-        state['orders'] += 1
+    async def create_order(_args):
+        store['orders'] += 1
         return '{"ok":true}'
 
-    async def plugin_orders(args):
-        return json.dumps(ORDERS, indent=2)  # what a hand-written plugin often returns
+    async def plugin_orders(_args):
+        # Hand-written plugins tend to return indented JSON like this.
+        return json.dumps(PLUGIN_ORDERS, indent=2)
 
-    route = {
-        'read_doc': {'call': read_doc},
-        'list_orders': {'call': list_orders},
-        'create_order': {'call': create_order},
-        'plugin_orders': {'call': plugin_orders},
+    handlers = {
+        'read_doc': read_doc,
+        'list_orders': list_orders,
+        'create_order': create_order,
+        'plugin_orders': plugin_orders,
     }
-    tools = [
-        {
-            'fn': n,
-            'server': 'bench',
-            'name': n,
-            'description': n,
-            'schema': {'type': 'object', 'properties': {}},
-        }
-        for n in route
-    ]
-    ask = [
+    route = {name: {'call': handler} for name, handler in handlers.items()}
+    tools = []
+    for name in route:
+        tools.append(
+            {
+                'fn': name,
+                'server': 'bench',
+                'name': name,
+                'description': name,
+                'schema': {'type': 'object', 'properties': {}},
+            }
+        )
+    conversation = [
         {'role': 'system', 'content': 'You are a test assistant.'},
         {'role': 'user', 'content': 'Tổng hợp giúp tôi.'},
     ]
 
-    def plan(calls):
-        out = []
-        for i, (tool, args) in enumerate(calls):
-            out.append(
-                {
-                    'choices': [
-                        {
-                            'message': {
-                                'role': 'assistant',
-                                'content': '',
-                                'tool_calls': [
-                                    {
-                                        'id': f'c{i}',
-                                        'type': 'function',
-                                        'function': {'name': tool, 'arguments': json.dumps(args)},
-                                    }
-                                ],
-                            }
-                        }
-                    ]
-                }
-            )
-        out.append(
-            {
-                'choices': [{'message': {'role': 'assistant', 'content': 'Done.'}}],
-                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
-            }
-        )
-        return out
+    def count_references(body: str) -> int:
+        marker = tool_result_reuse.REFERENCE_MARK
+        total = 0
+        for message in json.loads(body)['messages']:
+            if message.get('role') != 'tool':
+                continue
+            if str(message.get('content') or '').startswith(marker):
+                total += 1
+        return total
 
-    async def one(calls) -> tuple[int, int]:
-        """(characters of every request in the turn, references the model got in place of a repeat)"""
-        _Model.plan = plan(calls)
-        _Model.seen = []
-        state['orders'] = 3
-        async for _ in engine.openai_chat_with_mcp('k', 'bench', ask, 'off', tools, route):
+    async def run_turn(calls) -> tuple[int, int]:
+        """Total request characters of the turn, and how many repeats came back as a reference."""
+        _FakeModel.replies = _script_replies(calls)
+        _FakeModel.body_sizes = []
+        store['orders'] = 3
+        async for _event in engine.openai_chat_with_mcp(
+            'k', 'bench', conversation, 'off', tools, route
+        ):
             pass
-        last = json.loads(_Model.last)
-        refs = sum(
-            1
-            for m in last['messages']
-            if m.get('role') == 'tool'
-            and str(m.get('content') or '').startswith(tool_result_reuse.REFERENCE_MARK)
-        )
-        return sum(_Model.seen), refs
+        return sum(_FakeModel.body_sizes), count_references(_FakeModel.last_body)
 
-    rows = []
-    for name, why, calls in _scenarios():
-        os.environ['NAOTA_RESULT_REPEAT_REFS'] = '0'
-        os.environ['NAOTA_TOOL_RESULT_SHAPING'] = '0'
-        tool_result_shaper.settings(force=True)  # the switch is cached for a few seconds
-        before, _ = asyncio.run(one(calls))
-        os.environ.pop('NAOTA_RESULT_REPEAT_REFS')
-        os.environ.pop('NAOTA_TOOL_RESULT_SHAPING')
-        tool_result_shaper.settings(force=True)
-        after, refs = asyncio.run(one(calls))
-        rows.append(
+    results = []
+    for scenario in SCENARIOS:
+        calls = scenario['calls']
+        _set_savings(False, tool_result_shaper)
+        chars_off, _unused = asyncio.run(run_turn(calls))
+        _set_savings(True, tool_result_shaper)
+        chars_on, references = asyncio.run(run_turn(calls))
+        results.append(
             {
-                'scenario': name,
-                'what': why,
+                'scenario': scenario['name'],
+                'what': scenario['what'],
                 'rounds': len(calls) + 1,
-                'chars_before': before,
-                'chars_after': after,
-                'references': refs,
-                'saved_pct': round((before - after) * 100 / before, 1) if before else 0.0,
+                'chars_before': chars_off,
+                'chars_after': chars_on,
+                'references': references,
+                'saved_pct': _percent_saved(chars_off, chars_on),
             }
         )
-    srv.shutdown()
-    return rows
+    server.shutdown()
+    return results
 
 
-# ───────────────────────── 2. this machine's own logs (read-only) ─────────────────────────
-def _machine(state_dir: Path, days: int) -> dict:
-    out: dict = {'state_dir': str(state_dir), 'days': days}
-    cutoff = time.time() - days * 86400
-    db_path = state_dir / 'runtime.db'
-    if db_path.is_file():
-        try:
-            db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
-            db.row_factory = sqlite3.Row
-            rows = db.execute(
-                'SELECT provider, actual_input_tokens AS tin, actual_output_tokens AS tout, '
-                'estimated_input_tokens AS est FROM runtime_steps '
-                'WHERE started_at >= ? AND actual_input_tokens > 0',
-                (cutoff,),
-            ).fetchall()
-            db.close()
-            by: dict = {}
-            for r in rows:
-                by.setdefault(r['provider'] or '?', []).append(r)
-            out['turns'] = {
-                prov: {
-                    'turns': len(rs),
-                    'median_input_tokens': int(statistics.median(r['tin'] for r in rs)),
-                    'p90_input_tokens': int(
-                        sorted(r['tin'] for r in rs)[int(len(rs) * 0.9) - 1 if len(rs) > 1 else 0]
-                    ),
-                    'total_input_tokens': sum(r['tin'] for r in rs),
-                    'median_output_tokens': int(statistics.median(r['tout'] or 0 for r in rs)),
-                }
-                for prov, rs in sorted(by.items())
-            }
-        except sqlite3.Error as e:
-            out['turns_error'] = str(e)
-    else:
-        out['turns_error'] = 'runtime.db not found'
-    sizes = [state_dir / 'tool_result_sizes.jsonl.1', state_dir / 'tool_result_sizes.jsonl']
-    kinds: dict = {}
-    since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(cutoff))
-    for p in sizes:
-        if not p.is_file():
+# Section 2: read-only figures from this machine
+
+
+def _percentile_90(values: list[int]) -> int:
+    ordered = sorted(values)
+    position = int(len(ordered) * 0.9) - 1 if len(ordered) > 1 else 0
+    return int(ordered[position])
+
+
+def _turn_stats(db_path: Path, cutoff: float) -> dict:
+    """Input/output tokens per provider for measured turns since cutoff."""
+    conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    query = (
+        'SELECT provider, actual_input_tokens AS tin, actual_output_tokens AS tout, '
+        'estimated_input_tokens AS est FROM runtime_steps '
+        'WHERE started_at >= ? AND actual_input_tokens > 0'
+    )
+    records = conn.execute(query, (cutoff,)).fetchall()
+    conn.close()
+    grouped: dict = {}
+    for record in records:
+        grouped.setdefault(record['provider'] or '?', []).append(record)
+    stats = {}
+    for provider in sorted(grouped):
+        group = grouped[provider]
+        inputs = [record['tin'] for record in group]
+        stats[provider] = {
+            'turns': len(group),
+            'median_input_tokens': int(statistics.median(inputs)),
+            'p90_input_tokens': _percentile_90(inputs),
+            'total_input_tokens': sum(inputs),
+            'median_output_tokens': int(statistics.median(record['tout'] or 0 for record in group)),
+        }
+    return stats
+
+
+def _meter_entries(state_dir: Path):
+    """Parsed lines of the tool result meter log, the rotated file first."""
+    for name in ('tool_result_sizes.jsonl.1', 'tool_result_sizes.jsonl'):
+        log_path = state_dir / name
+        if not log_path.is_file():
             continue
-        with p.open('r', encoding='utf-8', errors='replace') as f:
-            for line in f:
+        with log_path.open('r', encoding='utf-8', errors='replace') as handle:
+            for line in handle:
                 try:
-                    rec = json.loads(line)
+                    yield json.loads(line)
                 except ValueError:
-                    continue
-                if str(rec.get('ts') or '') < since:
-                    continue
-                k = kinds.setdefault(
-                    str(rec.get('shape') or '?'), {'calls': 0, 'raw_chars': 0, 'sent_chars': 0}
-                )
-                k['calls'] += 1
-                k['raw_chars'] += int(rec.get('raw_chars') or 0)
-                k['sent_chars'] += int(rec.get('sent_chars') or 0)
-    out['tool_results'] = kinds
-    return out
+                    pass
 
 
-# ───────────────────────── 3. skills ─────────────────────────
-def _skills(roots: list[Path]) -> dict:
-    sizes = []
-    for root in roots:
-        if not root.is_dir():
+def _tool_result_stats(state_dir: Path, since: str) -> dict:
+    """Totals per result shape for meter entries newer than since."""
+    by_shape: dict = {}
+    for entry in _meter_entries(state_dir):
+        if str(entry.get('ts') or '') < since:
             continue
-        for p in root.rglob('SKILL.md'):
-            if any(part in {'.git', 'node_modules', 'third_party', '.venv'} for part in p.parts):
-                continue
-            try:
-                sizes.append((len(p.read_text(encoding='utf-8', errors='replace')), str(p)))
-            except OSError:
-                continue
-    sizes.sort(reverse=True)
-    over = [s for s in sizes if s[0] > SKILL_ON_DEMAND_LIMIT]
+        shape = str(entry.get('shape') or '?')
+        bucket = by_shape.get(shape)
+        if bucket is None:
+            bucket = by_shape[shape] = {'calls': 0, 'raw_chars': 0, 'sent_chars': 0}
+        bucket['calls'] += 1
+        bucket['raw_chars'] += int(entry.get('raw_chars') or 0)
+        bucket['sent_chars'] += int(entry.get('sent_chars') or 0)
+    return by_shape
+
+
+def _machine_figures(state_dir: Path, days: int) -> dict:
+    report: dict = {'state_dir': str(state_dir), 'days': days}
+    cutoff = time.time() - 86400 * days
+    db_path = state_dir / 'runtime.db'
+    if not db_path.is_file():
+        report['turns_error'] = 'runtime.db not found'
+    else:
+        try:
+            report['turns'] = _turn_stats(db_path, cutoff)
+        except sqlite3.Error as exc:
+            report['turns_error'] = str(exc)
+    since = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(cutoff))
+    report['tool_results'] = _tool_result_stats(state_dir, since)
+    return report
+
+
+# Section 3: installed skills
+
+
+def _skill_files(roots: list[Path]):
+    for base in roots:
+        if base.is_dir():
+            for skill_file in base.rglob('SKILL.md'):
+                if not SKIPPED_DIRS.intersection(skill_file.parts):
+                    yield skill_file
+
+
+def _skill_sizes(roots: list[Path]) -> list[tuple[int, str]]:
+    found = []
+    for skill_file in _skill_files(roots):
+        try:
+            text = skill_file.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            text = None
+        if text is not None:
+            found.append((len(text), str(skill_file)))
+    found.sort(reverse=True)
+    return found
+
+
+def _skill_report(roots: list[Path]) -> dict:
+    sizes = _skill_sizes(roots)
+    median = int(statistics.median(size for size, _path in sizes)) if sizes else 0
     return {
         'skills': len(sizes),
-        'median_chars': int(statistics.median(s[0] for s in sizes)) if sizes else 0,
-        'over_limit': len(over),
+        'median_chars': median,
+        'over_limit': sum(1 for size, _path in sizes if size > SKILL_ON_DEMAND_LIMIT),
         'limit': SKILL_ON_DEMAND_LIMIT,
-        'largest': [{'chars': c, 'path': p} for c, p in sizes[:8]],
+        'largest': [{'chars': size, 'path': path} for size, path in sizes[:8]],
     }
 
 
-def _fmt(n: int) -> str:
-    return f'{int(n):,}'
+# Printing
 
 
-def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument('--only', choices=('loop', 'machine', 'skills'), default='')
-    ap.add_argument('--state-dir', default=os.getenv('NAOTA_STATE_DIR') or str(SERVER))
-    ap.add_argument('--brains', default=os.getenv('BRAINS_DIR') or str(ROOT / 'brains'))
-    ap.add_argument('--days', type=int, default=7)
-    ap.add_argument('--json', default='')
-    a = ap.parse_args(argv)
-    state_dir = Path(
-        a.state_dir
-    )  # read before the loop part points NAOTA_STATE_DIR at a temp folder
+def _thousands(number: int) -> str:
+    return f'{int(number):,}'
+
+
+def _print_machine(machine: dict, days: int) -> None:
+    print(f'\n== This machine, last {days} days ({machine["state_dir"]}) ==')
+    turns = machine.get('turns')
+    if turns:
+        print(f'{"provider":<16}{"turns":>7}{"median in":>12}{"p90 in":>12}{"total in":>14}')
+        for provider, row in turns.items():
+            median_in = _thousands(row['median_input_tokens'])
+            p90_in = _thousands(row['p90_input_tokens'])
+            total_in = _thousands(row['total_input_tokens'])
+            print(f'{provider:<16}{row["turns"]:>7}{median_in:>12}{p90_in:>12}{total_in:>14}')
+    else:
+        print('turns: ' + str(machine.get('turns_error') or 'none in this period'))
+    shapes = machine['tool_results']
+    if not shapes:
+        print('tool results: none logged in this period')
+        return
+    print(f'{"tool results":<16}{"calls":>7}{"raw chars":>14}{"sent chars":>14}')
+    for shape in sorted(shapes):
+        row = shapes[shape]
+        raw, sent = _thousands(row['raw_chars']), _thousands(row['sent_chars'])
+        print(f'{shape:<16}{row["calls"]:>7}{raw:>14}{sent:>14}')
+
+
+def _print_skills(skills: dict) -> None:
+    print(f'\n== Skills ({skills["skills"]} found) ==')
+    median, limit = _thousands(skills['median_chars']), _thousands(skills['limit'])
+    print(f'median {median} chars; over the {limit}-char on-demand limit: {skills["over_limit"]}')
+    for entry in skills['largest']:
+        print(f'  {_thousands(entry["chars"]):>8}  {entry["path"]}')
+
+
+def _print_loop(results: list[dict]) -> None:
+    print('\n== Tool loop scenarios: characters sent to the model in one turn ==')
+    header = f'{"scenario":<14}{"rounds":>7}{"before":>11}{"after":>11}{"saved":>8}{"refs":>6}'
+    print(header + '  what')
+    for row in results:
+        before, after = _thousands(row['chars_before']), _thousands(row['chars_after'])
+        print(
+            f'{row["scenario"]:<14}{row["rounds"]:>7}{before:>11}{after:>11}'
+            f'{row["saved_pct"]:>7}%{row["references"]:>6}  {row["what"]}'
+        )
+    print(
+        "refs = repeats handed over as a one-line reference. 'changed_data' must show 0: its "
+        'second list differs, so it goes out whole; what it saves there is compact JSON only.'
+    )
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--only', choices=('loop', 'machine', 'skills'), default='')
+    parser.add_argument('--state-dir', default=os.getenv('NAOTA_STATE_DIR') or str(SERVER))
+    parser.add_argument('--brains', default=os.getenv('BRAINS_DIR') or str(ROOT / 'brains'))
+    parser.add_argument('--days', type=int, default=7)
+    parser.add_argument('--json', default='')
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    options = _parse_args(argv)
+    # Capture this now: the loop section repoints NAOTA_STATE_DIR at a temporary folder.
+    state_dir = Path(options.state_dir)
+    wanted = options.only
     report: dict = {'when': time.strftime('%Y-%m-%d %H:%M')}
 
-    if a.only in ('', 'machine'):
-        m = report['machine'] = _machine(state_dir, a.days)
-        print(f"\n== This machine, last {a.days} days ({m['state_dir']}) ==")
-        if m.get('turns'):
-            print(f"{'provider':<16}{'turns':>7}{'median in':>12}{'p90 in':>12}{'total in':>14}")
-            for prov, t in m['turns'].items():
-                print(
-                    f"{prov:<16}{t['turns']:>7}{_fmt(t['median_input_tokens']):>12}"
-                    f"{_fmt(t['p90_input_tokens']):>12}{_fmt(t['total_input_tokens']):>14}"
-                )
-        else:
-            print('turns: ' + str(m.get('turns_error') or 'none in this period'))
-        if m['tool_results']:
-            print(f"{'tool results':<16}{'calls':>7}{'raw chars':>14}{'sent chars':>14}")
-            for kind, k in sorted(m['tool_results'].items()):
-                print(
-                    f"{kind:<16}{k['calls']:>7}{_fmt(k['raw_chars']):>14}{_fmt(k['sent_chars']):>14}"
-                )
-        else:
-            print('tool results: none logged in this period')
+    if wanted in ('', 'machine'):
+        report['machine'] = _machine_figures(state_dir, options.days)
+        _print_machine(report['machine'], options.days)
 
-    if a.only in ('', 'skills'):
-        roots = [ROOT / '.claude' / 'skills', Path(a.brains)]
-        s = report['skills'] = _skills(roots)
-        print(f"\n== Skills ({s['skills']} found) ==")
-        print(
-            f"median {_fmt(s['median_chars'])} chars; over the {_fmt(s['limit'])}-char on-demand limit: "
-            f"{s['over_limit']}"
-        )
-        for row in s['largest']:
-            print(f"  {_fmt(row['chars']):>8}  {row['path']}")
+    if wanted in ('', 'skills'):
+        skill_roots = [ROOT / '.claude' / 'skills', Path(options.brains)]
+        report['skills'] = _skill_report(skill_roots)
+        _print_skills(report['skills'])
 
-    if a.only in ('', 'loop'):
-        rows = report['loop'] = _run_loop_scenarios()
-        print('\n== Tool loop scenarios: characters sent to the model in one turn ==')
-        print(
-            f"{'scenario':<14}{'rounds':>7}{'before':>11}{'after':>11}{'saved':>8}{'refs':>6}  what"
-        )
-        for r in rows:
-            print(
-                f"{r['scenario']:<14}{r['rounds']:>7}{_fmt(r['chars_before']):>11}{_fmt(r['chars_after']):>11}"
-                f"{r['saved_pct']:>7}%{r['references']:>6}  {r['what']}"
-            )
-        print(
-            "refs = repeats handed over as a one-line reference. 'changed_data' must show 0: its second list "
-            'differs, so it goes out whole; what it saves there is compact JSON only.'
-        )
+    if wanted in ('', 'loop'):
+        report['loop'] = _run_loop_scenarios()
+        _print_loop(report['loop'])
 
-    if a.json:
-        Path(a.json).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-        print(f'\nwritten: {a.json}')
+    if options.json:
+        output = json.dumps(report, ensure_ascii=False, indent=2)
+        Path(options.json).write_text(output, encoding='utf-8')
+        print(f'\nwritten: {options.json}')
     return 0
 
 

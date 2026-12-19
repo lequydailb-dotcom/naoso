@@ -204,7 +204,7 @@ check(
 src_iv = (Path(SERVER) / 'image_vision.py').read_text(encoding='utf-8')
 check(
     'describe_images reads through that door',
-    'read_reference_image(p, vault_root, allow_outside=_owner_upload)' in src_iv,
+    'read_reference_image(wanted, vault_root, allow_outside=_owner_upload)' in src_iv,
 )
 
 # ============================================================
@@ -213,20 +213,19 @@ check(
 src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check(
     "the API turn attaches the owner's uploads",
-    'vision_input.attach_upload_images(\n                                or_messages, mcp_hub._own_upload)'
-    in src,
+    'vision_input.attach_upload_images(messages, mcp_hub._own_upload)' in src,
 )
 check(
     'only for a provider that can carry images',
-    'if vision_input.supported(prov):\n                            or_messages, _img_turn' in src,
+    'if vision_input.supported(t.prov):\n        messages, with_images' in src,
 )
 check(
     'a refusal is retried once without the images',
-    'or_messages = vision_input.drop_upload_images(or_messages)' in src,
+    'messages = vision_input.drop_upload_images(messages)' in src,
 )
 check(
     'not after a tool ran, not for quota or an outage',
-    'not _img_tool_ran and not _limit_hit' in src
+    'not tool_ran and not hit' in src
     and 'aux_engine.COOLDOWN_QUOTA_S, aux_engine.COOLDOWN_DOWN_S)):' in src,
 )
 

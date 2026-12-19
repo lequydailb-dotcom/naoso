@@ -129,7 +129,7 @@ check(
       'lv.risk_lock',
       'lv.risk_own',
     ].every((k) => LV.riskHtml().includes(VI[k])) &&
-    /infoPair\(riskMoreHtml\(\), tw\("lv\.risk_more"\)\)/.test(D('login-vault.js')),
+    /infoPair\(riskDetailHtml\(\), translate\('lv\.risk_more'\)\)/.test(D('login-vault.js')),
 );
 check(
   'the risk says who carries it and that Naota acts for real',
@@ -158,12 +158,12 @@ check(
 );
 check(
   'turning the act switch on asks the owner to confirm the risk',
-  /this\.checked && !confirm\(tw\("lv\.act_q"/.test(D('login-vault.js')) &&
+  /actSwitch\.checked && !confirm\(translate\('lv\.act_q'/.test(D('login-vault.js')) &&
     /tự chịu/.test(VI['lv.act_q']),
 );
 check(
   'a session left in the browser is reported after switching off',
-  /if \(r\.warning\) alert\(r\.warning\)/.test(D('login-vault.js')),
+  /if \(result\.warning\) alert\(result\.warning\)/.test(D('login-vault.js')),
 );
 check(
   '(i) text no longer promises read-only',
@@ -196,7 +196,7 @@ check(
 const lvSrc = D('login-vault.js');
 check(
   'page has an Upload file button wired to the picker',
-  lvSrc.includes('class="s-btn-ghost lv-upload"') && /q\("\.lv-upload"\)\.onclick/.test(lvSrc),
+  lvSrc.includes('class="s-btn-ghost lv-upload"') && /q\('\.lv-upload'\)\.onclick/.test(lvSrc),
 );
 check(
   'upload refuses files over 1 MB',
@@ -239,7 +239,7 @@ check(
 );
 check(
   'voice commands know the page',
-  /"logins", "pet", "share"\]/.test(D('ui-actions.js')) &&
+  /'logins',\s*'pet',\s*'share',\s*\]/.test(D('ui-actions.js')) &&
     /"logins", "pet", "share",/.test(R('server/ui_targets.py')),
 );
 check('index.html loads the module', /login-vault\.js\?v=\d+/.test(D('index.html')));

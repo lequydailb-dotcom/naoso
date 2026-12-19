@@ -161,7 +161,7 @@ check(
 );
 check(
   'one card for the app (moved out of workspace.js)',
-  crSrc.includes('el.id = "wsMiniTip"') &&
+  crSrc.includes("el.id = 'wsMiniTip'") &&
     !ws.includes('the.id = "wsMiniTip"') &&
     ws.includes('window.NaotaColResize.miniTip.show(btn,'),
 );
@@ -169,8 +169,8 @@ check(
 // pages
 check(
   'graph: both columns fold with their own buttons',
-  crSrc.includes('collapse: { below: FOLD_AT(200), run: press("#vtCollapse") }') &&
-    crSrc.includes('collapse: { below: FOLD_AT(280), run: press("#chatColThu") }'),
+  crSrc.includes("collapse: { below: FOLD_AT(200), run: press('#vtCollapse') }") &&
+    crSrc.includes("collapse: { below: FOLD_AT(280), run: press('#chatColThu') }"),
 );
 check(
   'chat: the conversations column folds like its collapse button',

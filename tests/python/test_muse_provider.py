@@ -82,13 +82,19 @@ check('admin key is in the ENCRYPTED list', 'model.muse_key' in cfgmod._SECRET_P
 check('admin key is masked through PROVIDER_DEFS', 'muse_key' in main._PROVIDER_KEY_FIELDS)
 check('agents can run on Muse', 'muse' in main.AGENT_PROVIDERS)
 check('hub tools are loaded for Muse', 'muse' in main._API_TOOL_PROVIDERS)
-for _fn in (main._api_stream_mcp, main._bot_stream_co_tool):
-    _src = inspect.getsource(_fn)
-    _at = _src.find('if prov == "muse":\n')
-    check(
-        f'{_fn.__name__} has its own muse branch',
-        _at >= 0 and 'engine.muse_chat_with_mcp(' in _src[_at : _at + 200],
-    )
+_src = inspect.getsource(main._api_stream_mcp)
+_at = _src.find('if prov == "muse":\n')
+check(
+    '_api_stream_mcp has its own muse branch',
+    _at >= 0 and 'engine.muse_chat_with_mcp(' in _src[_at : _at + 200],
+)
+# The bot path names each API provider's tool loop in one table, read by `_bot_stream_co_tool`.
+check(
+    '_bot_stream_co_tool has its own muse entry',
+    main._BOT_API_TOOL_LOOPS.get('muse') == 'muse_chat_with_mcp'
+    and callable(getattr(main.engine, 'muse_chat_with_mcp', None))
+    and '_BOT_API_TOOL_LOOPS.get(prov)' in inspect.getsource(main._bot_stream_co_tool),
+)
 _gen = main._api_stream_goc('muse', 'k', 'm', [{'role': 'user', 'content': 'x'}], 'off')
 check('tool-less path picks muse_stream', _gen.__qualname__.startswith('muse_stream'))
 _cfg = {'model': {}}

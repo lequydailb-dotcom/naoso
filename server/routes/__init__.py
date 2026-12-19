@@ -1,16 +1,17 @@
-"""Các nhóm route bóc ra khỏi main.py.
+"""Route groups split out of main.py.
 
-Mỗi module ở đây theo đúng khuôn đã có sẵn của các module tính năng (reminders.py, tasks.py,
-self_improve.py, learn.py): dựng một APIRouter rồi `register(app, deps)` gọi
+Every module here follows the pattern the feature modules already use (reminders.py, tasks.py,
+self_improve.py, learn.py): build an APIRouter, then have `register(app, deps)` call
 `app.include_router(router)`.
 
-Hai luật bắt buộc, vi phạm là hỏng theo kiểu khó thấy:
+Two rules are mandatory; breaking either fails in ways that are hard to spot:
 
-1. KHÔNG `import main`. main.py là gốc lắp ráp, nó import xuống đây; import ngược lại là
-   vòng. Thứ gì cần từ main thì nhận qua `deps` (tiêm phụ thuộc), đúng như 5 module tính năng
-   đang làm.
+1. Never `import main`. main.py assembles the app and imports these modules, so importing it back
+   creates a cycle. Anything needed from main arrives through `deps` (dependency injection), the
+   same way the feature modules receive it.
 
-2. Lời gọi `register(app, ...)` trong main.py phải đặt ĐÚNG vị trí dòng cũ của khối route.
-   Starlette khớp route theo THỨ TỰ đăng ký, và tests/python/route_table.json khoá cả thứ tự.
-   Đặt sai chỗ thì test bảng route đỏ ngay, kể cả khi ứng dụng vẫn chạy.
+2. Each `register(app, ...)` call in main.py must sit exactly where the route block it replaced
+   used to be. Starlette matches routes in registration ORDER, and tests/python/route_table.json
+   pins that order as well, so a misplaced call turns the route table test red even when the app
+   still runs.
 """

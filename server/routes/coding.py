@@ -1,326 +1,429 @@
-"""Route của trang Coding: sổ thư mục, phiên, ràng buộc, worktree, điểm hồi.
+"""Routes behind the Coding page: the folder registry, sessions, bindings, worktrees, restore points.
 
-    GET  /coding/folders                    sổ thư mục của brain
-    POST /coding/folders                    thêm thư mục (KHÔNG đòi git)
-    POST /coding/folders/{id}/delete        bỏ khỏi SỔ, không đụng đĩa
-    GET  /coding/sessions                   phiên của trang Coding, kèm thư mục đang gắn
-    GET  /coding/session/{sid}              ràng buộc hiện tại của phiên
-    POST /coding/session/{sid}              đặt thư mục / nhánh / mức quyền / worktree
-    POST /coding/session/{sid}/checkpoint   tạo điểm hồi, trả tên tag
-    POST /coding/session/{sid}/rollback     git reset --hard về một điểm hồi của phiên
-    GET  /coding/session/{sid}/undo         mốc tự động trước mỗi lượt có thay đổi
-    GET  /coding/session/{sid}/undo/{mid}   file khác nhau giữa mốc và hiện tại, kèm diff một file
-    POST /coding/session/{sid}/undo/{mid}   Hoàn tác về mốc (an toàn: giữ file người dùng tự sửa)
+    GET  /coding/folders                    folders registered for the brain
+    POST /coding/folders                    register a folder (git is NOT required)
+    POST /coding/folders/{id}/delete        drop it from the registry; the disk is untouched
+    GET  /coding/sessions                   Coding sessions together with the folder each is bound to
+    GET  /coding/session/{sid}              current binding of a session
+    POST /coding/session/{sid}              set folder / branch / permission level / worktree
+    POST /coding/session/{sid}/pin          pin or unpin the composer folder in one request
+    POST /coding/session/{sid}/checkpoint   make a restore point, answers with its tag name
+    POST /coding/session/{sid}/rollback     git reset --hard to one of the session's restore points
+    GET  /coding/session/{sid}/undo         automatic marks taken before each turn that changed files
+    GET  /coding/session/{sid}/undo/{mid}   files that differ between a mark and now, or one file's diff
+    POST /coding/session/{sid}/undo/{mid}   undo back to a mark (files the user edited by hand are kept)
 
-Vì sao có `/coding/sessions` riêng thay vì dùng `/sessions?channel=...`: Mọi phiên
-Coding dùng CHUNG một kênh (`coding_store.KENH`), còn thư mục là ràng buộc đổi được. Muốn vẽ
-danh sách phiên kèm tên thư mục thì phải ghép hai nguồn, và ghép ở server rẻ hơn bắt giao diện
-gọi một lần cho mỗi phiên.
+Why `/coding/sessions` exists next to `/sessions?channel=...`: every Coding session shares ONE
+channel (`coding_store.KENH`) and the folder is a binding that can change. A list showing each
+session with its folder name has to join both sources, and doing that join here is cheaper than
+having the page make one request per session.
 
-`deps` chỉ nhận đúng một thứ từ main: `brain_keys` (mọi cách viết cùng trỏ về một brain). Kho
-phiên lưu nguyên văn chuỗi brain mà chỗ tạo phiên truyền vào, nên lọc bằng một chuỗi duy nhất
-là bỏ sót - main đã có sẵn bộ bí danh đó, chép lại ở đây là để hai bản trôi lệch nhau.
+The only thing taken from main through `deps` for that list is `brain_keys` (all spellings that
+point at one brain). The session store keeps the brain string exactly as the creator passed it,
+so filtering on a single spelling misses sessions; main already owns that alias table, and a copy
+here would drift from it.
 """
+
 from __future__ import annotations
 
+import contextlib
+import importlib
+import itertools
 import os
-from pathlib import Path
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
+from pathlib import Path
 
 from fastapi import APIRouter, Form, Query
-from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 import coding_store
 import localefmt
 import sessions
 
-router = APIRouter()
-
 
 @dataclass
 class CodingDeps:
-    brain_keys: Callable[[str], list]
-    # Composer pinned folder: resolve a browse-relative path (raises ValueError when it
-    # leaves the ceiling) and give the brain root, both owned by main.
-    resolve_path: Callable[[str, str], str] = None
-    brain_root: Callable[[str], str] = None
+    brain_keys: Callable[[str], list[str]]
+    # For the composer's pinned folder, both supplied by main: turn a browse-relative path into
+    # a real one (ValueError when it climbs above the allowed root), and give the brain's root.
+    resolve_path: Callable[[str, str], str] | None = None
+    brain_root: Callable[[str], str] | None = None
 
 
-_DEPS: "CodingDeps" = None   # type: ignore
+_DEPS: 'CodingDeps' = None  # type: ignore
 
-# Trần khi quét phiên để ghép thư mục. Kho phiên không lọc được theo TIỀN TỐ kênh, nên đọc một
-# mẻ rồi lọc trong Python; 300 là quá đủ cho một trang danh sách và vẫn rẻ.
-QUET_TOI_DA = 300
-
-
-def _400(msg: str):
-    return JSONResponse({"ok": False, "error": msg}, status_code=400)
-
-
-def _bat(v) -> bool:
-    return str(v or "").strip().lower() not in ("", "0", "false", "off", "no")
+# How many sessions to read when building the Coding list. The store cannot filter on a channel
+# PREFIX, so a batch is read and filtered here; 300 covers any list page and stays cheap.
+_SCAN_LIMIT = 300
+_OFF_WORDS = ('', '0', 'false', 'off', 'no')
+_GITHUB = 'github'
+_UNDO_FIELDS = ('id', 'ws', 'luc', 'luot', 'ly_do')
 
 
-def _ve_thu_muc(r: dict) -> dict:
-    """Bản ghi thư mục cho giao diện, kèm ba thứ đọc từ đĩa NGAY LÚC HỎI.
+def _bad_request(message: str):
+    return JSONResponse({'ok': False, 'error': message}, status_code=400)
 
-    `co_that`, `la_git`, `nhanh` đọc LIVE chứ không lưu vào sổ: người dùng `git init`, đổi
-    nhánh hay xoá thư mục bằng terminal là chuyện thường, mà một con số cũ nằm trong sổ thì
-    không có gì nhắc nó đã sai.
-    """
-    p = r.get("duong_dan") or ""
-    co_that = bool(p) and os.path.isdir(p)
-    git = co_that and coding_store.la_git(p)
-    return {
-        "id": r.get("id"), "ten": r.get("ten"), "duong_dan": p,
-        "co_that": co_that,
-        "la_git": git,
-        "nhanh": coding_store.nhanh_hien_tai(p) if git else "",
-        "nhanh_ds": coding_store.danh_sach_nhanh(p) if git else [],
+
+def _switch_on(value) -> bool:
+    return str(value or '').strip().lower() not in _OFF_WORDS
+
+
+def _github_ids(sid: str) -> list:
+    return [row['id'] for row in coding_store.thu_muc_cua_phien(sid) if row.get('nguon') == _GITHUB]
+
+
+def _local_ids(sid: str) -> list:
+    return [row['id'] for row in coding_store.thu_muc_cua_phien(sid) if row.get('nguon') != _GITHUB]
+
+
+def _main_folder(sid: str):
+    """The registry entry of the session's main folder, or a falsy value when none is bound."""
+    binding = coding_store.rang_buoc(sid)
+    return coding_store.thu_muc(binding.get('thu_muc') or '')
+
+
+def _describe_folder(record: dict) -> dict:
+    """A folder entry for the page, plus three facts read from disk at the moment of asking.
+
+    `co_that`, `la_git` and `nhanh` are never stored in the registry: people run `git init`,
+    switch branches or delete folders from a terminal all the time, and a stale value in the
+    registry would give no hint that it is wrong."""
+    path = record.get('duong_dan') or ''
+    present = bool(path) and os.path.isdir(path)
+    is_repo = present and coding_store.la_git(path)
+    entry = {
+        'id': record.get('id'),
+        'ten': record.get('ten'),
+        'duong_dan': path,
+        'co_that': present,
+        'la_git': is_repo,
+        'nhanh': coding_store.nhanh_hien_tai(path) if is_repo else '',
+        'nhanh_ds': coding_store.danh_sach_nhanh(path) if is_repo else [],
     }
+    return entry
 
 
-def _folder_view(r):
-    """English view of a registered folder for the composer chip."""
-    if not r:
-        return None
-    v = _ve_thu_muc(r)
-    return {"id": v["id"], "name": v["ten"], "path": v["duong_dan"], "exists": v["co_that"], "is_git": v["la_git"]}
+def _folder_view(record):
+    """The same folder with English keys, for the composer chip."""
+    return _english_folder(_describe_folder(record)) if record else None
 
 
-def _brain_fields(sid: str, brain: str) -> dict:
-    """`in_brain` / `brain_rel` of the session's main folder, relative to the brain root."""
-    out = {"in_brain": False, "brain_rel": ""}
-    tm = coding_store.thu_muc(coding_store.rang_buoc(sid).get("thu_muc") or "")
-    if not tm or not brain or not (_DEPS and _DEPS.brain_root):
-        return out
-    try:
-        rel = Path(tm["duong_dan"]).resolve().relative_to(Path(_DEPS.brain_root(brain)).resolve()).as_posix()
-        out = {"in_brain": True, "brain_rel": "" if rel == "." else rel}
-    except (ValueError, OSError):
-        pass
-    # extra folders bound before the composer pin existed (they still reach the prompt),
-    # so the chip can show "+N" instead of hiding them.
-    out["extra_folders"] = [r.get("ten") or "" for r in coding_store.thu_muc_cua_phien(sid)
-                            if r.get("id") != tm.get("id") and r.get("nguon") != "github"]
-    return out
+def _english_folder(seen: dict) -> dict:
+    return dict(
+        id=seen['id'],
+        name=seen['ten'],
+        path=seen['duong_dan'],
+        exists=seen['co_that'],
+        is_git=seen['la_git'],
+    )
 
 
-def _session_view(sid: str, brain: str) -> dict:
-    """GET /coding/session/{sid}: blocking git and disk reads, run in a worker thread."""
-    rb = coding_store.rang_buoc(sid)
-    tm = coding_store.thu_muc(rb.get("thu_muc") or "")
-    cwd = coding_store.cwd_cua_phien(sid)
-    return {
-        "rang_buoc": rb,
-        # `thu_muc` là thư mục CHÍNH (engine đứng ở đó, git chạy ở đó); `thu_muc_ds` là
-        # cả tập phiên đang gắn, theo thứ tự, chính đứng đầu.
-        "thu_muc": _ve_thu_muc(tm) if tm else None,
-        "thu_muc_ds": [_ve_thu_muc(x) for x in coding_store.thu_muc_cua_phien(sid)],
-        "cwd": cwd,
-        "diem_hoi": coding_store.danh_sach_diem_hoi(sid),
-        # Chưa gắn thư mục thì KHÔNG chạy git ở đâu cả. Suy biến về "." là chạy `git status`
-        # trong thư mục của tiến trình server - trả lời về một cây người dùng không hỏi.
-        "cay_sach": coding_store.cay_sach(cwd) if cwd else None,
-        # English fields for the composer chip (old fields above stay as they are).
-        "folder": _folder_view(tm) if tm and tm.get("nguon") != "github" else None,
-        **_brain_fields(sid, brain),
+def _relative_to_brain(folder_path: str, brain: str):
+    """The folder relative to the brain root ('' for the root itself), or None when outside it."""
+    with contextlib.suppress(ValueError, OSError):
+        root = Path(_DEPS.brain_root(brain)).resolve()
+        rel = Path(folder_path).resolve().relative_to(root).as_posix()
+        return '' if rel == '.' else rel
+    return None
+
+
+def _brain_position(sid: str, brain: str) -> dict:
+    """`in_brain` / `brain_rel` for the session's main folder, measured from the brain root."""
+    fields = {'in_brain': False, 'brain_rel': ''}
+    folder = _main_folder(sid)
+    can_measure = bool(_DEPS and _DEPS.brain_root)
+    if not (folder and brain and can_measure):
+        return fields
+    rel = _relative_to_brain(folder['duong_dan'], brain)
+    if rel is not None:
+        fields = {'in_brain': True, 'brain_rel': rel}
+    # Extra folders bound before the composer pin was added still reach the prompt, so the chip
+    # shows "+N" for them rather than hiding them.
+    fields['extra_folders'] = [
+        row.get('ten') or ''
+        for row in coding_store.thu_muc_cua_phien(sid)
+        if row.get('id') != folder.get('id') and row.get('nguon') != _GITHUB
+    ]
+    return fields
+
+
+def _session_payload(sid: str, brain: str) -> dict:
+    """Body of GET /coding/session/{sid}. Reads git and the disk, so it runs in a worker thread."""
+    binding = coding_store.rang_buoc(sid)
+    folder = coding_store.thu_muc(binding.get('thu_muc') or '')
+    workdir = coding_store.cwd_cua_phien(sid)
+    composer = None
+    if folder and folder.get('nguon') != _GITHUB:
+        composer = _folder_view(folder)
+    view = {
+        'rang_buoc': binding,
+        # `thu_muc` is the MAIN folder (the engine and git run there); `thu_muc_ds` is every
+        # folder bound to the session, in order, the main one first.
+        'thu_muc': _describe_folder(folder) if folder else None,
+        'thu_muc_ds': [_describe_folder(row) for row in coding_store.thu_muc_cua_phien(sid)],
+        'cwd': workdir,
+        'diem_hoi': coding_store.danh_sach_diem_hoi(sid),
+        # No folder bound means git runs nowhere. Falling back to "." would run `git status` in
+        # the server's own folder and report on a tree the user never asked about.
+        'cay_sach': coding_store.cay_sach(workdir) if workdir else None,
+        # English fields for the composer chip; the older fields above are unchanged.
+        'folder': composer,
     }
+    view.update(_brain_position(sid, brain))
+    return view
 
 
-def _pin(sid: str, raw: str, brain: str):
-    """POST /coding/session/{sid}/pin body, run in a worker thread (git and disk reads).
-    Returns (status, payload)."""
+def _unpin(sid: str, keep_repos: list) -> dict:
+    previous = _local_ids(sid)
+    coding_store.dat_rang_buoc(sid, thu_muc_ids=keep_repos)
+    # Registry entries that no other conversation uses are forgotten so the registry does not
+    # grow without end. This only touches the registry, never the disk.
+    for folder_id in previous:
+        if not coding_store.sessions_using(folder_id):
+            coding_store.bo_thu_muc(folder_id)
+    return {'ok': True, 'folder': None, 'in_brain': False, 'brain_rel': '', 'extra_folders': []}
+
+
+def _pin_target(wanted: str, brain: str):
+    """(absolute path, None) for the folder to pin, or (None, (status, payload)) on refusal."""
+    if os.path.isabs(wanted):
+        return wanted, None
+    resolver = _DEPS.resolve_path if _DEPS else None
+    if not resolver:
+        message = localefmt.chu('Không đọc được đường dẫn.', 'Cannot read path.')
+        return None, (400, {'ok': False, 'error': message})
     try:
-        # GitHub repos attached to the chat are not the pinned folder: pinning or unpinning keeps them.
-        repos = [r["id"] for r in coding_store.thu_muc_cua_phien(sid) if r.get("nguon") == "github"]
-        if not raw:
-            old = [r["id"] for r in coding_store.thu_muc_cua_phien(sid) if r.get("nguon") != "github"]
-            coding_store.dat_rang_buoc(sid, thu_muc_ids=repos)
-            # Forget folders no other conversation uses, so the registry does not grow forever.
-            # Only the registry entries go; nothing on disk is touched.
-            for tid in old:
-                if not coding_store.sessions_using(tid):
-                    coding_store.bo_thu_muc(tid)
-            return 200, {"ok": True, "folder": None, "in_brain": False, "brain_rel": "", "extra_folders": []}
-        if os.path.isabs(raw):
-            target = raw
-        else:
-            if not (_DEPS and _DEPS.resolve_path):
-                return 400, {"ok": False, "error": localefmt.chu("Không đọc được đường dẫn.", "Cannot read path.")}
-            try:
-                target = _DEPS.resolve_path(brain, raw)
-            except ValueError as e:
-                return 400, {"ok": False, "error": str(e)}
-        rec = coding_store.them_thu_muc(target, brain=brain)
-        # Re-pinning the folder that is already the main one changes nothing: rebinding would
-        # reset the worktree, the branch and the extra folders of that session.
-        if rec["id"] != (coding_store.rang_buoc(sid).get("thu_muc") or ""):
+        return resolver(brain, wanted), None
+    except ValueError as exc:
+        return None, (400, {'ok': False, 'error': str(exc)})
+
+
+def _pin_folder(sid: str, raw: str, brain: str):
+    """Body of POST /coding/session/{sid}/pin, run in a worker thread (git and disk reads).
+
+    The answer is a (status, payload) pair."""
+    try:
+        # GitHub repos attached to the chat are separate from the pinned folder and survive
+        # both pinning and unpinning.
+        repos = _github_ids(sid)
+        if raw == '':
+            return 200, _unpin(sid, repos)
+        target, refusal = _pin_target(raw, brain)
+        if refusal is not None:
+            return refusal
+        record = coding_store.them_thu_muc(target, brain=brain)
+        current_main = coding_store.rang_buoc(sid).get('thu_muc') or ''
+        # Pinning the folder that is already the main one is a no-op: binding it again would
+        # reset that session's worktree, branch and extra folders.
+        if record['id'] != current_main:
+            others = [repo for repo in repos if repo != record['id']]
             if repos:
-                coding_store.dat_rang_buoc(sid, thu_muc_ids=[rec["id"]] + [x for x in repos if x != rec["id"]])
+                binding = {'thu_muc_ids': [record['id'], *others]}
             else:
-                coding_store.dat_rang_buoc(sid, thu_muc_id=rec["id"])
-    except coding_store.LoiCoding as e:
-        return 400, {"ok": False, "error": str(e)}
-    return 200, {"ok": True, "folder": _folder_view(rec), **_brain_fields(sid, brain)}
+                binding = {'thu_muc_id': record['id']}
+            coding_store.dat_rang_buoc(sid, **binding)
+    except coding_store.LoiCoding as exc:
+        return 400, {'ok': False, 'error': str(exc)}
+    payload = {'ok': True, 'folder': _folder_view(record)}
+    payload.update(_brain_position(sid, brain))
+    return 200, payload
 
 
-def _make_router() -> APIRouter:
-    r = APIRouter()
+def _list_row(session: dict, folders: dict) -> dict:
+    """One line of GET /coding/sessions: the session and the folder it is bound to."""
+    binding = coding_store.rang_buoc(session['id'])
+    folder_id = binding.get('thu_muc') or ''
+    if not folder_id:
+        # Older sessions carry the folder in the channel name, not in the binding.
+        suffix = str(session.get('channel') or '').split(':', 1)[-1]
+        if suffix in folders:
+            folder_id = suffix
+    folder = folders.get(folder_id) or {}
+    return {
+        'id': session['id'],
+        'title': session.get('title') or '',
+        'preview': session.get('preview') or '',
+        'updated_at': session.get('updated_at'),
+        'msg_count': session.get('msg_count') or 0,
+        'thu_muc': folder_id,
+        'thu_muc_ten': folder.get('ten') or '',
+        'muc_quyen': binding.get('muc_quyen') or coding_store.MUC_QUYEN_MAC_DINH,
+    }
 
-    @r.get("/coding/folders")
-    async def coding_thu_muc_ds(brain: str = Query("")):
-        return {"thu_muc": [_ve_thu_muc(x) for x in coding_store.danh_sach_thu_muc(brain)],
-                "muc_quyen": list(coding_store.MUC_QUYEN),
-                "muc_quyen_mac_dinh": coding_store.MUC_QUYEN_MAC_DINH,
-                "kenh": coding_store.KENH}
 
-    @r.post("/coding/folders")
-    async def coding_thu_muc_them(duong_dan: str = Form(...), brain: str = Form(""),
-                                  ten: str = Form("")):
+def _checkpoints():
+    """coding_checkpoint, imported on first use."""
+    return importlib.import_module('coding_checkpoint')
+
+
+def _split_ids(text) -> list:
+    return [part.strip() for part in str(text).split(',') if part.strip()]
+
+
+def _build_router() -> APIRouter:
+    api = APIRouter()
+
+    @api.get('/coding/folders')
+    async def coding_thu_muc_ds(brain: str = Query('')):
+        listed = [_describe_folder(row) for row in coding_store.danh_sach_thu_muc(brain)]
+        return {
+            'thu_muc': listed,
+            'muc_quyen': list(coding_store.MUC_QUYEN),
+            'muc_quyen_mac_dinh': coding_store.MUC_QUYEN_MAC_DINH,
+            'kenh': coding_store.KENH,
+        }
+
+    @api.post('/coding/folders')
+    async def coding_thu_muc_them(
+        duong_dan: str = Form(...), brain: str = Form(''), ten: str = Form('')
+    ):
         try:
-            rec = coding_store.them_thu_muc(duong_dan, brain=brain, ten=ten)
-        except coding_store.LoiCoding as e:
-            return _400(str(e))
-        return {"ok": True, "thu_muc": _ve_thu_muc(rec)}
+            record = coding_store.them_thu_muc(duong_dan, brain=brain, ten=ten)
+        except coding_store.LoiCoding as exc:
+            return _bad_request(str(exc))
+        return {'ok': True, 'thu_muc': _describe_folder(record)}
 
-    @r.post("/coding/folders/{tid}/delete")
+    @api.post('/coding/folders/{tid}/delete')
     async def coding_thu_muc_bo(tid: str):
-        # Chỉ gỡ khỏi sổ. Nói rõ trong câu trả lời để giao diện nhắc lại được cho người dùng:
-        # "đã bỏ khỏi Naota, thư mục còn nguyên trên đĩa".
-        if not coding_store.bo_thu_muc(tid):
-            return JSONResponse({"ok": False, "error": localefmt.chu("Không có thư mục nào id đó", "No folder with that id")}, status_code=404)
-        return {"ok": True, "con_tren_dia": True}
+        # Registry only. The reply says so, so the page can tell the user "removed from Naota,
+        # the folder is still on disk".
+        if coding_store.bo_thu_muc(tid):
+            return {'ok': True, 'con_tren_dia': True}
+        message = localefmt.chu('Không có thư mục nào id đó', 'No folder with that id')
+        return JSONResponse({'ok': False, 'error': message}, status_code=404)
 
-    @r.get("/coding/sessions")
-    async def coding_phien_ds(brain: str = Query(""), limit: int = Query(60)):
-        """Phiên của trang Coding, mới nhất trước, kèm id và tên thư mục đang gắn.
+    @api.get('/coding/sessions')
+    async def coding_phien_ds(brain: str = Query(''), limit: int = Query(60)):
+        """Coding sessions, newest first, each with the id and name of its bound folder.
 
-        Nhận MỌI kênh bắt đầu bằng `coding:` chứ không riêng hằng hiện tại: phiên tạo ở bản cũ
-        mang kênh `coding:<id thư mục>`, bỏ chúng đi là người dùng cập nhật xong thấy lịch sử
-        của mình biến mất.
-        """
-        kho = sessions.get_store()
-        khoa = _DEPS.brain_keys(brain) if (_DEPS and brain) else None
-        ds = kho.list_sessions(limit=QUET_TOI_DA, brain=khoa, channel="*")
-        ten_thu_muc = {x["id"]: x for x in coding_store.danh_sach_thu_muc()}
-        ra = []
-        for s in ds:
-            if not str(s.get("channel") or "").startswith("coding:"):
-                continue
-            rb = coding_store.rang_buoc(s["id"])
-            tid = rb.get("thu_muc") or ""
-            if not tid:
-                # Phiên cũ: thư mục nằm trong tên kênh chứ chưa có trong ràng buộc.
-                duoi = str(s.get("channel") or "").split(":", 1)[-1]
-                if duoi in ten_thu_muc:
-                    tid = duoi
-            tm = ten_thu_muc.get(tid)
-            ra.append({
-                "id": s["id"], "title": s.get("title") or "", "preview": s.get("preview") or "",
-                "updated_at": s.get("updated_at"), "msg_count": s.get("msg_count") or 0,
-                "thu_muc": tid, "thu_muc_ten": (tm or {}).get("ten") or "",
-                "muc_quyen": rb.get("muc_quyen") or coding_store.MUC_QUYEN_MAC_DINH,
-            })
-            if len(ra) >= max(1, limit):
-                break
-        return {"phien": ra, "kenh": coding_store.KENH}
+        Every channel starting with `coding:` counts, not only the current constant: sessions
+        from older versions carry `coding:<folder id>`, and dropping them would make a user's
+        history vanish right after an update."""
+        catalog = sessions.get_store()
+        brain_aliases = _DEPS.brain_keys(brain) if (_DEPS and brain) else None
+        candidates = catalog.list_sessions(limit=_SCAN_LIMIT, brain=brain_aliases, channel='*')
+        folders = {row['id']: row for row in coding_store.danh_sach_thu_muc()}
+        coding_only = (
+            item for item in candidates if str(item.get('channel') or '').startswith('coding:')
+        )
+        rows = [_list_row(item, folders) for item in itertools.islice(coding_only, max(1, limit))]
+        return {'phien': rows, 'kenh': coding_store.KENH}
 
-    @r.get("/coding/session/{sid}")
-    async def coding_phien(sid: str, brain: str = Query("")):
-        return await run_in_threadpool(_session_view, sid, brain)
+    @api.get('/coding/session/{sid}')
+    async def coding_phien(sid: str, brain: str = Query('')):
+        return await run_in_threadpool(_session_payload, sid, brain)
 
-    @r.post("/coding/session/{sid}/pin")
-    async def coding_session_pin(sid: str, path: str = Form(""), brain: str = Form("")):
-        """Pin (or unpin with an empty path) the conversation's working folder in one call.
+    @api.post('/coding/session/{sid}/pin')
+    async def coding_session_pin(sid: str, path: str = Form(''), brain: str = Form('')):
+        """Pin the conversation's working folder, or unpin it with an empty path, in one call.
 
-        `path` is absolute (from the folder browser, same trust as POST /coding/folders) or
-        relative as /files/list and /files/search return it. Registering and binding in one
-        request means the UI can never leave a folder registered but not bound.
-        """
-        status, payload = await run_in_threadpool(_pin, sid, str(path or "").strip(), brain)
-        return payload if status == 200 else JSONResponse(payload, status_code=status)
+        `path` is either absolute (from the folder browser, trusted like POST /coding/folders)
+        or relative as /files/list and /files/search give it. Registering and binding together
+        means the page can never end up with a folder registered but not bound."""
+        status, payload = await run_in_threadpool(_pin_folder, sid, str(path or '').strip(), brain)
+        if status != 200:
+            return JSONResponse(payload, status_code=status)
+        return payload
 
-    @r.post("/coding/session/{sid}")
-    async def coding_phien_dat(sid: str, thu_muc: str = Form(None), nhanh: str = Form(None),
-                               muc_quyen: str = Form(None), worktree: str = Form(None),
-                               thu_mucs: str = Form(None)):
-        """`worktree` nhận "1" để MỞ một worktree mới, "0" để gỡ. Bỏ trống là không đụng tới.
+    @api.post('/coding/session/{sid}')
+    async def coding_phien_dat(
+        sid: str,
+        thu_muc: str = Form(None),
+        nhanh: str = Form(None),
+        muc_quyen: str = Form(None),
+        worktree: str = Form(None),
+        thu_mucs: str = Form(None),
+    ):
+        """`worktree` = "1" opens a new worktree, "0" removes it, empty leaves it alone.
 
-        Một cờ chứ không phải đường dẫn: đường dẫn do kho tự đặt, cho người dùng gõ tay chỉ mở
-        đường cho một giá trị trỏ ra ngoài cây làm việc.
+        It is a flag and not a path: the store chooses the path itself, and letting the user type
+        one would only invite a value pointing outside the work tree.
 
-        `thu_mucs` là danh sách id ngăn bằng dấu phẩy, đặt CẢ tập thư mục của phiên cùng lúc
-       . Id đầu tiên là thư mục CHÍNH. Chuỗi rỗng nghĩa là gỡ hết.
-        """
+        `thu_mucs` is a comma separated id list that sets the session's WHOLE folder set at once,
+        the first id being the MAIN folder; an empty string unbinds everything."""
         try:
-            ds = None
-            if thu_mucs is not None:
-                ds = [x.strip() for x in str(thu_mucs).split(",") if x.strip()]
-            rb = coding_store.dat_rang_buoc(sid, thu_muc_id=thu_muc, nhanh=nhanh,
-                                            muc_quyen=muc_quyen, thu_muc_ids=ds)
-            them = {}
-            if worktree is not None and str(worktree).strip() != "":
-                them = coding_store.tao_worktree(sid) if _bat(worktree) else coding_store.go_worktree(sid)
-                rb = coding_store.rang_buoc(sid)
-        except coding_store.LoiCoding as e:
-            return _400(str(e))
-        return {"ok": True, "rang_buoc": rb, "cwd": coding_store.cwd_cua_phien(sid),
-                "thu_muc_ds": coding_store.thu_muc_cua_phien(sid), **them}
+            folder_ids = None if thu_mucs is None else _split_ids(thu_mucs)
+            binding = coding_store.dat_rang_buoc(
+                sid,
+                thu_muc_id=thu_muc,
+                nhanh=nhanh,
+                muc_quyen=muc_quyen,
+                thu_muc_ids=folder_ids,
+            )
+            extra = {}
+            if worktree is not None and str(worktree).strip():
+                toggle = (
+                    coding_store.tao_worktree if _switch_on(worktree) else coding_store.go_worktree
+                )
+                extra = toggle(sid)
+                binding = coding_store.rang_buoc(sid)
+        except coding_store.LoiCoding as exc:
+            return _bad_request(str(exc))
+        reply = {
+            'ok': True,
+            'rang_buoc': binding,
+            'cwd': coding_store.cwd_cua_phien(sid),
+            'thu_muc_ds': coding_store.thu_muc_cua_phien(sid),
+        }
+        reply.update(extra)
+        return reply
 
-    @r.post("/coding/session/{sid}/checkpoint")
+    @api.post('/coding/session/{sid}/checkpoint')
     async def coding_diem_hoi(sid: str):
         try:
-            return {"ok": True, **coding_store.tao_diem_hoi(sid)}
-        except coding_store.LoiCoding as e:
-            return _400(str(e))
+            made = coding_store.tao_diem_hoi(sid)
+        except coding_store.LoiCoding as exc:
+            return _bad_request(str(exc))
+        return {'ok': True, **made}
 
-    @r.post("/coding/session/{sid}/rollback")
+    @api.post('/coding/session/{sid}/rollback')
     async def coding_rollback(sid: str, tag: str = Form(...)):
         try:
             return coding_store.rollback(sid, tag)
-        except coding_store.LoiCoding as e:
-            return _400(str(e))
+        except coding_store.LoiCoding as exc:
+            return _bad_request(str(exc))
 
-    # ---- Hoàn tác về mốc tự động (coding_checkpoint) ----
-    # Khác điểm hồi ở trên: mốc do Naota TỰ tạo trước thao tác thay đổi đầu tiên của mỗi lượt,
-    # nằm trong kho git bóng (không đụng repo), có ở cả thư mục không phải git, và khôi phục
-    # chọn lọc chứ không `reset --hard`.
-    @r.get("/coding/session/{sid}/undo")
+    # ---- Undo to an automatic mark (coding_checkpoint) ----
+    # Unlike the restore points above, Naota makes these marks ITSELF before the first change of
+    # each turn. They live in a shadow git store (the repo is untouched), exist for folders that
+    # are not git repos too, and restore selectively rather than with `reset --hard`.
+    @api.get('/coding/session/{sid}/undo')
     async def coding_undo_ds(sid: str):
-        import coding_checkpoint
-        ds = await run_in_threadpool(coding_checkpoint.danh_sach, sid)
-        return {"moc": [{k: x.get(k) for k in ("id", "ws", "luc", "luot", "ly_do")} for x in ds]}
+        marks = await run_in_threadpool(_checkpoints().danh_sach, sid)
+        return {'moc': [{key: mark.get(key) for key in _UNDO_FIELDS} for mark in marks]}
 
-    @r.get("/coding/session/{sid}/undo/{mid}")
-    async def coding_undo_xem(sid: str, mid: str, file: str = Query("")):
-        import coding_checkpoint
+    @api.get('/coding/session/{sid}/undo/{mid}')
+    async def coding_undo_xem(sid: str, mid: str, file: str = Query('')):
+        marks = _checkpoints()
         try:
-            if file:
-                return {"diff": await run_in_threadpool(coding_checkpoint.diff_file, sid, mid, file)}
-            td = await run_in_threadpool(coding_checkpoint.thay_doi, sid, mid)
-            return {"file": td["file"], "ws": td["moc"].get("ws")}
-        except coding_checkpoint.LoiMoc as e:
-            return _400(str(e))
+            if not file:
+                changes = await run_in_threadpool(marks.thay_doi, sid, mid)
+                return {'file': changes['file'], 'ws': changes['moc'].get('ws')}
+            patch = await run_in_threadpool(marks.diff_file, sid, mid, file)
+            return {'diff': patch}
+        except marks.LoiMoc as exc:
+            return _bad_request(str(exc))
 
-    @r.post("/coding/session/{sid}/undo/{mid}")
-    async def coding_undo(sid: str, mid: str, tat_ca: str = Form(""), file: str = Form("")):
-        import coding_checkpoint
+    @api.post('/coding/session/{sid}/undo/{mid}')
+    async def coding_undo(sid: str, mid: str, tat_ca: str = Form(''), file: str = Form('')):
+        marks = _checkpoints()
+        keep_edits = not _switch_on(tat_ca)
+        only_file = str(file or '').strip()
         try:
-            return await run_in_threadpool(coding_checkpoint.khoi_phuc, sid, mid, not _bat(tat_ca),
-                                           str(file or "").strip())
-        except coding_checkpoint.LoiMoc as e:
-            return _400(str(e))
+            return await run_in_threadpool(marks.khoi_phuc, sid, mid, keep_edits, only_file)
+        except marks.LoiMoc as exc:
+            return _bad_request(str(exc))
 
-    return r
+    return api
 
 
-def register(app, deps: "CodingDeps" = None):
-    """Gắn router vào app. Gọi ĐÚNG vị trí dòng cũ trong main.py - xem routes/__init__.py."""
+def register(app, deps: 'CodingDeps' = None):
+    """Mount the router. main.py must call this exactly where the old route block stood (see
+    routes/__init__.py)."""
     global _DEPS
     _DEPS = deps
-    router = _make_router()
-    app.include_router(router)
-    return router
+    built = _build_router()
+    app.include_router(built)
+    return built

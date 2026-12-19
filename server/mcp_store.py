@@ -1,15 +1,24 @@
+"""Naota's store of MCP connections.
+
+A connector is a template from the catalog (`mcp_catalog`); a connection is one account made from
+it. Everything lives in STATE_DIR/mcp_servers.json, format version 2:
+
+    {"version": 2, "connections": [{...}, ...]}
+
+- A version 1 file (a flat "servers" list) is converted on first read; the original is kept as
+  mcp_servers.v1.bak.json so no data is lost.
+- Secrets (fields, headers, env values) are encrypted at rest through `secrets_store`.
+- The legacy functions (list_servers, add_server, ..., servers_for_client, rebuild_config,
+  disallowed_tools) stay so the old /mcp/* endpoints and the no-hub fallback keep working.
 """
-Registry KẾT NỐI MCP của Naota - model v2: connector (mẫu, xem mcp_catalog) ↔ connection (tài khoản).
-- File: STATE_DIR/mcp_servers.json (v2). Bản v1 (danh sách server phẳng) tự MIGRATE khi đọc lần đầu,
-  bản gốc backup sang mcp_servers.v1.bak.json - không phá dữ liệu cũ.
-- Secret (headers/env/fields) mã hoá at rest qua secrets_store.
-- GIỮ nguyên bộ hàm legacy (list_servers/add_server/update_server/.../servers_for_client/
-  rebuild_config/disallowed_tools) để endpoint /mcp/* cũ và chế độ fallback (không hub) chạy như cũ.
-"""
+
+import collections
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import unicodedata
@@ -22,740 +31,861 @@ import secrets_store
 import config as cfgmod
 from config import STATE_DIR
 
-# Registry bị ghi từ cả event-loop (endpoint) lẫn thread thường (zalo_login) →
-# khoá quanh mọi chu trình load-modify-save để không lost-update.
+# The store is written from the event loop (endpoints) and from plain threads (zalo_login), so
+# every read-change-write cycle holds this lock. Re-entrant: locked functions may call each other.
 _LOCK = threading.RLock()
 
-STORE = STATE_DIR / "mcp_servers.json"
-_LEGACY_STORE = Path(__file__).parent / "mcp_servers.json"   # vị trí cũ (trước khi theo STATE_DIR)
-CONFIG = Path(__file__).parent / ".mcp_config.json"
+STORE = STATE_DIR / 'mcp_servers.json'
+_LEGACY_STORE = Path(__file__).parent / 'mcp_servers.json'  # where the store lived before STATE_DIR
+CONFIG = Path(__file__).parent / '.mcp_config.json'
 
-WRITE_HINTS = mcp_catalog.WRITE_HINTS   # giữ tương thích import cũ
+WRITE_HINTS = mcp_catalog.WRITE_HINTS  # older code imports it from here
+
+_CUSTOM = 'custom'
+
+
+def _warn(text: str) -> None:
+    print(f'[mcp_store] {text}', file=sys.stderr)
+
+
+def _describe(error: Exception) -> str:
+    return f'{type(error).__name__}: {error}'
 
 
 def _slugify(s):
-    s = unicodedata.normalize("NFD", str(s or ""))
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    s = s.replace("đ", "d").replace("Đ", "D")
-    s = re.sub(r"[^a-zA-Z0-9]+", "-", s.strip().lower()).strip("-")
-    # Cắt 32 ký tự: slug đi vào tên tool (namespace__tool <= 64) - label shop dài không được
-    # nuốt mất phần tên tool (xem _mk_fn bên mcp_client).
-    return s[:32].strip("-") or "acc"
+    """ASCII slug of a label, at most 32 characters, 'acc' when nothing is left.
+
+    The slug becomes part of tool names (namespace__tool, 64 characters at most), so a long shop
+    name must not crowd out the tool name (see _mk_fn in mcp_client).
+    """
+    decomposed = unicodedata.normalize('NFD', str(s or ''))
+    plain = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    plain = plain.replace('đ', 'd').replace('Đ', 'D')
+    dashed = re.sub(r'[^a-zA-Z0-9]+', '-', plain.strip().lower()).strip('-')
+    return dashed[:32].strip('-') or 'acc'
 
 
-# ============================================================
-# Load / save / migrate
-# ============================================================
+def _first_free(base, is_taken):
+    """`base`, or `base-2`, `base-3`... whichever is not taken yet."""
+    name, suffix = base, 2
+    while is_taken(name):
+        name = f'{base}-{suffix}'
+        suffix += 1
+    return name
+
+
+def _command_text(command, args) -> str:
+    """Command and arguments as one lowercase string, to recognise a server by what it runs."""
+    return (str(command or '') + ' ' + ' '.join(str(arg) for arg in args)).lower()
+
+
+# ---- Reading, writing and converting the store ----
 def _locked(fn):
-    """Bọc chu trình load-modify-save trong _LOCK (RLock nên gọi lồng nhau vô hại)."""
-    def wrap(*a, **k):
+    """Run `fn` while holding the store lock."""
+
+    def guarded(*args, **kwargs):
         with _LOCK:
-            return fn(*a, **k)
-    wrap.__name__ = fn.__name__
-    wrap.__doc__ = fn.__doc__
-    return wrap
+            return fn(*args, **kwargs)
+
+    guarded.__name__ = fn.__name__
+    guarded.__doc__ = fn.__doc__
+    return guarded
+
+
+def _empty_store():
+    return dict(version=2, connections=[])
+
+
+def _read_json(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        _warn(f'lỗi đọc {path.name}: {exc}')
+        return None
 
 
 @_locked
 def _load():
-    raw = None
-    path = STORE if STORE.exists() else (_LEGACY_STORE if _LEGACY_STORE.exists() else None)
-    if path:
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as e:
-            print(f"[mcp_store] lỗi đọc {path.name}: {e}", file=sys.stderr)
-            raw = None
-    if not raw:
-        return {"version": 2, "connections": []}
-    if raw.get("version") == 2 and "connections" in raw:
-        return raw
-    return _migrate_v1(raw, path)
+    source = next((path for path in (STORE, _LEGACY_STORE) if path.exists()), None)
+    data = _read_json(source) if source else None
+    if not data:
+        return _empty_store()
+    is_current = data.get('version') == 2 and 'connections' in data
+    return data if is_current else _migrate_v1(data, source)
+
+
+def _connection_from_v1(server, connector_id, slug):
+    """A v2 connection built from one v1 server entry (keys in the order the store keeps)."""
+    perm = server.get('perm')
+    return dict(
+        id=server.get('id') or uuid.uuid4().hex[:12],
+        connector_id=connector_id,
+        label=server.get('name') or connector_id,
+        slug=slug,
+        transport=server.get('transport') or 'http',
+        url=(server.get('url') or '').strip(),
+        command=(server.get('command') or '').strip(),
+        args=server.get('args') or [],
+        headers=secrets_store.encrypt_map(server.get('headers') or {}),
+        env=secrets_store.encrypt_map(server.get('env') or {}),
+        secrets=dict(),
+        config=dict(),
+        auth=server.get('auth') or 'header',
+        enabled=bool(server.get('enabled')),
+        perm=perm if perm in mcp_catalog.PERM_RANK else 'full',
+        deny_tools=server.get('deny_tools') or [],
+        is_default=False,
+    )
 
 
 def _migrate_v1(raw, src_path):
-    """v1 {"servers":[...]} → v2 connections. Backup bản gốc, chạy đúng 1 lần."""
-    conns, taken = [], set()
-    for s in raw.get("servers", []) or []:
-        cid = mcp_catalog.match_url(s.get("url")) or "custom"
-        base = _slugify(s.get("name") or cid)
-        slug, i = base, 2
-        while (cid, slug) in taken:
-            slug = f"{base}-{i}"
-            i += 1
-        taken.add((cid, slug))
-        conns.append({
-            "id": s.get("id") or uuid.uuid4().hex[:12],
-            "connector_id": cid,
-            "label": s.get("name") or cid,
-            "slug": slug,
-            "transport": s.get("transport") or "http",
-            "url": (s.get("url") or "").strip(),
-            "command": (s.get("command") or "").strip(),
-            "args": s.get("args") or [],
-            "headers": secrets_store.encrypt_map(s.get("headers") or {}),
-            "env": secrets_store.encrypt_map(s.get("env") or {}),
-            "secrets": {},
-            "config": {},
-            "auth": s.get("auth") or "header",
-            "enabled": bool(s.get("enabled")),
-            "perm": s.get("perm") if s.get("perm") in mcp_catalog.PERM_RANK else "full",
-            "deny_tools": s.get("deny_tools") or [],
-            "is_default": False,
-        })
-    seen = set()
-    for c in conns:   # tài khoản đầu tiên của mỗi connector = mặc định
-        if c["connector_id"] not in seen:
-            c["is_default"] = True
-            seen.add(c["connector_id"])
-    d = {"version": 2, "connections": conns}
+    """Turn a v1 store ({"servers": [...]}) into v2 connections, once, keeping a backup."""
+    connections = []
+    used = set()
+    for server in raw.get('servers', []) or []:
+        connector_id = mcp_catalog.match_url(server.get('url')) or _CUSTOM
+        slug = _first_free(
+            _slugify(server.get('name') or connector_id),
+            lambda name: (connector_id, name) in used,
+        )
+        used.add((connector_id, slug))
+        connections.append(_connection_from_v1(server, connector_id, slug))
+    # The first account of each connector becomes its default.
+    defaulted = set()
+    for conn in connections:
+        if conn['connector_id'] not in defaulted:
+            conn['is_default'] = True
+            defaulted.add(conn['connector_id'])
+    converted = _empty_store()
+    converted['connections'] = connections
+    backup = src_path.with_name('mcp_servers.v1.bak.json') if src_path else None
     try:
-        if src_path and src_path.exists():
-            src_path.replace(src_path.with_name("mcp_servers.v1.bak.json"))
-    except Exception as e:
-        print(f"[mcp_store] không backup được v1: {e}", file=sys.stderr)
-    _save(d)
-    print(f"[mcp_store] đã migrate {len(conns)} server v1 → connection v2", file=sys.stderr)
-    return d
+        if backup is not None and src_path.exists():
+            src_path.replace(backup)
+    except Exception as exc:
+        _warn(f'không backup được v1: {exc}')
+    _save(converted)
+    _warn(f'đã migrate {len(connections)} server v1 → connection v2')
+    return converted
 
 
 def _hub_on():
     try:
-        return bool(cfgmod.read_settings().get("mcp", {}).get("hub", True))
+        return bool(cfgmod.read_settings().get('mcp', {}).get('hub', True))
     except Exception:
         return True
 
 
-# Callables run after every save of the connection list (a connection added, edited, switched on or off). Plain
-# functions with no argument; they may be called from a worker thread and must return fast.
+# Called with no argument after every save of the store (a connection added, edited, switched).
+# They may run on a worker thread, so they must return quickly.
 ON_SAVE: list = []
 
 
 def _save(d):
     with _LOCK:
-        STORE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-    for fn in list(ON_SAVE):
+        STORE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    for listener in list(ON_SAVE):
         try:
-            fn()
-        except Exception as e:      # noqa: BLE001 - a listener must never fail a save
-            print(f"[mcp_store] on-save listener: {type(e).__name__}: {e}", file=sys.stderr)
-    # Hub bật (mặc định): KHÔNG sinh file fallback .mcp_config.json - file đó chứa header/env
-    # ĐÃ GIẢI MÃ (plaintext), để nằm lại là vô hiệu hoá mã hoá at-rest. Xoá bản cũ nếu có.
-    if _hub_on():
-        try:
-            CONFIG.unlink()
-        except Exception:
-            pass
-    else:
+            listener()
+        except Exception as exc:  # noqa: BLE001 - a listener must never break a save
+            _warn(f'on-save listener: {_describe(exc)}')
+    if not _hub_on():
         rebuild_config()
+        return
+    # With the hub on, the fallback .mcp_config.json must not exist: it would hold decrypted
+    # headers and env values in plain text next to the encrypted store.
+    with contextlib.suppress(Exception):
+        CONFIG.unlink()
 
 
 def _find(d, cid):
-    return next((c for c in d["connections"] if c.get("id") == cid), None)
+    for conn in d['connections']:
+        if conn.get('id') == cid:
+            return conn
+    return None
 
 
 def _public(c):
-    """Bản che secret trả ra frontend (giữ tên key, ẩn giá trị)."""
-    h = c.get("headers") or {}
-    e = c.get("env") or {}
-    s = c.get("secrets") or {}
+    """A connection as the dashboard may see it: secret names listed, values left out."""
     return {
-        "id": c.get("id"), "connector_id": c.get("connector_id", "custom"),
-        "name": c.get("label"), "label": c.get("label"), "slug": c.get("slug", ""),
-        "transport": c.get("transport"), "url": c.get("url"), "auth": c.get("auth"),
-        "enabled": bool(c.get("enabled")), "perm": c.get("perm") or "full",
-        "deny_tools": c.get("deny_tools") or [], "is_default": bool(c.get("is_default")),
-        "command": c.get("command", ""), "args": c.get("args") or [],
-        "header_keys": list(h.keys()), "env_keys": list(e.keys()), "secret_keys": list(s.keys()),
+        'id': c.get('id'),
+        'connector_id': c.get('connector_id', _CUSTOM),
+        'name': c.get('label'),
+        'label': c.get('label'),
+        'slug': c.get('slug', ''),
+        'transport': c.get('transport'),
+        'url': c.get('url'),
+        'auth': c.get('auth'),
+        'enabled': bool(c.get('enabled')),
+        'perm': c.get('perm') or 'full',
+        'deny_tools': c.get('deny_tools') or [],
+        'is_default': bool(c.get('is_default')),
+        'command': c.get('command', ''),
+        'args': c.get('args') or [],
+        'header_keys': list((c.get('headers') or {}).keys()),
+        'env_keys': list((c.get('env') or {}).keys()),
+        'secret_keys': list((c.get('secrets') or {}).keys()),
     }
 
 
-# ============================================================
-# API v2 - connections
-# ============================================================
+# ---- Connections (v2) ----
 def list_connections():
-    return [_public(c) for c in _load()["connections"]]
+    return [_public(conn) for conn in _load()['connections']]
 
 
 def get_connection(cid):
-    c = _find(_load(), cid)
-    return _public(c) if c else None
+    conn = _find(_load(), cid)
+    return _public(conn) if conn else None
 
 
 def connection_secrets(cid):
-    """Trả map secrets (fields) ĐÃ GIẢI MÃ của 1 connection - chỉ cho code nội bộ
-    (vd oauth_mcp lấy client_id/client_secret BYO). TUYỆT ĐỐI không trả ra frontend."""
-    c = _find(_load(), cid)
-    return secrets_store.decrypt_map((c or {}).get("secrets") or {})
+    """The decrypted secret fields of one connection, for server code only (for example oauth_mcp
+    reading a bring-your-own client id and secret). Never send this to the dashboard."""
+    conn = _find(_load(), cid) or {}
+    return secrets_store.decrypt_map(conn.get('secrets') or {})
 
 
-# Sign-in keys one Google service can lend another: an OAuth client, or a service account file (Sheets and Search
-# Console both take one). The dashboard offers a donor only when both forms carry a whole set; console.js keeps the
-# same list (REUSE_SETS).
-REUSABLE_KEY_SETS = (("client_id", "client_secret"), ("service_account",))
+# Sign-in keys one Google service can lend another: an OAuth client, or a service account file
+# (Sheets and Search Console both accept one). The dashboard offers a donor only when it holds a
+# whole set; console.js keeps the same list as REUSE_SETS.
+REUSABLE_KEY_SETS = (('client_id', 'client_secret'), ('service_account',))
 
 
 def donor_connector(conn_id):
-    """The catalog connector behind a connection, or None. A function so tests can stand in for it."""
-    c = _find(_load(), conn_id) if conn_id else None
-    return mcp_catalog.get(c.get("connector_id")) if c else None
+    """The catalog connector behind a connection, or None. A function so tests can replace it."""
+    conn = _find(_load(), conn_id) if conn_id else None
+    if not conn:
+        return None
+    return mcp_catalog.get(conn.get('connector_id'))
 
 
 def reuse_client_fields(target_con, fields, from_cid, keys=None):
-    """Dùng lại key OAuth client từ connection KHÁC, copy hoàn toàn SERVER-SIDE.
+    """Fill sign-in keys from ANOTHER connection, entirely on the server.
 
-    Các connector Google dùng chung được một OAuth client, nên user đã tạo key cho
-    Calendar thì Gmail chỉ cần "dùng lại key của Calendar" thay vì làm lại 10 phút.
-    Secrets không bao giờ đi qua browser: UI chỉ gửi `reuse_from=<conn_id>`, server
-    tự đọc và điền. Chỉ copy key nằm trong danh sách fields của connector ĐÍCH, và
-    KHÔNG đè giá trị user đã tự nhập.
+    Google connectors can share one OAuth client, so someone who made a key for Calendar can tell
+    Gmail to reuse it instead of repeating the setup. The browser only sends `reuse_from=<conn_id>`;
+    the secret values never travel through it. Only keys the TARGET connector asks for are copied,
+    and a value the user typed is never overwritten.
 
-    The donor must be of the same key family as the target (`mcp_catalog.key_family`): the browser only names a
-    connection, so without this check a crafted request could pour, say, a Meta app secret into a Google form.
-    `keys` defaults to every key of `REUSABLE_KEY_SETS`, so a Search Console form can take the service account
-    already given to Sheets."""
-    out = dict(fields or {})
+    The donor must belong to the target's key family (`mcp_catalog.key_family`); otherwise a crafted
+    request could pour, say, a Meta app secret into a Google form. `keys` defaults to every key of
+    `REUSABLE_KEY_SETS`, so a Search Console form can take the service account given to Sheets.
+    """
+    filled = dict(fields or {})
     if not from_cid:
-        return out
+        return filled
     family = mcp_catalog.key_family(target_con)
     if not family or mcp_catalog.key_family(donor_connector(from_cid)) != family:
-        return out
-    allowed = {f.get("key") for f in ((target_con or {}).get("auth") or {}).get("fields", [])}
-    src = connection_secrets(from_cid)
-    for k in (keys or [k for s in REUSABLE_KEY_SETS for k in s]):
-        if k in allowed and not out.get(k) and src.get(k):
-            out[k] = src[k]
-    return out
+        return filled
+    wanted = {
+        field.get('key') for field in ((target_con or {}).get('auth') or {}).get('fields', [])
+    }
+    donor = connection_secrets(from_cid)
+    for key in keys or [key for key_set in REUSABLE_KEY_SETS for key in key_set]:
+        if key in wanted and not filled.get(key) and donor.get(key):
+            filled[key] = donor[key]
+    return filled
+
+
+def _family_of(conn):
+    return mcp_catalog.key_family(mcp_catalog.get(conn.get('connector_id')))
 
 
 def holds_last_key(conn_id):
-    """True when this connection holds a reusable sign-in key (REUSABLE_KEY_SETS) that no other connection of its
-    key family holds.
+    """True when this connection holds a reusable sign-in key set (REUSABLE_KEY_SETS) that no other
+    connection of the same key family holds.
 
-    Google shows a client secret, and a service account key, only once, when it is made. If the owner deletes the
-    last connection that holds it, nothing can bring it back, so the delete dialog says so before it happens
-    (purge.plan_connection). Compares the decrypted values here on the server and returns only yes or no: no key
-    ever reaches the browser."""
-    d = _load()
-    c = _find(d, conn_id)
-    if not c:
+    Google shows a client secret or a service account key only once, when it is created. Deleting
+    the last connection that holds it loses it for good, so the delete dialog warns first
+    (purge.plan_connection). The values are compared here on the server; only yes or no leaves.
+    """
+    store = _load()
+    conn = _find(store, conn_id)
+    if not conn:
         return False
-    family = mcp_catalog.key_family(mcp_catalog.get(c.get("connector_id")))
+    family = _family_of(conn)
     if not family:
         return False
-    mine = connection_secrets(conn_id)
-    unshared = [s for s in REUSABLE_KEY_SETS if all(mine.get(k) for k in s)]
-    for other in d["connections"]:
-        if not unshared:
+    own = connection_secrets(conn_id)
+    alone = [key_set for key_set in REUSABLE_KEY_SETS if all(own.get(key) for key in key_set)]
+    for other in store['connections']:
+        if not alone:
             break
-        if other.get("id") == conn_id:
+        if other.get('id') == conn_id or _family_of(other) != family:
             continue
-        if mcp_catalog.key_family(mcp_catalog.get(other.get("connector_id"))) != family:
-            continue
-        theirs = connection_secrets(other.get("id"))
-        unshared = [s for s in unshared if not all(theirs.get(k) == mine.get(k) for k in s)]
-    return bool(unshared)
+        theirs = connection_secrets(other.get('id'))
+        alone = [
+            key_set
+            for key_set in alone
+            if not all(theirs.get(key) == own.get(key) for key in key_set)
+        ]
+    return bool(alone)
 
 
 @_locked
 def add_connection(connector_id, data):
-    """Thêm 1 tài khoản. data: {label?, fields{}, headers{}, env{}, url?, command?, args?,
-    transport?, perm?, config{}, auth?, deny_tools?}. Trả (id, None) hoặc (None, "lỗi")."""
-    connector_id = (connector_id or "custom").strip() or "custom"
-    con = mcp_catalog.get(connector_id)
-    if connector_id != "custom" and not con:
-        return None, localefmt.chu(f"Không có connector '{connector_id}' trong kho",
-                                  f"There is no connector '{connector_id}' in the catalog")
-    if con and con.get("status") == "soon":
-        return None, localefmt.chu("Connector này chưa mở (đang chờ xác minh endpoint)",
-                                  "This connector is not open yet (waiting for endpoint verification)")
-    d = _load()
-    label = (data.get("label") or "").strip() or (con or {}).get("name") or connector_id
-    base = _slugify(label)
-    taken = {c["slug"] for c in d["connections"] if c.get("connector_id") == connector_id}
-    slug, i = base, 2
-    while slug in taken:
-        slug = f"{base}-{i}"
-        i += 1
-    auth = data.get("auth") or ((con or {}).get("auth") or {}).get("type") or "header"
-    conn = {
-        "id": uuid.uuid4().hex[:12],
-        "connector_id": connector_id,
-        "label": label,
-        "slug": slug,
-        "transport": data.get("transport") or (con or {}).get("transport") or "http",
-        # url_template ưu tiên hơn url tĩnh: connector self-host lấy địa chỉ từ ô user gõ.
-        "url": (data.get("url")
-                or mcp_catalog.build_url(con, data.get("fields") or {})
-                or (con or {}).get("url") or "").strip(),
-        "command": (data.get("command") or (con or {}).get("command") or "").strip(),
-        "args": data.get("args") if data.get("args") is not None else list((con or {}).get("args") or []),
-        "headers": secrets_store.encrypt_map(data.get("headers") or {}),
-        "env": secrets_store.encrypt_map(data.get("env") or {}),
-        "secrets": secrets_store.encrypt_map(data.get("fields") or {}),
-        "config": data.get("config") or {},
-        "auth": auth,
-        "enabled": True,
-        "perm": data.get("perm") if data.get("perm") in mcp_catalog.PERM_RANK
-                else ((con or {}).get("default_perm") or "full"),
-        "deny_tools": data.get("deny_tools") or [],
-        "is_default": not any(c.get("connector_id") == connector_id for c in d["connections"]),
+    """Add one account. data: {label?, fields{}, headers{}, env{}, url?, command?, args?, transport?,
+    perm?, config{}, auth?, deny_tools?}. Returns (id, None) or (None, error message)."""
+    connector_id = (connector_id or _CUSTOM).strip() or _CUSTOM
+    template = mcp_catalog.get(connector_id)
+    if not template and connector_id != _CUSTOM:
+        return None, localefmt.chu(
+            f"Không có connector '{connector_id}' trong kho",
+            f"There is no connector '{connector_id}' in the catalog",
+        )
+    if template and template.get('status') == 'soon':
+        return None, localefmt.chu(
+            'Connector này chưa mở (đang chờ xác minh endpoint)',
+            'This connector is not open yet (waiting for endpoint verification)',
+        )
+    spec = template or {}
+    store = _load()
+    siblings = [conn for conn in store['connections'] if conn.get('connector_id') == connector_id]
+    label = (data.get('label') or '').strip() or spec.get('name') or connector_id
+    used_slugs = {conn['slug'] for conn in siblings}
+    fields = data.get('fields') or {}
+    if data.get('args') is not None:
+        args = data.get('args')
+    else:
+        args = list(spec.get('args') or [])
+    perm = data.get('perm')
+    if perm not in mcp_catalog.PERM_RANK:
+        perm = spec.get('default_perm') or 'full'
+    # A url_template (self-hosted servers) wins over the template's fixed url.
+    url = data.get('url') or mcp_catalog.build_url(template, fields) or spec.get('url') or ''
+    created = {
+        'id': uuid.uuid4().hex[:12],
+        'connector_id': connector_id,
+        'label': label,
+        'slug': _first_free(_slugify(label), used_slugs.__contains__),
+        'transport': data.get('transport') or spec.get('transport') or 'http',
+        'url': url.strip(),
+        'command': (data.get('command') or spec.get('command') or '').strip(),
+        'args': args,
+        'headers': secrets_store.encrypt_map(data.get('headers') or {}),
+        'env': secrets_store.encrypt_map(data.get('env') or {}),
+        'secrets': secrets_store.encrypt_map(fields),
+        'config': data.get('config') or {},
+        'auth': data.get('auth') or (spec.get('auth') or {}).get('type') or 'header',
+        'enabled': True,
+        'perm': perm,
+        'deny_tools': data.get('deny_tools') or [],
+        'is_default': not siblings,
     }
-    d["connections"].append(conn)
-    _save(d)
-    return conn["id"], None
+    store['connections'].append(created)
+    _save(store)
+    return created['id'], None
+
+
+def _merge_secret_maps(conn, patch) -> bool:
+    """Write the new non-empty values of fields, headers and env into `conn`, encrypted.
+
+    An empty value keeps the old one, as the edit form promises. Returns True when a sign-in
+    field (a secret) really changed value.
+    """
+    sign_in_changed = False
+    for stored_key, patch_key in (('secrets', 'fields'), ('headers', 'headers'), ('env', 'env')):
+        incoming = patch.get(patch_key)
+        if not incoming:
+            continue
+        merged = dict(conn.get(stored_key) or {})
+        for name, value in incoming.items():
+            if not value:
+                continue
+            if stored_key == 'secrets' and secrets_store.decrypt(merged.get(name, '')) != value:
+                sign_in_changed = True
+            merged[name] = secrets_store.encrypt(value)
+        conn[stored_key] = merged
+    return sign_in_changed
 
 
 @_locked
 def update_connection(cid, patch):
-    """Sửa connection. Secret (fields/headers/env): chỉ ghi đè key CÓ giá trị mới -
-    'để trống = giữ key cũ' như UI cũ. label đổi thì slug GIỮ NGUYÊN (tên tool ổn định)."""
-    d = _load()
-    c = _find(d, cid)
-    if not c:
+    """Edit a connection. Secret values (fields, headers, env) are replaced only where a new value
+    is given. A new label keeps the old slug, so tool names stay stable."""
+    store = _load()
+    conn = _find(store, cid)
+    if not conn:
         return False
-    for k in ("label", "transport", "url", "command", "auth"):
-        if patch.get(k) is not None:
-            c[k] = patch[k].strip() if isinstance(patch[k], str) else patch[k]
-    if patch.get("name") is not None:   # alias legacy
-        c["label"] = str(patch["name"]).strip() or c["label"]
-    if patch.get("perm") in mcp_catalog.PERM_RANK:
-        c["perm"] = patch["perm"]
-    for k in ("args", "deny_tools"):
-        if patch.get(k) is not None:
-            c[k] = patch[k]
-    if patch.get("config") is not None:
-        c["config"] = patch["config"]
-    if "enabled" in patch and patch["enabled"] is not None:
-        c["enabled"] = bool(patch["enabled"])
-    doi_dang_nhap = False
-    # `prune`: form Sửa MCP gửi ĐỦ danh sách tên header/env còn giữ. Tên nào vắng mặt là người
-    # dùng đã bấm xoá dòng đó. Không có cờ này thì chỉ gộp thêm, và một header gõ sai tên sẽ
-    # nằm lì trong kết nối mãi mãi, không có đường nào gỡ ngoài xoá cả kết nối đi làm lại.
-    prune = bool(patch.get("prune"))
-    for k in ("headers", "env"):
-        if prune and isinstance(patch.get(k), dict):
-            giu = set(patch[k].keys())
-            c[k] = {kk: vv for kk, vv in (c.get(k) or {}).items() if kk in giu}
-    for k, src in (("secrets", "fields"), ("headers", "headers"), ("env", "env")):
-        newvals = patch.get(src)
-        if newvals:
-            merged = dict(c.get(k) or {})
-            for kk, vv in newvals.items():
-                if vv:   # giá trị rỗng = giữ cũ
-                    if k == "secrets" and secrets_store.decrypt(merged.get(kk, "")) != vv:
-                        doi_dang_nhap = True
-                    merged[kk] = secrets_store.encrypt(vv)
-            c[k] = merged
-    # Đổi ô đăng nhập (email Google, Client ID/Secret) trên connector TỰ giữ token thì token
-    # đang cache thuộc về tài khoản/app CŨ - giữ lại là mọi tool vẫn chạy bằng tài khoản cũ.
-    # Vụ thật: user xoá đi đăng nhập lại bằng hi@vuong.ai mà tool vẫn trả về
-    # hi@vuong.ai, vì credential cũ nằm nguyên trên đĩa và không ai dọn.
-    if doi_dang_nhap:
-        forget_cred_dir(c)
-    _save(d)
+    for key in ('label', 'transport', 'url', 'command', 'auth'):
+        value = patch.get(key)
+        if value is not None:
+            conn[key] = value.strip() if isinstance(value, str) else value
+    if patch.get('name') is not None:  # older callers send the label as `name`
+        conn['label'] = str(patch['name']).strip() or conn['label']
+    if patch.get('perm') in mcp_catalog.PERM_RANK:
+        conn['perm'] = patch['perm']
+    for key in ('args', 'deny_tools', 'config'):
+        if patch.get(key) is not None:
+            conn[key] = patch[key]
+    if patch.get('enabled') is not None:
+        conn['enabled'] = bool(patch['enabled'])
+    # `prune`: the edit form sends the FULL list of header and env names it keeps, so a missing
+    # name is a row the user deleted. Without it values are only added, and a mistyped header could
+    # never be removed short of deleting the whole connection.
+    if patch.get('prune'):
+        for key in ('headers', 'env'):
+            kept = patch.get(key)
+            if isinstance(kept, dict):
+                current = conn.get(key) or {}
+                conn[key] = {name: value for name, value in current.items() if name in kept}
+    # A connector that keeps its own OAuth token holds it for the OLD account or app; once a
+    # sign-in field (Google email, client id or secret) changes, that token has to go, or every
+    # tool keeps answering as the previous account.
+    if _merge_secret_maps(conn, patch):
+        forget_cred_dir(conn)
+    _save(store)
     return True
 
 
-# workspace-mcp in Docker (see where it is applied). Port 8000 is the package's own default.
+# workspace-mcp running in Docker (see resolved()). Port 8000 is the package's own default.
 WORKSPACE_MCP_DOCKER_ENV = {
-    "WORKSPACE_MCP_BASE_URI": "http://0.0.0.0",
-    "GOOGLE_OAUTH_REDIRECT_URI": "http://localhost:8000/oauth2callback",
-    "WORKSPACE_EXTERNAL_URL": "http://localhost:8000",
+    'WORKSPACE_MCP_BASE_URI': 'http://0.0.0.0',
+    'GOOGLE_OAUTH_REDIRECT_URI': 'http://localhost:8000/oauth2callback',
+    'WORKSPACE_EXTERNAL_URL': 'http://localhost:8000',
 }
 
 
 def _cred_dir(conn, con=None):
-    """{env, path} thư mục token RIÊNG của 1 connection, hoặc None nếu connector không khai.
+    """{env, path}: the token folder of ONE connection, or None when its connector names none.
 
-    Vì sao tồn tại: có connector tự chạy luồng OAuth của nó và cache token ra đĩa NGOÀI tầm với
-    của Naota (workspace-mcp). Không tách thư mục thì (1) nhiều tài khoản giẫm lên nhau và
-    (2) Naota không có cách nào bắt nó đăng nhập lại."""
-    con = con or mcp_catalog.get(conn.get("connector_id"))
-    cd = (con or {}).get("cred_dir") or {}
-    if not cd.get("env"):
+    Some connectors run their own OAuth flow and cache tokens on disk outside Naota's reach
+    (workspace-mcp). A folder per connection keeps accounts from overwriting each other and gives
+    Naota a way to force a new sign-in: remove the folder.
+    """
+    template = con or mcp_catalog.get(conn.get('connector_id'))
+    declared = (template or {}).get('cred_dir') or {}
+    if not declared.get('env'):
         return None
-    slug = conn.get("slug") or conn.get("id") or ""
-    return {"env": cd["env"],
-            "path": STATE_DIR / "connector-cred" / f"{conn.get('connector_id')}-{slug}"}
+    owner = conn.get('slug') or conn.get('id') or ''
+    folder = STATE_DIR / 'connector-cred' / f'{conn.get("connector_id")}-{owner}'
+    return {'env': declared['env'], 'path': folder}
 
 
 def forget_cred_dir(conn):
-    """Xoá kho token riêng của 1 connection → lần gọi tool sau connector phải đăng nhập lại.
-    Nhận dict connection (hoặc None). Nuốt lỗi: dọn không được cũng không được chặn việc xoá."""
-    if not conn:
-        return False
-    cred = _cred_dir(conn)
+    """Delete a connection's own token folder, so the connector asks for a new sign-in next time.
+
+    Accepts a connection dict or None. Errors are logged and swallowed: a failed cleanup must not
+    block deleting the connection.
+    """
+    cred = _cred_dir(conn) if conn else None
     if not cred:
         return False
     try:
-        import shutil
-        if cred["path"].is_dir():
-            shutil.rmtree(cred["path"])
+        if cred['path'].is_dir():
+            shutil.rmtree(cred['path'])
             return True
-    except OSError as e:
-        print(f"[mcp_store] dọn cred dir: {e}", file=sys.stderr)
+    except OSError as exc:
+        _warn(f'dọn cred dir: {exc}')
     return False
 
 
 @_locked
 def forget_cred_dir_by_id(cid):
-    """Bản gọi theo id cho endpoint 'đăng nhập lại' - giữ nguyên connection, chỉ vứt token."""
+    """For the 'sign in again' endpoint: keep the connection, drop only its token."""
     return forget_cred_dir(_find(_load(), cid))
 
 
 @_locked
 def delete_connection(cid):
-    try:
-        for fp in (STATE_DIR / "connector-files").glob(f"{cid}-*"):
-            fp.unlink()   # dọn file secret đã materialize (service account JSON...)
-    except Exception:
-        pass
-    d = _load()
-    before = len(d["connections"])
-    victim = _find(d, cid)
-    forget_cred_dir(victim)   # token OAuth connector tự giữ ngoài Naota - xoá kết nối là xoá theo
-    d["connections"] = [c for c in d["connections"] if c.get("id") != cid]
-    if victim and victim.get("is_default"):   # chuyển default cho tài khoản còn lại cùng connector
-        for c in d["connections"]:
-            if c.get("connector_id") == victim.get("connector_id"):
-                c["is_default"] = True
-                break
-    _save(d)
-    return len(d["connections"]) < before
+    # Secret files written out for this connection (a service account JSON...) go first.
+    with contextlib.suppress(Exception):
+        for leftover in (STATE_DIR / 'connector-files').glob(f'{cid}-*'):
+            leftover.unlink()
+    store = _load()
+    count_before = len(store['connections'])
+    removed = _find(store, cid)
+    # A token the connector keeps outside Naota goes with the connection.
+    forget_cred_dir(removed)
+    store['connections'] = [conn for conn in store['connections'] if conn.get('id') != cid]
+    if removed and removed.get('is_default'):
+        # Another account of the same connector becomes the default.
+        heir = next(
+            (
+                conn
+                for conn in store['connections']
+                if conn.get('connector_id') == removed.get('connector_id')
+            ),
+            None,
+        )
+        if heir is not None:
+            heir['is_default'] = True
+    _save(store)
+    return len(store['connections']) < count_before
 
 
 @_locked
 def toggle_connection(cid):
-    d = _load()
-    c = _find(d, cid)
-    if not c:
+    store = _load()
+    conn = _find(store, cid)
+    if not conn:
         return None
-    c["enabled"] = not c.get("enabled")
-    _save(d)
-    return c["enabled"]
+    conn['enabled'] = not conn.get('enabled')
+    _save(store)
+    return conn['enabled']
 
 
 @_locked
 def set_default(cid):
-    d = _load()
-    c = _find(d, cid)
-    if not c:
+    store = _load()
+    chosen = _find(store, cid)
+    if not chosen:
         return False
-    for x in d["connections"]:
-        if x.get("connector_id") == c.get("connector_id"):
-            x["is_default"] = (x.get("id") == cid)
-    _save(d)
+    for conn in store['connections']:
+        if conn.get('connector_id') == chosen.get('connector_id'):
+            conn['is_default'] = conn.get('id') == cid
+    _save(store)
     return True
 
 
-NOTEBOOKLM_ENV = "NOTEBOOKLM_AUTH_JSON"
-NOTEBOOKLM_MARK = ".naota-paste.sha256"
+def _read_text(path):
+    """The file's text, or None when it cannot be read."""
+    try:
+        return path.read_text(encoding='utf-8')
+    except OSError:
+        return None
+
+
+NOTEBOOKLM_ENV = 'NOTEBOOKLM_AUTH_JSON'
+NOTEBOOKLM_MARK = '.naota-paste.sha256'
 
 
 def notebooklm_session_file(env: dict, home: str) -> bool:
-    """Hand a pasted NotebookLM session to the library as the file it keeps up to date.
+    """Turn a pasted NotebookLM session into the session file the library keeps up to date.
 
-    notebooklm-py reads `NOTEBOOKLM_AUTH_JSON` before any file and never writes back to it, so the cookies Google rotates
-    were lost and the connection signed out after a few hours. The paste is written once to
-    `<HOME>/.notebooklm/profiles/default/storage_state.json` (the connection's own isolated HOME, file 0600, folders
-    0700) and the env value is removed, so the library reads the file and saves rotated cookies into it. The file is
-    rewritten only when the owner pastes a NEW session (its hash differs from the one noted beside it), never over the
-    library's newer cookies. `NAOTA_NOTEBOOKLM_PASTE` carries a hash prefix so a new paste changes the spawn spec and
-    restarts the server. On any error the env value stays as before. True when the file is in use."""
-    raw = str((env or {}).get(NOTEBOOKLM_ENV) or "")
-    if not raw.strip() or not home:
+    notebooklm-py reads `NOTEBOOKLM_AUTH_JSON` before any file and never writes to it, so the
+    cookies Google rotates were lost and the connection signed out after a few hours. The paste is
+    written to `<HOME>/.notebooklm/profiles/default/storage_state.json` (inside the connection's own
+    HOME; file 0600, folders 0700) and the env value is dropped, so the library reads the file and
+    stores rotated cookies in it. The file is rewritten only for a NEW paste (its hash differs from
+    the one kept beside it), never over newer cookies the library saved. `NAOTA_NOTEBOOKLM_PASTE`
+    carries a hash prefix, so a new paste changes the spawn spec and restarts the server. On an
+    error the env value stays as it was. Returns True when the file is in use.
+    """
+    pasted = str((env or {}).get(NOTEBOOKLM_ENV) or '')
+    if not (pasted.strip() and home):
         return False
     try:
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        folder = Path(home) / ".notebooklm" / "profiles" / "default"
-        folder.mkdir(parents=True, exist_ok=True)
-        for d in (Path(home) / ".notebooklm", folder.parent, folder):
-            try:
-                os.chmod(d, 0o700)
-            except OSError:
-                pass
-        target, mark = folder / "storage_state.json", folder / NOTEBOOKLM_MARK
-        try:
-            noted = mark.read_text(encoding="utf-8").strip()
-        except OSError:
-            noted = ""
-        if noted != digest or not target.is_file():
-            tmp = folder / ".storage_state.json.naota-tmp"
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(raw)
-            os.replace(tmp, target)
-            mark.write_text(digest, encoding="utf-8")
+        digest = hashlib.sha256(pasted.encode('utf-8')).hexdigest()
+        base = Path(home) / '.notebooklm'
+        profile = base / 'profiles' / 'default'
+        profile.mkdir(parents=True, exist_ok=True)
+        for folder in (base, profile.parent, profile):
+            with contextlib.suppress(OSError):
+                os.chmod(folder, 0o700)
+        session = profile / 'storage_state.json'
+        marker = profile / NOTEBOOKLM_MARK
+        known_digest = (_read_text(marker) or '').strip()
+        if known_digest != digest or not session.is_file():
+            staging = profile / '.storage_state.json.naota-tmp'
+            handle = os.open(str(staging), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(handle, 'w', encoding='utf-8') as out:
+                out.write(pasted)
+            os.replace(staging, session)
+            marker.write_text(digest, encoding='utf-8')
         env.pop(NOTEBOOKLM_ENV, None)
-        env["NAOTA_NOTEBOOKLM_PASTE"] = digest[:12]
+        env['NAOTA_NOTEBOOKLM_PASTE'] = digest[:12]
         return True
-    except OSError as e:
-        print(f"[mcp_store] notebooklm session file: {type(e).__name__}: {e}", file=sys.stderr)
+    except OSError as exc:
+        _warn(f'notebooklm session file: {_describe(exc)}')
         return False
+
+
+# ---- Spawn specs for the hub (real secrets inside) ----
+def _write_private_file(name: str, content: str) -> Path:
+    """Write `content` to STATE_DIR/connector-files/<name> (0600) unless it is already there."""
+    folder = STATE_DIR / 'connector-files'
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / name
+    if _read_text(target) != content:
+        target.write_text(content, encoding='utf-8')
+        with contextlib.suppress(Exception):
+            os.chmod(target, 0o600)
+    return target
+
+
+def _launch_command(conn, template):
+    """The command and arguments to run for a connection.
+
+    A connection stores the command it was created with, so a catalog update (a new official
+    package, an added fix flag) would never reach older connections. The catalog's `lenh_cu`
+    lists the default commands it once shipped: a connection still running exactly one of them
+    gets the current command, while a command the user edited matches none and is kept.
+    """
+    command = conn.get('command', '')
+    args = list(conn.get('args') or [])
+    for retired in (template or {}).get('lenh_cu') or []:
+        same = retired.get('command') == command and list(retired.get('args') or []) == args
+        if same and template.get('command'):
+            return template['command'], list(template.get('args') or [])
+    return command, args
+
+
+def _add_playwright_env(env, args):
+    # Playwright MCP must know where Naota downloaded the browser, and on a Linux server it has to
+    # drive Chromium (a Debian container has no Google Chrome, and its error says nothing useful).
+    try:
+        import optional_tools
+
+        for key, value in optional_tools.env_playwright().items():
+            env.setdefault(key, value)
+        # The MCP and Naota's download button use different Playwright versions that expect
+        # different browser builds, so point at the executable file itself.
+        for key, value in optional_tools.executable_env(env, args).items():
+            env.setdefault(key, value)
+    except Exception as exc:
+        _warn(f'env playwright: {_describe(exc)}')
+
+
+def _add_workspace_docker_env(env):
+    # In Docker the OAuth callback of workspace-mcp would listen on the container's own loopback,
+    # which the browser on the host never reaches. Listen on every address and keep the redirect
+    # at http://localhost:8000 (a desktop OAuth client accepts any loopback port);
+    # docker-compose.google.yml publishes that port on the host's loopback only.
+    try:
+        import deploy_info
+
+        if deploy_info.deploy_mode() == 'docker':
+            for key, value in WORKSPACE_MCP_DOCKER_ENV.items():
+                env.setdefault(key, value)
+    except Exception as exc:  # noqa: BLE001
+        _warn(f'env workspace-mcp: {_describe(exc)}')
+
+
+def _add_field_files(env, conn, template, secrets):
+    # Fields marked as files (a Google service account JSON...) are pasted when connecting and
+    # kept encrypted; the child process gets them as a private file named by an env variable.
+    for field in ((template or {}).get('auth') or {}).get('fields') or []:
+        if not (field.get('file') and field.get('env') and field.get('key')):
+            continue
+        content = secrets.get(field['key'], '')
+        if not content:
+            continue
+        try:
+            name = f'{conn["id"]}-{field["key"]}{field.get("file_ext", ".json")}'
+            env[field['env']] = str(_write_private_file(name, content))
+        except Exception as exc:
+            _warn(f'field file {field["key"]}: {exc}')
+
+
+def _add_oauth_file(env, conn, template):
+    # A stdio connector signed in with OAuth (google-ads...): the token lives in oauth_mcp but the
+    # process only reads credentials from a file named in an env variable. A file the user pasted
+    # by hand (above) wins.
+    spec = (template or {}).get('oauth_file') or {}
+    if not (spec.get('env') and spec.get('format')) or env.get(spec['env']):
+        return
+    try:
+        import oauth_mcp  # imported here: oauth_mcp imports this module at load time
+
+        blob = oauth_mcp.credentials_file(conn['id'], spec['format'])
+        if blob:
+            name = f'{conn["id"]}-oauth{spec.get("ext", ".json")}'
+            env[spec['env']] = str(_write_private_file(name, blob))
+    except Exception as exc:
+        _warn(f'oauth file {conn["id"]}: {exc}')
+
+
+def _add_oauth_env(env, conn, template):
+    # The same bridge for a stdio server that reads its sign-in from variables (Stape's Tag
+    # Manager MCP: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN). Values the
+    # connection set by hand win.
+    mapping = (template or {}).get('oauth_env') or {}
+    if not mapping:
+        return
+    try:
+        import oauth_mcp  # imported here: oauth_mcp imports this module at load time
+
+        for key, value in oauth_mcp.credentials_env(conn['id'], mapping).items():
+            env.setdefault(key, value)
+    except Exception as exc:
+        _warn(f'oauth env {conn["id"]}: {_describe(exc)}')
+
+
+def _add_zalo_push_env(env, conn):
+    # naota-zalo wakes Naota when a message arrives, so the read loop need not poll. Set here and
+    # not where the loop builds its spec: a session is identified by its env, and every caller of
+    # the connection (read loop, hub tools, health check) must pass the same one.
+    try:
+        import zalo_push
+
+        for key, value in zalo_push.env_for(conn['id']).items():
+            env.setdefault(key, value)
+    except Exception as exc:  # noqa: BLE001 - without it the account is simply polled
+        _warn(f'zalo push env {conn["id"]}: {_describe(exc)}')
+
+
+def _spawn_env(conn, template, secrets, command, args):
+    """Environment variables for the connection's server process, in order of precedence."""
+    env = secrets_store.decrypt_map(conn.get('env') or {})
+    if template:
+        for key, value in mcp_catalog.build_env(template, secrets).items():
+            env.setdefault(key, value)
+    # Recognised by command rather than id, so a copy from a store pack or one added by hand is
+    # treated the same way.
+    launch = _command_text(command, args)
+    if 'playwright' in launch:
+        _add_playwright_env(env, args)
+    if 'workspace-mcp' in launch:
+        _add_workspace_docker_env(env)
+    # Connectors that cache their OAuth token outside Naota (workspace-mcp keeps it under
+    # ~/.google_workspace_mcp/credentials) get a folder per connection. With one shared folder,
+    # deleting and re-adding a connection reused the same token, so a token missing a scope stayed
+    # missing however often the user reconnected. Per connection, deleting the folder makes the
+    # next tool call open Google's sign-in again with the current scopes.
+    cred = _cred_dir(conn, template)
+    if cred:
+        try:
+            cred['path'].mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            _warn(f'cred dir {cred["path"]}: {exc}')
+        env.setdefault(cred['env'], str(cred['path']))
+    if (template or {}).get('isolate_home'):
+        # Tools like zalo-agent-cli keep the active account per home folder, so every connection
+        # gets its own home and several accounts can run side by side.
+        home = (conn.get('config') or {}).get('home_dir') or str(
+            STATE_DIR / 'connector-home' / f'{conn["connector_id"]}-{conn.get("slug")}'
+        )
+        env.setdefault('HOME', home)
+        env.setdefault('USERPROFILE', home)
+        # NotebookLM keeps Google's rotated cookies only in a session file, so a session passed
+        # in the env died a few hours after each start.
+        if 'notebooklm-mcp' in launch:
+            notebooklm_session_file(env, env.get('HOME') or home)
+    _add_field_files(env, conn, template, secrets)
+    _add_oauth_file(env, conn, template)
+    _add_oauth_env(env, conn, template)
+    if conn.get('connector_id') == 'zalo' and (conn.get('transport') or 'http') == 'stdio':
+        _add_zalo_push_env(env, conn)
+    return env
 
 
 def resolved(enabled_only=True):
-    """Danh sách connection ĐẦY ĐỦ (secret THẬT đã giải mã) cho hub/client nội bộ.
-    TUYỆT ĐỐI không trả kết quả hàm này ra frontend.
-    Mỗi phần tử: {id, connector_id, label, slug, namespace, transport, url, command, args,
-    headers, env, perm, deny_tools, is_default, connector(dict catalog hoặc None)}."""
-    d = _load()
-    conns = [c for c in d["connections"] if c.get("enabled") or not enabled_only]
-    counts = {}
-    for c in conns:
-        counts[c["connector_id"]] = counts.get(c["connector_id"], 0) + 1
-    out = []
-    taken_ns = set()
-    for c in conns:
-        con = mcp_catalog.get(c["connector_id"])
-        # CHỐT MỒ CÔI. Kết nối trỏ vào một connector không còn tồn tại (người dùng đã GỠ nó,
-        # hoặc hạ cấp app xuống bản chưa có nó) thì KHÔNG dựng dial spec.
-        #
-        # Vì sao phải chặn hẳn thay vì chạy tiếp như trước: thiếu `con`, hàm này im lặng bỏ
-        # header, env, cred_dir và inject_args, nên kết nối chạy được nhưng thiếu credential.
-        # Tệ hơn nhiều là ở tầng quyền: `mcp_hub._guard` khi đó gọi
-        # `mcp_catalog.allowed(None, perm, ...)` với `perm` mặc định "full", và hàm đó trả True
-        # VÔ ĐIỀU KIỆN khi mức hiệu lực là full - tức gỡ một connector lại làm mất luôn cổng
-        # chặn tool ghi của những kết nối theo nó. "Gỡ" phải nghĩa là im, không phải nghĩa là
-        # tự do.
-        #
-        # `custom` là ca CỐ Ý, không phải mồ côi: connector do người dùng tự khai nên không bao
-        # giờ có mặt trong catalog. Phân biệt bằng đúng chuỗi đó, y như chỗ đặt namespace dưới.
-        if con is None and c["connector_id"] != "custom":
+    """Every connection in FULL, real decrypted secrets included, for the hub and server clients.
+    NEVER return this to the dashboard.
+
+    Each item: {id, connector_id, label, slug, namespace, transport, url, command, args, headers,
+    env, internal, inject_args, secrets, config, perm, deny_tools, is_default, auth, connector}.
+    """
+    chosen = [conn for conn in _load()['connections'] if conn.get('enabled') or not enabled_only]
+    per_connector = collections.Counter(conn['connector_id'] for conn in chosen)
+    namespaces = set()
+    specs = []
+    for conn in chosen:
+        connector_id = conn['connector_id']
+        template = mcp_catalog.get(connector_id)
+        # Orphans: a connection whose connector no longer exists (the user removed it, or the app
+        # was downgraded) gets no spec at all. Running it anyway would drop its headers, env and
+        # injected args, and worse, mcp_hub._guard would call mcp_catalog.allowed(None, 'full'...),
+        # which allows every write: removing a connector must mean silence, not freedom.
+        # 'custom' is deliberate, not an orphan: a hand-made server is never in the catalog.
+        if template is None and connector_id != _CUSTOM:
             continue
-        secrets = secrets_store.decrypt_map(c.get("secrets") or {})
-        headers = {}
-        if con:
-            headers.update(mcp_catalog.build_headers(con, secrets))
-        headers.update(secrets_store.decrypt_map(c.get("headers") or {}))
-        headers = {k: v for k, v in headers.items() if v}
-        if c["connector_id"] == "custom":
-            ns = c.get("slug") or _slugify(c.get("label"))
-        elif counts[c["connector_id"]] > 1:
-            ns = f"{c['connector_id']}-{c.get('slug')}"
+        secrets = secrets_store.decrypt_map(conn.get('secrets') or {})
+        headers = dict(mcp_catalog.build_headers(template, secrets)) if template else {}
+        headers.update(secrets_store.decrypt_map(conn.get('headers') or {}))
+        if connector_id == _CUSTOM:
+            namespace = conn.get('slug') or _slugify(conn.get('label'))
+        elif per_connector[connector_id] > 1:
+            namespace = f'{connector_id}-{conn.get("slug")}'
         else:
-            ns = c["connector_id"]
-        if ns in taken_ns:   # vd custom tự đặt tên trùng connector catalog → không cho ghi đè nhau
-            base_ns, i2 = ns, 2
-            while ns in taken_ns:
-                ns = f"{base_ns}-{i2}"
-                i2 += 1
-        taken_ns.add(ns)
-        args = list(c.get("args") or [])
-        lenh = c.get("command", "")
-        # Kết nối LƯU lệnh chạy lúc tạo, nên catalog đổi lệnh (lên bản chính thức mới, thêm cờ vá
-        # lỗi) thì kết nối cũ vẫn chạy lệnh cũ mãi. Vụ thật lúc viết: kết nối Zalo tạo trước khi
-        # ghim bản vẫn chạy `zalo-agent-cli` trần, Google Sheets cũ chưa bao giờ nhận cờ `mcp<2`.
-        # `lenh_cu` của catalog liệt kê ĐÚNG các lệnh mặc định đã từng phát hành: kết nối còn y
-        # nguyên một lệnh trong đó thì chạy lệnh hiện hành. Lệnh người dùng tự sửa không khớp
-        # nên được giữ nguyên.
-        for cu in ((con or {}).get("lenh_cu") or []):
-            if (cu.get("command") == lenh and list(cu.get("args") or []) == args
-                    and con.get("command")):
-                lenh, args = con["command"], list(con.get("args") or [])
-                break
-        env = secrets_store.decrypt_map(c.get("env") or {})
-        if con:
-            for k, v in mcp_catalog.build_env(con, secrets).items():
-                env.setdefault(k, v)
-        # Connector tự giữ token OAuth RIÊNG bên ngoài Naota (vd workspace-mcp cache ở
-        # ~/.google_workspace_mcp/credentials). Để mặc định thì mọi tài khoản dùng chung một
-        # kho, và Naota KHÔNG có đường nào dọn - xoá kết nối rồi thêm lại vẫn xài đúng token cũ,
-        # nên token thiếu quyền là thiếu mãi mãi (đúng vụ Lịch báo thiếu quyền của người dùng
-        # thật: cài lại chục lần vô ích vì lần nào cũng đọc lại credential cũ trên đĩa).
-        # Trỏ mỗi connection vào một thư mục riêng thì xoá kết nối là token đi theo, lần gọi
-        # tool kế tiếp server tự mở lại màn đăng nhập Google với đúng bộ quyền hiện hành.
-        # Playwright MCP phải biết Naota tải trình duyệt về ĐÂU, và trên máy chủ Linux thì phải
-        # lái Chromium chứ không phải Google Chrome (container Debian không có Chrome, và câu
-        # lỗi khi nó đi tìm thì không ai đoán ra). Nhận biết theo LỆNH chứ không theo id, để
-        # connector đến từ gói hay người dùng tự thêm tay đều được lo như nhau.
-        if "playwright" in (str(lenh or "") + " " + " ".join(str(a) for a in args)).lower():
-            try:
-                import optional_tools
-                for k, v in optional_tools.env_playwright().items():
-                    env.setdefault(k, v)
-                # The MCP and Naota's download button are different Playwright versions that want
-                # different browser builds (16/11/2026: every call failed). Name the file instead.
-                for k, v in optional_tools.executable_env(env, args).items():
-                    env.setdefault(k, v)
-            except Exception as e:
-                print(f"[mcp_store] env playwright: {type(e).__name__}: {e}", file=sys.stderr)
-        # workspace-mcp (Google Workspace, Google Tasks) in DOCKER: its OAuth callback listens on the
-        # container's own loopback, which the browser on the host never reaches. Listen on every container address
-        # instead and keep the redirect at http://localhost:8000 (a "Desktop app" OAuth client accepts any loopback
-        # port); docker-compose.google.yml publishes that port on the host's loopback only.
-        if "workspace-mcp" in (str(lenh or "") + " " + " ".join(str(a) for a in args)).lower():
-            try:
-                import deploy_info
-                if deploy_info.deploy_mode() == "docker":
-                    for k, v in WORKSPACE_MCP_DOCKER_ENV.items():
-                        env.setdefault(k, v)
-            except Exception as e:  # noqa: BLE001
-                print(f"[mcp_store] env workspace-mcp: {type(e).__name__}: {e}", file=sys.stderr)
-        cred = _cred_dir(c, con)
-        if cred:
-            try:
-                cred["path"].mkdir(parents=True, exist_ok=True)
-            except OSError as e:
-                print(f"[mcp_store] cred dir {cred['path']}: {e}", file=sys.stderr)
-            env.setdefault(cred["env"], str(cred["path"]))
-        if (con or {}).get("isolate_home"):
-            # Connector kiểu zalo-agent-cli: account active là TOÀN CỤC theo home dir
-            # → mỗi connection 1 home riêng để nhiều tài khoản chạy song song không giẫm nhau.
-            home = (c.get("config") or {}).get("home_dir") or str(
-                STATE_DIR / "connector-home" / f"{c['connector_id']}-{c.get('slug')}")
-            env.setdefault("HOME", home)
-            env.setdefault("USERPROFILE", home)
-            # NotebookLM: the library saves Google's rotated cookies only to a session FILE, never back to
-            # NOTEBOOKLM_AUTH_JSON, so a session passed in the env died a few hours after each start. Matched by
-            # command, like Playwright above, so a copy from a Store pack is covered too.
-            if "notebooklm-mcp" in (str(lenh or "") + " " + " ".join(str(a) for a in args)).lower():
-                notebooklm_session_file(env, env.get("HOME") or home)
-        # Field dạng FILE (vd service account JSON của Google): nội dung dán khi kết nối
-        # (mã hoá trong store) → ghi ra file 0600 riêng, cấp cho tiến trình con qua env đường dẫn.
-        for f in (((con or {}).get("auth") or {}).get("fields") or []):
-            if not (f.get("file") and f.get("env") and f.get("key")):
-                continue
-            val = secrets.get(f["key"], "")
-            if not val:
-                continue
-            try:
-                fdir = STATE_DIR / "connector-files"
-                fdir.mkdir(parents=True, exist_ok=True)
-                fp = fdir / f"{c['id']}-{f['key']}{f.get('file_ext', '.json')}"
-                try:
-                    cur = fp.read_text(encoding="utf-8")
-                except OSError:
-                    cur = None
-                if cur != val:
-                    fp.write_text(val, encoding="utf-8")
-                    try:
-                        os.chmod(fp, 0o600)
-                    except Exception:
-                        pass
-                env[f["env"]] = str(fp)
-            except Exception as e:
-                print(f"[mcp_store] field file {f['key']}: {e}", file=sys.stderr)
-        # Connector STDIO đăng nhập bằng OAuth (vd google-ads): token nằm ở oauth_mcp, nhưng tiến
-        # trình con chỉ nhận credential qua FILE + env. Dựng file theo format catalog khai rồi trỏ
-        # env vào. KHÔNG ghi đè nếu user đã tự dán file ở vòng trên (đường lui thủ công thắng).
-        of = (con or {}).get("oauth_file") or {}
-        if of.get("env") and of.get("format") and not env.get(of["env"]):
-            try:
-                import oauth_mcp   # import TRỄ: oauth_mcp import mcp_store ở cấp module
-                blob = oauth_mcp.credentials_file(c["id"], of["format"])
-                if blob:
-                    fdir = STATE_DIR / "connector-files"
-                    fdir.mkdir(parents=True, exist_ok=True)
-                    fp = fdir / f"{c['id']}-oauth{of.get('ext', '.json')}"
-                    try:
-                        cur = fp.read_text(encoding="utf-8")
-                    except OSError:
-                        cur = None
-                    if cur != blob:
-                        fp.write_text(blob, encoding="utf-8")
-                        try:
-                            os.chmod(fp, 0o600)
-                        except Exception:
-                            pass
-                    env[of["env"]] = str(fp)
-            except Exception as e:
-                print(f"[mcp_store] oauth file {c['id']}: {e}", file=sys.stderr)
-        # Same bridge for a STDIO server that reads the sign-in from VARIABLES (Stape's Tag Manager MCP:
-        # GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET + GOOGLE_REFRESH_TOKEN). setdefault: a value the connection set
-        # by hand wins, like the hand-pasted file above.
-        oe = (con or {}).get("oauth_env") or {}
-        if oe:
-            try:
-                import oauth_mcp   # late import: oauth_mcp imports mcp_store at module level
-                for k, v in oauth_mcp.credentials_env(c["id"], oe).items():
-                    env.setdefault(k, v)
-            except Exception as e:
-                print(f"[mcp_store] oauth env {c['id']}: {type(e).__name__}: {e}", file=sys.stderr)
-        if c.get("connector_id") == "zalo" and (c.get("transport") or "http") == "stdio":
-            # Live push (2026-11-10): naota-zalo 1.10.0 wakes Naota when a message arrives, so the read loop stops
-            # asking on a timer. Set HERE, not where the loop builds its spec: the session's identity includes its
-            # env, and every caller of this connection (loop, hub tools, health check) must hand over the same one.
-            try:
-                import zalo_push
-                for k, v in zalo_push.env_for(c["id"]).items():
-                    env.setdefault(k, v)
-            except Exception as e:  # noqa: BLE001 - without the variables the account is read on the timer
-                print(f"[mcp_store] zalo push env {c['id']}: {type(e).__name__}: {e}", file=sys.stderr)
-        out.append({
-            "id": c["id"], "connector_id": c["connector_id"], "label": c.get("label"),
-            "slug": c.get("slug"), "namespace": ns,
-            "transport": c.get("transport") or "http",
-            # Connector khai url_template (server nằm trên tên miền của CHÍNH user, vd n8n tự
-            # dựng): dựng lại URL từ secret ở ĐÂY chứ không chỉ lúc thêm, để user sửa ô địa chỉ
-            # là kết nối đi theo ngay - y như headers vốn đã dựng lại mỗi lần resolve.
-            "url": (mcp_catalog.build_url(con, secrets) if (con or {}).get("url_template")
-                    else "") or c.get("url", ""),
-            "command": lenh, "args": args,
-            "headers": headers, "env": env,
-            "internal": (con or {}).get("internal") or "",
-            # Tham số kỹ thuật connector tự chèn vào MỌI tool call (vd meta['ucp-agent'] của
-            # Shopify/UCP). Dựng lại ở ĐÂY chứ không lưu cứng lúc thêm, để user sửa ô là đi theo.
-            "inject_args": mcp_catalog.build_inject_args(con, secrets),
-            "secrets": secrets if (con or {}).get("internal") else {},
-            "config": c.get("config") or {},
-            "perm": c.get("perm") or "full", "deny_tools": c.get("deny_tools") or [],
-            "is_default": bool(c.get("is_default")), "auth": c.get("auth"), "connector": con,
-        })
-    return out
+            namespace = connector_id
+        # A custom server may pick a name a catalog connector already uses; neither may shadow
+        # the other.
+        namespace = _first_free(namespace, namespaces.__contains__)
+        namespaces.add(namespace)
+        command, args = _launch_command(conn, template)
+        spec = template or {}
+        # A url_template (a server on the user's own domain, such as a self-hosted n8n) is built
+        # again on every resolve, so editing the address field takes effect at once, like headers.
+        url = mcp_catalog.build_url(template, secrets) if spec.get('url_template') else ''
+        specs.append(
+            {
+                'id': conn['id'],
+                'connector_id': connector_id,
+                'label': conn.get('label'),
+                'slug': conn.get('slug'),
+                'namespace': namespace,
+                'transport': conn.get('transport') or 'http',
+                'url': url or conn.get('url', ''),
+                'command': command,
+                'args': args,
+                'headers': {name: value for name, value in headers.items() if value},
+                'env': _spawn_env(conn, template, secrets, command, args),
+                'internal': spec.get('internal') or '',
+                # Technical arguments the connector adds to EVERY tool call (meta['ucp-agent'] for
+                # Shopify/UCP), rebuilt here so an edited field applies right away.
+                'inject_args': mcp_catalog.build_inject_args(template, secrets),
+                'secrets': secrets if spec.get('internal') else {},
+                'config': conn.get('config') or {},
+                'perm': conn.get('perm') or 'full',
+                'deny_tools': conn.get('deny_tools') or [],
+                'is_default': bool(conn.get('is_default')),
+                'auth': conn.get('auth'),
+                'connector': template,
+            }
+        )
+    return specs
 
 
 def orphans():
-    """Kết nối đã mất khuôn: `connector_id` không còn trong catalog và không phải `custom`.
+    """Connections whose `connector_id` is neither in the catalog nor 'custom'.
 
-    `resolved()` bỏ qua chúng nên chúng không chạy nữa; hàm này để giao diện NÓI RA thay vì để
-    người dùng ngồi đoán vì sao một kết nối im lặng. Mỗi phần tử kèm `co_trong_kho` để phân
-    biệt hai nguyên nhân rất khác nhau: người dùng vừa gỡ connector đó (cài lại là xong), hay
-    connector đó không tồn tại ở bản app này (phải nâng cấp, hoặc xoá kết nối).
+    `resolved()` skips them, so they stop working; this lets the interface say so instead of
+    leaving the user to guess why a connection went quiet. `co_trong_kho` tells the two causes
+    apart: the connector was removed by the user (install it again) or this app version does not
+    have it (upgrade, or delete the connection).
     """
     try:
-        tat_ca = mcp_catalog.tat_ca()
+        whole_catalog = mcp_catalog.tat_ca()
     except Exception:
-        tat_ca = {}
-    ra = []
-    for c in _load()["connections"]:
-        cid = c.get("connector_id") or ""
-        if cid == "custom" or mcp_catalog.get(cid):
+        whole_catalog = {}
+    lost = []
+    for conn in _load()['connections']:
+        connector_id = conn.get('connector_id') or ''
+        if connector_id == _CUSTOM or mcp_catalog.get(connector_id):
             continue
-        ra.append({"id": c.get("id"), "label": c.get("label") or c.get("id"),
-                   "connector_id": cid, "enabled": bool(c.get("enabled")),
-                   "co_trong_kho": cid in tat_ca})
-    return ra
+        lost.append(
+            {
+                'id': conn.get('id'),
+                'label': conn.get('label') or conn.get('id'),
+                'connector_id': connector_id,
+                'enabled': bool(conn.get('enabled')),
+                'co_trong_kho': connector_id in whole_catalog,
+            }
+        )
+    return lost
 
 
-# ============================================================
-# API legacy (endpoint /mcp/* cũ + fallback không hub) - shape như v1
-# ============================================================
+# ---- Legacy API (old /mcp/* endpoints and the no-hub fallback), v1 shapes ----
 def list_servers():
     return list_connections()
 
 
 def add_server(data):
-    cid, err = add_connection("custom", {
-        "label": (data.get("name") or "").strip(),
-        "transport": data.get("transport") or "http",
-        "url": data.get("url"), "command": data.get("command"), "args": data.get("args"),
-        "headers": data.get("headers"), "env": data.get("env"),
-        "auth": data.get("auth") or "header",
-        "perm": data.get("perm") if data.get("perm") in mcp_catalog.PERM_RANK else "full",
-        "deny_tools": data.get("deny_tools"),
-    })
-    if err:
-        print(f"[mcp_store] add_server: {err}", file=sys.stderr)
-    return cid
+    perm = data.get('perm')
+    new_id, error = add_connection(
+        _CUSTOM,
+        {
+            'label': (data.get('name') or '').strip(),
+            'transport': data.get('transport') or 'http',
+            'url': data.get('url'),
+            'command': data.get('command'),
+            'args': data.get('args'),
+            'headers': data.get('headers'),
+            'env': data.get('env'),
+            'auth': data.get('auth') or 'header',
+            'perm': perm if perm in mcp_catalog.PERM_RANK else 'full',
+            'deny_tools': data.get('deny_tools'),
+        },
+    )
+    if error:
+        _warn(f'add_server: {error}')
+    return new_id
 
 
 def update_server(sid, data):
-    patch = dict(data or {})
-    if patch.get("perm") == "readonly":   # giá trị legacy hợp lệ, giữ nguyên
-        pass
-    return update_connection(sid, patch)
+    return update_connection(sid, dict(data or {}))
 
 
 def delete_server(sid):
@@ -766,40 +896,45 @@ def toggle_server(sid):
     return toggle_connection(sid)
 
 
+def _fallback_entry(spec):
+    """One mcpServers entry for the fallback config, or None when the spec cannot run."""
+    transport = spec.get('transport') or 'http'
+    if transport in ('http', 'sse'):
+        if not spec.get('url'):
+            return None
+        entry = {'type': transport, 'url': spec['url']}
+        if spec.get('headers'):
+            entry['headers'] = spec['headers']
+        return entry
+    if not spec.get('command'):
+        return None
+    entry = {'type': 'stdio', 'command': spec['command'], 'args': spec.get('args') or []}
+    if spec.get('env'):
+        entry['env'] = spec['env']
+    return entry
+
+
 def rebuild_config():
-    """FALLBACK không-hub: ghi .mcp_config.json 1 entry / connection (bỏ oauth).
-    Khi hub bật, main.py dùng mcp_hub.claude_config_path() thay hàm này."""
+    """No-hub FALLBACK: write .mcp_config.json with one entry per connection (OAuth ones left out).
+    With the hub on, main.py uses mcp_hub.claude_config_path() instead."""
     servers = {}
-    for r in resolved(enabled_only=True):
-        if r.get("auth") == "oauth" or not r.get("namespace"):
+    for spec in resolved(enabled_only=True):
+        if spec.get('auth') == 'oauth' or not spec.get('namespace'):
             continue
-        t = r.get("transport") or "http"
-        if t in ("http", "sse"):
-            if not r.get("url"):
-                continue
-            entry = {"type": t, "url": r["url"]}
-            if r.get("headers"):
-                entry["headers"] = r["headers"]
-        else:
-            if not r.get("command"):
-                continue
-            entry = {"type": "stdio", "command": r["command"], "args": r.get("args") or []}
-            if r.get("env"):
-                entry["env"] = r["env"]
-        servers[r["namespace"]] = entry
+        entry = _fallback_entry(spec)
+        if entry is not None:
+            servers[spec['namespace']] = entry
     try:
-        if servers:
-            CONFIG.write_text(json.dumps({"mcpServers": servers}, ensure_ascii=False), encoding="utf-8")
-            try:
-                os.chmod(CONFIG, 0o600)   # file chứa key THẬT (đã giải mã) - siết quyền đọc
-            except Exception:
-                pass
-            return str(CONFIG)
-        CONFIG.unlink()
+        if not servers:
+            CONFIG.unlink()
+            return None
+        CONFIG.write_text(json.dumps({'mcpServers': servers}, ensure_ascii=False), encoding='utf-8')
+        with contextlib.suppress(Exception):
+            os.chmod(CONFIG, 0o600)  # real decrypted keys inside: owner only
+        return str(CONFIG)
     except Exception:
-        # server/ read-only (Docker) → fallback legacy không ghi được; hub (STATE_DIR) vẫn chạy
-        pass
-    return None
+        # server/ is read-only (Docker): the fallback cannot be written, the hub still works.
+        return None
 
 
 def config_path():
@@ -807,24 +942,30 @@ def config_path():
 
 
 def servers_for_client():
-    """Legacy cho MCP client HTTP: connection http/sse đang bật + headers THẬT."""
-    out = []
-    for r in resolved(enabled_only=True):
-        if r.get("auth") == "oauth":
+    """Legacy, for the HTTP MCP client: enabled http/sse connections with their real headers."""
+    servers = []
+    for spec in resolved(enabled_only=True):
+        transport = spec.get('transport') or 'http'
+        if spec.get('auth') == 'oauth' or transport not in ('http', 'sse') or not spec.get('url'):
             continue
-        if (r.get("transport") or "http") not in ("http", "sse") or not r.get("url"):
-            continue
-        out.append({"name": r["namespace"], "url": r["url"], "headers": r.get("headers") or {},
-                    "transport": r.get("transport") or "http", "deny_tools": r.get("deny_tools") or []})
-    return out
+        servers.append(
+            {
+                'name': spec['namespace'],
+                'url': spec['url'],
+                'headers': spec.get('headers') or {},
+                'transport': transport,
+                'deny_tools': spec.get('deny_tools') or [],
+            }
+        )
+    return servers
 
 
 def disallowed_tools():
-    """Pattern --disallowedTools cho fallback không-hub (hub tự chặn nên không cần)."""
-    out = []
-    for r in resolved(enabled_only=True):
-        for t in (r.get("deny_tools") or []):
-            t = (t or "").strip()
-            if t:
-                out.append(f"mcp__{r['namespace']}__{t}")
-    return out
+    """--disallowedTools patterns for the no-hub fallback (the hub blocks tools by itself)."""
+    patterns = []
+    for spec in resolved(enabled_only=True):
+        for tool in spec.get('deny_tools') or []:
+            tool = (tool or '').strip()
+            if tool:
+                patterns.append(f'mcp__{spec["namespace"]}__{tool}')
+    return patterns

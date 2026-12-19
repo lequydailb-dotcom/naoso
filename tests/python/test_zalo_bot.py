@@ -393,7 +393,7 @@ check(
 check(
     'chặn trùng token xét theo TỪNG kênh',
     'channel=session_channel' in _MAIN
-    and 'def token_owner(username: str, exclude_id: str = "", channel'
+    and "def token_owner(username: str, exclude_id: str = '', channel"
     in (Path(SERVER) / 'chatbot_store.py').read_text(encoding='utf-8'),
 )
 

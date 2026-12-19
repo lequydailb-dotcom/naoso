@@ -316,14 +316,14 @@ _fns = {
     n.name: ast.get_source_segment(_src, n)
     for n in ast.walk(ast.parse(_src))
     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    and n.name in ('_legacy_system_prompt', '_subscription_system_prompt')
+    and n.name in ('legacy_prompt', 'subscription_prompt')
 }
 expect(
     '1 mọi nhánh engine của phiên trợ lý dùng _agent_chat_prompt (gói thuê bao qua _legacy_system_prompt)',
-    '_agent_chat_prompt(brain, _persona[1], conv_sid=conv_sid, skill_served=skill_served)'
-    in _fns.get('_legacy_system_prompt', '')
-    and 'if _persona:\n                    return _legacy_system_prompt(), None'
-    in _fns.get('_subscription_system_prompt', ''),
+    '_agent_chat_prompt(self.brain, slug, conv_sid=self.sid, skill_served=skill_served)'
+    in _fns.get('legacy_prompt', '')
+    and 'if self.persona:\n            return self.legacy_prompt(), None'
+    in _fns.get('subscription_prompt', ''),
 )
 
 # ───────────── Claude SDK: server MCP trong tiến trình, gọi qua bộ điều phối của chính nó ─────────────

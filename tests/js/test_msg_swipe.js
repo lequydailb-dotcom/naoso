@@ -230,11 +230,11 @@ check('chạm bắt đầu trên nút: không vuốt', quoted.length === 1);
 const cr = fs.readFileSync(path.join(D, 'chat-reactions.js'), 'utf8');
 check(
   'khung chat chính gắn vuốt cho tin Naota lẫn tin người dùng',
-  /SW\.bind\(root, \{\s*selector: "\.msg-naota, \.msg-user"/.test(cr),
+  /swipeKit\.bind\(paneRoot, \{\s*selector: '\.msg-naota, \.msg-user'/.test(cr),
 );
 check(
   'vuốt bấm chính nút Trích dẫn của tin (cùng đường với nút)',
-  cr.includes('el.querySelector(\'.msg-act[data-act="quote"]\'); if (b) b.click();'),
+  /msgEl\.querySelector\('\.msg-act\[data-act="quote"\]'\)/.test(cr) && /var btn = quoteButton\(msgEl\);\s*if \(btn\) btn\.click\(\);/.test(cr),
 );
 const html = fs.readFileSync(path.join(D, 'index.html'), 'utf8');
 check(

@@ -42,11 +42,11 @@ check(
 const src = fs.readFileSync(path.join(ROOT, 'dashboard/fetch-gop.js'), 'utf8');
 check(
   'fetch-gop raises naota:unauthorized',
-  /dispatchEvent\(new Event\("naota:unauthorized"\)\)/.test(src),
+  /dispatchEvent\(new Event\('naota:unauthorized'\)\)/.test(src),
 );
 check(
   'both fetch paths report it',
-  (src.match(/reportSessionLost\(input, r\);/g) || []).length === 2,
+  (src.match(/announceSignedOut\(address, response\);/g) || []).length === 2,
 );
 const app = fs.readFileSync(path.join(ROOT, 'dashboard/app.js'), 'utf8');
 check(

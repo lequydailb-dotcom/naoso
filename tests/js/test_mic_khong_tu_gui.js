@@ -184,7 +184,7 @@ const approvalBody = server.slice(
 check(
   'đường ghi thứ năm chỉ thuộc thao tác duyệt quy trình',
   (approvalBody.match(GHI_USER) || []).length === 1 &&
-    approvalBody.includes('store.append_message(_sid, "user", _msg)'),
+    approvalBody.includes('store.append_message(chat_sid, "user", approval)'),
 );
 const liveBody = (server.match(/async def voice_live_ws\([\s\S]*?\n@app\./) || [''])[0];
 check(

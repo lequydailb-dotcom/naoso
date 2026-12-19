@@ -98,9 +98,10 @@ check(
 )
 check(
     'clicking a bell item of another brain switches the brain first, only on that click',
-    'if (chuyenBrainNeuCan(item)) { setTimeout(function () { moThuTiep(item); }, 450); return; }'
-    in noti
-    and 'gs.dispatchEvent(new Event("change"))' in noti,
+    'afterBrainSwitch(item, () => openInboxChat(item));' in noti
+    and 'if (switchBrainFor(item)) setTimeout(fn, BRAIN_SWITCH_WAIT_MS);' in noti
+    and 'var BRAIN_SWITCH_WAIT_MS = 450;' in noti
+    and "picker.dispatchEvent(new Event('change'))" in noti,
 )
 
 # ---- 2. a quieter Naota Core ----

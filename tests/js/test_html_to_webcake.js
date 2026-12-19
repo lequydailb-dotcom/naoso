@@ -1,160 +1,190 @@
-/* Test bo cong cu skill html-to-webcake. Chay tay / CI:
-       node tests/js/test_html_to_webcake.js
-   Khong can trinh duyet, khong cham mang, khong can npm install.
-
-   VI SAO CO FILE NAY: skill nay tung bi go khoi Naota vi hong (cay con khong bao gio toi brain),
-   va phan "doc HTML" truoc day KHONG CO - agent phai tu nhin roi go spec bang tay, nen ban dung
-   ra lech mau/co chu/thu tu so voi trang goc. Bo test nay khoa lai dung nhung cho tung sai that:
-
-     A. Cascade CSS: bien var(--x), clamp(), :root, @media danh gia theo be ngang tham chieu.
-        (Loi that: @media(max-width:980px) bi xep nham vao desktop -> luoi 3 cot thanh 1 cot,
-         thanh dieu huong bien mat.)
-     B. Doc HTML -> spec: mau/co chu/canh le/anh/form/nut/the lay dung tu nguon.
-        (Loi that: hang <div class="cta-row"> chua 2 the <a class="btn"> bi gop thanh MOT nut;
-         tieu de "Hoi xong la quen" bi cat thanh icon "Hoi" + tieu de "xong la quen".)
-     C. Engine dung trang: do chieu cao theo TUNG doan co chu khac nhau, chuoi nen anh dung khuon
-        editor Webcake, chan customCss dat thuoc tinh hinh hoc.
-     D. Codec .pke di duoc ca hai chieu.
-*/
+/*
+ * Checks for the html-to-webcake skill tools. Run it with:
+ *   node tests/js/test_html_to_webcake.js
+ * No browser, no network and no npm install are needed.
+ *
+ * Why this exists: the skill was once dropped from Naota because its folder never reached the
+ * brain, and there used to be no HTML reader at all, so an agent copied colours, font sizes and
+ * order by eye and the built page drifted from the source. Every case below pins a real mistake:
+ *
+ *   A. CSS cascade: var(--x), clamp(), :root and @media judged at a reference width
+ *      (a max-width:980px block once leaked into desktop, turning a 3 column grid into 1 column
+ *      and hiding the nav bar).
+ *   B. HTML to spec: colours, sizes, padding, images, forms, buttons and cards read from source
+ *      (a .cta-row with two a.btn became ONE button; the card title "Hoi xong la quen" was split
+ *      into an icon "Hoi" plus the title "xong la quen").
+ *   C. Page engine: height measured per run of text, the Webcake background string for images,
+ *      and customCss refusing geometry properties.
+ *   D. The .pke codec round-trips.
+ */
 'use strict';
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const T = path.join(__dirname, '..', '..', '.claude', 'skills', 'html-to-webcake', 'tools');
-const H = require(path.join(T, 'webcake-html.js'));
-const B = require(path.join(T, 'webcake-build.js'));
-const L = require(path.join(T, 'webcake-lint.js'));
-const P = require(path.join(T, 'webcake-pke.js'));
-const F = require(path.join(T, 'webcake-from-html.js'));
+const TOOLS_DIR = path.join(__dirname, '..', '..', '.claude', 'skills', 'html-to-webcake', 'tools');
+const loadTool = (file) => require(path.join(TOOLS_DIR, file));
+const Html = loadTool('webcake-html.js');
+const Build = loadTool('webcake-build.js');
+const Lint = loadTool('webcake-lint.js');
+const Pke = loadTool('webcake-pke.js');
+const FromHtml = loadTool('webcake-from-html.js');
 
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const failedNames = [];
+function check(name, passed) {
+  console.log(`${passed ? 'ok   ' : 'FAIL '}${name}`);
+  if (!passed) failedNames.push(name);
 }
-const find = (n, tag) => {
-  if (n.tag === tag) return n;
-  for (const c of n.children || []) {
-    const r = find(c, tag);
-    if (r) return r;
+
+// Depth-first search for the first node with the given tag.
+function firstTag(node, tag) {
+  if (node.tag === tag) return node;
+  for (const child of node.children || []) {
+    const hit = firstTag(child, tag);
+    if (hit) return hit;
   }
   return null;
-};
-function styled(html) {
-  const root = H.parseHTML(html);
-  const st = find(root, 'style');
-  const { rules } = H.parseCSS((st && st.children[0] && st.children[0].text) || '');
-  H.computeStyles(root, rules);
-  return root;
 }
-// gom moi item cua spec (ke ca item nam trong row/cardsRow) thanh mot mang phang
-function flat(spec) {
-  const out = [];
-  (function walk(items) {
-    for (const it of items || []) {
-      if (!it || typeof it !== 'object') continue;
-      out.push(it);
-      for (const k of ['items', 'cards', 'cols']) if (Array.isArray(it[k])) walk(it[k]);
+
+// Parse a document and apply the rules from its own <style> block.
+function parseStyled(html) {
+  const tree = Html.parseHTML(html);
+  const styleNode = firstTag(tree, 'style');
+  const cssText = (styleNode && styleNode.children[0] && styleNode.children[0].text) || '';
+  Html.computeStyles(tree, Html.parseCSS(cssText).rules);
+  return tree;
+}
+
+// Every element of a spec, including those nested in rows, card rows and columns, as one list.
+function allItems(spec) {
+  const collected = [];
+  const visit = (list) => {
+    for (const item of list || []) {
+      if (!item || typeof item !== 'object') continue;
+      collected.push(item);
+      ['items', 'cards', 'cols'].forEach((key) => Array.isArray(item[key]) && visit(item[key]));
     }
-  })(spec.sections.flatMap((s) => s.elements));
-  return out;
+  };
+  visit(spec.sections.flatMap((section) => section.elements));
+  return collected;
 }
 
-/* ══════════ A. Cascade CSS ══════════ */
+const specOf = (html) => FromHtml.convert(html, {}).spec;
+const rgbaOf = (node) => Html.toRgba(node.css.color);
 
-let root = styled(`<html><head><style>
+// ---------- A. CSS cascade ----------
+
+const varsDoc = parseStyled(`<html><head><style>
   :root{--brand:#8b5cf6;--main:var(--brand)}
   h1{color:var(--main);font-size:clamp(20px,5vw,60px)}
   p{color:var(--khong-co,#123456);width:calc(100% - 48px)}
 </style></head><body><h1>a</h1><p>b</p></body></html>`);
+const varsH1 = firstTag(varsDoc, 'h1');
+const varsP = firstTag(varsDoc, 'p');
 check(
-  'A1. bien CSS trong :root duoc doc va giai de quy',
-  H.toRgba(find(root, 'h1').css.color) === 'rgba(139,92,246,1)',
+  'A1. :root custom properties resolve, even through another var',
+  rgbaOf(varsH1) === 'rgba(139,92,246,1)',
 );
-check('A2. var() co gia tri du phong', H.toRgba(find(root, 'p').css.color) === 'rgba(18,52,86,1)');
-check('A3. clamp() tinh ra so px', find(root, 'h1').css.__fs === 48);
-check('A4. calc() tinh duoc', H.toPx(find(root, 'p').css.width, 16, 880) === 832);
+check('A2. var() falls back to its default', rgbaOf(varsP) === 'rgba(18,52,86,1)');
+check('A3. clamp() becomes a px number', varsH1.css.__fs === 48);
+check('A4. calc() is evaluated', Html.toPx(varsP.css.width, 16, 880) === 832);
 
 check(
-  'A5. @media(max-width:980px) KHONG ap cho desktop',
-  H.mediaMatch('(max-width:980px)', 1280) === false,
+  'A5. @media(max-width:980px) does NOT apply at desktop width',
+  Html.mediaMatch('(max-width:980px)', 1280) === false,
 );
-check('A6. @media(max-width:980px) ap cho mobile', H.mediaMatch('(max-width:980px)', 420) === true);
 check(
-  'A7. @media(min-width:768px) ap cho desktop',
-  H.mediaMatch('(min-width:768px)', 1280) === true,
+  'A6. @media(max-width:980px) applies on mobile',
+  Html.mediaMatch('(max-width:980px)', 420) === true,
+);
+check(
+  'A7. @media(min-width:768px) applies at desktop width',
+  Html.mediaMatch('(min-width:768px)', 1280) === true,
 );
 
-root = styled(`<html><head><style>
+const mediaDoc = parseStyled(`<html><head><style>
   .g{display:grid;grid-template-columns:repeat(3,1fr)}
   @media(max-width:980px){ .g{grid-template-columns:1fr} .nav{display:none} }
 </style></head><body><div class="g">x</div><div class="nav">y</div></body></html>`);
-const g = find(root, 'div');
+const gridDiv = firstTag(mediaDoc, 'div');
+const navDiv = mediaDoc.children[0].children[1].children[1];
 check(
-  'A8. luoi 3 cot cua desktop KHONG bi ban mobile de len',
-  g.css['grid-template-columns'] === 'repeat(3,1fr)',
+  'A8. the desktop 3 column grid is not overwritten by the mobile rule',
+  gridDiv.css['grid-template-columns'] === 'repeat(3,1fr)',
 );
 check(
-  'A9. khoi an tren mobile van hien o desktop',
-  (root.children[0].children[1].children[1].css.display || '') !== 'none',
-);
-
-check('A10. mau hex 3 ky tu', H.toRgba('#f00') === 'rgba(255,0,0,1)');
-check('A11. mau hsl', H.toRgba('hsl(0,100%,50%)') === 'rgba(255,0,0,1)');
-check('A12. ten mau', H.toRgba('white') === 'rgba(255,255,255,1)');
-check(
-  'A13. the <title> doc duoc chu (khong bi coi la the raw rong)',
-  H.trimText(
-    find(H.parseHTML('<html><head><title>Xin chao</title></head><body></body></html>'), 'title'),
-  ) === 'Xin chao',
+  'A9. a block hidden only on mobile still shows on desktop',
+  (navDiv.css.display || '') !== 'none',
 );
 
-/* ══════════ B. Doc HTML -> spec ══════════ */
+const colourCases = [
+  ['A10. three digit hex colour', '#f00', 'rgba(255,0,0,1)'],
+  ['A11. hsl colour', 'hsl(0,100%,50%)', 'rgba(255,0,0,1)'],
+  ['A12. named colour', 'white', 'rgba(255,255,255,1)'],
+];
+for (const [label, input, expected] of colourCases) check(label, Html.toRgba(input) === expected);
 
-const SAMPLE = path.join(T, '..', 'examples', 'sample.html');
-let out = F.convert(fs.readFileSync(SAMPLE, 'utf8'), {});
-let spec = out.spec;
-check('B1. boc dung 3 section tu sample.html', spec.sections.length === 3);
-check('B2. lay ten trang tu the <title>', spec.name === 'Ebook Miễn Phí');
-check('B3. nen section lay dung mau nguon', spec.sections[0].background === 'rgba(17,17,17,1)');
+const titleDoc = Html.parseHTML('<html><head><title>Xin chao</title></head><body></body></html>');
 check(
-  'B4. padding cua section thanh padTop/padBottom',
-  spec.sections[0].padTop === 60 && spec.sections[0].padBottom === 60,
+  'A13. <title> text is read (not treated as an empty raw tag)',
+  Html.trimText(firstTag(titleDoc, 'title')) === 'Xin chao',
 );
-let items = flat(spec);
+
+// ---------- B. HTML to spec ----------
+
+const SAMPLE = path.join(TOOLS_DIR, '..', 'examples', 'sample.html');
+const sampleHtml = fs.readFileSync(SAMPLE, 'utf8');
+const sampleSpec = specOf(sampleHtml);
+const firstSection = sampleSpec.sections[0];
+const sampleItems = allItems(sampleSpec);
+const hasItem = (list, test) => list.some(test);
+
+check('B1. sample.html yields exactly 3 sections', sampleSpec.sections.length === 3);
+check('B2. page name comes from <title>', sampleSpec.name === 'Ebook Miễn Phí');
 check(
-  'B5. co heading h1',
-  items.some((i) => i.kind === 'heading' && i.tag === 'h1'),
-);
-check(
-  'B6. giu <b> thanh span dam',
-  items.some((i) => i.kind === 'text' && /font-weight:700/.test(i.html || '')),
-);
-check(
-  'B7. nut neo #dangky thanh scrollTo',
-  items.some((i) => i.kind === 'button' && i.scrollTo === 'dangky'),
+  'B3. section background keeps the source colour',
+  firstSection.background === 'rgba(17,17,17,1)',
 );
 check(
-  'B8. anh giu nguyen URL',
-  items.some(
-    (i) => i.kind === 'image' && i.src === 'https://statics.pancake.vn/web-media/demo-ebook.png',
+  'B4. section padding maps to padTop/padBottom',
+  firstSection.padTop === 60 && firstSection.padBottom === 60,
+);
+check(
+  'B5. an h1 heading is present',
+  hasItem(sampleItems, (it) => it.kind === 'heading' && it.tag === 'h1'),
+);
+check(
+  'B6. <b> survives as a bold span',
+  hasItem(sampleItems, (it) => it.kind === 'text' && /font-weight:700/.test(it.html || '')),
+);
+check(
+  'B7. an #dangky anchor button becomes scrollTo',
+  hasItem(sampleItems, (it) => it.kind === 'button' && it.scrollTo === 'dangky'),
+);
+check(
+  'B8. image URL is kept as is',
+  hasItem(
+    sampleItems,
+    (it) => it.kind === 'image' && it.src === 'https://statics.pancake.vn/web-media/demo-ebook.png',
   ),
 );
-const form = items.find((i) => i.kind === 'form');
+const sampleForm = sampleItems.find((it) => it.kind === 'form');
 check(
-  'B9. form doi ten truong ve chuan Webcake',
-  !!form && form.fields.map((f) => f.name).join(',') === 'full_name,email',
+  'B9. form fields are renamed to the Webcake names',
+  !!sampleForm && sampleForm.fields.map((field) => field.name).join(',') === 'full_name,email',
 );
-check('B10. nhan nut gui lay tu nguon', !!form && form.submitText === 'GỬI EBOOK CHO TÔI');
 check(
-  'B11. mau chu mac dinh la DEN (khong de engine roi ve mau sang tren nen trang)',
-  spec.theme.colors.ink === 'rgba(0,0,0,1)',
+  'B10. submit label is taken from the source',
+  !!sampleForm && sampleForm.submitText === 'GỬI EBOOK CHO TÔI',
+);
+check(
+  'B11. default ink is BLACK (the engine must not fall back to a light colour on white)',
+  sampleSpec.theme.colors.ink === 'rgba(0,0,0,1)',
 );
 
-// hang nut + the + luoi
-out = F.convert(
-  `<html><head><style>
+// A row of buttons, a kicker, and a 3 column grid holding four cards.
+const layoutItems = allItems(
+  specOf(`<html><head><style>
   body{background:#fff;color:#333}
   .cta-row{display:flex;gap:14px}
   .btn{background:#ff5500;color:#fff;padding:14px 28px;border-radius:8px}
@@ -176,83 +206,82 @@ out = F.convert(
       <div class="card"><span class="ico">🔑</span><h3>The thu tu</h3><p>Mo ta bon</p></div>
     </div>
   </section>
-</body></html>`,
-  {},
+</body></html>`),
 );
-spec = out.spec;
-items = flat(spec);
-const btns = items.filter((i) => i.kind === 'button');
-check('B12. hang chua 2 nut KHONG bi gop thanh mot nut', btns.length === 2);
+const buttons = layoutItems.filter((it) => it.kind === 'button');
+check('B12. a row of 2 buttons is NOT merged into one', buttons.length === 2);
 check(
-  'B13. hai nut nam trong mot hang',
-  items.some((i) => i.kind === 'row' && i.cols.length === 2),
+  'B13. both buttons sit in one row',
+  hasItem(layoutItems, (it) => it.kind === 'row' && it.cols.length === 2),
 );
-check('B14. nut giu href that', btns[0].href === 'https://a.vn');
-const rows = items.filter((i) => i.kind === 'cardsRow');
-const tail = items.find((i) => i.kind === 'row' && i.cols.length === 1);
+check('B14. button keeps its real href', buttons[0].href === 'https://a.vn');
+const cardRows = layoutItems.filter((it) => it.kind === 'cardsRow');
+const leftoverRow = layoutItems.find((it) => it.kind === 'row' && it.cols.length === 1);
 check(
-  'B15. luoi 3 cot: 3 the mot hang, the thu 4 xuong hang moi (khong nhet ca 4 vao mot hang)',
-  rows.length === 1 && rows[0].cards.length === 3 && !!tail,
+  'B15. 3 column grid: three cards per row, the fourth wraps to a new row (not four in one row)',
+  cardRows.length === 1 && cardRows[0].cards.length === 3 && !!leftoverRow,
 );
 check(
-  'B15b. the le o hang cuoi giu be rong 1/3, khong phinh full chieu ngang',
-  !!tail && Math.abs(tail.cols[0].w - 1 / 3) < 0.02,
+  'B15b. the odd card in the last row keeps a third of the width, it does not stretch',
+  !!leftoverRow && Math.abs(leftoverRow.cols[0].w - 1 / 3) < 0.02,
 );
-const card0 = rows[0].cards[0];
-check('B16. tieu de the KHONG bi cat nham thanh icon', card0.title === 'Hoi xong la quen');
-check('B17. emoji dung truoc tieu de thanh icon cua the', card0.icon === '🧠');
-const kick = items.find((i) => /VAN DE/.test(String(i.html || '')));
-check('B18. text-transform:uppercase duoc ap thang vao chu', !!kick);
-check('B19. letter-spacing mang sang spec', !!kick && kick.letterSpacing > 2);
-const h2 = items.find((i) => i.kind === 'heading' && /Tieu de/.test(i.text || ''));
-check('B20. line-height cua tieu de mang sang spec', !!h2 && h2.lineHeight === 1.1);
+const firstCard = cardRows[0].cards[0];
+check('B16. card title is not mistaken for an icon', firstCard.title === 'Hoi xong la quen');
+check('B17. the emoji before the title becomes the card icon', firstCard.icon === '🧠');
+const kicker = layoutItems.find((it) => /VAN DE/.test(String(it.html || '')));
+check('B18. text-transform:uppercase is baked into the text', !!kicker);
+check('B19. letter-spacing is carried into the spec', !!kicker && kicker.letterSpacing > 2);
+const subHeading = layoutItems.find((it) => it.kind === 'heading' && /Tieu de/.test(it.text || ''));
+check(
+  'B20. heading line-height is carried into the spec',
+  !!subHeading && subHeading.lineHeight === 1.1,
+);
 
-// chu to bang gradient
-out = F.convert(
-  `<html><head><style>
+// Gradient-filled text.
+const gradientHeading = allItems(
+  specOf(`<html><head><style>
   em{background:linear-gradient(90deg,#8b5cf6,#22d3ee);-webkit-background-clip:text;color:transparent}
-</style></head><body><section><h1>Xin <em>chao ban</em></h1><p>x</p></section><section><p>y</p></section></body></html>`,
-  {},
-);
-const h1 = flat(out.spec).find((i) => i.kind === 'heading');
+</style></head><body><section><h1>Xin <em>chao ban</em></h1><p>x</p></section><section><p>y</p></section></body></html>`),
+).find((it) => it.kind === 'heading');
 check(
-  'B21. chu to gradient duoc giu (khong bien mat vi color:transparent)',
-  /background-clip:text/.test(h1.text) && /chao ban/.test(h1.text),
-);
-check('B22. khong con color:transparent lam chu tang hinh', !/color:rgba\(0,0,0,0\)/.test(h1.text));
-
-/* ══════════ C. Engine dung trang ══════════ */
-
-check(
-  'C1. do chu theo TUNG doan: span 30px lam khoi cao hon han khi cung xuong dong',
-  B.textH("<span style='font-size:30px;'>mot hai ba bon nam sau bay tam</span>", 12, 120) >
-    B.textH('mot hai ba bon nam sau bay tam', 12, 120),
+  'B21. gradient text is kept (it does not vanish because of color:transparent)',
+  /background-clip:text/.test(gradientHeading.text) && /chao ban/.test(gradientHeading.text),
 );
 check(
-  'C2. mot dong chi co span nho van cao bang co chu goc (strut cua trinh duyet)',
-  B.textH("<span style='font-size:8px;'>a</span>", 20, 400) >= Math.ceil(20 * 1.5),
-);
-check(
-  'C3. line-height rieng doi chieu cao',
-  B.textH('a', 20, 400, false, { lh: 1.1 }) < B.textH('a', 20, 400),
-);
-check(
-  'C4. letter-spacing lam chu rong hon',
-  B.lineW('abcdef', 16, false, 2) > B.lineW('abcdef', 16, false, 0),
-);
-check(
-  'C5. emoji rong 1.25em chu khong phai 1.5em',
-  Math.abs(B.lineW('🧠', 100, false, 0) - 125) < 1,
-);
-check(
-  'C6. runsOf tach dung doan dam/co chu',
-  B.runsOf("a<b>b</b><span style='font-size:22px'>c</span>", 14, false)
-    .filter((r) => !r.br)
-    .map((r) => `${r.size}${r.bold ? 'B' : ''}`)
-    .join(',') === '14,14B,22',
+  'B22. no color:transparent left to make the text invisible',
+  !/color:rgba\(0,0,0,0\)/.test(gradientHeading.text),
 );
 
-const built = B.buildPageSource({
+// ---------- C. Page engine ----------
+
+check(
+  'C1. height is measured per run: a 30px span makes a wrapped block clearly taller',
+  Build.textH("<span style='font-size:30px;'>mot hai ba bon nam sau bay tam</span>", 12, 120) >
+    Build.textH('mot hai ba bon nam sau bay tam', 12, 120),
+);
+check(
+  'C2. a line holding only a small span is still as tall as the base size (browser strut)',
+  Build.textH("<span style='font-size:8px;'>a</span>", 20, 400) >= Math.ceil(20 * 1.5),
+);
+check(
+  'C3. a custom line-height changes the height',
+  Build.textH('a', 20, 400, false, { lh: 1.1 }) < Build.textH('a', 20, 400),
+);
+check(
+  'C4. letter-spacing widens the text',
+  Build.lineW('abcdef', 16, false, 2) > Build.lineW('abcdef', 16, false, 0),
+);
+check(
+  'C5. an emoji is 1.25em wide, not 1.5em',
+  Math.abs(Build.lineW('🧠', 100, false, 0) - 125) < 1,
+);
+const runSignature = Build.runsOf("a<b>b</b><span style='font-size:22px'>c</span>", 14, false)
+  .filter((run) => !run.br)
+  .map((run) => `${run.size}${run.bold ? 'B' : ''}`)
+  .join(',');
+check('C6. runsOf splits bold and sized runs correctly', runSignature === '14,14B,22');
+
+const builtPage = Build.buildPageSource({
   name: 't',
   theme: { colors: { bg: 'rgba(10,10,10,1)' } },
   sections: [
@@ -272,81 +301,87 @@ const built = B.buildPageSource({
     },
   ],
 });
-const nodes = built.page[0].children;
-const img = nodes.find((n) => n.type === 'image-block');
+const pageNodes = builtPage.page[0].children;
+const nodeOfType = (type) => pageNodes.find((node) => node.type === type);
 check(
-  "C7. chuoi nen anh dung KHUON editor Webcake (co 'scroll')",
-  img.responsive.desktop.styles.background ===
+  "C7. image background string matches the Webcake editor format (with 'scroll')",
+  nodeOfType('image-block').responsive.desktop.styles.background ===
     'center center/ cover no-repeat scroll content-box url(https://x.vn/a.png) border-box',
 );
-const btn = nodes.find((n) => n.type === 'button');
+const builtButton = nodeOfType('button');
 check(
-  'C8. customCss di qua specials.custom_css + customAdvance',
-  btn.specials.customAdvance === true && /box-shadow/.test(btn.specials.custom_css),
+  'C8. customCss travels through specials.custom_css with customAdvance',
+  builtButton.specials.customAdvance === true && /box-shadow/.test(builtButton.specials.custom_css),
 );
-let threw = false;
+
+let geometryBlocked = false;
 try {
-  B.buildPageSource({
+  Build.buildPageSource({
     name: 't',
     sections: [{ name: 's', elements: [{ kind: 'text', html: 'a', customCss: 'position:fixed' }] }],
   });
-} catch (e) {
-  threw = /hinh hoc/.test(e.message);
+} catch (err) {
+  geometryBlocked = /hinh hoc/.test(err.message);
 }
-check('C9. customCss dat thuoc tinh hinh hoc thi BI CHAN (khong lang le pha bo cuc)', threw);
-
-// lint: tuong phan
-const bad = B.buildPageSource({
-  name: 't',
-  sections: [
-    {
-      name: 's',
-      background: 'rgba(255,255,255,1)',
-      elements: [{ kind: 'text', html: 'chim vao nen', color: 'rgba(250,250,250,1)' }],
-    },
-  ],
-});
-let rep = L.lintSource(bad);
 check(
-  'C10. lint bat chu chim vao nen',
-  rep.errors.some((e) => /KHONG DOC DUOC/.test(e)),
+  'C9. customCss setting geometry is REFUSED (it would break the layout silently)',
+  geometryBlocked,
 );
-rep = L.lintSource(
-  B.buildPageSource({
+
+// Lint: unreadable contrast, then a section with no background.
+const lowContrast = Lint.lintSource(
+  Build.buildPageSource({
+    name: 't',
+    sections: [
+      {
+        name: 's',
+        background: 'rgba(255,255,255,1)',
+        elements: [{ kind: 'text', html: 'chim vao nen', color: 'rgba(250,250,250,1)' }],
+      },
+    ],
+  }),
+);
+check(
+  'C10. lint catches text that blends into the background',
+  lowContrast.errors.some((msg) => /KHONG DOC DUOC/.test(msg)),
+);
+const noBackground = Lint.lintSource(
+  Build.buildPageSource({
     name: 't',
     sections: [{ name: 's', elements: [{ kind: 'text', html: 'a', color: 'rgba(0,0,0,1)' }] }],
   }),
 );
 check(
-  'C11. lint canh bao section khong khai nen',
-  rep.warns.some((w) => /khong co nen/.test(w)),
+  'C11. lint warns about a section without a background',
+  noBackground.warns.some((msg) => /khong co nen/.test(msg)),
 );
 
-/* ══════════ D. HTML -> .pke chay het duong ══════════ */
+// ---------- D. HTML all the way to .pke ----------
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-test-'));
-const spec2 = F.convert(fs.readFileSync(SAMPLE, 'utf8'), {}).spec;
-const env = B.buildEnvelope(spec2);
-const pke = P.encodeMsgpack(env).toString('base64');
-fs.writeFileSync(path.join(tmp, 'o.pke'), pke);
-const back = P.decodeMsgpack(Buffer.from(pke, 'base64'));
+const scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wc-test-'));
+const envelope = Build.buildEnvelope(specOf(sampleHtml));
+const encoded = Pke.encodeMsgpack(envelope).toString('base64');
+fs.writeFileSync(path.join(scratchDir, 'o.pke'), encoded);
+const decoded = Pke.decodeMsgpack(Buffer.from(encoded, 'base64'));
 check(
-  'D1. .pke ma hoa roi giai lai khong mat gi',
-  back.source.page.length === env.source.page.length &&
-    back.source.settings.title === env.source.settings.title,
+  'D1. .pke encodes and decodes without losing anything',
+  decoded.source.page.length === envelope.source.page.length &&
+    decoded.source.settings.title === envelope.source.settings.title,
+);
+const SOURCE_KEYS = ['settings', 'popup', 'page', 'options', 'cartConfigs'];
+check(
+  'D2. envelope follows the Webcake shape (engine 2 and all 5 source keys)',
+  decoded.engine === 2 && SOURCE_KEYS.every((key) => key in decoded.source),
 );
 check(
-  'D2. envelope dung khuon Webcake (engine 2 + du 5 khoa source)',
-  back.engine === 2 &&
-    ['settings', 'popup', 'page', 'options', 'cartConfigs'].every((k) => k in back.source),
+  'D3. the page built from sample.html has no layout errors',
+  Lint.lintSource(envelope.source).errors.length === 0,
 );
-const finalRep = L.lintSource(env.source);
-check('D3. ban dung tu sample.html khong con loi layout', finalRep.errors.length === 0);
-fs.rmSync(tmp, { recursive: true, force: true });
+fs.rmSync(scratchDir, { recursive: true, force: true });
 
 console.log();
-if (fails.length) {
-  console.log(`${fails.length} test FAIL: ` + fails.join(', '));
+if (failedNames.length) {
+  console.log(`${failedNames.length} test FAIL: ` + failedNames.join(', '));
   process.exit(1);
 }
 console.log('Tat ca test PASS');

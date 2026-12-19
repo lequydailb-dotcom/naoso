@@ -135,23 +135,24 @@ check('the list row names the tool', W.targetLine(hook) === 'wh.target_tool_line
 check(
   'the tool list comes from the server for the brain and the level',
   js.includes(
-    'api("/webhooks/tools?brain=" + encodeURIComponent(formBrain()) + "&level=" + level)',
+    "'/webhooks/tools?brain=' + encodeURIComponent(formBrain()) + '&level=' + draft.level",
   ),
 );
 check(
   'try fills first, then Run sends run: true',
-  js.includes('api("/webhooks/tool_try", b)') &&
-    js.includes('api("/webhooks/tool_try", Object.assign(tryBody(f), { run: true }))'),
+  js.includes("api('/webhooks/tool_try', body)") &&
+    js.includes("api('/webhooks/tool_try', Object.assign(tryBody(pick), { run: true }))"),
 );
 check(
   'both saves send the tool and its template',
-  (js.match(/var te = addTool\(body, f\);/g) || []).length === 2 &&
+  (js.match(/var problem = readForm\(pick, body\);/g) || []).length === 2 &&
+    js.includes('var toolProblem = attachTool(body, pick);') &&
     js.includes('body.tool_args = readArgs('),
 );
 check(
   'changing the level or the brain reloads the list',
   /function syncForm\(\)[\s\S]*?loadTools\(\);/.test(js) &&
-    js.includes('f("#whBrain").onchange = function () { loadWorkflows(); loadTools(); };'),
+    /pick\('#whBrain'\)\.onchange = function \(\) \{\s*loadWorkflows\(\);\s*loadTools\(\);/.test(js),
 );
 check('the try buttons are 48px tall', /\.wh-tryb \{ min-height: 48px; \}/.test(css));
 const keys = [

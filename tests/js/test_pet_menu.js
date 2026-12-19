@@ -493,17 +493,17 @@ check(
   );
   check(
     'pet.js builds its menu from the saved list',
-    /PM\.menuEntries\(\{ mic: mic \}\)/.test(pet),
+    /\.menuEntries\(\{ mic: micOn \}\)/.test(pet),
   );
-  check('pet.js does not run a disabled row', /if \(!b \|\| b\.disabled\) return;/.test(pet));
+  check('pet.js does not run a disabled row', /if \(!button \|\| button\.disabled\) return;/.test(pet));
   check(
     'pet.js opens no box when the menu is empty, and no longer falls back to the six then',
-    /if \(mo && menu\.children\.length === 0\) mo = false;/.test(pet) &&
+    /const show = open && menuBox\.children\.length > 0;/.test(pet) &&
       !/if \(tuChon\.length\)/.test(pet),
   );
   check(
     'pet.js closes an open menu when the menu is saved',
-    /"naota:pet-menu"[\s\S]{0,120}moMenu\(false\)/.test(pet),
+    /'naota:pet-menu'[\s\S]{0,120}setMenuOpen\(false\)/.test(pet),
   );
   check(
     'Settings > Mascot shows the Mascot menu card',

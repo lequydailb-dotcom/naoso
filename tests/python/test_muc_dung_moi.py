@@ -492,15 +492,18 @@ check('báo cáo nói cả tiền mặt', 'Tiền mặt thật' in _bc['text'])
 # ============================================================
 # 9. Giao diện phải VẼ những thứ đó ra
 # ============================================================
-check('gọi endpoint tổng quan', '"/usage/tong-quan?period="' in _USAGE)
-check('vẽ câu mở đầu', 'function heroHtml(' in _USAGE and 't.cau' in _USAGE)
-check('có ba ô hành động', all(f'function {f}(' in _USAGE for f in ('oTien', 'oTran', 'oTietKiem')))
-check('ô tiền đọc đúng khối tiền mặt', 't.ngan_sach' in _USAGE and '.openrouter' in _USAGE)
-check('ô trần đọc cửa sổ trượt', 't.cua_so' in _USAGE)
-check('ô tiết kiệm đọc khối tiết kiệm', 't.tiet_kiem' in _USAGE)
+check('gọi endpoint tổng quan', "'/usage/tong-quan?period='" in _USAGE)
+check('vẽ câu mở đầu', 'function summaryHtml(' in _USAGE and 'ov.cau' in _USAGE)
+check(
+    'có ba ô hành động',
+    all(f'function {f}(' in _USAGE for f in ('cashTile', 'capTile', 'savingTile')),
+)
+check('ô tiền đọc đúng khối tiền mặt', 'ov.ngan_sach' in _USAGE and '.openrouter' in _USAGE)
+check('ô trần đọc cửa sổ trượt', 'ov.cua_so' in _USAGE)
+check('ô tiết kiệm đọc khối tiết kiệm', 'ov.tiet_kiem' in _USAGE)
 check(
     'đặt được ngân sách ngay trên trang',
-    'function nganSachHtml(' in _USAGE and '"/usage/ngan-sach"' in _USAGE,
+    'function budgetFormHtml(' in _USAGE and "'/usage/ngan-sach'" in _USAGE,
 )
 # "Cache hit 80%" là ngôn ngữ của người viết code. Người trả tiền hỏi nó đáng bao nhiêu.
 check(
@@ -514,6 +517,9 @@ check('CANARY: và tiền nhỏ hơn một xu không bị làm tròn thành 0', 
 # "0đ" gõ cứng trong câu mở đầu ở server cũng đủ làm lời hứa đó sai trên màn hình.
 import re as _re  # noqa: E402
 
+# The page parts are joined in order; the level strip must come first, before the filters.
+_re_parts = _re.compile(r'const parts = \[\s*levelStripHtml\(view\.levels\),\s*filterBarHtml\(\),')
+
 _ky_hieu_dong = _re.compile(r'\d\s*(?:đ|VNĐ|VND)\b')
 check(
     'CANARY: giao diện không còn ký hiệu tiền đồng nào',
@@ -523,21 +529,24 @@ check(
     'CANARY: câu mở đầu do server dựng cũng không có tiền đồng',
     not _ky_hieu_dong.search(_tq['cau']),
 )
-check('biểu đồ có hàng mốc sự kiện', 'tk-mrow' in _USAGE and 'mocTheoNgay' in _USAGE)
+check('biểu đồ có hàng mốc sự kiện', 'tk-mrow' in _USAGE and 'markersByDay' in _USAGE)
 check('có CSS cho hàng mốc', '.tk-mrow{' in _USAGE and '.tk-m{' in _USAGE)
 check('bảng ngốn nhất có nút hành động', 'data-goto=' in _USAGE and 'tk-go' in _USAGE)
 check(
     'liệt kê loop nền kèm nút tắt',
-    'function loopHtml(' in _USAGE and '"/loops/toggle"' in _USAGE and 'data-loop=' in _USAGE,
+    'function loopsHtml(' in _USAGE and "'/loops/toggle'" in _USAGE and 'data-loop=' in _USAGE,
 )
-check('có bảng so nhịp engine', 'function engineHtml(' in _USAGE and 'nhip_engine' in _USAGE)
+check('có bảng so nhịp engine', 'function engineRateHtml(' in _USAGE and 'nhip_engine' in _USAGE)
 check(
     'dải chế độ tiết kiệm thu gọn một dòng, bấm mới bung',
-    'tk-muc-strip' in _USAGE and 'state.moMuc' in _USAGE,
+    'tk-muc-strip' in _USAGE and 'view.levelsOpen' in _USAGE,
 )
 # Khối chọn mức nằm ĐẦU trang. Thu gọn nó là để đỡ chiếm màn hình, không
 # phải để đẩy nó xuống dưới hoá đơn.
-check('CANARY: và nó vẫn nằm TRƯỚC mọi con số', 'mucHtml(state.muc) + bar1' in _USAGE)
+check(
+    'CANARY: và nó vẫn nằm TRƯỚC mọi con số',
+    _re_parts.search(_USAGE) is not None,
+)
 check(
     'nói rõ dự báo là ước chừng, không phải hoá đơn',
     'usage.card.du_bao' in _USAGE and 'ước chừng' in _VI.get('usage.card.du_bao', ''),
@@ -726,20 +735,23 @@ check(
 # Giao diện
 check(
     'giao diện soi r.ok chứ không chỉ đọc thân JSON',
-    'function jsonOk(' in _USAGE and 'if (!r.ok)' in _USAGE,
+    'function okJson(' in _USAGE and 'if (res.ok) return res.json();' in _USAGE,
 )
-check('phiên hết hạn thì nói ra, không vẽ trang 0 đồng', 'hết hạn' in _USAGE)
+check(
+    'phiên hết hạn thì nói ra, không vẽ trang 0 đồng',
+    "T('usage.err.het_phien')" in _USAGE and 'hết hạn' in _VI.get('usage.err.het_phien', ''),
+)
 check(
     'nút lưu ngân sách báo lỗi khi server từ chối',
     'usage.ns.err' in _USAGE and 'Chưa lưu được' in _VI.get('usage.ns.err', ''),
 )
 check(
     'CANARY: thông báo tan sau khi hiện, không dính lại mãi',
-    'state.toast = "";' in _USAGE and 'state.nsToast = "";' in _USAGE,
+    "view.levelToast = '';" in _USAGE and "view.budgetToast = '';" in _USAGE,
 )
 check(
     'số đang gõ dở trong form không bị xoá khi trang vẽ lại',
-    'function nhoForm(' in _USAGE and 'state.nsForm' in _USAGE,
+    'function rememberBudgetForm(' in _USAGE and 'view.budgetDraft' in _USAGE,
 )
 check(
     'nói rõ chỉ đếm lượt của Naota',
@@ -751,7 +763,7 @@ check(
 _AUX = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
 check(
     'CANARY: việc nền đường API có ghi vào sổ mức dùng',
-    'usage_store.record(' in _AUX and '_ghi_muc_dung' in _AUX,
+    'usage_store.record(' in _AUX and '_record_usage' in _AUX,
 )
 check('phanh có kiểm binary CLI thật sự tồn tại', '_co_binary(' in _AUX)
 

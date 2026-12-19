@@ -92,7 +92,7 @@ finally:
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     "a narrow bot turn labels the customer's words under the clock line",
-    '_clock = context_compiler.dong_ho_ngan() + "\\n" + chatbot_runtime.customer_label()' in src,
+    'clock = context_compiler.dong_ho_ngan() + "\\n" + chatbot_runtime.customer_label()' in src,
 )
 check(
     "the label says it is a customer's message",

@@ -121,7 +121,7 @@ check(
 );
 check(
   'open_task mở trang Nhiệm vụ rồi gọi NaotaTasks.show',
-  /NaotaNav\.go\("tasks"\)/.test(src) && /await nv\.show\(v\.target\)/.test(src),
+  /go\('tasks'\)/.test(src) && /await board\.show\(id\)/.test(src),
 );
 check('main.py có nhánh ui_result', /action == "ui_result"/.test(main));
 

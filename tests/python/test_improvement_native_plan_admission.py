@@ -1,4 +1,9 @@
-"""Actual frozen-plan admission/current SQL with engineering native verification."""
+"""Admitting a frozen plan cell checks the live grant in real SQL before native verification.
+
+Three entry points reserve a trial from a frozen plan: experiment admission, baseline
+preparation and view admission. Each must hand the verifier a bound authority, refuse to
+reserve when the grant is revoked mid-check, and replay an admitted cell without probing.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -12,85 +17,102 @@ import test_improvement_experiment_admission as experiment_fixture
 import test_improvement_preparation as preparation_fixture
 import test_improvement_view_sources as view_fixture
 
+COUNTED_TABLES = ('improvement_trials', 'agent_calls')
+FAKE_CAPABILITY = {'supported': True, 'capability_hash': 'c' * 64}
+
+
+def _replay_must_not_probe(*_args, **_kwargs):
+    raise AssertionError('historical plan replay probed')
+
 
 class PlanAuthorityAssertions:
-    def counts(self):
+    """Shared checks; the test class provides self.owner and self.assets."""
+
+    def row_counts(self):
         with closing(self.assets.store._conn()) as connection:
             return tuple(
-                connection.execute('SELECT COUNT(*) FROM ' + name).fetchone()[0]
-                for name in ('improvement_trials', 'agent_calls')
+                connection.execute('SELECT COUNT(*) FROM ' + table).fetchone()[0]
+                for table in COUNTED_TABLES
             )
 
-    def checker(self, revoke):
-        before = self.counts()
+    def assert_current_is(self, boundary, expected):
+        with self.assets.store._Tx(self.assets.store) as connection:
+            self.assertEqual(boundary.current(connection, None), expected)
 
-        def verify(adapter):
+    def fake_verifier(self, revoke):
+        counts_at_start = self.row_counts()
+
+        def fake_verify(adapter):
             boundary = adapter._native_boundary
             self.assertIsNotNone(
                 boundary, 'actual frozen-plan admission must bind before native verification'
             )
             self.assertIs(boundary.assets, self.assets)
             self.assertIs(boundary.principal, self.owner)
-            self.assertEqual(self.counts(), before)
-            with self.assets.store._Tx(self.assets.store) as connection:
-                self.assertEqual(boundary.current(connection, None), 'allow')
-            if revoke:
-                self.assets.set_policy(
-                    self.owner, 'off', expected_version=0, event_key='native-plan-revoke'
-                )
-                with self.assets.store._Tx(self.assets.store) as connection:
-                    with self.assertRaises(PermissionError):
-                        boundary.current(connection, None)
-                raise PermissionError('engineering_observed_plan_authority_denial')
-            with self.assets.store._Tx(self.assets.store) as connection:
-                self.assertEqual(boundary.current(connection, None), 'allow')
-            return {'supported': True, 'capability_hash': 'c' * 64}
+            # Verification runs before anything is reserved.
+            self.assertEqual(self.row_counts(), counts_at_start)
+            self.assert_current_is(boundary, 'allow')
 
-        return verify
+            if not revoke:
+                self.assert_current_is(boundary, 'allow')
+                return FAKE_CAPABILITY
 
-    def check(self, invoke, *, revoke=False):
-        before = self.counts()
-        with patch.object(ClaudeTrialAdapter, 'verify', self.checker(revoke)):
+            # Turn the grant off while verification is in flight; the bound authority
+            # must notice at once.
+            self.assets.set_policy(
+                self.owner, 'off', expected_version=0, event_key='native-plan-revoke'
+            )
+            with self.assets.store._Tx(self.assets.store) as connection:
+                with self.assertRaises(PermissionError):
+                    boundary.current(connection, None)
+            raise PermissionError('engineering_observed_plan_authority_denial')
+
+        return fake_verify
+
+    def check(self, admit, *, revoke=False):
+        counts_at_start = self.row_counts()
+        with patch.object(ClaudeTrialAdapter, 'verify', self.fake_verifier(revoke)):
             if revoke:
                 with self.assertRaisesRegex(ValueError, 'trial_native_unavailable'):
-                    invoke()
-                self.assertEqual(self.counts(), before)
-            else:
-                result = invoke()
-                self.assertEqual(self.counts(), tuple(value + 1 for value in before))
-                with patch.object(
-                    ClaudeTrialAdapter,
-                    'verify',
-                    side_effect=AssertionError('historical plan replay probed'),
-                ):
-                    self.assertEqual(invoke(), result)
+                    admit()
+                self.assertEqual(self.row_counts(), counts_at_start)
+                return
+
+            admitted = admit()
+            # Exactly one new trial row and one new agent call.
+            self.assertEqual(self.row_counts(), tuple(count + 1 for count in counts_at_start))
+            with patch.object(ClaudeTrialAdapter, 'verify', side_effect=_replay_must_not_probe):
+                self.assertEqual(admit(), admitted)
+
+
+def _start_fixture(test, fixture_class):
+    helper = fixture_class()
+    helper.setUp()
+    test.addCleanup(helper.doCleanups)
+    test.owner = helper.owner
+    test.assets = helper.assets
+    return helper
 
 
 class ExperimentPlanAuthorityTests(PlanAuthorityAssertions, unittest.TestCase):
     def setUp(self):
-        self.f = experiment_fixture.ExperimentAdmissionTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.owner, self.assets = self.f.owner, self.f.assets
+        self.experiment = _start_fixture(self, experiment_fixture.ExperimentAdmissionTests)
 
     def test_frozen_experiment_cell_binds_authority_and_replay_is_cold(self):
-        self.check(self.f.admit)
+        self.check(self.experiment.admit)
 
     def test_policy_revocation_during_experiment_preflight_cannot_reserve(self):
-        self.check(self.f.admit, revoke=True)
+        self.check(self.experiment.admit, revoke=True)
 
 
 class PreparationPlanAuthorityTests(PlanAuthorityAssertions, unittest.TestCase):
     def setUp(self):
-        self.f = preparation_fixture.PreparationTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.owner, self.assets = self.f.owner, self.f.assets
-        self.f.freeze()
-        self.subject = self.f.service()
+        preparation = _start_fixture(self, preparation_fixture.PreparationTests)
+        preparation.freeze()
+        self.preparation_service = preparation.service()
 
-    def invoke(self):
-        return self.subject.admit_next(
+    def admit_baseline(self):
+        return self.preparation_service.admit_next(
             self.owner,
             'association-experiment',
             expected_generation=2,
@@ -98,31 +120,31 @@ class PreparationPlanAuthorityTests(PlanAuthorityAssertions, unittest.TestCase):
         )
 
     def test_frozen_baseline_preparation_binds_authority_and_replay_is_cold(self):
-        self.check(self.invoke)
+        self.check(self.admit_baseline)
 
     def test_policy_revocation_during_preparation_preflight_cannot_reserve(self):
-        self.check(self.invoke, revoke=True)
+        self.check(self.admit_baseline, revoke=True)
 
 
 class ViewPlanAuthorityTests(
     PlanAuthorityAssertions, view_fixture.SourceFixture, unittest.IsolatedAsyncioTestCase
 ):
-    # SourceFixture creates real sealed preparation, semantic result and exact
-    # candidate/view lineage using a synthetic SDK adapter. No actual native IO.
-    async def check_view(self, revoke=False):
+    # SourceFixture builds a real sealed preparation, semantic result and the exact
+    # candidate/view lineage on a synthetic SDK adapter, so no native process runs.
+
+    async def check_admission_through_views(self, revoke=False):
         from improvement_comparison_schedule import ComparisonSchedule
         from improvement_view_admission import ViewExperimentAdmission
 
         views = self.views_service()
         self.freeze(views)
         plans = self.f.plans
-        subject = ViewExperimentAdmission(
-            plans, views, ComparisonSchedule(plans, plans.admission.trials)
-        )
+        schedule = ComparisonSchedule(plans, plans.admission.trials)
+        admission = ViewExperimentAdmission(plans, views, schedule)
         generation = self.generation()
 
-        def invoke():
-            return subject.admit_next(
+        def admit_view():
+            return admission.admit_next(
                 self.owner,
                 self.comparison['experiment_id'],
                 self.comparison['id'],
@@ -130,13 +152,14 @@ class ViewPlanAuthorityTests(
                 event_key='native-view-admission',
             )
 
-        await asyncio.to_thread(self.check, invoke, revoke=revoke)
+        # The checks block on SQLite, so keep them off the event loop.
+        await asyncio.to_thread(self.check, admit_view, revoke=revoke)
 
     async def test_frozen_view_cell_binds_authority_and_replay_is_cold(self):
-        await self.check_view()
+        await self.check_admission_through_views()
 
     async def test_policy_revocation_during_view_preflight_cannot_reserve(self):
-        await self.check_view(revoke=True)
+        await self.check_admission_through_views(revoke=True)
 
 
 if __name__ == '__main__':

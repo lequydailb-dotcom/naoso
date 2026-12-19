@@ -101,26 +101,19 @@ create_at = venv_step.index('-m venv .venv')
 check('an old .venv is probed with the same Test-Py', '(Test-Py $oldVpy @())' in venv_step)
 check('the broken .venv is removed BEFORE a new one is created', remove_at < create_at)
 
-# ---- 4. Every Windows install of requirements.txt prefers wheels ----
-PREFER_BINARY_LINES = [
-    (
-        'install.ps1 installs requirements with --prefer-binary',
-        '-m pip install -r requirements.txt --prefer-binary',
-        INSTALL_PS1,
-    ),
-    (
-        'setup.bat installs requirements with --prefer-binary',
-        'pip install -r requirements.txt -q --prefer-binary',
-        SETUP_BAT,
-    ),
-    (
-        'the updater installs requirements with --prefer-binary',
-        '"requirements.txt", "-q", "--prefer-binary"]',
-        UPDATER,
-    ),
-]
-for label, expected_line, source in PREFER_BINARY_LINES:
-    check(label, expected_line in source)
+# ---- 4. Prefer wheels everywhere requirements.txt is installed on Windows ----
+check(
+    'install.ps1 installs requirements with --prefer-binary',
+    '-m pip install -r requirements.txt --prefer-binary' in INSTALL_PS1,
+)
+check(
+    'setup.bat installs requirements with --prefer-binary',
+    'pip install -r requirements.txt -q --prefer-binary' in SETUP_BAT,
+)
+check(
+    'the updater installs requirements with --prefer-binary',
+    "'requirements.txt', '-q', '--prefer-binary')" in UPDATER,
+)
 
 for file_name, text in (('install.ps1', INSTALL_PS1), ('setup.bat', SETUP_BAT)):
     check(f'{file_name} has no em or en dash', EM_DASH not in text and EN_DASH not in text)

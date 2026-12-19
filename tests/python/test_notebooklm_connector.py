@@ -211,8 +211,8 @@ check(
 src = open(os.path.join(SERVER, 'mcp_store.py'), encoding='utf-8').read()
 check(
     'the spawn spec of an isolated NotebookLM connection goes through the file',
-    '"notebooklm-mcp" in (str(lenh or "")' in src
-    and 'notebooklm_session_file(env, env.get("HOME") or home)' in src,
+    "if 'notebooklm-mcp' in launch:" in src
+    and "notebooklm_session_file(env, env.get('HOME') or home)" in src,
 )
 
 if loi:

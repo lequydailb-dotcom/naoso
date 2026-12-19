@@ -84,11 +84,11 @@ check('note: outside actions still ask for confirmation', 'xác nhận' in note)
 check('note: no long dash', chr(0x2014) not in note)
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 keep_original_src = main_src[
-    main_src.index('async def _giu_cau_goc():') : main_src.index('async def _ap_dien_giai(')
+    main_src.index('async def fall_back_to_heard_words():') : main_src.index('async def accept_rewrite(')
 ]
 check(
     'main: _giu_cau_goc sends the ORIGINAL sentence with GHI_CHU_CAU_NGHE to the main brain',
-    'original_message + "\\n\\n" + voice_brain.GHI_CHU_CAU_NGHE' in keep_original_src,
+    'as_heard + "\\n\\n" + voice_brain.GHI_CHU_CAU_NGHE' in keep_original_src,
 )
 # Strip the phrases that legitimately contain "nghe"; anything left would be the voice brain's
 # reading (which may change the meaning) leaking to the main brain.

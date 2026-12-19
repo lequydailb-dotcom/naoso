@@ -286,9 +286,9 @@ check(
 )
 check(
     'the Claude Code lane hands its prompt to _with_turn_context, before the turn facts header goes on top',
-    '_cli_prompt, sysprompt = _with_turn_context(cli, _sub_plan, _cli_prompt, sysprompt)' in SRC
-    and SRC.index('_with_turn_context(cli, _sub_plan')
-    < SRC.index('_cli_prompt = _hdr + "\\n" + _cli_prompt'),
+    'prompt, instructions = _with_turn_context(cli, plan, prompt, instructions)' in SRC
+    and SRC.index('_with_turn_context(cli, plan')
+    < SRC.index('prompt = _with_skills(facts, prompt, "\\n")'),
 )
 
 

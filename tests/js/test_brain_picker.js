@@ -32,13 +32,13 @@ check('the saved order is the list of folder names, no duplicates', () => {
 });
 check('the native select stays the source of truth', () => {
   const src = read('brain-picker.js');
-  assert.ok(src.includes('document.getElementById("graphSource")'));
+  assert.ok(src.includes("document.getElementById('graphSource')"));
   assert.ok(
-    src.includes('sel.dispatchEvent(new Event("change", { bubbles: true }))'),
+    src.includes("select.dispatchEvent(new Event('change', { bubbles: true }))"),
     "picking fires the select's change",
   );
   assert.ok(
-    src.includes('fetch("/brains/order"'),
+    src.includes("fetch('/brains/order'"),
     'the order is saved on the server, for every device',
   );
 });
@@ -59,27 +59,27 @@ check(
   () => {
     const src = read('brain-picker.js');
     assert.ok(
-      src.includes('actBtn("default", "star", t("bpick.make_default"'),
+      /actBtn\(\s*'default',\s*'star',\s*t\('bpick\.make_default'/.test(src),
       'a star button on non-default rows',
     );
     assert.ok(
-      src.includes('icon("star", { cls: "ic-fill" })'),
+      src.includes("icon('star', { cls: 'ic-fill' })"),
       'a filled star mark on the default row',
     );
+    assert.ok(src.includes('api.setDefault(form.value)'), "the form calls brains-ui's setDefault");
     assert.ok(
-      src.includes('root.NaotaBrains.setDefault(edit.value)'),
-      "the form calls brains-ui's setDefault",
-    );
-    assert.ok(
-      src.includes(': t("bpick.delete", null, "Delete"), isDefault);'),
+      src.includes("actBtn('delete', 'trash-2', deleteLabel, isDefault)") &&
+        /const deleteLabel = isDefault[\s\S]{0,200}: t\('bpick\.delete', null, 'Delete'\);/.test(
+          src,
+        ),
       "the default row's delete stays disabled",
     );
   },
 );
 check('the delete form says what a delete would stop', () => {
   const src = read('brain-picker.js');
-  assert.ok(src.includes('fetch("/brains/ties?brain=" + encodeURIComponent(mine.value))'));
-  assert.ok(src.includes('tiesHtml(edit.ties)'));
+  assert.ok(src.includes("fetch('/brains/ties?brain=' + encodeURIComponent(form.value))"));
+  assert.ok(src.includes('tiesHtml(form.ties)'));
 });
 check('brains-ui exposes setDefault and posts it to the server', () => {
   const src = read('brains-ui.js');

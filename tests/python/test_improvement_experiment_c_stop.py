@@ -1,4 +1,9 @@
-"""Actual preparation/role ownership participates in the experiment stop fence."""
+"""Stopping an experiment also fences the preparation and role work it owns.
+
+Uses the real proposal workflow from ProposalTests. Each test stops the experiment at
+a different moment (pending role, running native call, slow preflight, late
+publication) and checks nothing escapes the stop.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -11,125 +16,166 @@ from unittest.mock import patch
 import improvement_store as IM
 from improvement_experiment_service import ExperimentService
 from improvement_trial_service import OwnerTrialService
-import test_improvement_proposals as fixtures
+import test_improvement_proposals as proposal_fixture
+
+EXPERIMENT_ID = 'association-experiment'
+VERIFY_TARGET = 'improvement_operation_adapter.ClaudeOperationAdapter.verify'
+FAKE_CAPABILITY = {'supported': True, 'capability_hash': 'c' * 64}
+TRIAL_CALL_SQL = (
+    'SELECT c.status,c.engine_at FROM agent_calls c JOIN '
+    'improvement_trial_attempts a ON a.call_id=c.id WHERE a.trial_id=?'
+)
+
+
+def _native_available():
+    return patch(VERIFY_TARGET, return_value=FAKE_CAPABILITY)
+
+
+class _Gate:
+    """Lets a background thread announce it arrived, then wait until released."""
+
+    def __init__(self, timeout_message):
+        self.timeout_message = timeout_message
+        self.arrived = threading.Event()
+        self.release = threading.Event()
+
+    def hold(self):
+        self.arrived.set()
+        if not self.release.wait(10):
+            raise AssertionError(self.timeout_message)
+
+    async def wait_arrived(self):
+        return await asyncio.to_thread(self.arrived.wait, 10)
 
 
 class ExperimentCStopTests(unittest.IsolatedAsyncioTestCase):
-    setUp = fixtures.ProposalTests.setUp
-    prepare = fixtures.ProposalTests.prepare
-    factory = fixtures.ProposalTests.factory
-    adapter = fixtures.ProposalTests.adapter
-    body_patch = fixtures.ProposalTests.body_patch
+    # Borrowed from ProposalTests piece by piece; inheriting would run its tests too.
+    _proposal_tests = proposal_fixture.ProposalTests
+    setUp = _proposal_tests.setUp
+    prepare = _proposal_tests.prepare
+    factory = _proposal_tests.factory
+    adapter = _proposal_tests.adapter
+    body_patch = _proposal_tests.body_patch
 
     def service(self):
         trials = OwnerTrialService(self.host)
         self.addAsyncCleanup(trials.close)
-        service = ExperimentService(self.f.plans, trials)
-        self.addAsyncCleanup(service.close)
-        return service
+        experiments = ExperimentService(self.f.plans, trials)
+        self.addAsyncCleanup(experiments.close)
+        return experiments
 
     def current(self):
-        return self.f.plans.records.get(self.owner, 'association-experiment')
+        return self.f.plans.records.get(self.owner, EXPERIMENT_ID)
 
     async def stop(self, service, key='stop-all-experiment-work'):
         return await service.cancel(
             self.owner,
-            'association-experiment',
+            EXPERIMENT_ID,
             expected_generation=self.current()['generation'],
             event_key=key,
         )
 
-    async def test_preparation_reservation_cannot_outlive_experiment_terminal_state(self):
-        service = self.service()
-        with patch.object(
+    def count_rows(self, table):
+        with closing(self.assets.store._conn()) as connection:
+            return connection.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+
+    def forbid_source_capture(self):
+        return patch.object(
             self.host,
             '_snapshot_observe',
             side_effect=AssertionError('Stop must not capture source'),
-        ):
-            result = await self.stop(service)
-        self.assertEqual(result['current']['phase'], 'cancelled')
+        )
+
+    def assert_owns_role_workflows(self, service):
+        self.assertTrue(
+            hasattr(service, 'proposals'), 'Experiment must own its concrete role workflows'
+        )
+
+    def use_scripted_native(self, service, *, hang):
+        """Route role execution to the fixture adapter, which returns one patch proposal."""
+        self.acked = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.hang = hang
+        self.body = IM._json({'version': 1, 'kind': 'patches', 'patches': [self.body_patch()]})
+        service.operation_tasks.runner.adapter_factory = self.adapter
+
+    def start_generation(self, service, event_key):
+        return asyncio.create_task(
+            service.proposals.generate(
+                self.owner, EXPERIMENT_ID, expected_generation=3, event_key=event_key
+            )
+        )
+
+    async def wait_until_stopping(self):
+        for _ in range(200):
+            if self.current()['phase'] == 'stopping':
+                break
+            await asyncio.sleep(0.005)
+        self.assertEqual(self.current()['phase'], 'stopping')
+
+    async def test_preparation_reservation_cannot_outlive_experiment_terminal_state(self):
+        service = self.service()
+        with self.forbid_source_capture():
+            stopped = await self.stop(service)
+        self.assertEqual(stopped['current']['phase'], 'cancelled')
         trial = service.trials.get(self.owner, self.admitted.trial_id)
         self.assertEqual(trial['status'], 'cancelled')
         with closing(self.assets.store._conn()) as connection:
-            call = connection.execute(
-                'SELECT c.status,c.engine_at FROM agent_calls c JOIN '
-                'improvement_trial_attempts a ON a.call_id=c.id WHERE a.trial_id=?',
-                (self.admitted.trial_id,),
-            ).fetchone()
+            call = connection.execute(TRIAL_CALL_SQL, (self.admitted.trial_id,)).fetchone()
+        # The preparation never reached the engine, so its call is refunded.
         self.assertEqual(call['status'], 'refunded')
         self.assertIsNone(call['engine_at'])
 
     async def test_pending_actual_role_is_fenced_even_with_no_native_attempt(self):
         await self.prepare()
         service = self.service()
-        self.assertTrue(
-            hasattr(service, 'proposals'), 'Experiment must own its concrete role workflows'
-        )
+        self.assert_owns_role_workflows(service)
+        # Every role workflow shares the experiment's trial service and task pool.
         self.assertIs(service.execution.trial_service, service.trial_service)
         self.assertIs(service.proposals.tasks, service.operation_tasks)
         self.assertIs(service.semantic.tasks, service.operation_tasks)
         self.assertIs(service.execution.workspace.brain_barrier, service.trials.workspace)
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-            return_value={'supported': True, 'capability_hash': 'c' * 64},
-        ):
-            begun = await asyncio.to_thread(
+
+        with _native_available():
+            pending_role = await asyncio.to_thread(
                 service.proposals._begin,
                 self.owner,
-                {'experiment_id': 'association-experiment', 'expected_generation': 3},
+                {'experiment_id': EXPERIMENT_ID, 'expected_generation': 3},
                 'begin-pending-role-before-stop',
             )
+        # Even with consent revoked and the policy off, stopping still works.
         self.host.revoke(
             self.owner,
-            'association-experiment',
+            EXPERIMENT_ID,
             expected_generation=1,
             event_key='revoke-before-pending-role-stop',
         )
         self.assets.set_policy(
             self.owner, 'off', expected_version=0, event_key='off-before-pending-role-stop'
         )
-        with patch.object(
-            self.host,
-            '_snapshot_observe',
-            side_effect=AssertionError('Stop must not capture source'),
-        ):
-            result = await self.stop(service)
-        row = service.execution.get(self.owner, begun['operation_id'])
-        self.assertEqual((row['status'], row['attempt']), ('cancelled', 0))
-        self.assertEqual(result['current']['phase'], 'cancelled')
+        with self.forbid_source_capture():
+            stopped = await self.stop(service)
+        role = service.execution.get(self.owner, pending_role['operation_id'])
+        self.assertEqual((role['status'], role['attempt']), ('cancelled', 0))
+        self.assertEqual(stopped['current']['phase'], 'cancelled')
 
-    async def test_stop_cancels_marked_native_before_joining_entire_proposer(self):
+    async def test_halt_aborts_marked_native_before_joining_entire_proposer(self):
         await self.prepare()
         service = self.service()
-        self.assertTrue(
-            hasattr(service, 'proposals'), 'Experiment must own its concrete role workflows'
-        )
-        self.acked, self.closed = asyncio.Event(), asyncio.Event()
-        self.hang, self.body = (
-            True,
-            IM._json({'version': 1, 'kind': 'patches', 'patches': [self.body_patch()]}),
-        )
-        service.operation_tasks.runner.adapter_factory = self.adapter
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-            return_value={'supported': True, 'capability_hash': 'c' * 64},
-        ):
-            generated = asyncio.create_task(
-                service.proposals.generate(
-                    self.owner,
-                    'association-experiment',
-                    expected_generation=3,
-                    event_key='start-native-before-experiment-stop',
-                )
-            )
+        self.assert_owns_role_workflows(service)
+        self.use_scripted_native(service, hang=True)
+        with _native_available():
+            generation_task = self.start_generation(service, 'start-native-before-experiment-stop')
             try:
                 await asyncio.wait_for(self.acked.wait(), 10)
                 stopped = await asyncio.wait_for(self.stop(service), 10)
                 self.assertEqual(stopped['current']['phase'], 'cancelled')
                 self.assertTrue(self.closed.is_set())
-                self.assertTrue(generated.done())
+                self.assertTrue(generation_task.done())
                 with closing(self.assets.store._conn()) as connection:
-                    row = connection.execute('SELECT status FROM improvement_operations').fetchone()
+                    operation = connection.execute(
+                        'SELECT status FROM improvement_operations'
+                    ).fetchone()
                     call = connection.execute(
                         "SELECT status,engine_at FROM agent_calls WHERE purpose='improve_propose'"
                     ).fetchone()
@@ -139,215 +185,162 @@ class ExperimentCStopTests(unittest.IsolatedAsyncioTestCase):
                         ).fetchone()[0],
                         0,
                     )
-                self.assertEqual(row['status'], 'cancelled')
+                self.assertEqual(operation['status'], 'cancelled')
+                # The engine did start, so the call is charged, not refunded.
                 self.assertIsNotNone(call['engine_at'])
                 self.assertNotEqual(call['status'], 'refunded')
             finally:
-                generated.cancel()
-                await asyncio.gather(generated, return_exceptions=True)
+                generation_task.cancel()
+                await asyncio.gather(generation_task, return_exceptions=True)
 
-    async def test_stop_waits_for_db_terminal_publication_thread_through_caller_cancellation(self):
+    async def test_halt_waits_for_db_terminal_publication_thread_through_caller_cancellation(self):
         await self.prepare()
         service = self.service()
-        self.assertTrue(
-            hasattr(service, 'proposals'), 'Experiment must own its concrete role workflows'
-        )
-        self.acked, self.closed = asyncio.Event(), asyncio.Event()
-        self.hang, self.body = (
-            False,
-            IM._json({'version': 1, 'kind': 'patches', 'patches': [self.body_patch()]}),
-        )
-        service.operation_tasks.runner.adapter_factory = self.adapter
-        entered, release = threading.Event(), threading.Event()
-        publish = service.proposals._publish
+        self.assert_owns_role_workflows(service)
+        self.use_scripted_native(service, hang=False)
+        gate = _Gate('Publication thread was not released')
+        real_publish = service.proposals._publish
 
-        def delayed(*args, **kwargs):
-            entered.set()
-            if not release.wait(10):
-                raise AssertionError('Publication thread was not released')
-            return publish(*args, **kwargs)
+        def held_publish(*args, **kwargs):
+            gate.hold()
+            return real_publish(*args, **kwargs)
 
         with (
-            patch(
-                'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-                return_value={'supported': True, 'capability_hash': 'c' * 64},
-            ),
-            patch.object(service.proposals, '_publish', side_effect=delayed),
+            _native_available(),
+            patch.object(service.proposals, '_publish', side_effect=held_publish),
         ):
-            generated = asyncio.create_task(
-                service.proposals.generate(
-                    self.owner,
-                    'association-experiment',
-                    expected_generation=3,
-                    event_key='start-late-publication-before-stop',
-                )
-            )
-            stopped = None
+            generation_task = self.start_generation(service, 'start-late-publication-before-stop')
+            stop_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 10))
-                stopped = asyncio.create_task(self.stop(service))
-                for _ in range(200):
-                    if self.current()['phase'] == 'stopping':
-                        break
-                    await asyncio.sleep(0.005)
-                self.assertEqual(self.current()['phase'], 'stopping')
-                stopped.cancel()
-                stopped.cancel()
+                self.assertTrue(await gate.wait_arrived())
+                stop_task = asyncio.create_task(self.stop(service))
+                await self.wait_until_stopping()
+                # Cancelling the caller twice must not let the stop abandon the publisher.
+                stop_task.cancel()
+                stop_task.cancel()
                 await asyncio.sleep(0.02)
-                self.assertFalse(stopped.done())
-                release.set()
+                self.assertFalse(stop_task.done())
+                gate.release.set()
                 with self.assertRaises(asyncio.CancelledError):
-                    await stopped
+                    await stop_task
                 self.assertEqual(self.current()['phase'], 'cancelled')
                 with self.assertRaises((IM.ConflictError, PermissionError)):
-                    await generated
-                with closing(self.assets.store._conn()) as connection:
-                    self.assertEqual(
-                        connection.execute(
-                            'SELECT count(*) FROM improvement_proposal_publications'
-                        ).fetchone()[0],
-                        0,
-                    )
+                    await generation_task
+                self.assertEqual(self.count_rows('improvement_proposal_publications'), 0)
             finally:
-                release.set()
-                await asyncio.gather(
-                    generated, *([] if stopped is None else [stopped]), return_exceptions=True
-                )
+                gate.release.set()
+                pending = [generation_task] if stop_task is None else [generation_task, stop_task]
+                await asyncio.gather(*pending, return_exceptions=True)
 
-    async def test_stop_joins_slow_preflight_and_fences_its_late_operation_creation(self):
+    async def test_halt_joins_slow_preflight_and_fences_its_late_operation_creation(self):
         await self.prepare()
         service = self.service()
-        entered, release = threading.Event(), threading.Event()
+        gate = _Gate('Preflight was not released')
 
-        def preflight(*args):
-            entered.set()
-            if not release.wait(10):
-                raise AssertionError('Preflight was not released')
-            return {'supported': True, 'capability_hash': 'c' * 64}
+        def held_preflight(*args):
+            gate.hold()
+            return FAKE_CAPABILITY
 
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify', side_effect=preflight
-        ):
-            generated = asyncio.create_task(
-                service.proposals.generate(
-                    self.owner,
-                    'association-experiment',
-                    expected_generation=3,
-                    event_key='slow-proposal-native-preflight',
-                )
-            )
-            stopped = None
+        with patch(VERIFY_TARGET, side_effect=held_preflight):
+            generation_task = self.start_generation(service, 'slow-proposal-native-preflight')
+            stop_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 10))
-                stopped = asyncio.create_task(self.stop(service))
-                for _ in range(200):
-                    if self.current()['phase'] == 'stopping':
-                        break
-                    await asyncio.sleep(0.005)
-                self.assertEqual(self.current()['phase'], 'stopping')
-                self.assertFalse(stopped.done())
-                release.set()
-                self.assertEqual((await stopped)['current']['phase'], 'cancelled')
+                self.assertTrue(await gate.wait_arrived())
+                stop_task = asyncio.create_task(self.stop(service))
+                await self.wait_until_stopping()
+                self.assertFalse(stop_task.done())
+                gate.release.set()
+                self.assertEqual((await stop_task)['current']['phase'], 'cancelled')
                 with self.assertRaises((IM.ConflictError, PermissionError)):
-                    await generated
-                with closing(self.assets.store._conn()) as connection:
-                    self.assertEqual(
-                        connection.execute(
-                            'SELECT count(*) FROM improvement_operations'
-                        ).fetchone()[0],
-                        0,
-                    )
+                    await generation_task
+                # The preflight finished after the stop, so no operation may be created.
+                self.assertEqual(self.count_rows('improvement_operations'), 0)
             finally:
-                release.set()
-                await asyncio.gather(
-                    generated, *([] if stopped is None else [stopped]), return_exceptions=True
-                )
+                gate.release.set()
+                pending = [generation_task] if stop_task is None else [generation_task, stop_task]
+                await asyncio.gather(*pending, return_exceptions=True)
 
-    async def test_selected_preparation_recovery_never_reads_an_unrelated_corrupt_journal(self):
+    async def test_selected_preparation_recovery_never_reads_an_unrelated_damaged_journal(self):
         service = self.service()
-        unrelated = 'unrelated-native-operation'
-        _, journal = service.execution.workspace._paths(unrelated, 1)
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        raw = b'{"state":"corrupt-unrelated-journal"}'
-        journal.write_bytes(raw)
-        deadline = service.trials.get(self.owner, self.admitted.trial_id)['request']['deadline_at']
+        _, unrelated_journal = service.execution.workspace._paths('unrelated-native-operation', 1)
+        unrelated_journal.parent.mkdir(parents=True, exist_ok=True)
+        corrupt = b'{"state":"corrupt-unrelated-journal"}'
+        unrelated_journal.write_bytes(corrupt)
+        trial_id = self.admitted.trial_id
+        deadline = service.trials.get(self.owner, trial_id)['request']['deadline_at']
+
         with patch('improvement_trials.time.time', return_value=deadline + 1):
-            result = await service.recover(
-                self.owner, 'association-experiment', event_key='recover-selected-preparation'
+            recovered = await service.recover(
+                self.owner, EXPERIMENT_ID, event_key='recover-selected-preparation'
             )
-        self.assertEqual(result['current']['phase'], 'preparing')
-        self.assertEqual(
-            service.trials.get(self.owner, self.admitted.trial_id)['status'], 'not_run'
-        )
-        self.assertEqual(journal.read_bytes(), raw)
+        self.assertEqual(recovered['current']['phase'], 'preparing')
+        self.assertEqual(service.trials.get(self.owner, trial_id)['status'], 'not_run')
+        self.assertEqual(unrelated_journal.read_bytes(), corrupt)
         with closing(self.assets.store._conn()) as connection:
             call = connection.execute(
                 'SELECT c.status FROM agent_calls c JOIN improvement_trial_attempts a '
                 'ON a.call_id=c.id WHERE a.trial_id=?',
-                (self.admitted.trial_id,),
+                (trial_id,),
             ).fetchone()
         self.assertEqual(call['status'], 'refunded')
 
     async def test_all_actual_role_attempts_and_kernel_lifetime_survive_db_terminal_state(self):
         await self.prepare()
         service = self.service()
-        self.acked, self.closed = asyncio.Event(), asyncio.Event()
-        self.hang, self.body = (
-            False,
-            IM._json({'version': 1, 'kind': 'patches', 'patches': [self.body_patch()]}),
-        )
+        self.use_scripted_native(service, hang=False)
+        # First native call fails with 503 (retried once), the second succeeds.
         self.native_statuses = [503, None]
-        service.operation_tasks.runner.adapter_factory = self.adapter
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-            return_value={'supported': True, 'capability_hash': 'c' * 64},
-        ):
-            result = await service.proposals.generate(
+        with _native_available():
+            generated = await service.proposals.generate(
                 self.owner,
-                'association-experiment',
+                EXPERIMENT_ID,
                 expected_generation=3,
                 event_key='role-with-one-actual-infrastructure-retry',
             )
-        self.assertEqual(result['status'], 'proposals_staged')
+        self.assertEqual(generated['status'], 'proposals_staged')
         self.assertEqual(self.native_queries, 2)
-        identifier = result['operation_id']
-        row = service.execution.get(self.owner, identifier)
-        self.assertEqual([a['status'] for a in row['attempts']], ['interrupted', 'completed'])
-        handle = service.execution.workspace.acquire_execution(self.owner.brain_id, identifier, 2)
-        self.assertIsNotNone(handle)
+        operation_id = generated['operation_id']
+        operation = service.execution.get(self.owner, operation_id)
+        self.assertEqual(
+            [attempt['status'] for attempt in operation['attempts']], ['interrupted', 'completed']
+        )
+
+        # Hold attempt 2's execution lock: the stop can only reach 'stopping'.
+        workspace = service.execution.workspace
+        held_lock = workspace.acquire_execution(self.owner.brain_id, operation_id, 2)
+        self.assertIsNotNone(held_lock)
         generation = self.current()['generation']
+        stop_key = 'stop-db-terminal-with-held-role-kernel'
         try:
             stopped = await service.cancel(
-                self.owner,
-                'association-experiment',
-                expected_generation=generation,
-                event_key='stop-db-terminal-with-held-role-kernel',
+                self.owner, EXPERIMENT_ID, expected_generation=generation, event_key=stop_key
             )
             self.assertEqual(stopped['current']['phase'], 'stopping')
         finally:
-            service.execution.workspace.release_execution(handle)
-        _, unrelated = service.execution.workspace._paths('unrelated-corrupt-role', 1)
-        unrelated.parent.mkdir(parents=True, exist_ok=True)
-        before = b'{"unrelated":"invalid-journal"}'
-        unrelated.write_bytes(before)
-        proven, cleanup = [], service.execution.workspace.cleanup_proven
+            workspace.release_execution(held_lock)
 
-        def observed(operation_id, attempt, receipt):
-            proven.append((operation_id, attempt))
-            return cleanup(operation_id, attempt, receipt)
+        _, unrelated_journal = workspace._paths('unrelated-corrupt-role', 1)
+        unrelated_journal.parent.mkdir(parents=True, exist_ok=True)
+        unrelated_bytes = b'{"unrelated":"invalid-journal"}'
+        unrelated_journal.write_bytes(unrelated_bytes)
+        cleaned = []
+        real_cleanup = workspace.cleanup_proven
 
-        with patch.object(service.execution.workspace, 'cleanup_proven', side_effect=observed):
+        def record_cleanup(cleaned_id, attempt, receipt):
+            cleaned.append((cleaned_id, attempt))
+            return real_cleanup(cleaned_id, attempt, receipt)
+
+        with patch.object(workspace, 'cleanup_proven', side_effect=record_cleanup):
             recovered = await service.recover(
-                self.owner, 'association-experiment', event_key='recover-all-role-attempts-only'
+                self.owner, EXPERIMENT_ID, event_key='recover-all-role-attempts-only'
             )
         self.assertEqual(recovered['current']['phase'], 'cancelled')
-        self.assertEqual(set(proven), {(identifier, 1), (identifier, 2)})
-        self.assertEqual(unrelated.read_bytes(), before)
+        # Both of this role's attempts were cleaned, and nothing else was touched.
+        self.assertEqual(set(cleaned), {(operation_id, 1), (operation_id, 2)})
+        self.assertEqual(unrelated_journal.read_bytes(), unrelated_bytes)
+
         replay = await service.cancel(
-            self.owner,
-            'association-experiment',
-            expected_generation=generation,
-            event_key='stop-db-terminal-with-held-role-kernel',
+            self.owner, EXPERIMENT_ID, expected_generation=generation, event_key=stop_key
         )
         self.assertEqual(replay['acknowledgment'], stopped['acknowledgment'])
         self.assertEqual(replay['current']['phase'], 'cancelled')
@@ -357,8 +350,8 @@ class ExperimentCStopTests(unittest.IsolatedAsyncioTestCase):
                     "SELECT status,engine_at FROM agent_calls WHERE purpose='improve_propose' ORDER BY id"
                 )
             )
-        self.assertEqual([c['status'] for c in calls], ['interrupted', 'ok'])
-        self.assertTrue(all(c['engine_at'] is not None for c in calls))
+        self.assertEqual([call['status'] for call in calls], ['interrupted', 'ok'])
+        self.assertTrue(all(call['engine_at'] is not None for call in calls))
 
 
 if __name__ == '__main__':

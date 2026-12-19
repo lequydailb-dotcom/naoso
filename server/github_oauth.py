@@ -1,21 +1,23 @@
-"""Sign in to GitHub with one button: the OAuth device flow of the "NAOTA" GitHub App.
+"""One-button GitHub sign-in through the device flow of the "NAOTA" GitHub App.
 
-Why the device flow and not the redirect flow Claude uses: every Naota runs at its own address (localhost, a VPS IP,
-a tunnel), so there is no single callback URL to register, and the repo is public, so it cannot carry a client
-secret. The device flow needs neither: Naota asks GitHub for a short code, the person types it at
-github.com/login/device and presses Authorize, and Naota polls until GitHub hands over the token. It works the same on
-a VPS with no browser.
+Device flow, not a redirect: each Naota lives at its own address (localhost, a VPS IP, a tunnel),
+so no single callback URL can be registered, and a public repo cannot hide a client secret. Here
+Naota fetches a short code, the person enters it at github.com/login/device and approves, and Naota
+keeps asking GitHub until the token arrives. A VPS without a browser works the same way.
 
-Why a GitHub App and not an OAuth App: the person picks which repos Naota can see by installing the app on them
-(github.com/apps/naota/installations/new), and the token only carries the app's fine-grained permissions
-(Contents, Pull requests, Workflows read/write; Checks, Commit statuses, Actions read).
+A GitHub App rather than an OAuth App, because the person chooses the visible repos by installing
+the app on them (github.com/apps/naota/installations/new) and the token is limited to the app's
+fine-grained permissions (Contents, Pull requests, Workflows read/write; Checks, Commit statuses,
+Actions read).
 
-The app was registered with expiring user tokens turned off, so the token normally lasts until the person revokes
-it. If GitHub still sends `expires_in` and a `refresh_token` (the setting was flipped later), they are kept and
-`refresh()` tries to renew; when that fails the connection reads as signed out and the card asks to sign in again.
+Expiring user tokens are switched off for the app, so a token normally lives until revoked. Should
+GitHub still return `expires_in` with a `refresh_token` (the setting changed later), both are kept
+and `refresh()` renews; if renewal fails the connection counts as signed out and the card asks for
+a new sign-in.
 
-Pending sign-ins live in memory: a code expires in 15 minutes and a restart simply means pressing the button again.
-Endpoints are configurable (`NAOTA_GITHUB_WEB`) so tests run against a local fake. Stdlib plus httpx, no FastAPI.
+The sign-in in progress is held in memory only: a code dies after 15 minutes anyway, and after a
+restart the person just presses the button again. `NAOTA_GITHUB_WEB` points the calls at a local
+fake for tests. Standard library plus httpx; no FastAPI here.
 """
 
 from __future__ import annotations
@@ -29,224 +31,270 @@ import httpx
 
 import localefmt
 
-# Public identifiers of the "NAOTA" GitHub App. A client id is not a secret: the device flow is
-# built for apps that cannot keep one. Empty until the app is registered: the card then offers only a pasted token.
-# An install that registers its own app sets both through the environment.
+# Public identifiers of the "NAOTA" GitHub App. The device flow exists for clients that cannot keep
+# a secret, so the client id is not one. Left empty until the app is registered, in which case the
+# card only offers a pasted token; a self-registered app supplies both values through the environment.
 CLIENT_ID = ''
 APP_SLUG = 'naota'
-DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
-UA = 'naota'
-_lock = threading.Lock()
+_DEVICE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code'
+_USER_AGENT = 'naota'
+_DEFAULT_VERIFY_PAGE = 'https://github.com/login/device'
+_TOKEN_PATH = '/login/oauth/access_token'
+
+_state_lock = threading.Lock()
+# The one sign-in in progress: device_code, interval, expires_at, next_at (tests poke these keys).
 _pending: Dict[str, Any] = {}
 
 
 class OAuthError(Exception):
-    """A failure worth showing as is (already localized)."""
+    """Already translated text that can go straight to the person."""
 
 
-def _c(vi: str, en: str) -> str:
-    return localefmt.chu(vi, en)
+def _say(vietnamese: str, english: str) -> str:
+    return localefmt.chu(vietnamese, english)
+
+
+def _env_or(name: str, fallback: str) -> str:
+    return (os.environ.get(name) or fallback).strip()
 
 
 def client_id() -> str:
-    return (os.environ.get('NAOTA_GITHUB_CLIENT_ID') or CLIENT_ID).strip()
+    return _env_or('NAOTA_GITHUB_CLIENT_ID', CLIENT_ID)
 
 
 def available() -> bool:
-    """Whether "Sign in with GitHub" can work here: it needs a registered app's client id."""
-    return bool(client_id())
+    """True when this install has an app client id, which "Sign in with GitHub" needs."""
+    return client_id() != ''
 
 
 def app_slug() -> str:
-    return (os.environ.get('NAOTA_GITHUB_APP_SLUG') or APP_SLUG).strip()
+    return _env_or('NAOTA_GITHUB_APP_SLUG', APP_SLUG)
 
 
-def _web() -> str:
-    return (os.environ.get('NAOTA_GITHUB_WEB') or 'https://github.com').rstrip('/')
+def _web_base() -> str:
+    base = os.environ.get('NAOTA_GITHUB_WEB') or 'https://github.com'
+    return base.rstrip('/')
 
 
 def install_url() -> str:
-    """Where the person picks the repos Naota may see (install the app, or change an existing install)."""
-    return f'https://github.com/apps/{app_slug()}/installations/new'
+    """Page where the person installs the app or changes which repos Naota may see."""
+    return 'https://github.com/apps/' + app_slug() + '/installations/new'
 
 
-def _post(path: str, data: Dict[str, str]) -> Dict[str, Any]:
-    """POST a form to github.com and return its JSON. GitHub answers device-flow errors with 200 and an `error` field."""
+def _send_form(path: str, form: Dict[str, str]) -> Dict[str, Any]:
+    """Post `form` to github.com and give back the JSON body.
+
+    Device-flow refusals come back as HTTP 200 with an `error` field, so only transport problems,
+    5xx answers and unreadable bodies raise here.
+    """
+    headers = {'Accept': 'application/json', 'User-Agent': _USER_AGENT}
     try:
-        r = httpx.post(
-            _web() + path,
-            data=data,
-            timeout=20,
-            headers={'Accept': 'application/json', 'User-Agent': UA},
-        )
-    except httpx.HTTPError as e:
+        reply = httpx.post(_web_base() + path, data=form, headers=headers, timeout=20)
+    except httpx.HTTPError as exc:
+        kind = type(exc).__name__
         raise OAuthError(
-            _c(
-                f'Không gọi được GitHub ({type(e).__name__}). Kiểm tra mạng rồi thử lại.',
-                f'Could not reach GitHub ({type(e).__name__}). Check the network and try again.',
+            _say(
+                f'Không gọi được GitHub ({kind}). Kiểm tra mạng rồi thử lại.',
+                f'Could not reach GitHub ({kind}). Check the network and try again.',
             )
         )
-    if r.status_code >= 500:
+    code = reply.status_code
+    if code >= 500:
         raise OAuthError(
-            _c(
-                f'GitHub đang lỗi phía họ ({r.status_code}). Thử lại sau ít phút.',
-                f'GitHub is having an error on their side ({r.status_code}). Try again in a few minutes.',
+            _say(
+                f'GitHub đang lỗi phía họ ({code}). Thử lại sau ít phút.',
+                f'GitHub is having an error on their side ({code}). Try again in a few minutes.',
             )
         )
     try:
-        d = r.json()
+        payload = reply.json()
     except ValueError:
         raise OAuthError(
-            _c(
-                f'GitHub trả về nội dung lạ ({r.status_code}).',
-                f'GitHub sent an unexpected answer ({r.status_code}).',
+            _say(
+                f'GitHub trả về nội dung lạ ({code}).',
+                f'GitHub sent an unexpected answer ({code}).',
             )
         )
-    return d if isinstance(d, dict) else {}
+    if isinstance(payload, dict):
+        return payload
+    return {}
 
 
-def _error_text(code: str, desc: str = '') -> str:
-    known = {
-        'access_denied': _c(
-            'Bạn đã bấm từ chối trên GitHub. Bấm Đăng nhập lần nữa nếu muốn kết nối.',
-            'You pressed Cancel on GitHub. Press Sign in again to connect.',
-        ),
-        'expired_token': _c(
-            'Mã đã hết hạn. Bấm Đăng nhập lần nữa để lấy mã mới.',
-            'The code expired. Press Sign in again for a new one.',
-        ),
-        'device_flow_disabled': _c(
-            'GitHub App của Naota chưa bật Device Flow.',
-            'The Naota GitHub App does not have Device Flow enabled.',
-        ),
-        'incorrect_client_credentials': _c(
-            'GitHub không nhận Client ID của Naota.',
-            'GitHub does not recognise the Naota client id.',
-        ),
-    }
-    return known.get(code) or _c(
-        f'GitHub từ chối đăng nhập: {desc or code}', f'GitHub refused the sign-in: {desc or code}'
-    )
+# GitHub error codes that deserve a friendlier sentence than the raw description.
+_KNOWN_ERRORS = (
+    (
+        'access_denied',
+        'Bạn đã bấm từ chối trên GitHub. Bấm Đăng nhập lần nữa nếu muốn kết nối.',
+        'You pressed Cancel on GitHub. Press Sign in again to connect.',
+    ),
+    (
+        'expired_token',
+        'Mã đã hết hạn. Bấm Đăng nhập lần nữa để lấy mã mới.',
+        'The code expired. Press Sign in again for a new one.',
+    ),
+    (
+        'device_flow_disabled',
+        'GitHub App của Naota chưa bật Device Flow.',
+        'The Naota GitHub App does not have Device Flow enabled.',
+    ),
+    (
+        'incorrect_client_credentials',
+        'GitHub không nhận Client ID của Naota.',
+        'GitHub does not recognise the Naota client id.',
+    ),
+)
+
+
+def _explain(code: str, detail: str = '') -> str:
+    for known, vietnamese, english in _KNOWN_ERRORS:
+        if known == code:
+            return _say(vietnamese, english)
+    shown = detail or code
+    return _say(f'GitHub từ chối đăng nhập: {shown}', f'GitHub refused the sign-in: {shown}')
+
+
+def _describe(reply: Dict[str, Any]) -> str:
+    return str(reply.get('error_description') or '')
 
 
 def start() -> Dict[str, Any]:
-    """Ask GitHub for a device code. Returns what the card shows: the code, the page to type it on, how long it lasts."""
+    """Request a device code; return what the card displays (code, page to type it on, lifetime)."""
     if not available():
         raise OAuthError(
-            _c(
+            _say(
                 'Bản này chưa bật Đăng nhập bằng GitHub. Kết nối bằng token ở ngay bên dưới.',
                 'Sign in with GitHub is not set up on this install. Connect with a token below.',
             )
         )
-    d = _post('/login/device/code', {'client_id': client_id()})
-    if d.get('error'):
-        raise OAuthError(_error_text(str(d.get('error')), str(d.get('error_description') or '')))
-    if not d.get('device_code') or not d.get('user_code'):
+    grant = _send_form('/login/device/code', {'client_id': client_id()})
+    if grant.get('error'):
+        raise OAuthError(_explain(str(grant.get('error')), _describe(grant)))
+    if not (grant.get('device_code') and grant.get('user_code')):
         raise OAuthError(
-            _c(
+            _say(
                 'Không xin được mã đăng nhập từ GitHub.',
                 'Could not get a sign-in code from GitHub.',
             )
         )
-    interval = max(int(d.get('interval') or 5), 1)
-    expires = int(d.get('expires_in') or 900)
-    now = time.time()
-    with _lock:
+    wait = max(1, int(grant.get('interval') or 5))
+    lifetime = int(grant.get('expires_in') or 900)
+    issued = time.time()
+    fresh = dict(
+        device_code=grant['device_code'],
+        interval=wait,
+        expires_at=issued + lifetime,
+        next_at=issued + wait,
+    )
+    with _state_lock:
         _pending.clear()
-        _pending.update(
-            device_code=d['device_code'],
-            interval=interval,
-            expires_at=now + expires,
-            next_at=now + interval,
-        )
-    return {
-        'user_code': d['user_code'],
-        'verification_uri': d.get('verification_uri') or 'https://github.com/login/device',
-        'interval': interval,
-        'expires_in': expires,
-    }
+        _pending.update(fresh)
+    return dict(
+        user_code=grant['user_code'],
+        verification_uri=grant.get('verification_uri') or _DEFAULT_VERIFY_PAGE,
+        interval=wait,
+        expires_in=lifetime,
+    )
+
+
+def _push_back(
+    device_code: str,
+    now: float,
+    *,
+    gap: Optional[float] = None,
+    interval: Optional[int] = None,
+) -> None:
+    # Delay the next real request, but only if this is still the same sign-in. Without `gap` the
+    # wait is the stored interval (after `interval` replaced it, when given).
+    with _state_lock:
+        if _pending.get('device_code') != device_code:
+            return
+        if interval is not None:
+            _pending['interval'] = interval
+        _pending['next_at'] = now + (_pending['interval'] if gap is None else gap)
+
+
+def _failed(message: str) -> Dict[str, Any]:
+    return dict(status='error', error=message)
+
+
+_WAITING = 'pending'
+
+
+def _finish(result: Dict[str, Any]) -> Dict[str, Any]:
+    # The sign-in is over (token, refusal or expiry): forget it, then report.
+    cancel()
+    return result
 
 
 def poll() -> Dict[str, Any]:
-    """One poll. Returns {status: pending} | {status: done, token: {...}} | {status: error, error}.
+    """Check once: {status: pending}, {status: done, token: {...}} or {status: error, error}.
 
-    The dashboard may poll faster than GitHub allows; a call before `next_at` answers pending without reaching GitHub,
-    so Naota never earns a `slow_down`. The token dict stays inside the server (the route stores it and drops it)."""
-    with _lock:
-        p = dict(_pending)
-    if not p:
-        return {
-            'status': 'error',
-            'error': _c('Chưa bắt đầu đăng nhập.', 'Sign-in has not started.'),
-        }
-    now = time.time()
-    if now > p['expires_at']:
-        cancel()
-        return {'status': 'error', 'error': _error_text('expired_token')}
-    if now < p['next_at']:
-        return {'status': 'pending'}
-    try:
-        d = _post(
-            '/login/oauth/access_token',
-            {'client_id': client_id(), 'device_code': p['device_code'], 'grant_type': DEVICE_GRANT},
-        )
-    except OAuthError:
-        # A network blip mid-wait is not the end of the sign-in; the next poll tries again.
-        with _lock:
-            if _pending.get('device_code') == p['device_code']:
-                _pending['next_at'] = now + p['interval']
-        return {'status': 'pending'}
-    err = str(d.get('error') or '')
-    if err in ('authorization_pending', 'slow_down'):
-        with _lock:
-            if _pending.get('device_code') == p['device_code']:
-                if err == 'slow_down':
-                    _pending['interval'] = int(d.get('interval') or p['interval'] + 5)
-                _pending['next_at'] = now + _pending['interval']
-        return {'status': 'pending'}
-    if err:
-        cancel()
-        return {'status': 'error', 'error': _error_text(err, str(d.get('error_description') or ''))}
-    if not d.get('access_token'):
-        return {'status': 'pending'}
-    cancel()
-    return {'status': 'done', 'token': _token_fields(d, now)}
-
-
-def _token_fields(d: Dict[str, Any], now: float) -> Dict[str, Any]:
-    exp = int(d.get('expires_in') or 0)
-    return {
-        'access_token': str(d['access_token']),
-        'refresh_token': str(d.get('refresh_token') or ''),
-        'expires_at': (now + exp) if exp else 0,
+    Calls that come before `next_at` answer pending without contacting GitHub, so a dashboard that
+    polls quickly never triggers `slow_down`. The token dict is for the server only: the route saves
+    it and never forwards it.
+    """
+    with _state_lock:
+        flow = dict(_pending)
+    if not flow:
+        return _failed(_say('Chưa bắt đầu đăng nhập.', 'Sign-in has not started.'))
+    checked_at = time.time()
+    if checked_at > flow['expires_at']:
+        return _finish(_failed(_explain('expired_token')))
+    if checked_at < flow['next_at']:
+        return dict(status=_WAITING)
+    form = {
+        'client_id': client_id(),
+        'device_code': flow['device_code'],
+        'grant_type': _DEVICE_GRANT_TYPE,
     }
+    try:
+        answer = _send_form(_TOKEN_PATH, form)
+    except OAuthError:
+        # A dropped connection while waiting does not end the sign-in; try again next poll.
+        _push_back(flow['device_code'], checked_at, gap=flow['interval'])
+        return dict(status=_WAITING)
+    problem = str(answer.get('error') or '')
+    if problem == 'authorization_pending':
+        _push_back(flow['device_code'], checked_at)
+        return dict(status=_WAITING)
+    if problem == 'slow_down':
+        slower = int(answer.get('interval') or flow['interval'] + 5)
+        _push_back(flow['device_code'], checked_at, interval=slower)
+        return dict(status=_WAITING)
+    if problem:
+        return _finish(_failed(_explain(problem, _describe(answer))))
+    if not answer.get('access_token'):
+        return dict(status=_WAITING)
+    return _finish(dict(status='done', token=_token_fields(answer, checked_at)))
+
+
+def _token_fields(answer: Dict[str, Any], now: float) -> Dict[str, Any]:
+    lifetime = int(answer.get('expires_in') or 0)
+    return dict(
+        access_token=str(answer['access_token']),
+        refresh_token=str(answer.get('refresh_token') or ''),
+        expires_at=now + lifetime if lifetime else 0,
+    )
 
 
 def refresh(refresh_token: str) -> Optional[Dict[str, Any]]:
-    """Renew an expiring user token. Returns the new token fields, or None when GitHub refuses (sign in again)."""
-    if not refresh_token:
-        return None
-    try:
-        d = _post(
-            '/login/oauth/access_token',
-            {
-                'client_id': client_id(),
-                'grant_type': 'refresh_token',
-                'refresh_token': refresh_token,
-            },
-        )
-    except OAuthError:
-        return None
-    if d.get('error') or not d.get('access_token'):
-        return None
-    return _token_fields(d, time.time())
+    """Renew an expiring token; None when GitHub says no and the person must sign in again."""
+    if refresh_token:
+        form = dict(client_id=client_id(), grant_type='refresh_token', refresh_token=refresh_token)
+        try:
+            answer = _send_form(_TOKEN_PATH, form)
+        except OAuthError:
+            answer = {}
+        if answer.get('access_token') and not answer.get('error'):
+            return _token_fields(answer, time.time())
+    return None
 
 
 def cancel() -> None:
-    with _lock:
+    with _state_lock:
         _pending.clear()
 
 
 def pending() -> bool:
-    with _lock:
-        return bool(_pending)
+    with _state_lock:
+        return len(_pending) > 0

@@ -14,6 +14,7 @@ Spec: (Naota Core goal, sections 7, 8 and 15).
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -108,9 +109,10 @@ check(
 js = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8')
 check(
     'the dashboard reads and writes it on the server (old local set pushed up once)',
-    'fetch("/notifications/read"' in js
-    and 'guiDaDoc({ ids: chiMayNay, initialized: true })' in js
-    and 'guiDaDoc({ all: true })' in js,
+    "fetch('/notifications/read'" in js
+    and "postJson('/notifications/read', body)" in js
+    and 'sendNewsRead({ ids: localOnly, initialized: true })' in js
+    and 'sendNewsRead({ all: true })' in js,
 )
 
 # ---- 2. ask Naota Core about a notice ----
@@ -167,8 +169,12 @@ check(
 )
 check(
     'tapping a notice with no chat of its own opens it in Naota Core (no separate Ask button)',
-    'if (!item.session_id) { closePanel(); hoiCore("inbox", item.id); return; }' in js
-    and 'openCommand("agent", "naota-core", r.id)' in js,
+    re.search(
+        r"hidePanel\(\);\s*if \(!item\.session_id\) \{\s*askCore\('inbox', item\.id\);\s*return;",
+        js,
+    )
+    is not None
+    and "openCommand('agent', 'naota-core', cited.id)" in js,
 )
 check(
     'no notice card carries an Ask Naota Core button any more',

@@ -88,15 +88,15 @@ check(
   'chọn chỗ đứng THEO BỀ NGANG, không gắn cứng vào modelBar',
   /function hocChip\(\)/.test(CD) &&
     /max-width: 860px/.test(CD) &&
-    /return document\.getElementById\("modelBar"\)/.test(CD),
+    /return document\.getElementById\(['"]modelBar['"]\)/.test(CD),
 );
 check(
   'đổi bề ngang (xoay máy) thì vẽ lại chip ở đúng bên',
-  /_mqChip\.addEventListener\("change"/.test(CD),
+  /_mqChip\.addEventListener\(['"]change['"]/.test(CD),
 );
 check(
   'và gỡ người nghe khi rời trang, không chồng chất',
-  /_mqChip\.removeEventListener\("change"/.test(CD),
+  /_mqChip\.removeEventListener\(['"]change['"]/.test(CD),
 );
 check(
   'chip đổi chỗ thì gỡ khỏi chỗ cũ trước, không nhân đôi',

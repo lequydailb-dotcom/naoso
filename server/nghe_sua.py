@@ -1,400 +1,535 @@
-"""Sửa chữ NGHE NHẦM theo ngữ cảnh, trước khi câu nói đi vào bộ não.
+"""Correct MISHEARD words from context before a spoken sentence reaches the brain.
 
-Vì sao có lớp này: người dùng nói lẫn tiếng Việt và tiếng Anh, và máy nghe (Web
-Speech của trình duyệt lẫn Whisper) chép tên lạ thành từ gần âm: "Naota" thành "Nauta",
-"Nota", "Nau ta"; tên công cụ, tên dự án cũng cùng số phận. Câu đến bộ não mang
-từ sai đó, Naota trả lời bám nghĩa đen ("Nauta là ai?") nghe rất buồn cười. Sửa ở tầng máy
-nghe thì không được: Web Speech không nhận từ điển riêng, còn Whisper chỉ nhận một gợi ý.
+Why: owners mix Vietnamese and English, and speech recognition (the browser's Web Speech as well
+as Whisper) writes unfamiliar names as similar-sounding words: "Naota" becomes "Nauta", "Nota" or
+"Nau ta", and tool or project names fare no better. The brain then answers the literal word
+("who is Nauta?"), which sounds silly. It cannot be fixed inside the recogniser: Web Speech takes
+no custom dictionary and Whisper takes only a hint.
 
-Cách làm, ba lớp bổ trợ nhau:
-  1. `goi_y_whisper` - đưa bộ từ vựng vào tham số `prompt` của Whisper để nó ưu tiên viết
-     đúng những tên này (hotwords). Chỉ Groq Whisper có, Web Speech không.
-  2. `sua` - so khớp MỜ THEO ÂM: mỗi từ (hoặc cặp từ, vì "Naota" hay bị tách thành "Nau ta")
-     được rút về một khoá âm (bỏ dấu, gộp những âm máy nghe hay lẫn: j/gi/d/z, v/w, đuôi
-     s/t/d) rồi so với khoá âm của từng từ trong bộ từ vựng. Trùng gần như hoàn toàn thì sửa ở
-     mọi vị trí; trùng vừa phải thì CHỈ sửa khi từ đứng ở vị trí GỌI TÊN (đầu câu, trước "ơi",
-     sau "hey"...), vì đó là chỗ người ta gọi trợ lý chứ không nói về ai khác.
-  3. Bộ não giọng được dặn (voice_brain.SYSTEM_PROMPT) rằng câu đến từ máy nghe và phải hiểu
-     theo ngữ cảnh. Những ca lớp 2 cố ý bỏ qua (xem `_NGOI_THU_BA`) trông cậy vào lớp này.
+Three layers that support each other:
+  1. `goi_y_whisper` puts the vocabulary into Whisper's `prompt` parameter so it prefers those
+     spellings (hotwords). Groq Whisper only; Web Speech has nothing similar.
+  2. `sua` does FUZZY matching BY SOUND. Every word (or pair of words, because "Naota" is often
+     split into "Nau ta") is reduced to a sound key (no tone marks, sounds the recogniser mixes
+     up merged: j/gi/d/z, v/w, final s/t/d) and compared with the key of each vocabulary term.
+     A near-perfect match is replaced anywhere; a moderate match only where the word stands in a
+     CALLING position (start of the sentence, before "ơi", after "hey"...), because that is
+     where people address the assistant rather than talk about someone else.
+  3. The voice brain is told (voice_brain.SYSTEM_PROMPT) that the text comes from speech
+     recognition and must be read in context. The cases layer 2 skips on purpose (see
+     `_THIRD_PERSON`) rely on that.
 
-Ranh giới của lớp 2, phải giữ để không sửa bừa:
-  - KHÔNG SỬA GÌ THÌ TRẢ LẠI Y NGUYÊN (cùng luật với stt.loc_ao_giac): ghép lại nguyên văn
-    từng đoạn, không tách rồi nối bằng khoảng trắng.
-  - Từ đứng sau "cho", "với", "của"... là đang nói về NGƯỜI THỨ BA ("nhắn cho Nota là...")
-    thì để yên, kể cả khi trùng âm hoàn toàn. Thà sót một lần gọi tên còn hơn đổi tên bạn của
-    người dùng thành tên trợ lý.
-  - Từ trùng âm mà theo sau là một từ VIẾT HOA khác ("Nota Bene") là tên riêng hai chữ,
-    để yên.
-  - Sửa xong chạy lại phải ra đúng chuỗi đó (idempotent), vì câu có thể đi qua lớp này hai lần
-    (endpoint /stt rồi lại WebSocket).
+Limits layer 2 must keep so it never corrects at random:
+  - NOTHING TO FIX MEANS THE TEXT COMES BACK UNCHANGED (same rule as stt.loc_ao_giac): the
+    output is stitched from the original pieces, never split and re-joined with spaces.
+  - A word after "cho", "với", "của"... talks about a THIRD PERSON ("nhắn cho Nota là...") and
+    is left alone even on a perfect sound match. Missing one call is better than renaming the
+    owner's friend after the assistant.
+  - A matching word followed by another CAPITALISED word ("Nota Bene") is a two-word proper
+    name and is left alone.
+  - Correcting twice gives the same string (idempotent): a sentence may pass through here twice
+    (the /stt endpoint, then the WebSocket).
 
-Module này KHÔNG đọc settings: nhận chữ + bộ từ vựng, trả chữ. `vocabulary(cfg)` ở dưới chỉ là
-hàm tiện ích rút bộ từ vựng từ settings cho chỗ gọi, để ba cửa nghe (mic dashboard, Telegram,
-Zalo) dùng cùng một danh sách.
+This module reads no settings: text and vocabulary in, text out. `vocabulary(cfg)` below only
+extracts the vocabulary from settings for callers, so the three listening entry points (dashboard
+mic, Telegram, Zalo) share one list.
 """
+
 import difflib
 import re
 import unicodedata
 
-# Tên trợ lý luôn có mặt, không cần người dùng khai. Bộ từ vựng người dùng thêm nằm ở
-# settings `voice.hotwords` (chuỗi, ngăn bằng dấu phẩy hoặc xuống dòng).
-BASE_VOCABULARY = ("Naota",)
-# Thuật ngữ AI và sản phẩm hay bị nghe nhầm, đưa vào LỚP SỬA luôn (không chỉ mồi Whisper). Mỗi tên
-# phải tự khác âm với các tên còn lại, nếu không lớp sửa sẽ đổi nhầm: "Groq" và "Grok" đều có,
-# nên nói "Groq" vẫn giữ nguyên, còn "Grox" mới được sửa thành "Grok".
-AI_TERMS = ("Groq", "Grok", "Claude", "ChatGPT", "Gemini", "OpenAI", "OpenRouter",
-             "DeepSeek", "Ollama", "Whisper", "Codex", "Antigravity", "Anthropic", "Telegram")
-MAX_VOCABULARY = 60          # Whisper chỉ nhìn ~224 token cuối của prompt; hơn nữa là vô ích
-MAX_GHEP = 3              # ghép tối đa 3 tiếng liền nhau làm một ứng viên ("Nau ta", "Open Router")
-MAX_GOI_Y = 600           # trần độ dài prompt gửi Whisper (stt.groq_nghe cũng cắt ở mức này)
+# The assistant's name is always there. Owners add their own terms in settings
+# `voice.hotwords` (one string, separated by commas or new lines).
+BASE_VOCABULARY = ('Naota',)
+# AI and product names that are often misheard; they go into the CORRECTION layer too, not only
+# into Whisper's hint. Each must sound different from the others or the layer would swap them:
+# both "Groq" and "Grok" are listed, so "Groq" stays as said and only "Grox" becomes "Grok".
+AI_TERMS = (
+    'Groq',
+    'Grok',
+    'Claude',
+    'ChatGPT',
+    'Gemini',
+    'OpenAI',
+    'OpenRouter',
+    'DeepSeek',
+    'Ollama',
+    'Whisper',
+    'Codex',
+    'Antigravity',
+    'Anthropic',
+    'Telegram',
+)
+# Whisper only looks at roughly the last 224 tokens of its prompt; more terms are wasted.
+MAX_VOCABULARY = 60
+# At most this many adjacent syllables are joined into one candidate ("Nau ta", "Open Router").
+_MAX_JOIN = 3
+# Length cap of the prompt sent to Whisper (stt.groq_nghe cuts at the same size).
+MAX_GOI_Y = 600
 
-# Từ tiếng Anh người Việt hay nói xen, CHỈ để mồi Whisper, không đưa vào lớp sửa mờ `sua` (sửa
-# mờ với cả chục từ thông dụng thì dễ đổi nhầm từ tiếng Việt). Vì sao cần: Whisper
-# được ép `language=vi`, gặp "GitHub Actions" nó viết theo âm Việt thành "huyết áp Action".
-# Prompt có sẵn vài từ tiếng Anh viết nguyên chính tả là tiền lệ để nó giữ chính tả tiếng Anh
-# cho cả những từ không có trong danh sách.
+# English words Vietnamese speakers drop into sentences. They only PRIME Whisper and never enter
+# the fuzzy layer, where a dozen everyday words would mangle Vietnamese. Whisper is forced to
+# language=vi and writes "GitHub Actions" as "huyết áp Action"; a prompt with a few correctly
+# spelled English words is the precedent that keeps English spelling, even for unlisted words.
 TU_TIENG_ANH_MOI = (
-    "GitHub", "GitHub Actions", "commit", "push", "pull request", "merge", "deploy", "server",
-    "VPS", "API", "API key", "MCP", "workflow", "agent", "skill", "dashboard", "prompt",
-    "model", "token", "bug", "log", "Claude Code", "Codex", "Facebook Ads", "landing page",
-    # AI products the owner names all the time; "ChatGPT" came out as "chắc gpt".
-    "ChatGPT", "OpenAI", "Claude", "Gemini", "Grok", "OpenRouter", "Antigravity", "Telegram", "Zalo",
-    "livestream", "inbox", "content", "marketing", "email",
+    'GitHub',
+    'GitHub Actions',
+    'commit',
+    'push',
+    'pull request',
+    'merge',
+    'deploy',
+    'server',
+    'VPS',
+    'API',
+    'API key',
+    'MCP',
+    'workflow',
+    'agent',
+    'skill',
+    'dashboard',
+    'prompt',
+    'model',
+    'token',
+    'bug',
+    'log',
+    'Claude Code',
+    'Codex',
+    'Facebook Ads',
+    'landing page',
+    # AI products the owner names all the time; "ChatGPT" used to come out as "chắc gpt".
+    'ChatGPT',
+    'OpenAI',
+    'Claude',
+    'Gemini',
+    'Grok',
+    'OpenRouter',
+    'Antigravity',
+    'Telegram',
+    'Zalo',
+    'livestream',
+    'inbox',
+    'content',
+    'marketing',
+    'email',
 )
 
-# Trùng âm từ mức này trở lên: sửa ở mọi vị trí (thực tế là trùng khoá âm hoàn toàn).
-NGUONG_MOI_NOI = 0.95
-# Trùng âm từ mức này trở lên: chỉ sửa khi đứng ở vị trí gọi tên.
-NGUONG_GOI_TEN = 0.8
-# Khoá âm ngắn hơn mức này chỉ được sửa khi trùng HOÀN TOÀN: "đặt" (dat) so với "davit" đã
-# được 0,75, đủ để một câu lệnh bình thường mất chữ cuối.
+# From this similarity up the word is replaced anywhere (in practice: identical sound keys).
+_ANYWHERE_SCORE = 0.95
+# From this similarity up the word is replaced only in a calling position.
+_CALLING_SCORE = 0.8
+# Sound keys shorter than this are only replaced on an EXACT key match: "đặt" (dat) against
+# "davit" already scores 0.75, enough to eat the last word of an ordinary command.
 KHOA_MIN_MO = 4
 
-# Từ đứng TRƯỚC vị trí gọi tên: "hey Naota", "ok Naota", "này Naota", "cảm ơn Naota".
-_MO_DAU = frozenset("""
-hey hi hello ok okay alo alô này ê ơi à ừ ờ ừm um rồi thôi nào chào ơn xin cám cảm thanks thank
-""".split())
-# Từ đứng SAU vị trí gọi tên: "Naota ơi", "Naota à", "Naota này".
-_KET_GOI = frozenset("ơi à ạ nhé nha này ei ê hey".split())
-# Từ đứng trước cho biết đang nói về NGƯỜI THỨ BA, không phải gọi trợ lý.
-_NGOI_THU_BA = frozenset("""
-cho với của gặp tên ông bà chú cô bác cậu mợ dì thằng con
-to with for from named mr mrs ms miss
-""".split())
-# Ranh giới câu trong đoạn ngăn cách giữa hai từ.
-_RANH_CAU = re.compile(r"[.!?…\n,;:()\[\]\"“”]")
-_TU = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?", re.U)   # một "tiếng": chữ cái, không số
-# Hotwords are spelling hints, never permission to change a command or amount.
-PROTECTED_WORDS = frozenset("""
+# Words that come BEFORE a calling position: "hey Naota", "ok Naota", "này Naota", "cảm ơn Naota".
+_OPENERS = frozenset(
+    'hey hi hello ok okay alo alô này ê ơi à ừ ờ ừm um rồi thôi nào chào ơn xin cám cảm thanks '
+    'thank'.split()
+)
+# Words that come AFTER a calling position: "Naota ơi", "Naota à", "Naota này".
+_CALL_ENDINGS = frozenset('ơi à ạ nhé nha này ei ê hey'.split())
+# A word before the match that shows the sentence is ABOUT someone, not calling the assistant.
+_THIRD_PERSON = frozenset(
+    'cho với của gặp tên ông bà chú cô bác cậu mợ dì thằng con '
+    'to with for from named mr mrs ms miss'.split()
+)
+# Sentence boundaries inside the gap between two words.
+_BOUNDARY = re.compile(r'[.!?…\n,;:()\[\]"“”]')
+# One syllable: letters only (no digits), optionally with an inner apostrophe.
+_SYLLABLE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?", re.U)
+# Hotwords are spelling hints, never permission to change a command or an amount.
+PROTECTED_WORDS = frozenset(
+    """
 không chẳng chưa đừng chớ dừng hủy huỷ bật tắt mở đóng xóa xoá gửi chuyển
 thêm bớt tăng giảm mua bán đặt đọc ghi lưu sửa xong chỉ trừ trước sau
 một hai ba bốn tư năm sáu bảy tám chín mười mươi trăm nghìn ngàn triệu tỷ
 no not never don't stop cancel enable disable open close delete send transfer
 one two three four five six seven eight nine ten hundred thousand million
-""".split())
-# Everyday Vietnamese function words, compared WITH their tone marks (2026-11-13). A group of two or three syllables
-# that holds one of them is ordinary speech far more often than a misheard name: "đã viết" has nearly the sound key of
-# "Naota" and "cần và" exactly that of "Canva", so "rồi đã viết xong" became "rồi Naota xong" and "anh cần và em" became
-# "anh Canva em". Such a group is only taken when it is already spelled like the term; the rewrite model, which reads
-# the whole sentence and its context, decides the rest. One syllable alone ("David") is never held back by this.
-COMMON_WORDS = frozenset("""
+""".split()
+)
+# Everyday Vietnamese function words, compared WITH tone marks (2026-11-13). A group of two or
+# three syllables containing one is ordinary speech far more often than a misheard name: "đã
+# viết" nearly has the sound key of "Naota" and "cần và" exactly that of "Canva", so "rồi đã viết
+# xong" turned into "rồi Naota xong". Such a group is only taken when it is already spelled like
+# the term; the rewrite model, which sees the whole sentence, decides the rest. A single syllable
+# ("David") is never held back by this list.
+COMMON_WORDS = frozenset(
+    """
 đã sẽ đang vì và cần có là mà thì để khi nếu như nhưng hay hoặc cũng rất lại còn vẫn đều được bị phải nên muốn
 biết làm đi đến ra vào lên xuống về ở trong ngoài trên dưới đó kia ấy đây thế vậy gì sao ai tôi anh em mình chị
 bạn nó họ các những cái việc người
-""".split())
-# Khối ngữ cảnh dashboard chèn TRƯỚC lời nói: FILE ĐANG MỞ (đang mở file trong trình sửa) rồi
-# NGỮ CẢNH GIAO DIỆN. Cả hai không phải lời nói. Trước đây chỉ nhận khối sau, nên khi đang mở
-# file thì khối FILE bị tính là lời nói; dòng NAOTA_NGHE (chỉ có lời nói) bị coi là cắt chữ, và
-# cả lượt lặng lẽ rơi sang bộ não chính dù đã chọn bộ não trả lời nhanh.
-_UI_CONTEXT = re.compile(r"\A(?:\s*\[(?:FILE ĐANG MỞ trong trình sửa của Naota:|NGỮ CẢNH GIAO DIỆN:)"
-                         r"[^\]]*\]\s*)+")
-# Speech can contain literal identifiers. Do not rewrite pieces of paths, URLs or email.
-VERBATIM = re.compile(r"\S*(?:[/\\@:_]|\w\.\w)\S*")
+""".split()
+)
+# Context blocks the dashboard puts BEFORE the spoken words: the open file (FILE ĐANG MỞ) and then
+# the UI context (NGỮ CẢNH GIAO DIỆN). Neither is speech. Only the second used to be recognised, so
+# with a file open the FILE block counted as speech, the NAOTA_NGHE line (speech only) looked
+# truncated, and the whole turn quietly fell back to the main brain.
+_UI_CONTEXT = re.compile(
+    r'\A(?:\s*\[(?:FILE ĐANG MỞ trong trình sửa của Naota:|NGỮ CẢNH GIAO DIỆN:)[^\]]*\]\s*)+'
+)
+# Speech can contain literal identifiers: never rewrite pieces of paths, URLs or e-mail addresses.
+VERBATIM = re.compile(r'\S*(?:[/\\@:_]|\w\.\w)\S*')
 
 
 def split_ui_context(text):
-    """Return the exact dashboard prefix separately from the spoken words."""
-    s = str(text or "")
-    m = _UI_CONTEXT.match(s)
-    return (s[:m.end()], s[m.end():]) if m else ("", s)
+    """Split off the exact dashboard prefix; returns (prefix, spoken words)."""
+    whole = str(text or '')
+    found = _UI_CONTEXT.match(whole)
+    if not found:
+        return '', whole
+    cut = found.end()
+    return whole[:cut], whole[cut:]
 
-# Gộp những âm máy nghe hay lẫn. Chạy THEO THỨ TỰ: cặp chữ trước, chữ đơn sau.
-_AM_DOI = (("gi", "d"), ("ph", "f"), ("th", "t"), ("tr", "c"), ("ch", "c"), ("kh", "k"),
-           ("ng", "n"), ("nh", "n"), ("qu", "k"), ("gh", "g"), ("ck", "k"), ("sh", "s"),
-           ("ee", "i"), ("ea", "i"), ("oo", "u"), ("ay", "e"), ("ai", "e"), ("ey", "e"))
-_AM_DON = str.maketrans({"j": "d", "z": "d", "w": "v", "c": "k", "q": "k", "x": "s",
-                         "y": "i", "h": ""})
-_DUOI_TAC = re.compile(r"[tdskpc]+$")      # đuôi tắc/xát máy nghe hay đổi cho nhau: -s/-t/-d
-_R_TRUOC_PHU_AM = re.compile(r"r(?=[^aeiou]|$)")
+
+# Sounds the recogniser confuses, merged IN ORDER: letter pairs first, then single letters.
+_PAIR_MERGES = (
+    ('gi', 'd'),
+    ('ph', 'f'),
+    ('th', 't'),
+    ('tr', 'c'),
+    ('ch', 'c'),
+    ('kh', 'k'),
+    ('ng', 'n'),
+    ('nh', 'n'),
+    ('qu', 'k'),
+    ('gh', 'g'),
+    ('ck', 'k'),
+    ('sh', 's'),
+    ('ee', 'i'),
+    ('ea', 'i'),
+    ('oo', 'u'),
+    ('ay', 'e'),
+    ('ai', 'e'),
+    ('ey', 'e'),
+)
+_LETTER_MERGES = str.maketrans(
+    {'j': 'd', 'z': 'd', 'w': 'v', 'c': 'k', 'q': 'k', 'x': 's', 'y': 'i', 'h': ''}
+)
+# Final stops and fricatives the recogniser swaps for one another (-s/-t/-d).
+_STOP_ENDING = re.compile(r'[tdskpc]+$')
+# An r before a consonant (or at the end) is silent: "carts" sounds like "cats".
+_SILENT_R = re.compile(r'r(?=[^aeiou]|$)')
+_REPEATS = re.compile(r'(.)\1+')
+_NON_LETTER = re.compile(r'[^a-z]')
 
 
 def bo_dau(s: str) -> str:
-    """Bỏ dấu tiếng Việt, hạ chữ thường. `đ` không tách được bằng NFD nên đổi tay."""
-    s = unicodedata.normalize("NFD", str(s or "").lower())
-    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
-    return s.replace("đ", "d")
+    """Lowercase and strip Vietnamese tone marks. NFD cannot split "đ", so it is mapped by hand."""
+    decomposed = unicodedata.normalize('NFD', str(s or '').lower())
+    bare = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return bare.replace('đ', 'd')
 
 
 def khoa_am(tu: str) -> str:
-    """Rút một từ (hay cụm đã ghép liền) về khoá âm để so mờ.
+    """Sound key of a word (or a joined group) for fuzzy comparison.
 
-    Ví dụ: Naota, Naôta, Na ô ta -> đều là "naota"; Nauta, Nau ta -> đều là "nauta".
+    Naota, Naôta and Na ô ta all give "naota"; Nauta and Nau ta both give "nauta".
     """
-    s = re.sub(r"[^a-z]", "", bo_dau(tu))
-    if not s:
-        return ""
-    for a, b in _AM_DOI:
-        s = s.replace(a, b)
-    s = s.translate(_AM_DON)
-    s = _R_TRUOC_PHU_AM.sub("", s)             # r trước phụ âm câm ("carts" -> "cats")
-    s = re.sub(r"(.)\1+", r"\1", s)            # chữ kép -> đơn
-    s = _DUOI_TAC.sub("t", s) if _DUOI_TAC.search(s) else s
-    return s
+    key = _NON_LETTER.sub('', bo_dau(tu))
+    if not key:
+        return ''
+    for pair, merged in _PAIR_MERGES:
+        key = key.replace(pair, merged)
+    key = _SILENT_R.sub('', key.translate(_LETTER_MERGES))
+    key = _REPEATS.sub(r'\1', key)
+    return _STOP_ENDING.sub('t', key)
 
 
 def do_giong(a: str, b: str) -> float:
-    if not a or not b:
+    if not (a and b):
         return 0.0
-    if a == b:
-        return 1.0
-    return difflib.SequenceMatcher(None, a, b).ratio()
+    return 1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio()
 
 
 def similar_from(a: str, b: str, floor: float) -> float:
-    """`do_giong(a, b)` when it reaches `floor`, else 0.0, without paying for the full comparison.
+    """do_giong(a, b) when it reaches floor, else 0.0, without always paying for the full match.
 
-    `sua` only ever asks "is this at least 0.8 alike", and nearly every pair it tries is nowhere near. The two cheap
-    upper bounds difflib offers (lengths, then shared letters) settle those, so the costly matcher runs for the few
-    pairs that can pass. Measured 2026-11-13 with 90 terms: an 80-word dictation took 3.5 s and now takes 0.01 s,
-    a 400-word one took 17.8 s and now takes 0.04 s. The old loop also froze every other request meanwhile."""
-    if not a or not b:
+    `sua` only asks "is this at least 0.8 alike", and almost every pair it tries is far off.
+    difflib's two cheap upper bounds (lengths, then shared letters) settle those, so the costly
+    matcher runs only for pairs that can pass. Measured 2026-11-13 with 90 terms: an 80-word
+    dictation went from 3.5 s to 0.01 s and a 400-word one from 17.8 s to 0.04 s; the old loop
+    also blocked every other request meanwhile.
+    """
+    if not (a and b):
         return 0.0
     if a == b:
         return 1.0
-    la, lb = len(a), len(b)
-    if 2.0 * min(la, lb) / (la + lb) < floor:
+    total = len(a) + len(b)
+    if 2.0 * min(len(a), len(b)) / total < floor:
         return 0.0
-    sm = difflib.SequenceMatcher(None, a, b)
-    if sm.quick_ratio() < floor:
+    matcher = difflib.SequenceMatcher(None, a, b)
+    if matcher.quick_ratio() < floor:
         return 0.0
-    r = sm.ratio()
-    return r if r >= floor else 0.0
+    score = matcher.ratio()
+    return score if score >= floor else 0.0
+
+
+def _merge_unique(base, extra) -> list:
+    """base followed by the items of extra not already present (case-insensitive)."""
+    merged = list(base)
+    seen = {item.lower() for item in merged}
+    for item in extra:
+        folded = item.lower()
+        if folded not in seen:
+            seen.add(folded)
+            merged.append(item)
+    return merged
 
 
 def split_vocabulary(chuoi) -> list:
-    """Chuỗi người dùng gõ ở ô cài đặt -> danh sách từ, giữ thứ tự, bỏ trùng (không phân biệt hoa thường)."""
-    ra, da = [], set()
-    for phan in re.split(r"[,\n;]+", str(chuoi or "")):
-        t = " ".join(phan.split())
-        if not t or len(t) > 40:
-            continue
-        k = t.lower()
-        if k in da:
-            continue
-        da.add(k)
-        ra.append(t)
-    return ra
+    """Turn the settings field into terms: order kept, duplicates (ignoring case) dropped."""
+    cleaned = []
+    for piece in re.split(r'[,\n;]+', str(chuoi or '')):
+        term = ' '.join(piece.split())
+        if term and len(term) <= 40:
+            cleaned.append(term)
+    return _merge_unique([], cleaned)
 
 
 def vocabulary(cfg: dict) -> list:
-    """Bộ từ vựng hiệu lực: tên trợ lý + từ người dùng khai ở `voice.hotwords`."""
-    v = (cfg or {}).get("voice") or {}
-    ra = list(BASE_VOCABULARY)
-    da = {t.lower() for t in ra}
-    for t in split_vocabulary(v.get("hotwords")):
-        if t.lower() not in da:
-            da.add(t.lower())
-            ra.append(t)
-    return ra[:MAX_VOCABULARY]
+    """The active vocabulary: the assistant's name plus the owner's `voice.hotwords`."""
+    voice = (cfg or {}).get('voice') or {}
+    combined = _merge_unique(BASE_VOCABULARY, split_vocabulary(voice.get('hotwords')))
+    return combined[:MAX_VOCABULARY]
 
 
 def fix_vocabulary(cfg: dict) -> list:
-    """Bộ từ vựng cho LỚP SỬA LUẬT: `vocabulary` cộng thuật ngữ AI (AI_TERMS).
+    """Vocabulary for the RULE-BASED correction: `vocabulary` plus AI_TERMS.
 
-    Tách khỏi `vocabulary` vì danh sách đó cũng là mồi cho Whisper, mà Whisper chỉ giữ phần CUỐI prompt:
-    đưa thuật ngữ AI vào đó sẽ đẩy từ người dùng khai (Pancake, Webcake) ra xa âm thanh.
+    Kept apart from `vocabulary` because that list also primes Whisper, which keeps only the END
+    of its prompt: AI terms there would push the owner's own words (Pancake, Webcake) away from
+    the audio.
     """
-    ra = list(vocabulary(cfg))
-    da = {t.lower() for t in ra}
-    for t in AI_TERMS:
-        if t.lower() not in da:
-            da.add(t.lower())
-            ra.append(t)
-    return ra[:MAX_VOCABULARY + len(AI_TERMS)]
+    combined = _merge_unique(vocabulary(cfg), AI_TERMS)
+    return combined[: MAX_VOCABULARY + len(AI_TERMS)]
 
 
 def goi_y_whisper(tv, ky_thuat=TU_TIENG_ANH_MOI) -> str:
-    """Tham số `prompt` cho Whisper: một danh sách tên, ngăn bằng phẩy, khép bằng dấu chấm.
+    """Whisper's `prompt` parameter: the names separated by commas and closed by a full stop.
 
-    Whisper coi prompt là "đoạn trước" của bản ghi và bắt chước cách viết trong đó, nên chỉ cần
-    tên xuất hiện là nó ưu tiên chép đúng chính tả ấy. Cố ý KHÔNG viết thành câu ("Nói chuyện
-    với Naota") vì gặp im lặng Whisper hay chép lại chính câu mồi.
+    Whisper treats the prompt as the text before the recording and imitates its spelling, so a
+    name only has to appear. It is deliberately NOT a sentence ("Talking to Naota"): on silence
+    Whisper tends to transcribe the prompt sentence itself.
 
-    `ky_thuat` (mặc định `TU_TIENG_ANH_MOI`) đứng TRƯỚC bộ từ vựng: Whisper chỉ giữ phần cuối
-    prompt, nên từ người dùng khai phải ở sát audio nhất; cắt độ dài thì bỏ từ mồi chung trước.
+    `ky_thuat` (default TU_TIENG_ANH_MOI) comes BEFORE the vocabulary: Whisper keeps the end of
+    the prompt, so the owner's terms must sit next to the audio, and trimming drops the shared
+    priming words first.
     """
-    ds = [t for t in (tv or []) if t]
-    da = {t.lower() for t in ds}
-    moi = [t for t in (ky_thuat or ()) if t and t.lower() not in da]
-    while moi and len(", ".join(moi + ds)) + 1 > MAX_GOI_Y:
-        moi.pop()
-    # Still too long: drop from the FRONT, the end sits next to the audio (stt keeps the last part too).
-    while len(ds) > 1 and not moi and len(", ".join(ds)) + 1 > MAX_GOI_Y:
-        ds.pop(0)
-    ds = moi + ds
-    return (", ".join(ds) + ".") if ds else ""
+    own = [term for term in (tv or []) if term]
+    taken = {term.lower() for term in own}
+    priming = [word for word in (ky_thuat or ()) if word and word.lower() not in taken]
+
+    def too_long(items):
+        return len(', '.join(items)) + 1 > MAX_GOI_Y
+
+    while priming and too_long(priming + own):
+        priming.pop()
+    # Still too long: drop from the FRONT, the end is next to the audio (stt keeps the end too).
+    while not priming and len(own) > 1 and too_long(own):
+        del own[0]
+    everything = priming + own
+    if not everything:
+        return ''
+    return ', '.join(everything) + '.'
 
 
-def _ung_vien(toks, i, n, s):
-    """Ghép n tiếng liền nhau từ vị trí i, chỉ khi giữa chúng thuần khoảng trắng."""
-    if i + n > len(toks):
+_OPENER_KEYS = frozenset(bo_dau(word) for word in _OPENERS)
+_FILLER_KEYS = frozenset(bo_dau(word) for word in _OPENERS | _CALL_ENDINGS | _THIRD_PERSON)
+
+
+def _joined_span(toks, start, count, text):
+    """The text of count adjacent syllables from start, or None unless only spaces separate them."""
+    last = start + count - 1
+    if last >= len(toks):
         return None
-    for k in range(i, i + n - 1):
-        if not s[toks[k].end():toks[k + 1].start()].isspace():
+    for k in range(start, last):
+        if not text[toks[k].end() : toks[k + 1].start()].isspace():
             return None
-    return s[toks[i].start():toks[i + n - 1].end()]
+    return text[toks[start].start() : toks[last].end()]
 
 
-def _o_vi_tri_goi_ten(toks, i, n, s) -> bool:
-    truoc = toks[i - 1] if i > 0 else None
-    sau = toks[i + n] if i + n < len(toks) else None
-    if truoc is not None:
-        khoang_truoc = s[truoc.end():toks[i].start()]
-        if bo_dau(truoc.group(0)) in {bo_dau(x) for x in _MO_DAU}:
-            return True
-    if sau is None:
-        return bool(_RANH_CAU.search(s[toks[i + n - 1].end():]))
-    khoang_sau = s[toks[i + n - 1].end():sau.start()]
-    if _RANH_CAU.search(khoang_sau):
+def _in_calling_position(toks, start, count, text) -> bool:
+    end_of_match = toks[start + count - 1].end()
+    if start > 0 and bo_dau(toks[start - 1].group(0)) in _OPENER_KEYS:
         return True
-    return sau.group(0).lower() in _KET_GOI
+    if start + count >= len(toks):
+        return _BOUNDARY.search(text[end_of_match:]) is not None
+    following = toks[start + count]
+    if _BOUNDARY.search(text[end_of_match : following.start()]):
+        return True
+    return following.group(0).lower() in _CALL_ENDINGS
 
 
-def _ngoi_thu_ba(toks, i, s) -> bool:
-    if i == 0:
+def _about_third_person(toks, start, text) -> bool:
+    if start == 0:
         return False
-    truoc = toks[i - 1]
-    if _RANH_CAU.search(s[truoc.end():toks[i].start()]):
+    before = toks[start - 1]
+    if _BOUNDARY.search(text[before.end() : toks[start].start()]):
         return False
-    return truoc.group(0).lower() in _NGOI_THU_BA
+    return before.group(0).lower() in _THIRD_PERSON
 
 
-def _ten_rieng_hai_chu(toks, i, n, s, term) -> bool:
-    """"Nota Bene": từ sau viết hoa, dính liền bằng khoảng trắng, mà từ vựng chỉ một tiếng."""
-    if " " in term or i + n >= len(toks):
+def _two_word_name(toks, start, count, text, term) -> bool:
+    """ "Nota Bene": a capitalised word follows, joined by spaces, and the term is one word."""
+    after = start + count
+    if ' ' in term or after >= len(toks):
         return False
-    sau = toks[i + n]
-    if not s[toks[i + n - 1].end():sau.start()].isspace():
+    following = toks[after]
+    if not text[toks[after - 1].end() : following.start()].isspace():
         return False
-    w = sau.group(0)
-    return w[:1].isupper() and w.lower() not in _KET_GOI
+    word = following.group(0)
+    return word[:1].isupper() and word.lower() not in _CALL_ENDINGS
 
 
-# Ca nghe nhầm ĐÃ BIẾT, sửa theo đúng chính tả, không cần so âm. Tên NAOTA đọc cả cụm hay bị
-# máy nghe thành "Nauta OS" hoặc "Nota OS".
-KNOWN_MISHEARINGS = (("Nauta OS", "NAOTA"), ("Nota OS", "NAOTA"))
-_KNOWN_MISHEARINGS_RE = [(re.compile(r"(?<!\w)" + re.escape(a) + r"(?!\w)", re.IGNORECASE), b)
-                 for a, b in KNOWN_MISHEARINGS]
+# KNOWN mishearings, fixed by spelling without any sound comparison: the full product name
+# NAOTA is often heard as "Nauta OS" or "Nota OS".
+KNOWN_MISHEARINGS = (('Nauta OS', 'NAOTA'), ('Nota OS', 'NAOTA'))
+_KNOWN_PATTERNS = [
+    (re.compile(rf'(?<!\w){re.escape(heard)}(?!\w)', re.IGNORECASE), meant)
+    for heard, meant in KNOWN_MISHEARINGS
+]
 
 
 def fix_known_mishearings(text) -> str:
-    s = str(text or "")
-    for rx, rep in _KNOWN_MISHEARINGS_RE:
-        s = rx.sub(rep, s)
-    return s
+    fixed = str(text or '')
+    for pattern, meant in _KNOWN_PATTERNS:
+        fixed = pattern.sub(meant, fixed)
+    return fixed
+
+
+class _Sentence:
+    """One utterance split into syllables, with the per-syllable facts the matcher needs."""
+
+    def __init__(self, text, terms):
+        self.text = text
+        self.terms = terms
+        self.toks = list(_SYLLABLE.finditer(text))
+        self.verbatim = [(m.start(), m.end()) for m in VERBATIM.finditer(text)]
+        words = [tok.group(0) for tok in self.toks]
+        self.words = words
+        lowered = [word.lower() for word in words]
+        self.filler = [bo_dau(word) in _FILLER_KEYS for word in words]
+        self.protected = [word in PROTECTED_WORDS for word in lowered]
+        self.common = [unicodedata.normalize('NFC', word) in COMMON_WORDS for word in lowered]
+        self.squashed_terms = [''.join(term.lower().split()) for term, _, _ in terms]
+        self._single_scores = {}
+
+    def single_score(self, j):
+        """Best score of syllable j ON ITS OWN against the vocabulary (0 below the calling bar)."""
+        cached = self._single_scores.get(j)
+        if cached is None:
+            key = khoa_am(self.words[j])
+            cached = 0.0
+            if len(key) >= 3:
+                scores = (similar_from(key, k, _CALLING_SCORE) for _, k, _ in self.terms)
+                cached = max(scores, default=0.0)
+            self._single_scores[j] = cached
+        return cached
+
+    def overlaps_verbatim(self, start, count):
+        lo, hi = self.toks[start].start(), self.toks[start + count - 1].end()
+        return any(a < hi and b > lo for a, b in self.verbatim)
+
+    def best_match(self, start):
+        """Best (score, count, term, heard) of all groups starting at start, or None.
+
+        Every group length is scored and the CLOSEST wins (a tie goes to the shorter group).
+        Taking the first hit while trying long groups first is wrong: "hey Nau ta" as three
+        syllables scores 0.91 and would beat "Nau ta" at 1.0, swallowing "hey" into the name.
+        Candidates below the calling bar can never be taken, so similar_from skips scoring them.
+        """
+        best = None
+        for count in range(1, min(_MAX_JOIN, len(self.toks) - start) + 1):
+            heard = _joined_span(self.toks, start, count, self.text)
+            if heard is None:
+                break
+            if self.overlaps_verbatim(start, count):
+                continue
+            key = khoa_am(heard)
+            if len(key) < 3:
+                continue
+            span = range(start, start + count)
+            # A group may not contain a filler ("hey", "ơi", "cho").
+            if count > 1 and any(self.filler[j] for j in span):
+                continue
+            heard_lower = heard.lower()
+            heard_squashed = ''.join(heard_lower.split())
+            # A command or number word, or (in a group) an everyday word: such a candidate is
+            # only accepted when it is already spelled like the term.
+            held = any(self.protected[j] for j in span)
+            held = held or (count > 1 and any(self.common[j] for j in span))
+            for (term, term_key, term_words), squashed in zip(self.terms, self.squashed_terms):
+                if held and heard_squashed != squashed:
+                    continue
+                # Never join more syllables than the term has (+1 for a split-up word).
+                if count > term_words + 1:
+                    continue
+                exact = heard_lower == term.lower()
+                score = 1.0 if exact else similar_from(key, term_key, _CALLING_SCORE)
+                if score < _CALLING_SCORE or (score < 1.0 and len(key) < KHOA_MIN_MO):
+                    continue
+                # No single syllable of the group may match better than the whole group:
+                # "ơn Nauta" loses to "Nauta".
+                if count > 1 and any(self.single_score(j) >= score for j in span):
+                    continue
+                # On a tie (two terms with one sound key, like Groq and Grok) prefer the term
+                # spelled exactly as it was heard.
+                if best is None or score > best[0]:
+                    best = (score, count, term, heard)
+                elif score == best[0] and exact and best[2].lower() != heard_lower:
+                    best = (score, count, term, heard)
+        return best
+
+    def keep_as_heard(self, start, count, score, term):
+        if _about_third_person(self.toks, start, self.text):
+            return True
+        if _two_word_name(self.toks, start, count, self.text, term):
+            return True
+        return score < _ANYWHERE_SCORE and not _in_calling_position(
+            self.toks, start, count, self.text
+        )
 
 
 def sua(text, tv) -> str:
-    """Sửa những từ nghe nhầm thành từ trong bộ từ vựng `tv`. Không có gì để sửa thì trả y nguyên."""
-    s = fix_known_mishearings(text)
-    prefix, speech = split_ui_context(s)
+    """Replace misheard words with terms from the vocabulary tv; unchanged when nothing fits."""
+    current = fix_known_mishearings(text)
+    prefix, speech = split_ui_context(current)
     if prefix:
         return prefix + sua(speech, tv)
-    ds = [(t, khoa_am(t), len(t.split())) for t in (tv or []) if t and khoa_am(t)]
-    if not s or not ds:
-        return s
-    toks = list(_TU.finditer(s))
+    terms = [
+        (term, khoa_am(term), len(term.split())) for term in (tv or []) if term and khoa_am(term)
+    ]
+    if not current or not terms:
+        return current
+    sentence = _Sentence(current, terms)
+    toks = sentence.toks
     if not toks:
-        return s
-    dem = frozenset(bo_dau(x) for x in (_MO_DAU | _KET_GOI | _NGOI_THU_BA))
-    verbatim = [(m.start(), m.end()) for m in VERBATIM.finditer(s)]
-    # Per syllable, worked out once: its sound key, its plain form, and whether a rule holds it back.
-    words = [t.group(0) for t in toks]
-    lower = [w.lower() for w in words]
-    is_filler = [bo_dau(w) in dem for w in words]
-    is_protected = [w in PROTECTED_WORDS for w in lower]
-    is_common = [unicodedata.normalize("NFC", w) in COMMON_WORDS for w in lower]
-    joined_terms = ["".join(t.lower().split()) for t, _, _ in ds]
-    solo = {}
-
-    def _diem_don(j):
-        """Điểm cao nhất của RIÊNG tiếng thứ j so với cả bộ từ vựng (0 khi dưới ngưỡng gọi tên: không ai cần số đó)."""
-        if j not in solo:
-            k = khoa_am(words[j])
-            solo[j] = (max((similar_from(k, kt, NGUONG_GOI_TEN) for _, kt, _ in ds), default=0.0)
-                       if len(k) >= 3 else 0.0)
-        return solo[j]
-
-    ra, pos, i, doi = [], 0, 0, False
+        return current
+    pieces = []
+    copied_to = 0
+    changed = False
+    i = 0
     while i < len(toks):
-        # Xét mọi cách ghép n tiếng từ vị trí i, lấy cách TRÙNG NHẤT (hoà thì cụm ngắn hơn).
-        # Duyệt theo thứ tự "n dài trước" rồi lấy khớp đầu tiên là sai: "hey Nau ta" ghép ba
-        # tiếng trùng 0,91 thắng "Nau ta" hai tiếng trùng 1,0, và cả "hey" bị nuốt vào tên.
-        # A candidate under NGUONG_GOI_TEN can never be taken, so it is not scored at all (similar_from).
-        best = None      # (d, n, term)
-        for n in range(1, min(MAX_GHEP, len(toks) - i) + 1):
-            uv = _ung_vien(toks, i, n, s)
-            if uv is None:
-                break
-            if any(a < toks[i + n - 1].end() and b > toks[i].start() for a, b in verbatim):
-                continue
-            k = khoa_am(uv)
-            if len(k) < 3:
-                continue
-            span = range(i, i + n)
-            if n >= 2:
-                # Cụm ghép không được chứa tiếng đệm ("hey", "ơi", "cho"), và không tiếng nào
-                # trong cụm tự nó trùng tốt hơn cả cụm: "ơn Nauta" thua "Nauta".
-                if any(is_filler[j] for j in span):
-                    continue
-            uv_lower = uv.lower()
-            uv_joined = "".join(uv_lower.split())
-            # A command or number word, or (in a group) an everyday word: only a group already spelled like the term.
-            held = any(is_protected[j] for j in span) or (n >= 2 and any(is_common[j] for j in span))
-            for (term, kt, so_tieng), term_joined in zip(ds, joined_terms):
-                if held and uv_joined != term_joined:
-                    continue
-                if n > so_tieng + 1:
-                    continue           # không ghép quá số tiếng của từ vựng (+1 cho ca bị tách)
-                exact = uv_lower == term.lower()
-                d = 1.0 if exact else similar_from(k, kt, NGUONG_GOI_TEN)
-                if d < NGUONG_GOI_TEN:
-                    continue
-                if d < 1.0 and len(k) < KHOA_MIN_MO:
-                    continue
-                if n >= 2 and any(_diem_don(j) >= d for j in span):
-                    continue
-                # Hoà điểm (hai tên cùng khoá âm, như Groq và Grok): ưu tiên tên viết ĐÚNG như máy nghe.
-                if best is None or d > best[0] or (d == best[0] and exact and best[2].lower() != uv_lower):
-                    best = (d, n, term, uv)
-        if best is None or best[0] < NGUONG_GOI_TEN:
+        found = sentence.best_match(i)
+        if found is None:
             i += 1
             continue
-        d, n, term, uv = best
-        if uv.lower() == term.lower():
-            i += n                     # đã đúng sẵn: khoá cả cụm, khỏi sửa từng tiếng bên trong
+        score, count, term, heard = found
+        if heard.lower() == term.lower():
+            # Already right: skip the whole group so no syllable inside it gets "fixed".
+            i += count
             continue
-        if (_ngoi_thu_ba(toks, i, s) or _ten_rieng_hai_chu(toks, i, n, s, term)
-                or (d < NGUONG_MOI_NOI and not _o_vi_tri_goi_ten(toks, i, n, s))):
+        if sentence.keep_as_heard(i, count, score, term):
             i += 1
             continue
-        dau, cuoi = toks[i].start(), toks[i + n - 1].end()
-        ra.append(s[pos:dau])
-        ra.append(term)
-        pos = cuoi
-        doi = True
-        i += n
-    if not doi:
-        return s
-    ra.append(s[pos:])
-    return "".join(ra)
+        pieces.append(current[copied_to : toks[i].start()])
+        pieces.append(term)
+        copied_to = toks[i + count - 1].end()
+        changed = True
+        i += count
+    if not changed:
+        return current
+    pieces.append(current[copied_to:])
+    return ''.join(pieces)

@@ -1,4 +1,7 @@
-"""Guardian v2 engineering fixtures; no SDK, model, account or runtime registration."""
+"""Guardian v2 under engineering fixtures.
+
+No SDK, model or account is used, and nothing is registered with the runtime.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -22,14 +25,25 @@ from unittest.mock import patch
 
 NONCE = 'a' * 64
 INVOCATION = 'b' * 64
+MARKER = b'OWNED_NATIVE_MARKER'
+
+
+class StrSubclass(str):
+    """Not an exact built-in str, so it must not carry authority."""
 
 
 def policy():
-    pin = {
+    executable_pin = {
         'path': r'C:\Python\python.exe',
         'sha256': 'a' * 64,
         'volume_serial_64': 1,
         'file_id_128': 'b' * 32,
+    }
+    dll_pin = {**executable_pin, 'path': r'C:\Python\python312.dll'}
+    source_files = {
+        'improvement_native_bootstrap.py': 'c' * 64,
+        'improvement_native_image.py': 'd' * 64,
+        'improvement_worker.py': 'e' * 64,
     }
     return {
         'version': 1,
@@ -37,100 +51,97 @@ def policy():
         'bootstrap': {
             'version': 1,
             'entrypoint': 'trial',
-            'runtime': {'executable': pin, 'dll': {**pin, 'path': r'C:\Python\python312.dll'}},
-            'source': {
-                'root': r'C:\source',
-                'files': {
-                    'improvement_native_bootstrap.py': 'c' * 64,
-                    'improvement_native_image.py': 'd' * 64,
-                    'improvement_worker.py': 'e' * 64,
-                },
-            },
+            'runtime': {'executable': executable_pin, 'dll': dll_pin},
+            'source': {'root': r'C:\source', 'files': source_files},
             'imports': {'site_packages': r'C:\packages', 'files': {}},
         },
     }
 
 
 def arguments():
-    return dict(
-        image_policy={'version': 1, 'path': r'C:\selected.exe', 'sha256': 'd' * 64},
-        fences=[r'C:\scratch\brain.lock', r'C:\scratch\attempt.lock'],
-        launch_nonce=NONCE,
-        invocations=[{'purpose': 'query', 'nonce': INVOCATION}],
-        timeout=3,
-        close_timeout=3,
-    )
+    return {
+        'image_policy': {'version': 1, 'path': r'C:\selected.exe', 'sha256': 'd' * 64},
+        'fences': [r'C:\scratch\brain.lock', r'C:\scratch\attempt.lock'],
+        'launch_nonce': NONCE,
+        'invocations': [{'purpose': 'query', 'nonce': INVOCATION}],
+        'timeout': 3,
+        'close_timeout': 3,
+    }
 
 
 def component(test):
-    mod = importlib.import_module('improvement_native_lifetime')
-    test.assertTrue(hasattr(mod, 'GuardianV2'), 'guardian-first canonical v2 owner missing')
-    return mod
+    lifetime = importlib.import_module('improvement_native_lifetime')
+    test.assertTrue(hasattr(lifetime, 'GuardianV2'), 'guardian-first canonical v2 owner missing')
+    return lifetime
 
 
 def wire(value):
-    raw = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode(
-        'ascii'
-    )
-    return struct.pack('!I', len(raw)) + raw
+    """Canonical ASCII JSON behind a 4-byte big-endian length."""
+    body = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    encoded = body.encode('ascii')
+    return struct.pack('!I', len(encoded)) + encoded
+
+
+def line_body(value):
+    """The JSON body of ``value`` as one newline-terminated line, without the length prefix."""
+    return wire(value)[4:] + b'\n'
 
 
 async def receive(sock):
-    async def exact(size):
-        raw = bytearray()
-        while len(raw) < size:
-            part = await asyncio.get_running_loop().sock_recv(sock, size - len(raw))
-            if not part:
-                raise EOFError('fixture peer closed')
-            raw.extend(part)
-        return bytes(raw)
+    loop = asyncio.get_running_loop()
 
-    (size,) = struct.unpack('!I', await exact(4))
+    async def read_exactly(size):
+        collected = bytearray()
+        while len(collected) < size:
+            chunk = await loop.sock_recv(sock, size - len(collected))
+            if not chunk:
+                raise EOFError('fixture peer closed')
+            collected.extend(chunk)
+        return bytes(collected)
+
+    (size,) = struct.unpack('!I', await read_exactly(4))
     if not 0 < size <= 65536:
         raise AssertionError('fixture bounded frame')
-    return json.loads(await exact(size))
+    return json.loads(await read_exactly(size))
 
 
 class GuardianV2ContractTests(unittest.TestCase):
     def test_closed_inputs_reject_private_dispatch_and_nonbuiltin_authority(self):
-        cls = component(self).GuardianV2
+        guardian_class = component(self).GuardianV2
         for extra in ({'argv': ['private']}, {'env': {}}, {'config': {}}, {'model': 'private'}):
             with self.subTest(extra=extra), self.assertRaises((ValueError, TypeError)):
-                cls({**policy(), **extra}, **arguments())
+                guardian_class({**policy(), **extra}, **arguments())
 
-        class Text(str):
-            pass
-
-        changes = [
-            dict(launch_nonce=True),
-            dict(launch_nonce=Text(NONCE)),
-            dict(timeout=math.inf),
-            dict(close_timeout=True),
-            dict(invocations=[]),
-            dict(invocations=[{'purpose': 'other', 'nonce': INVOCATION}]),
-            dict(invocations=[{'purpose': 'query', 'nonce': INVOCATION}] * 2),
-            dict(image_policy={**arguments()['image_policy'], 'auth_home': r'C:\private'}),
-            dict(fences=[r'C:\scratch\brain.lock'] * 2),
+        invalid_arguments = [
+            {'launch_nonce': True},
+            {'launch_nonce': StrSubclass(NONCE)},
+            {'timeout': math.inf},
+            {'close_timeout': True},
+            {'invocations': []},
+            {'invocations': [{'purpose': 'other', 'nonce': INVOCATION}]},
+            {'invocations': [{'purpose': 'query', 'nonce': INVOCATION}] * 2},
+            {'image_policy': {**arguments()['image_policy'], 'auth_home': r'C:\private'}},
+            {'fences': [r'C:\scratch\brain.lock'] * 2},
         ]
-        for change in changes:
-            with self.subTest(change=change), self.assertRaises((ValueError, TypeError)):
-                cls(policy(), **{**arguments(), **change})
+        for override in invalid_arguments:
+            with self.subTest(change=override), self.assertRaises((ValueError, TypeError)):
+                guardian_class(policy(), **{**arguments(), **override})
 
     def test_constructor_does_not_create_process_or_take_private_input(self):
-        mod = component(self)
+        lifetime = component(self)
         with patch('subprocess.Popen', side_effect=AssertionError('constructor must not spawn')):
-            value = policy()
-            owner = mod.GuardianV2(value, **arguments())
-            value['bootstrap']['entrypoint'] = 'operation'
-            self.assertFalse(owner.closed)
-            self.assertEqual(owner.state, 'fresh')
+            launch_policy = policy()
+            guardian = lifetime.GuardianV2(launch_policy, **arguments())
+            launch_policy['bootstrap']['entrypoint'] = 'operation'
+            self.assertFalse(guardian.closed)
+            self.assertEqual(guardian.state, 'fresh')
 
     def test_closed_startup2_reader_rejects_duplicate_private_depth_and_types(self):
-        mod = component(self)
+        lifetime = component(self)
         self.assertTrue(
-            hasattr(mod, 'read_guardian_startup2'), 'closed guardian startup2 reader missing'
+            hasattr(lifetime, 'read_guardian_startup2'), 'closed guardian startup2 reader missing'
         )
-        packet = {
+        startup = {
             'version': 2,
             'type': 'guardian_startup2',
             'control_share': base64.b64encode(b'fixture').decode(),
@@ -138,74 +149,86 @@ class GuardianV2ContractTests(unittest.TestCase):
             **arguments(),
             'lifetime_timeout': 300,
         }
-        raw = wire(packet)[4:] + b'\n'
-        actual = mod.read_guardian_startup2(io.BytesIO(raw))
-        self.assertEqual(actual, packet)
-        actual['policy']['bootstrap']['entrypoint'] = 'operation'
-        self.assertEqual(packet['policy']['bootstrap']['entrypoint'], 'trial')
-        bad = [
-            raw[:-1],
+        encoded = line_body(startup)
+        parsed = lifetime.read_guardian_startup2(io.BytesIO(encoded))
+        self.assertEqual(parsed, startup)
+        # The reader hands back its own copy.
+        parsed['policy']['bootstrap']['entrypoint'] = 'operation'
+        self.assertEqual(startup['policy']['bootstrap']['entrypoint'], 'trial')
+
+        deeply_nested = b'{"x":' + b'[' * 30 + b'0' + b']' * 30 + b'}\n'
+        bad_lines = [
+            encoded[:-1],
             b'{"version":2,"version":2}\n',
-            b'{"x":' + b'[' * 30 + b'0' + b']' * 30 + b'}\n',
-            wire({**packet, 'argv': ['private']})[4:] + b'\n',
-            wire({**packet, 'version': True})[4:] + b'\n',
-            wire({**packet, 'control_share': 'invalid!'})[4:] + b'\n',
+            deeply_nested,
+            line_body({**startup, 'argv': ['private']}),
+            line_body({**startup, 'version': True}),
+            line_body({**startup, 'control_share': 'invalid!'}),
         ]
-        for value in bad:
-            with self.subTest(size=len(value)), self.assertRaises((ValueError, OSError, TypeError)):
-                mod.read_guardian_startup2(io.BytesIO(value))
+        for bad_line in bad_lines:
+            with (
+                self.subTest(size=len(bad_line)),
+                self.assertRaises((ValueError, OSError, TypeError)),
+            ):
+                lifetime.read_guardian_startup2(io.BytesIO(bad_line))
 
     def test_legacy_main_consumes_one_packet_and_routes_without_v2_authority(self):
         from types import SimpleNamespace
 
-        mod = component(self)
-        self.assertTrue(hasattr(mod, 'guardian_main'), 'versioned guardian startup routing missing')
-        packet = {'pid': 123, 'locks': [r'C:\a.lock', r'C:\b.lock'], 'suspended': False}
-        stream = io.BytesIO(json.dumps(packet).encode() + b'\nUNREAD\n')
-        seen = []
+        lifetime = component(self)
+        self.assertTrue(
+            hasattr(lifetime, 'guardian_main'), 'versioned guardian startup routing missing'
+        )
+        legacy_packet = {'pid': 123, 'locks': [r'C:\a.lock', r'C:\b.lock'], 'suspended': False}
+        stdin_bytes = io.BytesIO(json.dumps(legacy_packet).encode() + b'\nUNREAD\n')
+        supervised = []
         with (
-            patch.object(sys, 'stdin', SimpleNamespace(buffer=stream)),
-            patch.object(mod, 'supervise', side_effect=seen.append),
+            patch.object(sys, 'stdin', SimpleNamespace(buffer=stdin_bytes)),
+            patch.object(lifetime, 'supervise', side_effect=supervised.append),
         ):
-            mod.guardian_main()
-        self.assertEqual(seen, [packet])
-        self.assertEqual(stream.read(), b'UNREAD\n')
+            lifetime.guardian_main()
+        self.assertEqual(supervised, [legacy_packet])
+        # Exactly one line was consumed; whatever follows is left for the next reader.
+        self.assertEqual(stdin_bytes.read(), b'UNREAD\n')
 
     def test_lifetime_budget_accepts_public_234s_and_rejects_unbounded_extensions(self):
-        cls = component(self).GuardianV2
-        owner = cls(policy(), **arguments(), lifetime_timeout=234)
-        self.assertEqual(owner.state, 'fresh')
-        for value in (True, 0, -1, math.inf, 300.01):
-            with self.subTest(value=value), self.assertRaises((ValueError, TypeError)):
-                cls(policy(), **arguments(), lifetime_timeout=value)
+        guardian_class = component(self).GuardianV2
+        guardian = guardian_class(policy(), **arguments(), lifetime_timeout=234)
+        self.assertEqual(guardian.state, 'fresh')
+        for budget in (True, 0, -1, math.inf, 300.01):
+            with self.subTest(value=budget), self.assertRaises((ValueError, TypeError)):
+                guardian_class(policy(), **arguments(), lifetime_timeout=budget)
 
 
 class GuardianV2ControlIOTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cancelled_raw_control_io_is_permanently_unproven(self):
-        mod = component(self)
-        left, right = socket.socketpair()
-        self.addCleanup(left.close)
-        self.addCleanup(right.close)
-        control = mod._GuardianControl(left, 1)
+    async def test_cancelled_unparsed_control_io_is_permanently_unproven(self):
+        lifetime = component(self)
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        control = lifetime._GuardianControl(local, 1)
         receiver = asyncio.create_task(control.receive())
         while not control.tasks or not control.buffers:
             await asyncio.sleep(0)
-        raw_io = control.tasks[0]
-        raw_io.cancel()
-        with self.assertRaises(mod.GuardianV2Error):
+        socket_read = control.tasks[0]
+        socket_read.cancel()
+        with self.assertRaises(lifetime.GuardianV2Error):
             await receiver
-        with self.assertRaises(mod.GuardianV2Error):
+        with self.assertRaises(lifetime.GuardianV2Error):
             await control.close(1)
+        # The socket itself closed, but the cancelled read means completion is never proven.
         self.assertFalse(control.closed)
         self.assertTrue(control.socket_closed)
         self.assertTrue(control.buffers)
-        self.assertIn(raw_io, control.tasks)
-        self.assertTrue(raw_io.cancelled())
-        with self.assertRaises(mod.GuardianV2Error):
+        self.assertIn(socket_read, control.tasks)
+        self.assertTrue(socket_read.cancelled())
+        with self.assertRaises(lifetime.GuardianV2Error):
             await control.close(1)
         self.assertFalse(control.closed)
 
 
+# Stand-in for the bootstrap inside the guarded worker. In 'root' mode it only starts;
+# in 'image' mode it opens a copied cmd.exe through the real capture and image channel.
 _STUB = r"""import os,sys,json,asyncio,socket,subprocess
 sys.path.insert(0,os.path.dirname(__file__))
 from improvement_native_capture import NativeDebugInvocation
@@ -235,6 +258,18 @@ async def main():
 asyncio.run(main())
 """
 
+# Tests whose setup needs different deadlines from the default fixture.
+SHORT_DEADLINE_OPTIONS = {
+    'test_delayed_unused_channel_preserves_short_actual_create_gate': {
+        'timeout': 8,
+        'lifetime_timeout': 5,
+    },
+    'test_held_create_authorization_keeps_short_deadline': {
+        'timeout': 0.05,
+        'lifetime_timeout': 5,
+    },
+}
+
 
 @unittest.skipUnless(
     os.name == 'nt' and sys.flags.isolated, 'actual x64 guardian requires isolated fixture driver'
@@ -247,50 +282,54 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
         from improvement_native_image import ImageReadGuard
         import msvcrt
 
-        self.api, self.msvcrt = backend(), msvcrt
+        self.api = backend()
+        self.msvcrt = msvcrt
         self.temp = tempfile.TemporaryDirectory(prefix='guardian-v2-')
         self.root = Path(self.temp.name)
-        self.source, self.packages = self.root / 'source', self.root / 'packages'
-        self.source.mkdir()
-        self.packages.mkdir()
-        (self.root / 'scratch').mkdir()
-        for name in (
+        self.source = self.root / 'source'
+        self.packages = self.root / 'packages'
+        for folder in (self.source, self.packages, self.root / 'scratch'):
+            folder.mkdir()
+        for module_file in (
             'improvement_native_image.py',
             'improvement_native_capture.py',
             'improvement_native_capture_win32.py',
             'improvement_image_channel.py',
         ):
-            shutil.copyfile(SERVER / name, self.source / name)
+            shutil.copyfile(SERVER / module_file, self.source / module_file)
         (self.source / 'improvement_native_bootstrap.py').write_text(_STUB, encoding='utf-8')
         (self.source / 'improvement_worker.py').write_text(
             '# inert fixed target\n', encoding='utf-8'
         )
-        self.selected, self.foreign = self.root / 'selected.exe', self.root / 'foreign.exe'
-        for path in (self.selected, self.foreign):
-            shutil.copyfile(Path(os.environ['SystemRoot']) / 'System32/cmd.exe', path)
+        # Two byte-identical copies of cmd.exe: only the selected one is authorised.
+        self.selected = self.root / 'selected.exe'
+        self.foreign = self.root / 'foreign.exe'
+        system_cmd = Path(os.environ['SystemRoot']) / 'System32/cmd.exe'
+        for copy_path in (self.selected, self.foreign):
+            shutil.copyfile(system_cmd, copy_path)
 
-        def pin(path):
+        def runtime_pin(path):
             digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            with ImageReadGuard(path, digest) as guard, open(path, 'rb') as reader:
-                actual = guard.compare_file_handle(msvcrt.get_osfhandle(reader.fileno()))['actual']
-            return {key: actual[key] for key in ('sha256', 'volume_serial_64', 'file_id_128')} | {
-                'path': path
-            }
+            with ImageReadGuard(path, digest) as guard, open(path, 'rb') as handle:
+                identity = guard.compare_file_handle(msvcrt.get_osfhandle(handle.fileno()))[
+                    'actual'
+                ]
+            pin = {key: identity[key] for key in ('sha256', 'volume_serial_64', 'file_id_128')}
+            pin['path'] = path
+            return pin
 
+        source_digests = {
+            item.name: hashlib.sha256(item.read_bytes()).hexdigest()
+            for item in self.source.iterdir()
+        }
         self.policy = {
             'version': 1,
             'scratch': str(self.root / 'scratch'),
             'bootstrap': {
                 'version': 1,
                 'entrypoint': 'trial',
-                'runtime': {name: pin(path) for name, path in _runtime_paths().items()},
-                'source': {
-                    'root': str(self.source),
-                    'files': {
-                        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                        for p in self.source.iterdir()
-                    },
-                },
+                'runtime': {name: runtime_pin(path) for name, path in _runtime_paths().items()},
+                'source': {'root': str(self.source), 'files': source_digests},
                 'imports': {'site_packages': str(self.packages), 'files': {}},
             },
         }
@@ -305,23 +344,24 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
             'timeout': 8,
             'close_timeout': 8,
         }
-        if self._testMethodName == 'test_delayed_unused_channel_preserves_short_actual_create_gate':
-            self.options.update(timeout=8, lifetime_timeout=5)
-        if self._testMethodName == 'test_held_create_authorization_keeps_short_deadline':
-            self.options.update(timeout=0.05, lifetime_timeout=5)
+        self.options.update(SHORT_DEADLINE_OPTIONS.get(self._testMethodName, {}))
+
         self.left, self.right = socket.socketpair()
         self.left.setblocking(False)
         self.right.setblocking(False)
         self.owner = self.mod.GuardianV2(self.policy, **self.options)
+        # The guardian only starts running once a test first waits for an event.
         self.start_gate = asyncio.Event()
-        owner, control = self.owner, self.left
+        guardian, control_socket = self.owner, self.left
 
-        async def launch():
+        async def run_after_gate():
             await self.start_gate.wait()
-            return await owner.run(control)
+            return await guardian.run(control_socket)
 
-        self.task = asyncio.create_task(launch())
-        self.frames, self.fds, self.out_sequence = [], [], 0
+        self.task = asyncio.create_task(run_after_gate())
+        self.frames = []
+        self.fds = []
+        self.out_sequence = 0
         self.addAsyncCleanup(self.finish)
 
     async def finish(self):
@@ -337,24 +377,26 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
         except BaseException:
             import traceback
 
+            guardian = self.owner
+            pending_code = None if guardian._pending is None else guardian._pending.code
             print(
                 'FIXTURE_OWNED_STATE',
-                self.owner._caps,
+                guardian._caps,
                 'pending',
-                None if self.owner._pending is None else self.owner._pending.code,
+                pending_code,
                 'exit',
-                self.owner._seen_exit,
+                guardian._seen_exit,
                 'terminal',
-                self.owner._root_terminal,
+                guardian._root_terminal,
                 'births',
-                self.owner._births,
+                guardian._births,
                 'inventory_error',
-                self.owner._inventory_error,
+                guardian._inventory_error,
                 'root_failure',
-                repr(self.owner._root_failure),
+                repr(guardian._root_failure),
                 flush=True,
             )
-            traceback.print_exception(self.owner._cleanup_error)
+            traceback.print_exception(guardian._cleanup_error)
             raise
         self.left.close()
         for fd in self.fds:
@@ -364,7 +406,7 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
     async def event(self):
         self.start_gate.set()
         try:
-            value = await asyncio.wait_for(receive(self.right), 12)
+            frame = await asyncio.wait_for(receive(self.right), 12)
         except EOFError:
             import traceback
 
@@ -372,14 +414,14 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
                 'fixture guardian closed before event: '
                 + ''.join(traceback.format_exception(self.owner._failure))
             )
-        self.assertEqual(value['sequence'], len(self.frames) + 1)
-        self.assertEqual(value['launch_nonce'], NONCE)
-        self.frames.append(value)
-        return value
+        self.assertEqual(frame['sequence'], len(self.frames) + 1)
+        self.assertEqual(frame['launch_nonce'], NONCE)
+        self.frames.append(frame)
+        return frame
 
     async def command(self, kind, **extra):
         self.out_sequence += 1
-        value = {
+        frame = {
             'version': 2,
             'type': kind,
             'sequence': self.out_sequence,
@@ -388,7 +430,34 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
             'worker_birth': self.offer['worker_birth'],
             **extra,
         }
-        await asyncio.get_running_loop().sock_sendall(self.right, wire(value))
+        await asyncio.get_running_loop().sock_sendall(self.right, wire(frame))
+
+    async def authorize(self, observed, *, decision='allow', **overrides):
+        """Answer an image_observed event with an image_authorize command."""
+        fields = {
+            'purpose': 'query',
+            'nonce': INVOCATION,
+            'native_pid': observed['native_pid'],
+            'native_birth': observed['native_birth'],
+            'observation_hash': observed['observation_hash'],
+            'dispatch_hash': 'c' * 64,
+            'durable_evidence_hash': 'd' * 64,
+            'decision': decision,
+        }
+        fields.update(overrides)
+        await self.command('image_authorize', **fields)
+
+    def send_worker_startup(self, mode, exe=None):
+        """Write the stub's one-line startup packet to the worker's stdin."""
+        image = self.offer['images'][0]
+        startup = {
+            'mode': mode,
+            'exe': str(exe or self.selected),
+            'share': image['share'],
+            'nonce': image['nonce'],
+            'birth': self.offer['worker_birth'],
+        }
+        os.write(self.stdin_fd, (json.dumps(startup) + '\n').encode('ascii'))
 
     async def start(self, mode='root', exe=None):
         self.offer = await self.event()
@@ -397,49 +466,50 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.offer['bootstrap_count'], 1)
         self.assertFalse(self.owner.closed)
         self.assertFalse((self.source / 'marker').exists())
-        self.stdin = self.api.duplicate(self.offer['stdio']['stdin']['handle'])
-        self.stdout = self.api.duplicate(self.offer['stdio']['stdout']['handle'])
-        self.stderr = self.api.duplicate(self.offer['stdio']['stderr']['handle'])
+        # Take over the worker's three pipes; the guardian then seals its own copies.
         for name, flag in (
             ('stdin', os.O_WRONLY),
             ('stdout', os.O_RDONLY),
             ('stderr', os.O_RDONLY),
         ):
-            fd = self.msvcrt.open_osfhandle(getattr(self, name), flag | os.O_BINARY)
+            handle = self.api.duplicate(self.offer['stdio'][name]['handle'])
+            setattr(self, name, handle)
+            fd = self.msvcrt.open_osfhandle(handle, flag | os.O_BINARY)
             self.fds.append(fd)
             setattr(self, name + '_fd', fd)
-        # Host adopted means retained source duplicates/shares; worker has not adopted yet.
         await self.command('adopted')
         sealed = await self.event()
         self.assertEqual(sealed['type'], 'stdio_sealed')
         self.assertTrue(sealed['all_data_pipes_closed'])
-        image = self.offer['images'][0]
         if mode is not None:
-            packet = {
-                'mode': mode,
-                'exe': str(exe or self.selected),
-                'share': image['share'],
-                'nonce': image['nonce'],
-                'birth': self.offer['worker_birth'],
-            }
-            os.write(self.stdin_fd, (json.dumps(packet) + '\n').encode('ascii'))
+            self.send_worker_startup(mode, exe)
         return sealed
 
     async def drain(self):
         while True:
-            event = await self.event()
-            if event['type'] == 'drained':
+            frame = await self.event()
+            if frame['type'] == 'drained':
                 self.assertEqual(
-                    (event['root_terminal'], event['debug_exit'], event['job_active']),
+                    (frame['root_terminal'], frame['debug_exit'], frame['job_active']),
                     (True, True, 0),
                 )
                 break
         await self.task
         self.assertTrue(self.owner.closed)
-        for path in self.options['fences']:
-            directory = Path(path + '.native')
-            self.assertFalse(directory.exists() and any(directory.iterdir()))
+        # Every fence directory is gone or empty once the guardian has drained.
+        for fence in self.options['fences']:
+            fence_dir = Path(fence + '.native')
+            self.assertFalse(fence_dir.exists() and any(fence_dir.iterdir()))
         return os.read(self.stdout_fd, 16384)
+
+    async def observed_image(self):
+        observed = await self.event()
+        self.assertEqual(observed['type'], 'image_observed')
+        return observed
+
+    def assert_closed_and_drained(self):
+        self.assertTrue(self.owner.closed)
+        self.assertTrue(self.owner.native_drained)
 
     async def test_root_gate_seals_stdio_and_root_exit_drains_fences(self):
         await self.start()
@@ -447,117 +517,70 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_image_requires_matching_durable_authorization(self):
         await self.start('image')
-        observed = await self.event()
-        self.assertEqual(observed['type'], 'image_observed')
+        observed = await self.observed_image()
         self.assertTrue(observed['comparison']['matches'])
         self.assertNotIn('argv', json.dumps(observed))
-        await self.command(
-            'image_authorize',
-            purpose='query',
-            nonce=INVOCATION,
-            native_pid=observed['native_pid'],
-            native_birth=observed['native_birth'],
-            observation_hash=observed['observation_hash'],
-            dispatch_hash='c' * 64,
-            durable_evidence_hash='d' * 64,
-            decision='allow',
-        )
-        raw = await self.drain()
-        self.assertIn(b'OWNED_NATIVE_MARKER', raw)
+        await self.authorize(observed)
+        self.assertIn(MARKER, await self.drain())
 
     async def test_identical_foreign_file_cannot_allow(self):
         await self.start('image', self.foreign)
         observed = await self.event()
-        self.assertFalse(observed['comparison']['matches'])
-        self.assertEqual(
-            observed['comparison']['selected']['sha256'], observed['comparison']['actual']['sha256']
-        )
-        await self.command(
-            'image_authorize',
-            purpose='query',
-            nonce=INVOCATION,
-            native_pid=observed['native_pid'],
-            native_birth=observed['native_birth'],
-            observation_hash=observed['observation_hash'],
-            dispatch_hash='c' * 64,
-            durable_evidence_hash='d' * 64,
-            decision='allow',
-        )
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', await self.drain())
+        comparison = observed['comparison']
+        # Same bytes, different file: identity, not content, decides.
+        self.assertFalse(comparison['matches'])
+        self.assertEqual(comparison['selected']['sha256'], comparison['actual']['sha256'])
+        await self.authorize(observed)
+        self.assertNotIn(MARKER, await self.drain())
 
     async def test_explicit_deny_cannot_resume_native_even_if_image_matches(self):
         await self.start('image')
-        observed = await self.event()
-        await self.command(
-            'image_authorize',
-            purpose='query',
-            nonce=INVOCATION,
-            native_pid=observed['native_pid'],
-            native_birth=observed['native_birth'],
-            observation_hash=observed['observation_hash'],
-            dispatch_hash='c' * 64,
-            durable_evidence_hash='d' * 64,
-            decision='deny',
-        )
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', await self.drain())
+        await self.authorize(await self.event(), decision='deny')
+        self.assertNotIn(MARKER, await self.drain())
 
     async def test_wrong_observation_authorization_cannot_resume_native(self):
         await self.start('image')
-        observed = await self.event()
-        await self.command(
-            'image_authorize',
-            purpose='query',
-            nonce=INVOCATION,
-            native_pid=observed['native_pid'],
-            native_birth=observed['native_birth'],
-            observation_hash='f' * 64,
-            dispatch_hash='c' * 64,
-            durable_evidence_hash='d' * 64,
-            decision='allow',
-        )
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', await self.drain())
+        await self.authorize(await self.event(), observation_hash='f' * 64)
+        self.assertNotIn(MARKER, await self.drain())
 
-    async def test_worker_death_held_create_uses_job_drain_not_foreign_continue(self):
+    async def test_worker_death_held_create_uses_work_drain_not_foreign_continue(self):
         await self.start('image')
-        self.assertEqual((await self.event())['type'], 'image_observed')
+        await self.observed_image()
         self.api.terminate(self.owner._caps['process_handle'])
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', await self.drain())
+        self.assertNotIn(MARKER, await self.drain())
 
     async def test_eof_held_create_drains_without_allow(self):
         await self.start('image')
-        self.assertEqual((await self.event())['type'], 'image_observed')
+        await self.observed_image()
         self.right.shutdown(socket.SHUT_RDWR)
         self.right.close()
         await self.task
-        self.assertTrue(self.owner.closed)
-        self.assertTrue(self.owner.native_drained)
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', os.read(self.stdout_fd, 16384))
+        self.assert_closed_and_drained()
+        self.assertNotIn(MARKER, os.read(self.stdout_fd, 16384))
 
-    async def test_repeated_cancel_before_adopted_drains_root_and_unadopted_shares(self):
+    async def test_repeated_abort_before_adopted_drains_root_and_unadopted_shares(self):
         self.offer = await self.event()
         self.task.cancel()
         await asyncio.sleep(0)
         self.task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await self.task
-        self.assertTrue(self.owner.closed)
-        self.assertTrue(self.owner.native_drained)
+        self.assert_closed_and_drained()
 
-    async def test_wrong_binding_and_replay_refuse_without_root_private_input(self):
+    async def test_wrong_pairing_and_replay_refuse_without_root_private_input(self):
         self.offer = await self.event()
         await self.command('adopted', worker_birth=self.offer['worker_birth'] + 1)
         await self.task
-        self.assertTrue(self.owner.closed)
-        self.assertTrue(self.owner.native_drained)
+        self.assert_closed_and_drained()
 
     async def test_partial_share_failure_drains_exact_unadopted_target(self):
-        original = socket.socket.share
+        real_share = socket.socket.share
 
-        def failed_share(sock, pid):
-            original(sock, pid)
+        def share_then_fail(sock, pid):
+            real_share(sock, pid)
             raise OSError('fixture failure after actual target share creation')
 
-        with patch.object(socket.socket, 'share', failed_share):
+        with patch.object(socket.socket, 'share', share_then_fail):
             self.start_gate.set()
             await self.task
         self.assertTrue(self.owner.native_drained)
@@ -566,25 +589,24 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_known_rejected_close_retains_guard_fences_and_can_retry(self):
         await self.start()
-        with patch.object(
-            self.owner._api,
-            'close',
-            side_effect=self.mod._GuardianCloseRejected('fixture rejected native close'),
-        ):
-            with self.assertRaises(self.mod.GuardianV2CleanupError) as error:
+        rejected = self.mod._GuardianCloseRejected('fixture rejected native close')
+        with patch.object(self.owner._api, 'close', side_effect=rejected):
+            with self.assertRaises(self.mod.GuardianV2CleanupError) as caught:
                 await self.task
-        self.assertIs(error.exception.owner, self.owner)
+        self.assertIs(caught.exception.owner, self.owner)
         self.assertFalse(self.owner.closed or self.owner.native_drained)
+        # The guardian stays registered and keeps its fence guards until a retry succeeds.
         self.assertIn(self.owner, self.mod._V2_RETAINED)
         self.assertTrue(self.owner._root_terminal and self.owner._seen_exit)
         self.assertTrue(self.owner._guards)
         self.assertTrue(
-            all(any(Path(path + '.native').iterdir()) for path in self.options['fences'])
+            all(any(Path(fence + '.native').iterdir()) for fence in self.options['fences'])
         )
         await self.owner.aclose()
         self.assertTrue(self.owner.closed and self.owner.native_drained)
 
-    async def test_missing_nondirectory_or_linked_fence_parent_refuses_before_worker(self):
+    async def test_absent_nondirectory_or_linked_fence_parent_refuses_before_worker(self):
+        # Retire the default guardian first; this test builds its own per fence.
         self.right.close()
         self.task.cancel()
         try:
@@ -594,26 +616,34 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
         await self.owner.aclose()
         import subprocess
 
-        link = self.root / 'linked'
-        result = subprocess.run(
-            [str(self.selected), '/d', '/c', 'mklink', '/J', str(link), str(self.root / 'scratch')],
+        junction = self.root / 'linked'
+        mklink = subprocess.run(
+            [
+                str(self.selected),
+                '/d',
+                '/c',
+                'mklink',
+                '/J',
+                str(junction),
+                str(self.root / 'scratch'),
+            ],
             capture_output=True,
             timeout=5,
             creationflags=0x08000000,
             env={'SystemRoot': os.environ['SystemRoot']},
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for bad in (
+        self.assertEqual(mklink.returncode, 0, mklink.stderr)
+        unusable_fences = (
             self.root / 'missing' / 'brain.lock',
             self.selected / 'brain.lock',
-            link / 'brain.lock',
-        ):
+            junction / 'brain.lock',
+        )
+        for fence in unusable_fences:
             self.left, peer = socket.socketpair()
             self.left.setblocking(False)
             self.addCleanup(peer.close)
-            self.owner = self.mod.GuardianV2(
-                self.policy, **{**self.options, 'fences': [str(bad), self.options['fences'][1]]}
-            )
+            fences = [str(fence), self.options['fences'][1]]
+            self.owner = self.mod.GuardianV2(self.policy, **{**self.options, 'fences': fences})
             await self.owner.run(self.left)
             self.assertIsNone(self.owner._caps)
             self.assertTrue(self.owner.closed)
@@ -629,28 +659,27 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
         await self.task
         self.assertTrue(self.owner.closed and self.owner.native_drained)
 
-    async def test_precreate_refusal_releases_only_empty_owned_job(self):
+    async def test_precreate_refusal_releases_only_empty_owned_work(self):
         import improvement_fixed_worker_launch as factory
 
-        with patch.object(
-            factory._backend(), 'create', side_effect=OSError('fixture before CreateProcess')
-        ):
+        refused = OSError('fixture before CreateProcess')
+        with patch.object(factory._backend(), 'create', side_effect=refused):
             self.start_gate.set()
             await self.task
         self.assertIsNone(self.owner._caps)
         self.assertTrue(self.owner.closed and self.owner.native_drained)
 
-    async def test_postcreate_refusal_retains_raw_root_until_actual_debug_exit(self):
+    async def test_postcreate_refusal_retains_unparsed_root_until_actual_debug_exit(self):
         import improvement_fixed_worker_launch as factory
 
-        api = factory._backend()
-        original = api.create
+        factory_api = factory._backend()
+        real_create = factory_api.create
 
-        def fail_after(*args):
-            original(*args)
+        def create_then_fail(*args):
+            real_create(*args)
             raise OSError('fixture after actual CreateProcess output slots filled')
 
-        with patch.object(api, 'create', fail_after):
+        with patch.object(factory_api, 'create', create_then_fail):
             self.start_gate.set()
             try:
                 await self.task
@@ -660,62 +689,45 @@ class GuardianV2WindowsTests(unittest.IsolatedAsyncioTestCase):
                 traceback.print_exception(self.owner._cleanup_error)
                 raise
         self.assertTrue(self.owner._factory.created)
-        self.assertIsNone(self.owner._caps['birth'])  # Proves the postcheck never ran.
+        self.assertIsNone(self.owner._caps['birth'])
         self.assertTrue(self.owner._root_terminal and self.owner._seen_exit)
         self.assertTrue(self.owner.closed and self.owner.native_drained)
 
     async def test_pump_exception_is_refusal_after_actual_exit_drain(self):
         await self.start(mode=None)
-        original, calls = self.owner._debug.next_event, []
+        real_next_event = self.owner._debug.next_event
+        already_failed = []
 
-        def one_failure():
-            if not calls:
-                calls.append(True)
+        def fail_first_read():
+            if not already_failed:
+                already_failed.append(True)
                 raise OSError('fixture debug read failed')
-            return original()
+            return real_next_event()
 
-        with patch.object(self.owner._debug, 'next_event', one_failure):
+        with patch.object(self.owner._debug, 'next_event', fail_first_read):
             self.assertEqual(await self.drain(), b'')
         self.assertEqual(self.frames[-1]['reason'], 'refused')
 
     async def test_delayed_unused_channel_preserves_short_actual_create_gate(self):
         await self.start(mode=None)
-        fixed_deadline = self.owner._lifetime_deadline
-        await asyncio.sleep(0.10)  # Deliberately unused after adoption; no CREATE bytes yet.
-        pending_image = self.owner._images['query']
-        self.assertIsNone(pending_image['task'])
-        self.assertIsNone(pending_image['deadline'])
+        lifetime_deadline = self.owner._lifetime_deadline
+        await asyncio.sleep(0.10)
+        # An image channel that has not been used yet carries no running deadline.
+        idle_image = self.owner._images['query']
+        self.assertIsNone(idle_image['task'])
+        self.assertIsNone(idle_image['deadline'])
         self.assertIsNone(self.owner._channels['query']._deadline)
-        image = self.offer['images'][0]
-        packet = {
-            'mode': 'image',
-            'exe': str(self.selected),
-            'share': image['share'],
-            'nonce': image['nonce'],
-            'birth': self.offer['worker_birth'],
-        }
-        os.write(self.stdin_fd, (json.dumps(packet) + '\n').encode('ascii'))
-        observed = await self.event()
-        self.assertEqual(observed['type'], 'image_observed')
-        await self.command(
-            'image_authorize',
-            purpose='query',
-            nonce=INVOCATION,
-            native_pid=observed['native_pid'],
-            native_birth=observed['native_birth'],
-            observation_hash=observed['observation_hash'],
-            dispatch_hash='c' * 64,
-            durable_evidence_hash='d' * 64,
-            decision='allow',
-        )
-        self.assertIn(b'OWNED_NATIVE_MARKER', await self.drain())
-        self.assertEqual(self.owner._lifetime_deadline, fixed_deadline)
+        self.send_worker_startup('image')
+        observed = await self.observed_image()
+        await self.authorize(observed)
+        self.assertIn(MARKER, await self.drain())
+        self.assertEqual(self.owner._lifetime_deadline, lifetime_deadline)
 
     async def test_held_create_authorization_keeps_short_deadline(self):
         await self.start('image')
-        self.assertEqual((await self.event())['type'], 'image_observed')
+        await self.observed_image()
         await asyncio.sleep(0.10)
-        self.assertNotIn(b'OWNED_NATIVE_MARKER', await self.drain())
+        self.assertNotIn(MARKER, await self.drain())
         self.assertEqual(self.frames[-1]['reason'], 'refused')
 
 

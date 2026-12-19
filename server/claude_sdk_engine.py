@@ -1,50 +1,61 @@
-"""
-Engine Claude qua claude-agent-sdk CHÍNH CHỦ (Phase 1-2 của ke-hoach-agent-sdk).
+"""Naota's Claude engine, driven through the official claude-agent-sdk.
 
-Đây là engine Claude DUY NHẤT (nhánh ClaudeCLI Popen đã gỡ). Hợp đồng engine:
-  - __init__(system_prompt, cwd, tag, allowed_tools, model) + các attr gán sau
-    (session_id, mcp_config, mcp_strict, disallowed_tools, max_wall_s)
-  - .query(prompt) -> async yield dict {type: text|tool_call|tool_result|final|error}
-  - cancel_all(tag) interrupt theo họ tag (claude_cli.cancel_all gọi hộ)
+This is the one and only Claude engine (the old Popen path is gone). What the rest of the
+server relies on:
+  - ClaudeSDK(system_prompt, cwd, tag, allowed_tools, model), plus attributes that callers
+    set afterwards (session_id, mcp_config, mcp_strict, disallowed_tools, max_wall_s, ...);
+  - `query(prompt)` is an async generator of dicts whose type is text, tool_call,
+    tool_result, final or error;
+  - `cancel_all(tag)` interrupts the running turns of a tag family (claude_cli.cancel_all
+    forwards to it).
 
-Bật bằng env NAOTA_CLAUDE_ENGINE=sdk (mặc định cli - qua factory claude_cli.claude_engine).
+Sign-in never happens here. The engine starts the real `claude` binary and lets Anthropic's
+own product handle the login, which is the existing Claude Code session (the subscription)
+unless the owner picks an API key on the Models page; then `claude_auth.env_cho_cli` passes
+ANTHROPIC_API_KEY to the child process. Same abilities either way, only the payer differs.
 
-Auth: engine KHÔNG bao giờ đọc token của ai. Nó chạy binary `claude` và để chính sản phẩm
-của Anthropic lo đăng nhập - mặc định là phiên Claude Code sẵn có (gói subscription). Người
-dùng chọn `api_key` ở trang Models thì `claude_auth.env_cho_cli` đưa ANTHROPIC_API_KEY xuống
-tiến trình con. Hai lối cùng năng lực; khác nhau ở chỗ ai trả tiền. Xem claude_auth.py.
+When `allowed_tools` is set (the safe background forks of loops and workflows), each tool call
+goes through the `can_use_tool` callback: anything outside the allowlist, built-in Bash and
+Write included, is refused call by call and written to an audit log, rather than trusting a
+static flag."""
 
-Nâng cấp so với CLI Popen: khi có allowed_tools (fork nền an toàn của loop/workflow),
-quyền enforce PER-CALL bằng callback can_use_tool - tool ngoài whitelist bị TỪ CHỐI THẬT
-từng lần gọi (kể cả Bash/Write builtin) + ghi audit, thay vì chỉ dựa --allowedTools tĩnh.
-"""
 import asyncio
-import re
 import collections
+import contextlib
 import fnmatch
 import json
 import os
+import re
 import sys
 import threading
 import time
 
-try:
-    import claude_agent_sdk as _sdk   # noqa: F401
-    _SDK_OK = True
-    # Tắt cảnh báo "can_use_tool bị allowed_tools che": đó CHÍNH là thiết kế của gate -
-    # tool trong whitelist tự duyệt, mọi tool khác rơi vào _permission_gate → deny.
-    import warnings as _warnings
-    _warnings.filterwarnings("ignore", category=_sdk.CanUseToolShadowedWarning)
-except Exception:
-    _SDK_OK = False
+
+def _load_sdk():
+    """The claude_agent_sdk module, or None when it is missing or too old to use.
+
+    The SDK warns when allowed_tools hides can_use_tool. That overlap is exactly how the gate is
+    meant to work (listed tools pass on their own, the rest reach the gate and are refused), so the
+    warning is muted; an SDK without that warning class counts as unusable."""
+    with contextlib.suppress(Exception):
+        import claude_agent_sdk
+        import warnings
+
+        warnings.filterwarnings('ignore', category=claude_agent_sdk.CanUseToolShadowedWarning)
+        return claude_agent_sdk
+    return None
+
+
+_sdk = _load_sdk()
+_SDK_OK = _sdk is not None
 
 from config import STATE_DIR
 import hub_trace
 import localefmt
 
-_AUDIT_PATH = STATE_DIR / "logs" / "sdk_tool_audit.jsonl"
+_AUDIT_PATH = STATE_DIR / 'logs' / 'sdk_tool_audit.jsonl'
 
-# client đang chạy -> (tag, loop) để cancel_all interrupt theo họ tag như claude_cli
+# Running client -> (tag, event loop), so cancel_all can interrupt by tag family like claude_cli.
 _ACTIVE = {}
 _LOCK = threading.Lock()
 
@@ -53,465 +64,705 @@ def sdk_available() -> bool:
     return _SDK_OK
 
 
-def cancel_all(tag=None) -> int:
-    """Interrupt các phiên SDK đang chạy. tag=None → tất cả; khớp HỌ tag như claude_cli
-    ('chat' ngắt cả 'chat:abc'). Trả số phiên đã ngắt."""
+def _track(client, tag, loop):
     with _LOCK:
-        items = [(c, t, lp) for c, (t, lp) in _ACTIVE.items()
-                 if tag is None or t == tag or str(t).startswith(str(tag) + ":")]
-    for client, _t, loop in items:
-        try:
+        _ACTIVE[client] = (tag, loop)
+
+
+def _untrack(client):
+    with _LOCK:
+        _ACTIVE.pop(client, None)
+
+
+def _in_family(running_tag, wanted):
+    """A turn belongs to `wanted` when the tags match or it is a child tag ('chat' covers 'chat:abc')."""
+    return wanted is None or running_tag == wanted or str(running_tag).startswith(f'{wanted}:')
+
+
+def cancel_all(tag=None) -> int:
+    """Interrupt the SDK turns of one tag family (all of them when tag is None). Returns how many."""
+    with _LOCK:
+        targets = [
+            (client, loop) for client, (owner, loop) in _ACTIVE.items() if _in_family(owner, tag)
+        ]
+    for client, loop in targets:
+        with contextlib.suppress(Exception):
             asyncio.run_coroutine_threadsafe(client.interrupt(), loop)
-        except Exception:
-            pass
-    return len(items)
+    return len(targets)
 
 
-def _audit(tag, tool_name, allowed, reason=""):
-    """Ghi 1 dòng audit quyết định quyền tool (JSONL). Lỗi ghi không được phá lượt chạy."""
+def _log_tool_decision(tag, tool_name, allowed, reason=''):
+    """Append one allow/deny decision to the JSONL audit and echo it to stderr.
+
+    The turn must survive a failed write, so file errors are swallowed."""
+    entry = {'ts': time.time(), 'tag': tag, 'tool': tool_name, 'allowed': allowed, 'reason': reason}
+    with contextlib.suppress(Exception):
+        os.makedirs(_AUDIT_PATH.parent, exist_ok=True)
+        with open(_AUDIT_PATH, 'a', encoding='utf-8') as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    verdict = 'ALLOW' if allowed else 'DENY '
+    note = f' ({reason})' if reason else ''
+    print(f'[sdk-audit] {tag} {verdict} {tool_name}{note}', file=sys.stderr)
+
+
+def _number(raw, fallback):
+    """float(raw), or float(fallback) when raw is not a number (fallback is only parsed then)."""
     try:
-        _AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_AUDIT_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "tag": tag, "tool": tool_name,
-                                "allowed": allowed, "reason": reason}, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-    print(f"[sdk-audit] {tag} {'ALLOW' if allowed else 'DENY '} {tool_name}"
-          + (f" ({reason})" if reason else ""), file=sys.stderr)
-
-
-def tran_watchdog(bien: str, mac_dinh: str):
-    """Đọc một trần watchdog từ biến môi trường. Trả None = KHÔNG GIỚI HẠN.
-
-    Vì sao có "không giới hạn", và vì sao nó là MẶC ĐỊNH của trần im-giữa-chừng: watchdog đo
-    "bao lâu rồi chưa nhận được message từ SDK" rồi coi đó là treo. Phép đo ấy sai ở một ca
-    rất thường gặp - SDK chỉ phát message khi model KẾT THÚC một khối, nên suốt lúc model suy
-    nghĩ ở mức nỗ lực cao, hoặc lúc nó soạn nội dung một file dài để đưa vào tool Write, kênh
-    im hoàn toàn dù mọi thứ đang chạy đúng. Đã gặp đúng ca đó: bảo Naota
-    "thiết kế cho anh file .md", Naota nói "viết file luôn" rồi bị chém ở giây thứ 180 giữa
-    lúc đang soạn file.
-
-    Cắt một lượt đang chạy tốt tệ hơn hẳn để nó chạy lâu: người dùng luôn bấm Dừng được, và
-    việc nền thì đã có trần wall-clock riêng (`max_wall_s`) nên không treo vô hạn.
-
-    0 hoặc số âm = không giới hạn. Chuỗi rác cũng về mặc định chứ không làm nổ lượt chat.
-    """
-    raw = os.getenv(bien, mac_dinh)
-    try:
-        v = float(raw)
+        return float(raw)
     except (TypeError, ValueError):
-        v = float(mac_dinh)
-    return v if v > 0 else None
+        return float(fallback)
 
 
-_INIT_MAC_DINH = "300"    # giây - trần chờ `claude` khởi động xong (SDK mặc định chỉ 60)
+def tran_watchdog(name: str, default: str):
+    """One watchdog cap read from the environment, in seconds. None means no cap at all.
+
+    Why "no cap" exists, and why it is the default for the silence caps: the watchdog treats
+    "no SDK message for a while" as a hang, but the SDK only emits a message when the model
+    finishes a block. While the model thinks at high effort, or writes a long file body for the
+    Write tool, the channel is completely quiet and nothing is wrong. That really happened: a
+    request to "design a .md file" was killed at second 180 while the file was being written.
+
+    Killing a healthy turn is worse than letting it run long: the owner can always press Stop,
+    and background work has its own wall-clock cap (`max_wall_s`), so nothing hangs forever.
+
+    Zero or a negative number disables the cap; an unreadable value falls back to the default
+    instead of crashing the chat turn."""
+    seconds = _number(os.getenv(name, default), default)
+    return seconds if seconds > 0 else None
+
+
+_DEFAULT_STARTUP_LIMIT = (
+    '300'  # seconds for `claude` to finish starting (the SDK's own default is 60)
+)
 
 
 def ap_tran_khoi_dong():
-    """Nới trần chờ control request `initialize` của SDK. Trả số giây đang áp dụng (None = giữ
-    nguyên biến người dùng tự đặt).
+    """Raise the SDK's wait for the `initialize` control request. Returns the seconds now in
+    force, or None when the owner set the SDK variable themselves and it is left alone.
 
-    Vì sao cần: lúc initialize, `claude` phải đấu XONG mọi MCP server rồi mới nhận việc, mà SDK
-    chờ đúng 60 giây rồi ném `Control request timeout: initialize`. Máy đấu nhiều nguồn (hub
-    Naota + connector tài khoản Claude) vượt 60s là chuyện thường, và người dùng nhận về một
-    dòng tiếng Anh trần trụi sau khi ngồi chờ - đúng ca đã gặp.
+    During initialize `claude` connects every MCP server before it accepts work, and the SDK
+    gives up after 60 seconds with `Control request timeout: initialize`. With the Naota hub
+    plus the connectors of the Claude account, 60 seconds is easily exceeded, and the owner
+    used to get a bare English line after a long wait.
 
-    SDK chỉ đọc trần này qua env `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` (mili giây, sàn cứng 60s)
-    chứ KHÔNG có tham số nào trong options, nên phải đặt env của chính tiến trình server. Ai đã
-    tự đặt biến của SDK thì tôn trọng, không đè.
-    """
-    raw = os.getenv("NAOTA_CLAUDE_INIT_TIMEOUT")
-    if raw is None and os.getenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"):
+    The SDK reads this limit only from `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` (milliseconds, hard
+    floor of 60 s); there is no option for it, so it has to go into this process's environment."""
+    wanted = os.getenv('NAOTA_CLAUDE_INIT_TIMEOUT')
+    if wanted is None and os.getenv('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT'):
         return None
-    try:
-        giay = float(raw if raw is not None else _INIT_MAC_DINH)
-    except (TypeError, ValueError):
-        giay = float(_INIT_MAC_DINH)
-    giay = max(giay, 60.0)   # SDK có sàn 60s; đặt thấp hơn chỉ là tự lừa mình
-    os.environ["CLAUDE_CODE_STREAM_CLOSE_TIMEOUT"] = str(int(giay * 1000))
-    return giay
+    seconds = _number(_DEFAULT_STARTUP_LIMIT if wanted is None else wanted, _DEFAULT_STARTUP_LIMIT)
+    # Below the SDK's 60 s floor a setting would only pretend to work.
+    seconds = max(seconds, 60.0)
+    os.environ['CLAUDE_CODE_STREAM_CLOSE_TIMEOUT'] = str(int(seconds * 1000))
+    return seconds
 
 
-_HUB_SLOW_S = 30.0   # giây - cổng công cụ của Naota trả lời lâu hơn mức này thì coi là chậm
+_SLOW_HUB_SECONDS = 30.0  # the Naota tool hub taking longer than this to answer counts as slow
 
 
-def _init_limit_label(tran_init):
-    """Số giây của trần khởi động để in ra câu lỗi.
+def _startup_limit_text(limit):
+    """The startup cap as text for the error line.
 
-    `tran_init` là None từ lượt thứ hai: `ap_tran_khoi_dong` đã tự ghi biến của SDK ở lượt đầu,
-    nên lượt sau thấy biến đó và coi như người dùng tự đặt. Câu lỗi vì thế in chung chung
-    "trần cho phép", dù trần thật vẫn nằm đó. Số thật nằm trong chính
-    biến này (mili giây) nên đọc ngược từ đây."""
-    if tran_init:
-        return f"{int(tran_init)}s"
-    try:
-        giay = float(os.getenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "")) / 1000.0
-        if giay > 0:
-            return f"{int(giay)}s"
-    except (TypeError, ValueError):
-        pass
-    return localefmt.chu("trần cho phép", "the allowed limit")
+    From the second turn on `limit` is None: the first turn already wrote the SDK variable, so
+    later turns see it and treat it as set by the owner. The real number still sits in that
+    variable (milliseconds), so it is read back from there instead of printing a vague phrase."""
+    if limit:
+        return f'{int(limit)}s'
+    seconds = _number(os.getenv('CLAUDE_CODE_STREAM_CLOSE_TIMEOUT', ''), 0) / 1000.0
+    if seconds > 0:
+        return f'{int(seconds)}s'
+    return localefmt.chu('trần cho phép', 'the allowed limit')
 
 
-def _giay(x):
-    return "<1s" if x < 1 else f"{x:.0f}s"
+def _secs(value):
+    return '<1s' if value < 1 else f'{value:.0f}s'
 
 
-def _init_timeout_text(n, cd):
-    """Câu báo lỗi hết giờ khởi động DỰA TRÊN BẰNG CHỨNG. Trả None khi không có bằng chứng.
+def _lower_first(text):
+    return text[0].lower() + text[1:]
 
-    `cd` = {"hub_attached", "hub": hub_trace.since(...), "stderr": [dòng cuối của claude]}.
-    Ba hướng khác nhau hẳn, và bản cũ gộp hết thành "chắc do nguồn MCP":
-      - claude chưa hề gọi hub: nó kẹt TRƯỚC đó (đăng nhập, mạng, tự cập nhật), tắt nguồn MCP
-        chẳng giúp gì;
-      - hub trả chậm hoặc chưa trả: bước dò nguồn MCP là nghi can thật;
-      - hub trả nhanh mà vẫn hết giờ: hub vô can.
-    Kết luận đặt ĐẦU câu vì ô "Lượt gần nhất LỖI" của bot chỉ hiện 160 ký tự đầu."""
-    if not cd:
+
+_SIGN_IN_HINT = (
+    'Kiểm tra đăng nhập Claude ở trang Models rồi gửi lại tin nhắn.',
+    'Check the Claude sign-in on the Models page, then send the message again.',
+)
+_SOURCE_HINT = (
+    'Nghi nhất là một NGUỒN DỮ LIỆU (MCP) chết hoặc chậm: mở trang Kết nối, bấm Kiểm tra, '
+    'tắt nguồn đang đỏ rồi gửi lại tin nhắn. (NAOTA_CLAUDE_INIT_TIMEOUT=<giây> để nới thêm trần này)',
+    'A dead or slow DATA SOURCE (MCP) is the prime suspect: open the Connections page, click '
+    'Check, turn off the red source and send the message again. '
+    '(NAOTA_CLAUDE_INIT_TIMEOUT=<seconds> raises this limit)',
+)
+
+
+def _startup_culprit(diagnosis):
+    """(vi, en): what held `claude` up, judged from the evidence instead of always blaming MCP.
+
+    Three very different stories: claude never reached the hub (stuck earlier: sign-in,
+    network, self-update, so turning off sources is useless); the hub answered slowly or not
+    yet (the source probe is the real suspect); the hub answered fast (the hub is innocent)."""
+    hub = diagnosis.get('hub') or {}
+    login_vi, login_en = _SIGN_IN_HINT
+    source_vi, source_en = _SOURCE_HINT
+    slowest = max([x for x in (hub.get('init_s'), hub.get('list_s')) if x is not None] or [0.0])
+    if not diagnosis.get('hub_attached', True):
+        return (
+            'lượt này không đấu cổng công cụ của Naota nên hub không phải thủ phạm. Nếu máy có đấu '
+            'connector của chính Claude Code (claude.ai, cài đặt người dùng) thì kiểm tra chúng; '
+            'không thì ' + _lower_first(login_vi),
+            'this run did not attach the Naota tool hub, so the hub is not the culprit. If the '
+            "machine attaches Claude Code's own connectors (claude.ai, user settings) check "
+            'those; otherwise ' + _lower_first(login_en),
+        )
+    if not hub.get('called'):
+        return (
+            'nó chưa hề gọi tới cổng công cụ của Naota, nên KHÔNG phải do nguồn MCP. Nó kẹt từ trước '
+            'đó, thường vì đăng nhập Claude hết hạn, máy không ra được mạng hoặc đang tự cập nhật. '
+            + login_vi,
+            'it never reached the Naota tool hub, so it is NOT a data source (MCP). It got stuck '
+            'before that, usually an expired Claude sign-in, no network or a self-update. '
+            + login_en,
+        )
+    if hub.get('pending') and hub.get('pending_s', 0.0) >= _SLOW_HUB_SECONDS:
+        waited = _secs(hub['pending_s'])
+        return (
+            f'cổng công cụ của Naota nhận yêu cầu {waited} trước mà chưa trả lời. ' + source_vi,
+            f'the Naota tool hub got a request {waited} ago and has not answered. ' + source_en,
+        )
+    if slowest >= _SLOW_HUB_SECONDS:
+        return (
+            f'cổng công cụ của Naota trả quá chậm (mất {_secs(slowest)} mới trả lời). ' + source_vi,
+            f'the Naota tool hub answered far too slowly ({_secs(slowest)} to reply). ' + source_en,
+        )
+    listing = hub.get('list_s')
+    if listing is not None:
+        return (
+            f'cổng công cụ của Naota trả lời bình thường (liệt kê công cụ mất {_secs(listing)}), nên '
+            'không phải do nguồn MCP. Claude Code kẹt ở bước khác, thường là đăng nhập hết hạn hoặc '
+            'mạng. ' + login_vi,
+            f'the Naota tool hub answered normally (listing tools took {_secs(listing)}), so it is not '
+            'a data source (MCP). Claude Code is stuck on something else, usually an expired sign-in '
+            'or the network. ' + login_en,
+        )
+    return (
+        'cổng công cụ của Naota đã nhận kết nối nhưng Claude Code chưa hỏi tới danh sách công cụ, '
+        'nên chưa tới bước dò nguồn MCP. Nó kẹt ở bước khác, thường là đăng nhập hết hạn hoặc '
+        'mạng. ' + login_vi,
+        'the Naota tool hub accepted the connection but Claude Code never asked for the tool '
+        'list, so the data sources (MCP) were not even reached. It is stuck on something else, '
+        'usually an expired sign-in or the network. ' + login_en,
+    )
+
+
+def _startup_timeout_message(limit_text, diagnosis):
+    """The startup-timeout line built from evidence, or None when there is none.
+
+    `diagnosis` = {"hub_attached", "hub": hub_trace.since(...), "stderr": [last lines]}. The
+    verdict comes first because the bot's "last turn FAILED" box shows only 160 characters."""
+    if not diagnosis:
         return None
-    hub = cd.get("hub") or {}
-    login_vi = "Kiểm tra đăng nhập Claude ở trang Models rồi gửi lại tin nhắn."
-    login_en = "Check the Claude sign-in on the Models page, then send the message again."
-    mcp_vi = ("Nghi nhất là một NGUỒN DỮ LIỆU (MCP) chết hoặc chậm: mở trang Kết nối, bấm Kiểm tra, "
-              "tắt nguồn đang đỏ rồi gửi lại tin nhắn. (NAOTA_CLAUDE_INIT_TIMEOUT=<giây> để nới thêm trần này)")
-    mcp_en = ("A dead or slow DATA SOURCE (MCP) is the prime suspect: open the Connections page, click "
-              "Check, turn off the red source and send the message again. "
-              "(NAOTA_CLAUDE_INIT_TIMEOUT=<seconds> raises this limit)")
-    cham = max([x for x in (hub.get("init_s"), hub.get("list_s")) if x is not None] or [0.0])
-    list_s = hub.get("list_s")
-    if not cd.get("hub_attached", True):
-        vi = ("lượt này không đấu cổng công cụ của Naota nên hub không phải thủ phạm. Nếu máy có đấu "
-              "connector của chính Claude Code (claude.ai, cài đặt người dùng) thì kiểm tra chúng; "
-              "không thì " + login_vi[0].lower() + login_vi[1:])
-        en = ("this run did not attach the Naota tool hub, so the hub is not the culprit. If the machine "
-              "attaches Claude Code's own connectors (claude.ai, user settings) check those; otherwise "
-              + login_en[0].lower() + login_en[1:])
-    elif not hub.get("called"):
-        vi = ("nó chưa hề gọi tới cổng công cụ của Naota, nên KHÔNG phải do nguồn MCP. Nó kẹt từ trước "
-              "đó, thường vì đăng nhập Claude hết hạn, máy không ra được mạng hoặc đang tự cập nhật. "
-              + login_vi)
-        en = ("it never reached the Naota tool hub, so it is NOT a data source (MCP). It got stuck "
-              "before that, usually an expired Claude sign-in, no network or a self-update. " + login_en)
-    elif hub.get("pending") and hub.get("pending_s", 0.0) >= _HUB_SLOW_S:
-        vi = (f"cổng công cụ của Naota nhận yêu cầu {_giay(hub['pending_s'])} trước mà chưa trả lời. "
-              + mcp_vi)
-        en = (f"the Naota tool hub got a request {_giay(hub['pending_s'])} ago and has not answered. "
-              + mcp_en)
-    elif cham >= _HUB_SLOW_S:
-        vi = f"cổng công cụ của Naota trả quá chậm (mất {_giay(cham)} mới trả lời). " + mcp_vi
-        en = f"the Naota tool hub answered far too slowly ({_giay(cham)} to reply). " + mcp_en
-    elif list_s is not None:
-        vi = (f"cổng công cụ của Naota trả lời bình thường (liệt kê công cụ mất {_giay(list_s)}), nên "
-              "không phải do nguồn MCP. Claude Code kẹt ở bước khác, thường là đăng nhập hết hạn hoặc "
-              "mạng. " + login_vi)
-        en = (f"the Naota tool hub answered normally (listing tools took {_giay(list_s)}), so it is not "
-              "a data source (MCP). Claude Code is stuck on something else, usually an expired sign-in "
-              "or the network. " + login_en)
-    else:
-        vi = ("cổng công cụ của Naota đã nhận kết nối nhưng Claude Code chưa hỏi tới danh sách công cụ, "
-              "nên chưa tới bước dò nguồn MCP. Nó kẹt ở bước khác, thường là đăng nhập hết hạn hoặc "
-              "mạng. " + login_vi)
-        en = ("the Naota tool hub accepted the connection but Claude Code never asked for the tool "
-              "list, so the data sources (MCP) were not even reached. It is stuck on something else, "
-              "usually an expired sign-in or the network. " + login_en)
-    tail = [str(x).strip()[:120] for x in (cd.get("stderr") or []) if str(x).strip()][-2:]
-    if tail:
-        vi += ' Claude Code in ra: "' + " | ".join(tail) + '"'
-        en += ' Claude Code printed: "' + " | ".join(tail) + '"'
-    return localefmt.chu(
-        "Claude Code không khởi động xong trong " + n + ": " + vi,
-        "Claude Code did not finish starting within " + n + ": " + en)
+    culprit_vi, culprit_en = _startup_culprit(diagnosis)
+    said = [str(line).strip() for line in diagnosis.get('stderr') or []]
+    printed = ' | '.join([line[:120] for line in said if line][-2:])
+    vi = f'Claude Code không khởi động xong trong {limit_text}: {culprit_vi}'
+    en = f'Claude Code did not finish starting within {limit_text}: {culprit_en}'
+    if printed:
+        vi += f' Claude Code in ra: "{printed}"'
+        en += f' Claude Code printed: "{printed}"'
+    return localefmt.chu(vi, en)
 
 
-def loi_de_hieu(e, tran_init=None, chan_doan=None):
-    """Đổi exception của SDK thành câu người dùng ĐỌC RA ĐƯỢC VIỆC PHẢI LÀM.
+def loi_de_hieu(exc, init_limit=None, diagnosis=None):
+    """Turn an SDK exception into a line that tells the owner what to do.
 
-    Mẫu nào không khớp thì giữ nguyên chuỗi gốc: đoán bừa nguyên nhân còn tệ hơn tiếng Anh trần.
-    `chan_doan` (xem `_init_timeout_text`) có thì câu hết giờ khởi động nêu thủ phạm theo bằng
-    chứng; không có thì quay về gợi ý chung.
-    """
-    raw = str(e)
-    if "Control request timeout: initialize" in raw:
-        n = _init_limit_label(tran_init)
-        theo_bang_chung = _init_timeout_text(n, chan_doan)
-        if theo_bang_chung:
-            return theo_bang_chung
-        return localefmt.chu(
-            "Claude Code không khởi động xong trong " + n + " nên lượt này bị huỷ. Gần như "
-            "luôn là do NGUỒN DỮ LIỆU (MCP): lúc khởi động, Claude phải kết nối xong mọi "
-            "nguồn rồi mới nhận việc, nên một nguồn chết hoặc chậm là kéo cả lượt chờ theo "
-            "rồi hết giờ. Mở trang Kết nối, bấm Kiểm tra để tìm nguồn đang đỏ rồi tắt nó đi "
-            "và gửi lại tin nhắn. (NAOTA_CLAUDE_INIT_TIMEOUT=<giây> để nới thêm trần này)",
-            "Claude Code did not finish starting within " + n + ", so this turn was cancelled. It is "
-            "almost always a DATA SOURCE (MCP): at startup Claude must connect every source "
-            "before taking work, so one dead or slow source makes the whole turn wait "
-            "until it times out. Open the Connections page, click Check to find the red source, turn it off "
-            "and send the message again. (NAOTA_CLAUDE_INIT_TIMEOUT=<seconds> raises this limit)")
-    if "Control request timeout:" in raw:
-        return localefmt.chu(
-            f"Claude Code không phản hồi lệnh điều khiển ({raw}). Gửi lại tin nhắn; còn lặp "
-            "lại thì mở hội thoại mới.",
-            f"Claude Code did not answer a control request ({raw}). Send the message again; if it keeps "
-            "happening, start a new conversation.")
-    return f"SDK engine: {type(e).__name__}: {e}"
+    Anything unrecognised keeps its original text: a guessed cause is worse than plain English.
+    With a `diagnosis` (see `_startup_timeout_message`) the startup timeout names the culprit;
+    without one it falls back to the general advice."""
+    raw = str(exc)
+    if 'Control request timeout: initialize' in raw:
+        limit_text = _startup_limit_text(init_limit)
+        return _startup_timeout_message(limit_text, diagnosis) or _general_startup_advice(
+            limit_text
+        )
+    if 'Control request timeout:' in raw:
+        vi = (
+            f'Claude Code không phản hồi lệnh điều khiển ({raw}). Gửi lại tin nhắn; còn '
+            'lặp lại thì mở hội thoại mới.'
+        )
+        en = (
+            f'Claude Code did not answer a control request ({raw}). Send the message '
+            'again; if it keeps happening, start a new conversation.'
+        )
+        return localefmt.chu(vi, en)
+    return f'SDK engine: {type(exc).__name__}: {exc}'
 
 
-# Dấu hiệu "mạch cũ KHÔNG CÒN trên máy": `--resume <id>` mà Claude Code không tìm thấy transcript.
-# ĐO trực tiếp trên binary 2.1.263: nó in "No conversation found with session ID:
-# <id>" rồi trả result subtype=error_during_execution, is_error=True, `errors` mang đúng câu đó,
-# KHÔNG có `result`. Transcript nằm ở ~/.claude/projects/<cwd đã mã hoá>/, nên hai ca hay gặp:
-#   (1) ĐỔI THƯ MỤC LÀM VIỆC - Chat chạy cwd=brain thay vì gốc project, mọi phiên cũ
-#       rơi vào đây đúng một lần; đo thử: tạo phiên ở thư mục A, resume từ B là trượt, từ A thì được;
-#   (2) update/restart dọn mất thư mục đó.
-_MAU_MAT_MACH = ("no conversation found with session id",)
+def _general_startup_advice(limit_text):
+    """Startup timeout without evidence: point at the data sources, the usual cause."""
+    vi = (
+        f'Claude Code không khởi động xong trong {limit_text} nên lượt này bị huỷ. Gần '
+        'như luôn là do NGUỒN DỮ LIỆU (MCP): lúc khởi động, Claude phải kết nối xong '
+        'mọi nguồn rồi mới nhận việc, nên một nguồn chết hoặc chậm là kéo cả lượt chờ '
+        'theo rồi hết giờ. Mở trang Kết nối, bấm Kiểm tra để tìm nguồn đang đỏ rồi tắt '
+        'nó đi và gửi lại tin nhắn. (NAOTA_CLAUDE_INIT_TIMEOUT=<giây> để nới thêm trần này)'
+    )
+    en = (
+        f'Claude Code did not finish starting within {limit_text}, so this turn was cancelled. '
+        'It is almost always a DATA SOURCE (MCP): at startup Claude must connect every source '
+        'before taking work, so one dead or slow source makes the whole turn wait until it '
+        'times out. Open the Connections page, click Check to find the red source, turn it '
+        'off and send the message again. (NAOTA_CLAUDE_INIT_TIMEOUT=<seconds> raises this limit)'
+    )
+    return localefmt.chu(vi, en)
 
 
-def la_loi_mat_mach(msg) -> bool:
-    """ResultMessage này có phải "mạch cũ không còn" không. Chỉ nhận khi is_error + đúng câu."""
-    try:
-        if not getattr(msg, "is_error", False):
-            return False
-        van_ban = " ".join(str(x) for x in (getattr(msg, "errors", None) or []))
-        van_ban += " " + str(getattr(msg, "result", "") or "")
-        l = van_ban.lower()
-        return any(m in l for m in _MAU_MAT_MACH)
-    except Exception:
+# What `claude --resume <id>` says when the transcript is gone from this machine. Measured on
+# binary 2.1.263: it prints "No conversation found with session ID: <id>" and ends with
+# subtype=error_during_execution, is_error=True, the sentence in `errors` and no `result`.
+# Transcripts live under ~/.claude/projects/<encoded cwd>/, so the usual causes are a changed
+# working folder (chat moved from the project root to the brain, so each old session misses
+# exactly once: a session made in folder A resumes from A but not from B) or an update or
+# restart that cleared that folder.
+_LOST_SESSION_MARKERS = ('no conversation found with session id',)
+
+
+def is_lost_session(msg) -> bool:
+    """Is this ResultMessage the "old session no longer exists" failure? Needs is_error plus the sentence."""
+    with contextlib.suppress(Exception):
+        if getattr(msg, 'is_error', False):
+            pieces = [str(item) for item in getattr(msg, 'errors', None) or []]
+            pieces.append(str(getattr(msg, 'result', '') or ''))
+            said = ' '.join(pieces).lower()
+            return any(marker in said for marker in _LOST_SESSION_MARKERS)
+    return False
+
+
+def _looks_like_refresh_race(text: str, is_error: bool) -> bool:
+    """Did the turn end because two turns refreshed the token at once?
+
+    The main signal is the CLI's own is_error together with the race sentence. Without is_error,
+    only a result that is nothing but the raw error (anchored at the start) counts, so a good
+    answer that happens to say "already used", or an explanation of an OAuth error, is left alone."""
+    with contextlib.suppress(Exception):
+        import claude_token_gate as gate
+
+        if is_error and gate.la_loi_tranh_lam_moi(text):
+            return True
+        return bool(gate.la_loi_tho_tranh_lam_moi(text))
+    return False
+
+
+def _system_session(data):
+    """Session id from a SystemMessage, noting the real Fast mode state on the way (bolt tooltip)."""
+    state = data.get('fast_mode_state')
+    if state:
+        with contextlib.suppress(Exception):
+            import fast_mode
+
+            fast_mode.remember(
+                'anthropic-cli', str(state), str(data.get('fast_mode_disabled_reason') or '')
+            )
+    return data.get('session_id')
+
+
+def _assistant_events(blocks):
+    """Text blocks with words in them become `text`, tool use blocks become `tool_call`."""
+    from claude_agent_sdk import TextBlock, ToolUseBlock
+
+    found = []
+    for block in blocks:
+        if isinstance(block, ToolUseBlock):
+            call = {'type': 'tool_call', 'name': block.name or '', 'input': block.input or {}}
+            call['id'] = getattr(block, 'id', '') or ''
+            found.append(call)
+        elif isinstance(block, TextBlock) and (block.text or '').strip():
+            found.append({'type': 'text', 'content': block.text})
+    return found
+
+
+def _tool_result_events(content):
+    """One `tool_result` per result block of a user message, its text clipped to 500 characters."""
+    from claude_agent_sdk import ToolResultBlock
+
+    blocks = content if isinstance(content, list) else []
+    return [_tool_result(block) for block in blocks if isinstance(block, ToolResultBlock)]
+
+
+def _tool_result(block):
+    body = block.content
+    if isinstance(body, list):
+        body = ' '.join(piece.get('text', '') for piece in body if isinstance(piece, dict))
+    return {
+        'type': 'tool_result',
+        'content': str(body or '')[:500],
+        'tool_use_id': getattr(block, 'tool_use_id', '') or '',
+        'is_error': bool(getattr(block, 'is_error', False)),
+    }
+
+
+def _race_with_login_kept(auth_race):
+    """The race only counts as harmless while the credentials file still holds a token.
+
+    A machine that is really signed out must still light the red lamp, even if its output
+    happens to look like the race."""
+    if not auth_race:
         return False
+    with contextlib.suppress(Exception):
+        import claude_token_gate as gate
+
+        return gate.con_dang_nhap()
+    return False
 
 
-def _la_dua_token(text: str, is_error: bool) -> bool:
-    """Lượt kết thúc vì cuộc đua làm mới token. Tín hiệu chính là is_error có cấu trúc của
-    CLI kèm câu lỗi đua token; khi CLI không cắm is_error thì CHỈ nhận khi toàn bộ kết quả là thông báo lỗi thô (neo ở
-    đầu). Câu trả lời thành công có chữ "already used", hay câu đang giải thích/trích lỗi OAuth, không bị nhận."""
-    try:
-        import claude_token_gate
-        return bool((is_error and claude_token_gate.la_loi_tranh_lam_moi(text))
-                    or claude_token_gate.la_loi_tho_tranh_lam_moi(text))
-    except Exception:  # noqa: BLE001
-        return False
+def _update_brain_lamp(result_text, is_error, race_only):
+    """Brain health lamp on the dashboard and Telegram: red on a sign-in failure, off on a clean run.
+
+    A dead brain cannot report itself, so this is the place to catch it. A token refresh race
+    (two people on one Claude account, chatting just as the token expires) is not a lost sign-in:
+    the other turn used the refresh token first and the session is intact. A red lamp telling them
+    to reconnect on Models would send them the wrong way, and pressing Disconnect would even wipe
+    the credentials guard's backup, turning one failed turn into a real lost sign-in."""
+    with contextlib.suppress(Exception):
+        import connect_health
+
+        if race_only:
+            connect_health.engine_run_ok('claude')
+        elif not connect_health.flag_engine_auth_error('claude', result_text) and not is_error:
+            connect_health.engine_run_ok('claude')
+
+
+def _ending_error(msg, resume_failed):
+    """The extra error event for a failed ending, or None.
+
+    A lost session used to pass its dead id along in `final`; main.py saved it and the next turn
+    resumed the same dead id, so the conversation was stuck for good. Now the event carries a
+    machine flag and the session id is dropped so the caller primes a new thread from the saved
+    history (as the Codex path does). An error with no text explains itself instead of leaving
+    the dashboard with an empty "(no content returned)" line, often seen after an interrupt."""
+    if resume_failed:
+        return {
+            'type': 'error',
+            'resume_failed': True,
+            'content': localefmt.chu(
+                'Phiên Claude cũ không còn trên máy (mạch hội thoại phía '
+                'Claude Code đã mất). Naota mở mạch mới và mồi lại từ '
+                'lịch sử đã lưu.',
+                'The old Claude session is no longer on this machine (Claude Code lost '
+                'the conversation thread). Naota opens a new thread and primes it from '
+                'the saved history.',
+            ),
+        }
+    if msg.is_error and not (msg.result or '').strip():
+        return {
+            'type': 'error',
+            'content': localefmt.chu(
+                f'Claude kết thúc lỗi ({msg.subtype}) - không có nội dung trả về. '
+                'Gửi lại tin nhắn; nếu vẫn lặp lại, mở hội thoại mới '
+                '(phiên cũ có thể đã hỏng sau khi bị ngắt giữa chừng).',
+                f'Claude ended with an error ({msg.subtype}) - nothing was returned. '
+                'Send the message again; if it keeps happening, start a new conversation '
+                '(the old session may have broken after being interrupted).',
+            ),
+        }
+    return None
+
+
+def _race_notice():
+    """What the owner reads instead of the raw error when a turn lost the token refresh race."""
+    vi = (
+        'Lượt này rơi đúng lúc phiên đăng nhập Claude đang được làm mới nên bị chặn giữa '
+        'chừng. Phiên KHÔNG mất - gửi lại tin nhắn là chạy tiếp bình thường. Hay gặp khi '
+        'hai người cùng chat trên một tài khoản Claude.'
+    )
+    en = (
+        'This turn hit the moment the Claude sign-in was being refreshed, so it was cut off '
+        'midway. The session is NOT lost - send the message again and it continues '
+        'normally. This often happens when two people chat on one Claude account.'
+    )
+    return localefmt.chu(vi, en)
+
+
+def _input_tokens(usage):
+    keys = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+    return sum((usage.get(key) or 0) for key in keys)
+
+
+def _result_events(msg):
+    usage = msg.usage or {}
+    # Same narrow test as the auth_refresh_race flag: every result containing "already used" was
+    # once taken for the race and a successful answer got replaced by the error notice.
+    auth_race = _looks_like_refresh_race(msg.result or '', bool(msg.is_error))
+    race_only = _race_with_login_kept(auth_race)
+    _update_brain_lamp(msg.result or '', msg.is_error, race_only)
+    resume_failed = is_lost_session(msg)
+    extra = _ending_error(msg, resume_failed)
+    events = [] if extra is None else [extra]
+    session = None if resume_failed else msg.session_id
+    events.append(
+        {
+            'type': 'final',
+            'content': _race_notice() if race_only else (msg.result or ''),
+            # Machine-readable, so background fallbacks need not read the text: a person can
+            # just resend, but a background job cannot and has to move on to the next brain.
+            'dua_token': race_only,
+            'resume_failed': resume_failed,
+            # A failed ending that still has text also comes out as `final`. Whoever needs to know
+            # whether the turn really succeeded (the Resonance receipt) reads this flag.
+            'is_error': bool(msg.is_error),
+            'subtype': msg.subtype,
+            # Ended by the token refresh race (narrow test in claude_token_gate.la_loi_tranh_lam_moi):
+            # not an answer from the model, even when the CLI did not set is_error.
+            'auth_refresh_race': auth_race,
+            'session_id': session,
+            'cost_usd': msg.total_cost_usd,
+            'duration_ms': msg.duration_ms,
+            'tokens_in': _input_tokens(usage),
+            'tokens_out': usage.get('output_tokens') or 0,
+        }
+    )
+    return events, session
 
 
 def map_message(msg):
-    """Map 1 message SDK → (list event dict 'hợp đồng ClaudeCLI', session_id|None).
-    PURE - test offline được, không cần CLI/auth."""
-    from claude_agent_sdk import (AssistantMessage, UserMessage, SystemMessage, ResultMessage,
-                                  TextBlock, ToolUseBlock, ToolResultBlock)
-    events = []
-    if isinstance(msg, SystemMessage):
-        data = msg.data or {}
-        # Claude Code reports the real Fast mode state (off, cooldown, on): keep it for the bolt tooltip.
-        if data.get("fast_mode_state"):
-            try:
-                import fast_mode
-                fast_mode.remember("anthropic-cli", str(data.get("fast_mode_state")),
-                                   str(data.get("fast_mode_disabled_reason") or ""))
-            except Exception:  # noqa: BLE001
-                pass
-        return events, data.get("session_id")
-    if isinstance(msg, AssistantMessage):
-        for b in msg.content:
-            if isinstance(b, TextBlock):
-                if (b.text or "").strip():
-                    events.append({"type": "text", "content": b.text})
-            elif isinstance(b, ToolUseBlock):
-                events.append({"type": "tool_call", "name": b.name or "", "input": b.input or {},
-                               "id": getattr(b, "id", "") or ""})
-        return events, None
-    if isinstance(msg, UserMessage):
-        content = msg.content
-        if isinstance(content, list):
-            for b in content:
-                if isinstance(b, ToolResultBlock):
-                    c = b.content
-                    if isinstance(c, list):
-                        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
-                    events.append({"type": "tool_result", "content": str(c or "")[:500],
-                                   "tool_use_id": getattr(b, "tool_use_id", "") or "",
-                                   "is_error": bool(getattr(b, "is_error", False))})
-        return events, None
-    if isinstance(msg, ResultMessage):
-        u = msg.usage or {}
-        # Đèn báo não: kết quả cuối khớp mẫu lỗi đăng nhập → bật đèn đỏ trên dashboard
-        # + Telegram; chạy sạch thì tắt đèn. Não chết không tự báo được nên phải bắt ở đây.
-        # Cuộc ĐUA làm mới token (hai người dùng chung một tài khoản Claude, cùng chat đúng
-        # lúc token hết hạn) KHÔNG phải mất đăng nhập: refresh token bị lượt kia tiêu trước,
-        # còn phiên thì vẫn nguyên. Thắp đèn đỏ và bảo "vào Models kết nối lại" ở ca này là
-        # chỉ sai đường - mà bấm Ngắt còn xoá luôn bản sao lưu của vệ sĩ credentials, tức
-        # đẩy người ta từ một lượt hỏng sang mất đăng nhập thật.
-        dua_token = False
-        # Cùng nhận dạng hẹp với cờ auth_refresh_race: trước đây mọi kết quả có chữ
-        # "already used" đều bị coi là cuộc đua và câu trả lời thành công bị thay bằng câu báo lỗi.
-        auth_race = _la_dua_token(msg.result or "", bool(msg.is_error))
-        try:
-            import claude_token_gate
-            dua_token = auth_race and claude_token_gate.con_dang_nhap()
-        except Exception:
-            dua_token = False
-        try:
-            import connect_health
-            if dua_token:
-                connect_health.engine_run_ok("claude")
-            elif not connect_health.flag_engine_auth_error("claude", msg.result or ""):
-                if not msg.is_error:
-                    connect_health.engine_run_ok("claude")
-        except Exception:
-            pass
-        # Kết thúc LỖI mà không có chữ nào trả về → nói rõ lý do thay vì để dashboard
-        # hiện "(không có nội dung trả về)" trơ trọi (hay gặp sau khi phiên trước bị ngắt).
-        # Mạch cũ không còn: bản trước để nguyên, sự kiện `final` vẫn mang session_id CHẾT,
-        # main.py lưu lại id đó và lượt sau lại resume đúng cái id chết - hội thoại kẹt vĩnh
-        # viễn với câu "Claude kết thúc lỗi (error_during_execution)". Nay cắm cờ máy đọc được
-        # và trả session_id None để người gọi mồi lại từ kho phiên (cùng cách nhánh Codex).
-        resume_failed = la_loi_mat_mach(msg)
-        if resume_failed:
-            events.append({"type": "error", "resume_failed": True,
-                           "content": localefmt.chu(
-                               "Phiên Claude cũ không còn trên máy (mạch hội thoại phía "
-                               "Claude Code đã mất). Naota mở mạch mới và mồi lại từ "
-                               "lịch sử đã lưu.",
-                               "The old Claude session is no longer on this machine (Claude Code lost "
-                               "the conversation thread). Naota opens a new thread and primes it from "
-                               "the saved history.")})
-        elif msg.is_error and not (msg.result or "").strip():
-            events.append({"type": "error",
-                           "content": localefmt.chu(
-                               f"Claude kết thúc lỗi ({msg.subtype}) - không có nội dung trả về. "
-                               "Gửi lại tin nhắn; nếu vẫn lặp lại, mở hội thoại mới "
-                               "(phiên cũ có thể đã hỏng sau khi bị ngắt giữa chừng).",
-                               f"Claude ended with an error ({msg.subtype}) - nothing was returned. "
-                               "Send the message again; if it keeps happening, start a new conversation "
-                               "(the old session may have broken after being interrupted).")})
-        ket = msg.result or ""
-        if dua_token:
-            ket = localefmt.chu(
-                "Lượt này rơi đúng lúc phiên đăng nhập Claude đang được làm mới nên bị chặn "
-                "giữa chừng. Phiên KHÔNG mất - gửi lại tin nhắn là chạy tiếp bình thường. "
-                "Hay gặp khi hai người cùng chat trên một tài khoản Claude.",
-                "This turn hit the moment the Claude sign-in was being refreshed, so it was cut off "
-                "midway. The session is NOT lost - send the message again and it continues normally. "
-                "This often happens when two people chat on one Claude account.")
-        events.append({
-            "type": "final",
-            "content": ket,
-            # Cờ MÁY ĐỌC ĐƯỢC, để chuỗi dự phòng của việc nền không phải đoán qua chữ. Với
-            # người ngồi chat thì câu trên đã đủ (gửi lại là xong), nhưng việc nền KHÔNG gửi
-            # lại được - nó phải biết mà nhảy sang bộ não kế tiếp.
-            "dua_token": dua_token,
-            "resume_failed": resume_failed,
-            # Claude kết thúc LỖI nhưng vẫn có chữ (hết lượt, lỗi giữa chừng) vẫn ra `final`, nên phải mang cờ theo:
-            # nơi nào cần biết lượt có thành công thật không (receipt của Resonance) đọc cờ này, không đoán qua chữ.
-            # Thêm khoá, không đổi hành vi của nơi gọi cũ.
-            "is_error": bool(msg.is_error),
-            "subtype": msg.subtype,
-            # Lượt kết thúc vì cuộc đua làm mới token (nhận dạng hẹp, xem claude_token_gate.la_loi_tranh_lam_moi):
-            # không phải câu trả lời của model, kể cả khi CLI không cắm is_error.
-            "auth_refresh_race": auth_race,
-            "session_id": None if resume_failed else msg.session_id,
-            "cost_usd": msg.total_cost_usd,
-            "duration_ms": msg.duration_ms,
-            "tokens_in": ((u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0)
-                          + (u.get("cache_creation_input_tokens") or 0)),
-            "tokens_out": u.get("output_tokens") or 0,
-        })
-        return events, (None if resume_failed else msg.session_id)
-    return events, None
+    """Translate one SDK message into (events in the engine contract, session id or None).
+
+    No CLI or sign-in needed, so it can be tested offline."""
+    from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, UserMessage
+
+    routes = (
+        (SystemMessage, lambda m: ([], _system_session(m.data or {}))),
+        (AssistantMessage, lambda m: (_assistant_events(m.content), None)),
+        (UserMessage, lambda m: (_tool_result_events(m.content), None)),
+        (ResultMessage, _result_events),
+    )
+    for kind, translate in routes:
+        if isinstance(msg, kind):
+            return translate(msg)
+    return [], None
+
+
+_TASK_DONE_STATES = ('completed', 'failed', 'stopped', 'killed')
 
 
 class _CompletionWatch:
-    """Recover only an explicit root end_turn with no outstanding execution work."""
+    """Notices a finished answer when the CLI never sends its closing ResultMessage.
+
+    Only one shape counts: the main thread ended a message with end_turn while no tool, hook or
+    background task is still open. That starts a short grace timer (`deadline`); any other
+    activity cancels it."""
 
     def __init__(self, grace):
-        self.grace = grace
+        self._grace = grace
         self.deadline = None
-        self.text = ""
-        self.hooks = set()
+        self.text = ''
+        self.open_hooks = set()
         self.tasks = set()
         self.untracked_work = False
-        self.stream_id = None
-        self.stream_text = ""
-        self.stream_stop = None
-        self.stream_done = False
+        # The streamed message currently being assembled (partial messages).
+        self._live_id = None
+        self._live_text = ''
+        self._live_stop = None
+        self._live_closed = False
 
-    def _arm(self, text, tools_running, now):
-        if (self.grace is not None and text.strip() and not tools_running
-                and not self.hooks and not self.tasks and not self.untracked_work):
-            self.text = text
-            self.deadline = now + self.grace
+    def _stop_timer(self):
+        self.deadline = None
+
+    def _start_timer(self, answer, tools_running, now):
+        if (
+            self._grace is not None
+            and answer.strip()
+            and not tools_running
+            and not self.open_hooks
+            and not self.tasks
+            and not self.untracked_work
+        ):
+            self.text = answer
+            self.deadline = now + self._grace
+
+    def _on_system(self, subtype, data):
+        if subtype.startswith('hook_'):
+            self._stop_timer()
+            hook_id = data.get('hook_id')
+            if not hook_id:
+                self.untracked_work = True  # an unnamed hook cannot be paired with its end
+            elif subtype == 'hook_started':
+                self.open_hooks.add(hook_id)
+            elif subtype == 'hook_response':
+                self.open_hooks.discard(hook_id)
+        elif subtype.startswith('task_'):
+            self._stop_timer()
+            task_id = data.get('task_id')
+            state = data.get('status') or (data.get('patch') or {}).get('status')
+            if not task_id:
+                self.untracked_work = True
+            elif state in _TASK_DONE_STATES:
+                self.tasks.discard(task_id)
+            else:
+                self.tasks.add(task_id)
+        elif subtype == 'status' and data.get('status'):
+            self._stop_timer()  # e.g. the history is being compacted
+
+    def _on_stream(self, streamed, tools_running, now):
+        event = streamed.event or {}
+        kind = event.get('type')
+        if kind == 'ping':
+            return
+        self._stop_timer()
+        if streamed.parent_tool_use_id:
+            return  # a sub-agent's stream says nothing about the main answer
+        if kind == 'message_start':
+            self._live_id = (event.get('message') or {}).get('id')
+            self._live_text, self._live_stop, self._live_closed = '', None, False
+        elif kind == 'content_block_start':
+            block = event.get('content_block') or {}
+            if block.get('type') == 'text':
+                self._live_text += block.get('text') or ''
+        elif kind == 'content_block_delta':
+            delta = event.get('delta') or {}
+            if delta.get('type') == 'text_delta':
+                self._live_text += delta.get('text') or ''
+        elif kind == 'message_delta':
+            self._live_stop = (event.get('delta') or {}).get('stop_reason')
+        elif kind == 'message_stop':
+            self._live_closed = True
+            if self._live_stop == 'end_turn':
+                self._start_timer(self._live_text, tools_running, now)
+
+    def _on_message(self, message, is_assistant, text_type, tools_running, now):
+        # The full AssistantMessage can arrive after the stream already closed that very message;
+        # that repeat must not cancel the timer message_stop started.
+        repeat = (
+            is_assistant
+            and self._live_closed
+            and self._live_id
+            and message.message_id == self._live_id
+        )
+        if not repeat or message.parent_tool_use_id:
+            self._stop_timer()
+        if message.parent_tool_use_id or not is_assistant:
+            return  # sub-agent traffic and tool results never end the main answer
+        if message.error:
+            self._stop_timer()
+        elif message.stop_reason == 'end_turn':
+            pieces = [block.text or '' for block in message.content if isinstance(block, text_type)]
+            self._start_timer(''.join(pieces), tools_running, now)
 
     def observe(self, msg, tools_running, now):
-        from claude_agent_sdk import AssistantMessage, UserMessage, SystemMessage, StreamEvent, TextBlock
+        from claude_agent_sdk import (
+            AssistantMessage,
+            StreamEvent,
+            SystemMessage,
+            TextBlock,
+            UserMessage,
+        )
+
         if isinstance(msg, SystemMessage):
-            data = msg.data or {}
-            sub = msg.subtype
-            if sub.startswith("hook_"):
-                self.deadline = None
-                key = data.get("hook_id")
-                if not key:
-                    self.untracked_work = True  # cannot safely pair unknown hook events
-                elif sub == "hook_started":
-                    self.hooks.add(key)
-                elif sub == "hook_response":
-                    self.hooks.discard(key)
-            elif sub.startswith("task_"):
-                self.deadline = None
-                key = data.get("task_id")
-                status = data.get("status") or (data.get("patch") or {}).get("status")
-                if not key:
-                    self.untracked_work = True
-                elif status in ("completed", "failed", "stopped", "killed"):
-                    self.tasks.discard(key)
-                else:
-                    self.tasks.add(key)
-            elif sub == "status" and data.get("status"):
-                self.deadline = None  # e.g. context compaction
-            return
-        if isinstance(msg, StreamEvent):
-            ev = msg.event or {}
-            kind = ev.get("type")
-            if kind == "ping":
-                return
-            self.deadline = None
-            if msg.parent_tool_use_id:
-                return
-            if kind == "message_start":
-                self.stream_id = (ev.get("message") or {}).get("id")
-                self.stream_text, self.stream_stop, self.stream_done = "", None, False
-            elif kind == "content_block_start":
-                block = ev.get("content_block") or {}
-                if block.get("type") == "text":
-                    self.stream_text += block.get("text") or ""
-            elif kind == "content_block_delta":
-                delta = ev.get("delta") or {}
-                if delta.get("type") == "text_delta":
-                    self.stream_text += delta.get("text") or ""
-            elif kind == "message_delta":
-                self.stream_stop = (ev.get("delta") or {}).get("stop_reason")
-            elif kind == "message_stop":
-                self.stream_done = True
-                if self.stream_stop == "end_turn":
-                    self._arm(self.stream_text, tools_running, now)
-            return
-        if isinstance(msg, (AssistantMessage, UserMessage)):
-            # The complete AssistantMessage can follow its partial message_stop.
-            same_completed_message = (isinstance(msg, AssistantMessage) and self.stream_done
-                                      and self.stream_id and msg.message_id == self.stream_id)
-            if not same_completed_message:
-                self.deadline = None
-            if msg.parent_tool_use_id:
-                self.deadline = None
-                return
-            if isinstance(msg, AssistantMessage):
-                if msg.error:
-                    self.deadline = None
-                elif msg.stop_reason == "end_turn":
-                    text = "".join(b.text or "" for b in msg.content if isinstance(b, TextBlock))
-                    self._arm(text, tools_running, now)
+            self._on_system(msg.subtype, msg.data or {})
+        elif isinstance(msg, StreamEvent):
+            self._on_stream(msg, tools_running, now)
+        elif isinstance(msg, (AssistantMessage, UserMessage)):
+            self._on_message(msg, isinstance(msg, AssistantMessage), TextBlock, tools_running, now)
+
+
+def _allowlist_admits(tool_name, patterns):
+    """fnmatch patterns ('mcp__naota__pos_*') plus the prefix form of claude's --allowedTools.
+
+    A bare 'mcp__<server>' (no wildcard) admits every tool of that server. Without that branch
+    the 'mcp__naota' pattern from mcp_hub.allow_patterns() matched nothing, and background lanes
+    (kanban, loops) lost every MCP tool while the connectors were perfectly alive."""
+    return any(_pattern_admits(tool_name, pattern) for pattern in patterns)
+
+
+def _pattern_admits(tool_name, pattern):
+    if tool_name == pattern or fnmatch.fnmatch(tool_name, pattern):
+        return True
+    whole_server = pattern.startswith('mcp__') and '*' not in pattern
+    return whole_server and tool_name.startswith(f'{pattern}__')
+
+
+def _as_sdk_tool(make_tool, spec, routes, mode, hooked):
+    """Wrap one plugin tool as an SDK tool whose handler calls the Python route directly."""
+    import plugins_host
+
+    name = spec['fn']
+    call = routes[name]['call']
+    if hooked:
+        call = plugins_host.wrap_with_hooks(name, call, mode, None)
+
+    async def handler(args):
+        result = await call(args or {})
+        return {'content': [{'type': 'text', 'text': str(result)}]}
+
+    schema = spec.get('schema') or {'type': 'object', 'properties': {}}
+    return make_tool(name, spec.get('description') or name, schema)(handler)
+
+
+def _turn_header():
+    """(header name, key) that marks the hub calls of the running turn, or None outside a turn.
+
+    No key means "nobody is talking", which must never break the turn, so errors only log."""
+    try:
+        import turn_context
+
+        key = turn_context.issue_key()
+    except Exception as exc:  # noqa: BLE001
+        print(f'[sdk engine] khoá lượt lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return None
+    return (turn_context.HEADER, key) if key else None
+
+
+_LIMIT_WORDS = re.compile(r'usage limit|limit reached|hết lượt|rate limit', re.I)
+
+
+async def _first_result(client, result_type):
+    """Connect, send the one-word ping and wait for its closing result (None if none comes)."""
+    await client.connect()
+    await client.query('Reply with the single word: warm')
+    async for reply in client.receive_response():
+        if isinstance(reply, result_type):
+            return reply
+
+
+def _ping_report(result):
+    """What warm_ping returns for the ResultMessage it got (or None)."""
+    if result is None:
+        return {'ok': False, 'reason': 'no result'}
+    said = str(getattr(result, 'result', '') or '')
+    if getattr(result, 'is_error', False):
+        hit_limit = bool(_LIMIT_WORDS.search(said))
+        return {'ok': False, 'reason': said[:200] or 'API error', 'limit': hit_limit}
+    usage = getattr(result, 'usage', None) or {}
+    return {
+        'ok': True,
+        'cache_read': int(usage.get('cache_read_input_tokens') or 0),
+        'cache_write': int(usage.get('cache_creation_input_tokens') or 0),
+        'output': int(usage.get('output_tokens') or 0),
+    }
+
+
+class _TurnLimits:
+    """The watchdog caps of one turn, read when it starts. None means no cap."""
+
+    def __init__(self):
+        # Silence in the middle of an answer. Off by default (see tran_watchdog): silence is not
+        # a hang, and cutting a healthy turn loses both the work and the tokens.
+        self.idle = tran_watchdog('NAOTA_CLAUDE_IDLE_TIMEOUT', '0')
+        # A tool that started and has not returned yet. This measures something real: a child
+        # process is alive out there. One hour, so a command waiting on input or a locked file
+        # cannot hold the session forever.
+        self.tool = tran_watchdog('NAOTA_CLAUDE_TOOL_TIMEOUT', '3600')
+        # Waiting for the very first event. Long conversations make it slow (big context to
+        # reload, thinking before the first word, sometimes compaction), so also off by default.
+        self.first = tran_watchdog('NAOTA_CLAUDE_FIRST_TIMEOUT', '0')
+        # Main model said end_turn with no tool open, but the closing ResultMessage may never come.
+        # Only this state gets a short wait; plain text, tool_use or a sub-agent answer do not.
+        self.result = tran_watchdog('NAOTA_CLAUDE_RESULT_TIMEOUT', '30')
 
 
 class ClaudeSDK:
-    """Engine Claude qua Agent SDK - engine Claude duy nhất (tạo qua claude_cli.claude_engine)."""
+    """Claude through the Agent SDK, Naota's only Claude engine (built by claude_cli.claude_engine)."""
 
-    def __init__(self, system_prompt=None, cwd=None, tag="chat", allowed_tools=None, model=None):
+    def __init__(self, system_prompt=None, cwd=None, tag='chat', allowed_tools=None, model=None):
         self.system_prompt = system_prompt
         self.cwd = cwd or os.getcwd()
         self.session_id = None
@@ -522,677 +773,729 @@ class ClaudeSDK:
         self.mcp_strict = False
         self.disallowed_tools = None
         self.max_wall_s = None
-        # Độ sâu suy nghĩ (low|medium|high|xhigh|max) - `main._cli_do_sau` đặt. None = không
-        # truyền gì, để Claude Code dùng mặc định của chính nó.
+        # Thinking depth (low|medium|high|xhigh|max), set by `main._cli_do_sau`. None passes
+        # nothing and Claude Code keeps its own default.
         self.effort = None
-        self.naota_mode = None    # _apply_mcp đặt (suggest|auto|full) - enforce min_mode plugin in-process
-        self.naota_vault = None   # _apply_mcp đặt - brain đang làm việc, cho ctx của plugin
-        # id of the tool gate of a gated Team step (team_gate.py). Set = a PreToolUse hook refuses an outside
-        # action before it runs unless the owner approved that exact call; bypassPermissions does not skip hooks.
+        # Both set by _apply_mcp: the permission level (suggest|auto|full) that in-process plugins
+        # enforce, and the brain being worked on, handed to plugins as context.
+        self.naota_mode = None
+        self.naota_vault = None
+        # Tool gate id of a gated Team step (team_gate.py). When set, a PreToolUse hook refuses an
+        # outside action before it runs unless the owner approved that exact call; hooks still
+        # fire under bypassPermissions.
         self.team_gate = None
-        # True = gửi system_prompt TRẦN, bỏ preset claude_code. Đường tiết kiệm token dùng cái
-        # này: cả giá trị của nó nằm ở chỗ system prompt chỉ còn vài trăm token, mà preset
-        # claude_code thì tự nhét lại prompt đầy đủ của Claude Code và ăn sạch phần tiết kiệm.
+        # True sends the system prompt bare, without the claude_code preset. The token-saving path
+        # depends on it: its prompt is a few hundred tokens, and the preset would put Claude Code's
+        # full prompt back and eat the whole saving.
         self.system_prompt_raw = False
-        self._tmp_files = []      # file tạm (system prompt) dọn sau mỗi query
-        # Vài chục dòng cuối `claude` in ra stderr, để câu báo lỗi hết giờ khởi động trích được
-        # lý do nó kẹt. Xoá ở đầu mỗi query.
+        self._tmp_files = []  # temporary system prompt files, removed after each query
+        # The last lines `claude` printed on stderr, so a startup timeout can quote why it stuck.
+        # Cleared at the start of every query.
         self._stderr_tail = collections.deque(maxlen=40)
-        # `_options` đặt: lượt này có đấu cổng công cụ của Naota không (None = chưa biết).
+        # Whether this turn attached the Naota tool hub (None = not known yet); set by _options.
         self._hub_attached = None
 
     def _on_stderr(self, line):
-        """Nhận từng dòng stderr của tiến trình `claude`.
+        """Receive one stderr line of the `claude` process.
 
-        Không đặt callback thì SDK để `claude` thừa hưởng stderr của server, tức mọi dòng nó in
-        rơi thẳng vào log. Đặt callback thì SDK gom stderr vào ống, nên PHẢI in lại ở đây kẻo mất
-        dấu vết vốn có."""
-        text = (line or "").rstrip("\r\n")
-        if not text.strip():
-            return
-        self._stderr_tail.append(text[:300])
-        print(f"[claude stderr] {text}", file=sys.stderr)
+        Without a callback the SDK lets `claude` inherit the server's stderr, so every line lands
+        in the log. With one, the SDK pipes stderr to us, so it is printed again here to keep
+        that trail."""
+        shown = (line or '').rstrip('\r\n')
+        if shown.strip():
+            self._stderr_tail.append(shown[:300])
+            print(f'[claude stderr] {shown}', file=sys.stderr)
 
     def _startup_diagnosis(self, t_start):
-        """Bằng chứng cho lỗi hết giờ khởi động: `claude` có chạm tới hub không, và nó đã in gì.
-        Lỗi lấy bằng chứng không được che mất lỗi gốc nên trả None."""
-        try:
-            return {"hub_attached": self._hub_attached is not False,
-                    "hub": hub_trace.since(t_start),
-                    "stderr": list(self._stderr_tail)}
-        except Exception:
-            return None
+        """Evidence for a startup timeout: did `claude` reach the hub, and what did it print.
+
+        Gathering evidence must never hide the original error, so failures return None."""
+        with contextlib.suppress(Exception):
+            return {
+                'hub_attached': self._hub_attached is not False,
+                'hub': hub_trace.since(t_start),
+                'stderr': list(self._stderr_tail),
+            }
+        return None
 
     def is_available(self) -> bool:
         if not _SDK_OK:
             return False
-        trial_profile = getattr(self, "trial_profile", None)
-        if trial_profile is not None:
-            return os.path.isfile(trial_profile.pin["cli_path"])
-        from claude_cli import find_claude_cli
-        return find_claude_cli() is not None
+        profile = getattr(self, 'trial_profile', None)
+        if profile is not None:
+            return os.path.isfile(profile.pin['cli_path'])
+        import claude_cli
+
+        return claude_cli.find_claude_cli() is not None
 
     def reset_session(self):
         self.session_id = None
 
     async def _permission_gate(self, tool_name, input_data, context):
-        """can_use_tool: whitelist THẬT per-call khi chạy chế độ nền an toàn (allowed_tools).
-        Hỗ trợ pattern fnmatch (vd 'mcp__naota__pos_*') VÀ prefix kiểu --allowedTools của
-        Claude CLI: 'mcp__<server>' trần (không wildcard) = cho MỌI tool của server đó.
-        Thiếu nhánh prefix thì pattern 'mcp__naota' từ mcp_hub.allow_patterns() không khớp
-        tool nào → lane nền (kanban/loop) bị chặn sạch MCP dù connector sống."""
+        """can_use_tool for the safe background mode: a real per-call allowlist (see _allowlist_admits)."""
         from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
-        allowed = self.allowed_tools or []
-        ok = any(tool_name == p or fnmatch.fnmatch(tool_name, p)
-                 or (p.startswith("mcp__") and "*" not in p
-                     and tool_name.startswith(p + "__"))
-                 for p in allowed)
-        _audit(self.tag, tool_name, ok, "" if ok else "ngoài whitelist chế độ nền an toàn")
-        if ok:
+
+        granted = self.allowed_tools or []
+        admitted = _allowlist_admits(tool_name, granted)
+        why = '' if admitted else 'ngoài whitelist chế độ nền an toàn'
+        _log_tool_decision(self.tag, tool_name, admitted, why)
+        if admitted:
             return PermissionResultAllow()
-        # Nói RÕ đây là rào quyền của phiên nền, KHÔNG phải connector/MCP hỏng - thiếu câu này
-        # agent từng suy diễn "OAuth chết / cần re-auth" rồi kết luận sai cho user.
-        extra = ""
-        if tool_name.startswith("mcp__"):
-            extra = (" Kết nối MCP/connector KHÔNG hỏng - đừng thử đăng nhập lại hay chẩn đoán "
-                     "OAuth. Việc này cần quyền rộng hơn thì báo lại người giao việc.")
-        return PermissionResultDeny(
-            message=f"Tool '{tool_name}' bị chặn bởi rào quyền phiên nền an toàn: phiên này chỉ "
-                    f"được dùng {', '.join(allowed)}.{extra}")
+        # Say plainly that this is the background session's permission fence, not a broken
+        # connector: without it the agent once concluded "OAuth is dead, re-auth needed" and told
+        # the user something false.
+        refusal = (
+            f"Tool '{tool_name}' bị chặn bởi rào quyền phiên nền an toàn: phiên "
+            f'này chỉ được dùng {", ".join(granted)}.'
+        )
+        if tool_name.startswith('mcp__'):
+            refusal += (
+                ' Kết nối MCP/connector KHÔNG hỏng - đừng thử đăng nhập lại hay chẩn '
+                'đoán OAuth. Việc này cần quyền rộng hơn thì báo lại người giao việc.'
+            )
+        return PermissionResultDeny(message=refusal)
 
     def _plugins_server(self, only=None):
-        """Phase 3: dựng MCP server IN-PROCESS từ tool plugin (plugins_host) - engine SDK gọi
-        thẳng handler Python, không qua hub HTTP. Trả McpSdkServerConfig hoặc None (không plugin).
-        min_mode enforce sẵn trong route của plugin_tools(mode); hook pre/post bọc như hub.
-        `only`: set of tool names a gated session was granted (plugins_host.grant_patterns);
-        every other plugin tool stays out of the server."""
+        """An in-process MCP server made of the plugin tools (plugins_host), or None when there are none.
+
+        The SDK engine calls the Python handlers directly instead of going through the HTTP hub.
+        min_mode is enforced inside the routes of plugin_tools(mode), and pre/post hooks wrap the
+        calls as on the hub. `only` is the set of tool names a gated session was granted
+        (plugins_host.grant_patterns); every other plugin tool stays out."""
         import plugins_host
-        from claude_agent_sdk import tool as sdk_tool, create_sdk_mcp_server
-        mode = (self.naota_mode or "full").strip().lower()
-        # vault_root: CHỈ để ctx của plugin biết đang làm việc ở brain nào (vd image-chatgpt lưu
-        # ảnh vào đúng attachments/). self.naota_vault do _apply_mcp đặt TƯỜNG MINH (main.py) -
-        # KHÔNG suy từ cwd: trước đây chat chạy với cwd = gốc project (CLAUDE_CWD) nên suy
-        # từ cwd từng trượt đúng ở đường chat; nay chat đã chạy cwd=brain, nhưng đặt rõ thì
-        # đúng ở MỌI chỗ dựng engine, không phụ thuộc ai nhớ đặt cwd.
-        # Vẫn KHÔNG nạp plugin riêng-của-vault (giữ nguyên hành vi cũ): scope_vault=False.
-        p_tools, p_route = plugins_host.plugin_tools(mode, self.naota_vault, scope_vault=False)
-        if only is not None:
-            p_tools = [t for t in p_tools if t["fn"] in only]
-        if not p_tools:
+        from claude_agent_sdk import create_sdk_mcp_server, tool as make_tool
+
+        mode = (self.naota_mode or 'full').strip().lower()
+        # The vault only tells a plugin which brain it works in (image-chatgpt saves into that
+        # brain's attachments/). It comes explicitly from _apply_mcp, never guessed from cwd: chat
+        # once ran with cwd at the project root and the guess went wrong there. Vault-private
+        # plugins are still not loaded (scope_vault=False), as before.
+        specs, routes = plugins_host.plugin_tools(mode, self.naota_vault, scope_vault=False)
+        specs = [spec for spec in specs if only is None or spec['fn'] in only]
+        if not specs:
             return None
-        # has_tool_hooks/wrap_with_hooks chưa biết scope_vault (ngoài phạm vi task này) - giữ
-        # nguyên vault_root=None ở đây để KHÔNG vô tình nạp plugin riêng-của-vault qua nhánh
-        # _load_all(vault_root) mặc định scope_vault=True của chúng.
-        use_hooks = plugins_host.has_tool_hooks(None)
-        sdk_tools = []
-        for t in p_tools:
-            fn = t["fn"]
-            call = p_route[fn]["call"]
-            if use_hooks:
-                call = plugins_host.wrap_with_hooks(fn, call, mode, None)
-
-            async def _handler(args, _call=call):
-                res = await _call(args or {})
-                return {"content": [{"type": "text", "text": str(res)}]}
-
-            sdk_tools.append(sdk_tool(fn, t.get("description") or fn,
-                                      t.get("schema") or {"type": "object", "properties": {}})(_handler))
-        return create_sdk_mcp_server("naota-plugins", tools=sdk_tools)
+        # has_tool_hooks/wrap_with_hooks do not know scope_vault yet, so they get vault None: their
+        # default scope_vault=True would otherwise load the vault-private plugins after all.
+        hooked = plugins_host.has_tool_hooks(None)
+        tools = [_as_sdk_tool(make_tool, spec, routes, mode, hooked) for spec in specs]
+        return create_sdk_mcp_server('naota-plugins', tools=tools)
 
     @staticmethod
     def _gan_khoa_luot(servers):
-        """Add the current turn's key (X-Naota-Turn) to the hub entry, so pre/post_tool_call hooks
-        on the hub know who is talking (see turn_context). Done here, per query, because this
-        runs inside the turn and every query builds a NEW client: the config file itself is
-        shared by all turns of the same brain and must never carry a turn."""
-        hub = servers.get("naota")
-        if not isinstance(hub, dict) or not isinstance(hub.get("headers"), dict):
+        """Add this turn's key (X-Naota-Turn) to the hub entry, so the hub's pre/post_tool_call hooks
+        know who is talking (see turn_context).
+
+        Done per query because it runs inside the turn and every query builds a NEW client; the
+        config file is shared by every turn of the brain and must never carry a turn key."""
+        hub = servers.get('naota')
+        headers = hub.get('headers') if isinstance(hub, dict) else None
+        # Only a hub entry that already sends headers gets the key; anything else stays as it is.
+        stamp = _turn_header() if isinstance(headers, dict) else None
+        if stamp is None:
             return servers
-        try:
-            import turn_context
-            key = turn_context.issue_key()
-        except Exception as e:   # noqa: BLE001 - no key means "nobody", never a broken turn
-            print(f"[sdk engine] khoá lượt lỗi: {type(e).__name__}: {e}", file=sys.stderr)
-            key = None
-        if not key:
-            return servers
-        hub = dict(hub)
-        hub["headers"] = {**hub["headers"], turn_context.HEADER: key}
-        return {**servers, "naota": hub}
+        name, key = stamp
+        return {**servers, 'naota': {**hub, 'headers': {**headers, name: key}}}
+
+    @staticmethod
+    def _with_plugin_server(table, plugins):
+        merged = {**(table or {}), 'naota-plugins': plugins}
+        hub = merged.get('naota')
+        if isinstance(hub, dict) and hub.get('headers') is not None:
+            # Ask the hub to drop its own plugin group so the model never sees the same tool twice.
+            merged['naota'] = {**hub, 'headers': {**hub['headers'], 'X-Naota-No-Plugins': '1'}}
+        return merged
 
     def _mcp_servers(self):
-        """(mcp_servers cho options, strict) - đọc file config (đường _apply_mcp) thành dict,
-        đấu thêm plugin in-process khi KHÔNG gated. Gated fork (allowed_tools) giữ nguyên
-        cô lập như CLI: chỉ file config (thường là MCP rỗng), KHÔNG plugin in-process."""
-        servers = None
+        """(mcp_servers for the options, strict).
+
+        Reads the config file written by _apply_mcp into a dict and adds the in-process plugin
+        server. A gated fork (allowed_tools) stays as isolated as the CLI: only the config file
+        (usually no MCP at all) and no plugin server, apart from tools its allowlist names one by
+        one (a Kanban "image" job, a workflow step with `tools:`); the allowlist and the
+        permission gate still stop everything else."""
+        table = None
         if self.mcp_config:
-            try:
-                with open(self.mcp_config, encoding="utf-8") as f:
-                    servers = dict(json.load(f).get("mcpServers") or {})
-            except Exception as e:
-                print(f"[sdk engine] đọc mcp_config lỗi ({e}) - truyền path thô", file=sys.stderr)
+            loaded = self._read_mcp_config()
+            if loaded is None:
+                # Unreadable here: hand claude the raw path and let it try.
                 return str(self.mcp_config), self.mcp_strict
-            servers = self._gan_khoa_luot(servers)
-        only = None
-        if self.allowed_tools:
-            # Gated fork: no plugin server, EXCEPT the tools the allowlist names one by one
-            # (a Kanban "image" job, a workflow step with `tools:`). The allowlist and the
-            # permission gate still stop everything else.
+            table = self._gan_khoa_luot(loaded)
+        plugins = None
+        if not self.allowed_tools:
+            plugins = self._plugin_server_or_none(None)
+        else:
             import plugins_host
-            only = plugins_host.granted_plugin_tools(self.allowed_tools)
-            if not only:
-                return servers, self.mcp_strict
+
+            granted = plugins_host.granted_plugin_tools(self.allowed_tools)
+            if granted:
+                plugins = self._plugin_server_or_none(granted)
+        if plugins is not None:
+            table = self._with_plugin_server(table, plugins)
+        return table, self.mcp_strict
+
+    def _read_mcp_config(self):
+        """The server table of the mcp_config file, or None when the file cannot be read."""
         try:
-            plug = self._plugins_server(only)
-        except Exception as e:
-            print(f"[sdk engine] plugin in-process lỗi: {type(e).__name__}: {e}", file=sys.stderr)
-            plug = None
-        if plug is not None:
-            servers = dict(servers or {})
-            servers["naota-plugins"] = plug
-            hub = servers.get("naota")
-            if isinstance(hub, dict) and hub.get("headers") is not None:
-                # Báo hub bỏ nhóm plugin - model không thấy 2 tool trùng chức năng
-                hub = dict(hub); hub["headers"] = dict(hub["headers"])
-                hub["headers"]["X-Naota-No-Plugins"] = "1"
-                servers["naota"] = hub
-        return servers, self.mcp_strict
+            with open(self.mcp_config, encoding='utf-8') as fh:
+                return dict(json.load(fh).get('mcpServers') or {})
+        except Exception as exc:
+            print(f'[sdk engine] đọc mcp_config lỗi ({exc}) - truyền path thô', file=sys.stderr)
+            return None
+
+    def _plugin_server_or_none(self, granted):
+        try:
+            return self._plugins_server(granted)
+        except Exception as exc:
+            problem = f'{type(exc).__name__}: {exc}'
+            print(f'[sdk engine] plugin in-process lỗi: {problem}', file=sys.stderr)
+            return None
 
     def _write_sysprompt_file(self, text):
-        """Ghi system prompt ra file tạm để truyền qua --append-system-prompt-file.
-        Trả path; nhớ vào _tmp_files để query() dọn sau."""
+        """Write the system prompt to a temp file for --append-system-prompt-file and return its
+        path; query() removes it afterwards."""
         import tempfile
+
+        naming = {'suffix': '.txt', 'prefix': 'naota-sysprompt-'}
         try:
-            d = STATE_DIR / "tmp"
-            d.mkdir(parents=True, exist_ok=True)
-            fd, path = tempfile.mkstemp(suffix=".txt", prefix="naota-sysprompt-", dir=str(d))
+            folder = STATE_DIR / 'tmp'
+            os.makedirs(folder, exist_ok=True)
+            handle, prompt_path = tempfile.mkstemp(dir=str(folder), **naming)
         except Exception:
-            fd, path = tempfile.mkstemp(suffix=".txt", prefix="naota-sysprompt-")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        self._tmp_files.append(path)
-        return path
+            handle, prompt_path = tempfile.mkstemp(**naming)  # the system temp folder will do
+        with os.fdopen(handle, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        self._tmp_files.append(prompt_path)
+        return prompt_path
 
     def _cleanup_tmp(self):
-        for p in self._tmp_files:
-            try:
-                os.unlink(p)
-            except Exception:
-                pass
-        self._tmp_files = []
+        leftovers, self._tmp_files = self._tmp_files, []
+        for path in leftovers:
+            with contextlib.suppress(Exception):
+                os.unlink(path)
 
     @staticmethod
     def _sweep_stale_tmp(max_age_s=3600):
-        """Dọn file system prompt tạm còn sót (crash/kill giữa lượt không kịp finally).
-        Best-effort: bỏ qua mọi lỗi, chỉ xoá file cũ hơn max_age_s."""
-        try:
-            d = STATE_DIR / "tmp"
-            if not d.exists():
-                return
-            now = time.time()
-            for f in d.glob("naota-sysprompt-*.txt"):
-                try:
-                    if now - f.stat().st_mtime > max_age_s:
-                        f.unlink()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        """Remove prompt files left by a turn that crashed or was killed before its cleanup.
 
-    def _options(self):
-        trial_profile = getattr(self, "trial_profile", None)
-        if trial_profile is not None:
-            return trial_profile.options(self)
-        from claude_agent_sdk import ClaudeAgentOptions
-        fields = getattr(ClaudeAgentOptions, "__dataclass_fields__", {})
-        kw = {"cwd": self.cwd}
-        # CHẠY BẰNG BINARY NÀO: bản Node cài trên máy, hay binary Bun đóng gói trong SDK.
-        #
-        # `_find_cli()` của SDK ưu tiên `_bundled/claude` TRƯỚC khi ngó PATH. Binary đó build
-        # bằng Bun, mà Bun đòi syscall `getrandom` (kernel >= 3.17). Trên máy nhân cũ syscall đó
-        # KHÔNG tồn tại: Bun panic `getrandom failed: errno 38` (ENOSYS) rồi abort -> SIGABRT ->
-        # SDK ném "Command failed with exit code -6", trong khi `claude` bản Node NGAY TRONG
-        # CÙNG container chạy hoàn hảo. Người dùng chạy NAS Synology đời cũ (kernel 3.10)
-        # báo kèm log đầy đủ; cùng ca đó dính mọi kernel < 3.17: NAS đời cũ, VPS nhân
-        # cổ, vài môi trường CI.
-        #
-        # Nên ưu tiên NGƯỢC LẠI SDK. Điều này cũng hợp với phần còn lại của Naota: mọi chỗ khác
-        # (auth, MCP native, kiểm tra trạng thái) đều gọi đúng binary `claude` của máy, để bản
-        # đóng gói làm dự phòng cho máy chưa cài CLI.
-        #
-        # Dùng `tim_binary` chứ không `shutil.which`: tiến trình nền trên macOS nhận PATH tối
-        # giản nên `claude` cài bằng Homebrew/nvm không nằm trong đó (xem chú thích dài ở
-        # claude_cli._THU_MUC_BIN_THEM). Chặn "_bundled" để một PATH trỏ nhầm về chính binary
-        # Bun không lọt qua cửa này.
-        if "cli_path" in fields:
-            _cli = (os.environ.get("NAOTA_CLAUDE_CLI") or "").strip()
-            if not _cli:
-                try:
-                    from claude_cli import tim_binary as _tim
-                    _cli = _tim("claude") or ""
-                except Exception:
-                    _cli = ""
-            if _cli and "_bundled" not in _cli.replace("\\", "/"):
-                kw["cli_path"] = _cli
-        # Chỉ bật theo dõi khi ĐÚNG binary đang dùng hỗ trợ cả hai cờ. Bản CLI cũ
-        # không lộ hook đang chạy thì không được tự suy ra rằng lượt đã hoàn tất.
-        if "include_hook_events" in fields and "include_partial_messages" in fields:
-            try:
-                from claude_cli import co_co, find_claude_cli
-                if (kw.get("cli_path") and kw["cli_path"] == find_claude_cli()
-                        and co_co("--include-hook-events") and co_co("--include-partial-messages")):
-                    kw["include_hook_events"] = True
-                    kw["include_partial_messages"] = True
-            except Exception:
-                pass
-        # System prompt đẩy qua FILE (--append-system-prompt-file) thay vì nhét vào THAM SỐ dòng lệnh.
-        # Trên Windows tổng dòng lệnh > 32767 ký tự thì CreateProcess CHẾT: Python báo FileNotFoundError,
-        # SDK dán nhãn nhầm "Claude Code not found at ...\\_bundled\\claude.exe". System prompt của Naota
-        # (CLAUDE.md + bộ nhớ brain nhiều note) dễ vượt ngưỡng -> đây là gốc lỗi đó. Đọc qua file thì
-        # không còn giới hạn độ dài. SDK cũ không có extra_args thì fallback nhét inline (chỉ hợp prompt ngắn).
-        if self.system_prompt and self.system_prompt_raw:
-            # Trần: KHÔNG preset. Đây là đường tiết kiệm token - thêm preset vào là mất sạch
-            # phần tiết kiệm. Vẫn đi qua binary `claude` nên vẫn là đường chính chủ.
-            kw["system_prompt"] = self.system_prompt
-        elif self.system_prompt and "extra_args" in fields:
-            _p = self._write_sysprompt_file(self.system_prompt)
-            kw["system_prompt"] = {"type": "preset", "preset": "claude_code"}
-            kw["extra_args"] = {"append-system-prompt-file": _p}
-        elif self.system_prompt:
-            kw["system_prompt"] = {"type": "preset", "preset": "claude_code", "append": self.system_prompt}
-        else:
-            kw["system_prompt"] = {"type": "preset", "preset": "claude_code"}
-        # SDK mặc định chặn 1 message stdio ở 1MB. Tool trả ảnh (đọc frame video,
-        # ảnh chụp màn hình) vượt ngưỡng này là vỡ buffer -> SDKJSONDecodeError.
-        if "max_buffer_size" in getattr(ClaudeAgentOptions, "__dataclass_fields__", {}):
-            kw["max_buffer_size"] = 32 * 1024 * 1024
-        # Thu stderr của `claude` để lỗi hết giờ khởi động nêu được lý do (xem `_on_stderr`).
-        if "stderr" in fields:
-            kw["stderr"] = self._on_stderr
-        # Chế độ API key: đưa ANTHROPIC_API_KEY xuống tiến trình `claude`. Phải MERGE với
-        # os.environ chứ không thay thế - SDK truyền thẳng dict này cho tiến trình con, và một
-        # env chỉ có mỗi API key là mất PATH, mất HOME, tiến trình chết trước khi kịp chào.
+        Best effort: only files older than max_age_s, every error ignored."""
+        with contextlib.suppress(Exception):
+            cutoff = time.time() - max_age_s
+            # A missing folder simply globs to nothing.
+            for leftover in (STATE_DIR / 'tmp').glob('naota-sysprompt-*.txt'):
+                with contextlib.suppress(Exception):
+                    if leftover.stat().st_mtime < cutoff:
+                        leftover.unlink()
+
+    @staticmethod
+    def _completion_signals(kw, fields):
+        """Ask for hook events and partial messages, which _CompletionWatch needs.
+
+        Only when the binary in use really supports both flags: an older CLI that does not show
+        running hooks must never lead us to conclude the turn is over."""
+        if 'include_hook_events' in fields and 'include_partial_messages' in fields:
+            with contextlib.suppress(Exception):
+                import claude_cli
+
+                chosen = kw.get('cli_path')
+                flags = ('--include-hook-events', '--include-partial-messages')
+                if (
+                    chosen
+                    and chosen == claude_cli.find_claude_cli()
+                    and all(claude_cli.co_co(flag) for flag in flags)
+                ):
+                    kw['include_hook_events'] = kw['include_partial_messages'] = True
+
+    def _system_prompt_options(self, kw, fields):
+        """The system prompt goes through a FILE (--append-system-prompt-file), not the command line.
+
+        On Windows a command line over 32767 characters makes CreateProcess fail; Python reports
+        FileNotFoundError and the SDK mislabels it "Claude Code not found at ...\\_bundled\\claude.exe".
+        Naota's prompt (CLAUDE.md plus many brain notes) easily passes that size. An SDK without
+        extra_args falls back to inline, which only suits short prompts."""
+        preset = {'type': 'preset', 'preset': 'claude_code'}
+        prompt = self.system_prompt
+        kw['system_prompt'] = preset
+        if prompt and self.system_prompt_raw:
+            # Bare, no preset: the token-saving path. Still the real `claude` binary.
+            kw['system_prompt'] = prompt
+        elif prompt and 'extra_args' in fields:
+            kw['extra_args'] = {'append-system-prompt-file': self._write_sysprompt_file(prompt)}
+        elif prompt:
+            kw['system_prompt'] = {**preset, 'append': prompt}
+
+    @staticmethod
+    def _auth_env():
+        """Extra environment for API key mode (ANTHROPIC_API_KEY), empty on the subscription."""
         try:
             import claude_auth
-            _env = claude_auth.env_cho_cli()
-        except Exception as e:   # noqa: BLE001 - đọc cấu hình hỏng không được phá lượt chat
-            print(f"[sdk engine] không đọc được chế độ auth: {type(e).__name__}: {e}", file=sys.stderr)
-            _env = {}
-        if _env and "env" in fields:
-            kw["env"] = {**os.environ, **_env}
-        if self.model:
-            kw["model"] = self.model
-        # Độ sâu suy nghĩ đi bằng CỜ THẬT của Claude Code (`--effort`), không phải bằng mấy từ
-        # khoá "think harder" nhét vào prompt như bản cũ. Ba cái lợi: thang của SDK trùng khít
-        # thang của Naota (low|medium|high|xhigh|max) nên hai mức trên cùng khác nhau THẬT chứ
-        # không cùng ra "ultrathink"; không tốn token nhắc trong mỗi prompt; và không có câu
-        # tiếng Việt lạ dính vào cuối tin nhắn người dùng.
-        #
-        # Hai lớp chắn cho bản CLI cũ: `main._cli_do_sau` dò `--effort` trong `claude --help`
-        # trước khi đặt, và ở đây còn kiểm SDK có trường này không. Truyền một cờ CLI chưa biết
-        # là nó thoát ngay với "unknown option", tức hỏng trọn lượt chat.
-        if self.effort and "effort" in fields:
-            kw["effort"] = self.effort
-        # Fast mode: main._cli_fast sets this for a chat turn. Every other run (loops,
-        # reminders, bots) says fastMode false explicitly, so a /fast persisted in the user's
-        # ~/.claude/settings.json cannot make background work run (and bill) fast.
-        if "settings" in fields:
-            kw["settings"] = getattr(self, "fast_settings", None) or '{"fastMode": false}'
-        if self.session_id:
-            kw["resume"] = self.session_id
-        servers, strict = self._mcp_servers()
-        # Nhớ lượt này có đấu hub Naota không: lỗi hết giờ khởi động cần biết để khỏi đổ cho hub
-        # khi hub vốn không được đấu. Chuỗi (đường dẫn thô) coi như có đấu vì không đọc được.
-        self._hub_attached = True if isinstance(servers, str) else bool(servers) and "naota" in servers
-        if servers is not None:
-            kw["mcp_servers"] = servers
-            if strict:
-                kw["strict_mcp_config"] = True
-        _deny = list(self.disallowed_tools or [])
-        # (Naota Core spec 13, 14): the learning switch is a hard rule for Claude Code too. It writes files
-        # natively (not through the hub), so the memory guard goes in as deny rules on its own tools.
-        try:
+
+            return claude_auth.env_cho_cli()
+        except Exception as exc:  # noqa: BLE001 - a broken setting must not break the chat turn
+            print(
+                f'[sdk engine] không đọc được chế độ auth: {type(exc).__name__}: {exc}',
+                file=sys.stderr,
+            )
+            return {}
+
+    def _denied_tools(self):
+        """disallowed_tools plus the memory guard (Naota Core spec 13, 14).
+
+        The learning switch is a hard rule for Claude Code too. It writes files natively, not
+        through the hub, so the guard goes in as deny rules on its own tools."""
+        denied = list(self.disallowed_tools or [])
+        with contextlib.suppress(Exception):
             import memory_control
-            _deny += [r for r in memory_control.claude_deny_rules(self.naota_vault) if r not in _deny]
-        except Exception:
-            pass
-        if _deny:
-            kw["disallowed_tools"] = _deny
-        # a chat turn reads what the owner sends while it runs, after each tool call (steer_inbox.py).
-        # also a chat-channel turn (tag "telegram:<chat>", every channel) whose gateway opened an inbox.
-        if "hooks" in fields and self._steer_on():
-            try:
+
+            rules = memory_control.claude_deny_rules(self.naota_vault)
+            denied += [rule for rule in rules if rule not in denied]
+        return denied
+
+    def _hook_options(self, kw, fields):
+        # A chat turn reads what the owner sends while it runs, after each tool call
+        # (steer_inbox.py); so does a channel turn ("telegram:<chat>") whose gateway opened an inbox.
+        if 'hooks' in fields and self._steer_on():
+            with contextlib.suppress(Exception):
                 from claude_agent_sdk import HookMatcher
-                kw["hooks"] = {"PostToolUse": [HookMatcher(matcher=None, hooks=[self._steer_hook])],
-                               "PostToolUseFailure": [HookMatcher(matcher=None, hooks=[self._steer_hook])]}
-            except Exception:
-                pass
-        if "hooks" in fields and self.team_gate:
-            try:
-                from claude_agent_sdk import HookMatcher
-                hooks = dict(kw.get("hooks") or {})
-                hooks["PreToolUse"] = [HookMatcher(matcher=None, hooks=[self._team_gate_hook])]
-                kw["hooks"] = hooks
-            except Exception:
-                pass
-        if self.allowed_tools:
-            # Chế độ nền an toàn: whitelist auto-allow, MỌI tool khác rơi vào _permission_gate → DENY.
-            # KHÔNG nạp settings filesystem: allow-rule trong settings user có thể che gate.
-            kw["allowed_tools"] = list(self.allowed_tools)
-            kw["permission_mode"] = "default"
-            kw["can_use_tool"] = self._permission_gate
-        else:
-            kw["permission_mode"] = "bypassPermissions"   # parity --dangerously-skip-permissions
-            # Parity CLI: nạp settings máy (ambient MCP, CLAUDE.md, config user) như claude -p vẫn làm
-            kw["setting_sources"] = ["user", "project", "local"]
+
+                kw['hooks'] = {
+                    'PostToolUse': [HookMatcher(matcher=None, hooks=[self._steer_hook])],
+                    'PostToolUseFailure': [HookMatcher(matcher=None, hooks=[self._steer_hook])],
+                }
+        if 'hooks' in fields and self.team_gate:
+            with contextlib.suppress(Exception):
+                import claude_agent_sdk as sdk_types
+
+                gate = sdk_types.HookMatcher(matcher=None, hooks=[self._team_gate_hook])
+                kw['hooks'] = {**(kw.get('hooks') or {}), 'PreToolUse': [gate]}
+
+    def _permission_options(self, kw):
+        if not self.allowed_tools:
+            # Same as `claude -p --dangerously-skip-permissions`: no prompts, and the machine's
+            # settings are loaded (ambient MCP, CLAUDE.md, user config).
+            kw['permission_mode'] = 'bypassPermissions'
+            kw['setting_sources'] = ['user', 'project', 'local']
+            return
+        # Safe background mode: the allowlist passes on its own, every other tool reaches
+        # _permission_gate and is refused. Filesystem settings stay unloaded, because an allow rule
+        # in the user's settings could slip past the gate.
+        kw['allowed_tools'] = list(self.allowed_tools)
+        kw['permission_mode'] = 'default'
+        kw['can_use_tool'] = self._permission_gate
+
+    def _options(self):
+        profile = getattr(self, 'trial_profile', None)
+        if profile is not None:
+            return profile.options(self)
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        fields = getattr(ClaudeAgentOptions, '__dataclass_fields__', {})
+        kw = {'cwd': self.cwd}
+        # Which binary runs: the Node build installed on the machine, preferred over the Bun
+        # binary bundled in the SDK. The SDK's own lookup tries `_bundled/claude` before PATH, and
+        # Bun needs the `getrandom` syscall (kernel 3.17+). On older kernels (old Synology NAS
+        # at 3.10, ancient VPS kernels, some CI) Bun panics with errno 38, aborts, and the SDK
+        # reports "Command failed with exit code -6" while the Node `claude` in the same box
+        # works fine. Everything else in Naota (auth, native MCP, status checks) already calls
+        # the machine's `claude`, so the bundled copy is only the fallback for machines without
+        # the CLI. `tim_binary` rather than shutil.which, because background processes on macOS
+        # get a minimal PATH that misses Homebrew/nvm installs (see claude_cli._THU_MUC_BIN_THEM).
+        # A PATH pointing back at the bundled Bun binary is refused here too.
+        if 'cli_path' in fields:
+            chosen = (os.environ.get('NAOTA_CLAUDE_CLI') or '').strip()
+            if not chosen:
+                try:
+                    from claude_cli import tim_binary
+
+                    chosen = tim_binary('claude') or ''
+                except Exception:
+                    chosen = ''
+            if chosen and '_bundled' not in chosen.replace('\\', '/'):
+                kw['cli_path'] = chosen
+        self._completion_signals(kw, fields)
+        self._system_prompt_options(kw, fields)
+        # The SDK caps one stdio message at 1 MB by default; a tool returning an image (video
+        # frames, screenshots) overflows it and ends in SDKJSONDecodeError.
+        if 'max_buffer_size' in fields:
+            kw['max_buffer_size'] = 32 * 1024 * 1024
+        # Collect `claude`'s stderr so a startup timeout can name its cause (see `_on_stderr`).
+        if 'stderr' in fields:
+            kw['stderr'] = self._on_stderr
+        # API key mode: MERGE with os.environ, never replace it. The SDK hands this dict straight
+        # to the child, and an environment holding only the key has no PATH or HOME, so the
+        # process dies before it says hello.
+        auth_env = self._auth_env()
+        if auth_env and 'env' in fields:
+            kw['env'] = {**os.environ, **auth_env}
+        if self.model:
+            kw['model'] = self.model
+        # Thinking depth uses Claude Code's real `--effort` flag instead of "think harder" words in
+        # the prompt: the SDK's scale matches Naota's (low|medium|high|xhigh|max) so the top two
+        # levels really differ, no prompt tokens are spent on it, and no odd sentence gets stuck
+        # to the user's message. `main._cli_do_sau` checks `claude --help` for the flag first and
+        # this checks the SDK field, because an unknown CLI flag fails the whole turn.
+        if self.effort and 'effort' in fields:
+            kw['effort'] = self.effort
+        # main._cli_fast sets Fast mode for a chat turn. Every other run (loops, reminders, bots)
+        # states fastMode false, so a /fast saved in the user's ~/.claude/settings.json cannot make
+        # background work run, and bill, fast.
+        if 'settings' in fields:
+            kw['settings'] = getattr(self, 'fast_settings', None) or '{"fastMode": false}'
+        if self.session_id:
+            kw['resume'] = self.session_id
+        mcp_table, strict = self._mcp_servers()
+        # A startup timeout needs to know whether the hub was attached at all, so it does not blame
+        # a hub that was never there. A raw path (unreadable config) counts as attached.
+        self._hub_attached = isinstance(mcp_table, str) or (
+            bool(mcp_table) and 'naota' in mcp_table
+        )
+        if mcp_table is not None:
+            kw['mcp_servers'] = mcp_table
+            if strict:
+                kw['strict_mcp_config'] = True
+        denied = self._denied_tools()
+        if denied:
+            kw['disallowed_tools'] = denied
+        self._hook_options(kw, fields)
+        self._permission_options(kw)
         return ClaudeAgentOptions(**kw)
 
     @staticmethod
     def pre_tool_hooks_supported() -> bool:
         """Can this SDK refuse a tool call before it runs (PreToolUse hooks)? A gated Team step needs it."""
-        if not _SDK_OK:
-            return False
-        try:
-            from claude_agent_sdk import ClaudeAgentOptions, HookMatcher  # noqa: F401
-            return "hooks" in getattr(ClaudeAgentOptions, "__dataclass_fields__", {})
-        except Exception:
-            return False
+        with contextlib.suppress(Exception):
+            import claude_agent_sdk as current
+
+            if _SDK_OK and hasattr(current, 'HookMatcher'):
+                option_fields = getattr(current.ClaudeAgentOptions, '__dataclass_fields__', {})
+                return 'hooks' in option_fields
+        return False
 
     async def _team_gate_hook(self, input_data, tool_use_id, context):
-        """PreToolUse of a gated Team step: an outside action is refused before it runs and recorded as the
-        step's approval request. Fails closed: an error here refuses the call."""
-        name = str((input_data or {}).get("tool_name") or "")
+        """PreToolUse of a gated Team step: an outside action is refused before it runs and recorded
+        as the step's approval request. Fails closed: an error here refuses the call."""
+        data = input_data or {}
+        name = str(data.get('tool_name') or '')
         try:
             import team_gate
-            ok, msg = await asyncio.to_thread(team_gate.native_check, self.team_gate, name,
-                                              (input_data or {}).get("tool_input") or {})
-        except Exception as e:  # noqa: BLE001
-            ok, msg = False, f"Naota không kiểm được quyền của lời gọi này ({type(e).__name__}), đã chặn."
-        if ok:
+
+            approved, reason = await asyncio.to_thread(
+                team_gate.native_check, self.team_gate, name, data.get('tool_input') or {}
+            )
+        except Exception as exc:  # noqa: BLE001
+            approved = False
+            reason = f'Naota không kiểm được quyền của lời gọi này ({type(exc).__name__}), đã chặn.'
+        if approved:
             return {}
-        _audit(self.tag, name, False, "chờ chủ nhóm duyệt")
-        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                       "permissionDecisionReason": msg}}
+        _log_tool_decision(self.tag, name, False, 'chờ chủ nhóm duyệt')
+        decision = {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': 'deny',
+            'permissionDecisionReason': reason,
+        }
+        return {'hookSpecificOutput': decision}
 
     def _steer_on(self) -> bool:
-        """Does this turn read what the owner sends mid-way? Web chat turns always; a chat-channel turn only when its
-        gateway opened an inbox (bot_gateway._turn; customer bots do not). Background forks and loops never."""
-        tag = str(self.tag or "")
-        if tag.startswith("chat:"):
+        """Does this turn read what the owner sends midway? Web chat turns always; a channel turn
+        only when its gateway opened an inbox (bot_gateway._turn; customer bots do not).
+        Background forks and loops never."""
+        tag = str(self.tag or '')
+        if tag.startswith('chat:'):
             return True
-        if not tag.startswith("telegram:"):
+        if not tag.startswith('telegram:'):
             return False
-        try:
+        with contextlib.suppress(Exception):
             import steer_inbox
-            return steer_inbox.INBOX.running(steer_inbox.current_sid())
-        except Exception:
-            return False
+
+            inbox = steer_inbox.INBOX
+            return inbox.running(steer_inbox.current_sid())
+        return False
 
     async def _steer_hook(self, input_data, tool_use_id, context):
-        """PostToolUse: hand the turn what the owner sent meanwhile, as extra context the model reads before its next
-        step. Only on the main thread: a tool call inside a sub-agent carries agent_id and is left alone."""
-        try:
-            if (input_data or {}).get("agent_id"):
-                return {}
-            import steer_inbox
-            note = steer_inbox.INBOX.take_note_for_tag(self.tag)
-            if not note and str(self.tag or "").startswith("telegram:"):
-                # A channel turn is keyed by its gateway, not by the engine tag: read the inbox of this context.
-                note = steer_inbox.INBOX.take_note_current()
-        except Exception:
-            return {}
-        if not note:
-            return {}
-        return {"hookSpecificOutput": {"hookEventName": (input_data or {}).get("hook_event_name") or "PostToolUse",
-                                       "additionalContext": note}}
+        """PostToolUse: hand the turn what the owner sent meanwhile, as extra context the model reads
+        before its next step. Main thread only: a sub-agent's tool call carries agent_id."""
+        data = input_data or {}
+        note = None
+        with contextlib.suppress(Exception):
+            if not data.get('agent_id'):
+                import steer_inbox
+
+                inbox = steer_inbox.INBOX
+                note = inbox.take_note_for_tag(self.tag)
+                if not note and str(self.tag or '').startswith('telegram:'):
+                    # A channel turn is keyed by its gateway, not by the engine tag.
+                    note = inbox.take_note_current()
+        if note:
+            event = data.get('hook_event_name') or 'PostToolUse'
+            return {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': note}}
+        return {}
 
     async def warm_ping(self, timeout_s: float = 120.0) -> dict:
-        """One tool-less request forked from this chat's Claude session, so the provider re-reads the cached prefix and
-        keeps it alive (cache_keepwarm.py; design from Cache Tax via OpenMausBot). Same options as the chat
-        turn, so the prefix is byte-identical; `fork_session` plus `--no-session-persistence` keep the conversation
-        untouched; every tool call is denied and one turn is allowed. Never raises.
-        Returns {ok, cache_read, cache_write, output} or {ok: False, reason, limit?}."""
-        if not self.session_id:
-            return {"ok": False, "reason": "no Claude session yet"}
-        if not self.is_available():
-            return {"ok": False, "reason": "claude-agent-sdk not ready"}
-        try:
-            from claude_cli import co_co
-            if not co_co("--no-session-persistence") or not co_co("--fork-session"):
-                return {"ok": False, "reason": "this claude version cannot fork a session without saving it"}
-            from claude_agent_sdk import ClaudeSDKClient, ResultMessage, PermissionResultDeny
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+        """One tool-less request forked from this chat's Claude session, so the provider re-reads the
+        cached prefix and keeps it alive (cache_keepwarm.py).
 
-        async def _deny(tool_name, input_data, context):
-            return PermissionResultDeny(message="Naota keep-warm ping: no tools")
+        Same options as the chat turn, so the prefix is byte-identical; a fork that is not saved
+        leaves the conversation untouched; every tool is refused and only one turn is allowed.
+        Never raises. Returns {ok, cache_read, cache_write, output} or {ok: False, reason, limit?}."""
+        if not self.session_id:
+            return {'ok': False, 'reason': 'no Claude session yet'}
+        if not self.is_available():
+            return {'ok': False, 'reason': 'claude-agent-sdk not ready'}
+        try:
+            import claude_cli
+
+            needed = ('--no-session-persistence', '--fork-session')
+            if not all(claude_cli.co_co(flag) for flag in needed):
+                why = 'this claude version cannot fork a session without saving it'
+                return {'ok': False, 'reason': why}
+            from claude_agent_sdk import ClaudeSDKClient, PermissionResultDeny, ResultMessage
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'reason': f'{type(exc).__name__}: {exc}'}
+
+        async def refuse_tools(tool_name, input_data, context):
+            return PermissionResultDeny(message='Naota keep-warm ping: no tools')
 
         client = None
         try:
-            opts = await asyncio.to_thread(self._options)
-            opts.resume = self.session_id
-            opts.fork_session = True
-            extra = dict(getattr(opts, "extra_args", None) or {})
-            extra["no-session-persistence"] = None
-            opts.extra_args = extra
-            opts.can_use_tool = _deny
-            opts.max_turns = 1
-            client = ClaudeSDKClient(options=opts)
-
-            async def _run():
-                await client.connect()
-                await client.query("Reply with the single word: warm")
-                async for msg in client.receive_response():
-                    if isinstance(msg, ResultMessage):
-                        return msg
-                return None
-
-            msg = await asyncio.wait_for(_run(), timeout=timeout_s)
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "reason": f"{type(e).__name__}: {str(e)[:200]}"}
+            options = await asyncio.to_thread(self._options)
+            options.resume = self.session_id
+            options.fork_session = True
+            extra = dict(getattr(options, 'extra_args', None) or {})
+            extra['no-session-persistence'] = None
+            options.extra_args = extra
+            options.can_use_tool = refuse_tools
+            options.max_turns = 1
+            client = ClaudeSDKClient(options=options)
+            result = await asyncio.wait_for(_first_result(client, ResultMessage), timeout=timeout_s)
+        except Exception as exc:  # noqa: BLE001
+            return {'ok': False, 'reason': f'{type(exc).__name__}: {str(exc)[:200]}'}
         finally:
             if client is not None:
-                try:
+                with contextlib.suppress(Exception):
                     await client.disconnect()
-                except Exception:
-                    pass
             self._cleanup_tmp()
-        if msg is None:
-            return {"ok": False, "reason": "no result"}
-        text = str(getattr(msg, "result", "") or "")
-        if getattr(msg, "is_error", False):
-            limited = bool(re.search(r"usage limit|limit reached|hết lượt|rate limit", text, re.I))
-            return {"ok": False, "reason": text[:200] or "API error", "limit": limited}
-        u = getattr(msg, "usage", None) or {}
-        return {"ok": True, "cache_read": int(u.get("cache_read_input_tokens") or 0),
-                "cache_write": int(u.get("cache_creation_input_tokens") or 0),
-                "output": int(u.get("output_tokens") or 0)}
+        return _ping_report(result)
+
+    @staticmethod
+    async def _queue_for_token_refresh():
+        """Wait in line only right when the token is about to expire: two turns refreshing at once
+        leave the second with "refresh token was already used" and a false lost sign-in. Outside
+        that narrow window it returns at once. See claude_token_gate."""
+        with contextlib.suppress(Exception):
+            import claude_token_gate
+
+            note = await claude_token_gate.xep_hang()
+            if note:
+                print(f'[claude token] xếp hàng làm mới: {note}', file=sys.stderr)
+
+    @staticmethod
+    async def _send_prompt(client, prompt):
+        if not isinstance(prompt, list):
+            await client.query(prompt)
+            return
+
+        # A turn with IMAGES: `prompt` is a list of Anthropic content blocks. The SDK then takes a
+        # stream of messages instead of a string; send exactly ONE user message carrying them.
+        async def single_message(blocks=prompt):
+            message = {'role': 'user', 'content': blocks}
+            yield {'type': 'user', 'message': message, 'parent_tool_use_id': None}
+
+        await client.query(single_message())
+
+    def _adopt_session(self, sid):
+        if sid != self.session_id and self.naota_vault:
+            # Project label for the Token page: the raw log only knows the cwd, which is the
+            # project root in every session, so record which brain this one belongs to.
+            with contextlib.suppress(Exception):
+                import session_brain
+
+                session_brain.record(sid, self.naota_vault)
+        self.session_id = sid
 
     async def query(self, prompt):
         if not self.is_available():
-            yield {"type": "error", "content": localefmt.chu(
-                "claude-agent-sdk chưa sẵn sàng (pip install claude-agent-sdk "
-                "+ cài/đăng nhập Claude Code CLI).",
-                "claude-agent-sdk is not ready (pip install claude-agent-sdk "
-                "+ install/sign in to the Claude Code CLI).")}
+            yield {
+                'type': 'error',
+                'content': localefmt.chu(
+                    'claude-agent-sdk chưa sẵn sàng (pip install claude-agent-sdk '
+                    '+ cài/đăng nhập Claude Code CLI).',
+                    'claude-agent-sdk is not ready (pip install claude-agent-sdk '
+                    '+ install/sign in to the Claude Code CLI).',
+                ),
+            }
             return
         from claude_agent_sdk import ClaudeSDKClient, ResultMessage
-        # Ba trần watchdog, None = không giới hạn. Xem `tran_watchdog` để biết vì sao hai trần
-        # đo-sự-im-lặng-của-model mặc định là KHÔNG GIỚI HẠN: im lặng không đồng nghĩa với treo,
-        # và chém oan một lượt đang chạy tốt là mất trắng cả công lẫn token.
-        IDLE = tran_watchdog("NAOTA_CLAUDE_IDLE_TIMEOUT", "0")
-        # Trần RIÊNG khi đang chờ TOOL chạy. Cái này đo một thứ CÓ THẬT: tool đã khởi động mà
-        # chưa trả kết quả, tức có một tiến trình con đang sống ngoài kia. Giữ trần 1 tiếng để
-        # một lệnh treo (chờ nhập liệu, khoá file...) không giữ phiên mãi mãi.
-        TOOL_IDLE = tran_watchdog("NAOTA_CLAUDE_TOOL_TIMEOUT", "3600")
-        # Trần RIÊNG cho SỰ KIỆN ĐẦU TIÊN. Cùng họ với IDLE: hội thoại càng dài thì lượt đầu
-        # càng lâu (nạp lại ngữ cảnh lớn, model suy nghĩ trước khi phát chữ, đôi khi SDK còn tự
-        # nén lịch sử), nên cũng để không giới hạn.
-        FIRST_IDLE = tran_watchdog("NAOTA_CLAUDE_FIRST_TIMEOUT", "0")
-        # end_turn của model chính + không còn tool: câu trả lời đã kết thúc, nhưng CLI
-        # có thể không phát ResultMessage. Chỉ giới hạn chờ phong bì tổng kết ở trạng thái
-        # này; chữ thông thường, tool_use và câu trả lời của subagent KHÔNG đủ để chốt lượt.
-        RESULT_IDLE = tran_watchdog("NAOTA_CLAUDE_RESULT_TIMEOUT", "30")
-        self._sweep_stale_tmp()   # dọn file prompt tạm sót từ lượt trước bị crash/kill
-        trial_profile = getattr(self, "trial_profile", None)
-        client_factory = getattr(trial_profile, "create_client", None)
-        # An owned client keeps its verified process environment exact. Its SDK
-        # initialize timeout and outer lifetime remain independently bounded.
-        # Legacy clients still install the existing startup override first.
-        tran_init = ap_tran_khoi_dong() if client_factory is None else None
-        self._stderr_tail.clear()   # chỉ giữ dòng của lượt này
-        loop = asyncio.get_running_loop()
-        # Off the event loop: building options reads the MCP config, loads every plugin (imports their code
-        # the first time) and writes the prompt file. On the loop that froze every open page for as long as it took
-        # (loop_watch caught it). `to_thread` copies the turn's context variables, so the per-turn hub key still lands.
-        options = await asyncio.to_thread(self._options)
-        completion = _CompletionWatch(RESULT_IDLE if getattr(options, "include_hook_events", False) else None)
-        # The trusted isolated profile may construct the client with its owned
-        # native transport. A factory failure must escape before connect/query;
-        # falling back would bypass that transport's held-create boundary.
-        client = client_factory(options) if client_factory is not None else ClaudeSDKClient(options=options)
-        started = time.time()
-        tools_running = 0   # số tool đã gọi mà CHƯA thấy kết quả về
-        da_co_chu = False   # đã nhận được sự kiện đầu tiên chưa (quyết định dùng trần nào)
-        try:
-            # Xếp hàng ĐÚNG lúc token sắp hết hạn: hai lượt cùng làm mới thì lượt sau ăn
-            # "refresh token was already used" và người dùng bị báo mất đăng nhập oan.
-            # Ngoài cửa sổ hẹp đó hàm này trả về ngay, không tốn gì. Xem claude_token_gate.
-            try:
-                import claude_token_gate
-                nhan = await claude_token_gate.xep_hang()
-                if nhan:
-                    print(f"[claude token] xếp hàng làm mới: {nhan}", file=sys.stderr)
-            except Exception:
-                pass
-            await client.connect()
-            with _LOCK:
-                _ACTIVE[client] = (self.tag, loop)
-            trial_profile = getattr(self, "trial_profile", None)
-            if trial_profile is not None:
-                await trial_profile.before_query()
-            if isinstance(prompt, list):
-                # Lượt có ẢNH: `prompt` là danh sách khối nội dung Anthropic (ảnh + chữ). SDK nhận một luồng
-                # tin nhắn thay cho chuỗi; gửi đúng MỘT tin user mang các khối đó.
-                blocks = prompt
 
-                async def _one_message():
-                    yield {"type": "user", "message": {"role": "user", "content": blocks},
-                           "parent_tool_use_id": None}
-                await client.query(_one_message())
-            else:
-                await client.query(prompt)
-            agen = client.receive_response().__aiter__()
+        limits = _TurnLimits()
+        self._sweep_stale_tmp()  # prompt files left by an earlier turn that crashed
+        setup_profile = getattr(self, 'trial_profile', None)
+        client_factory = getattr(setup_profile, 'create_client', None)
+        # A client from the trial profile keeps its verified process environment exactly; its own
+        # initialize timeout and lifetime stay bounded separately. Ordinary clients get the
+        # raised startup cap first.
+        init_limit = ap_tran_khoi_dong() if client_factory is None else None
+        self._stderr_tail.clear()  # keep only this turn's lines
+        event_loop = asyncio.get_running_loop()
+        # Built off the event loop: it reads the MCP config, loads every plugin (importing its code
+        # the first time) and writes the prompt file, which used to freeze every open page for that
+        # long (loop_watch caught it). `to_thread` copies the context variables, so the per-turn hub
+        # key still lands.
+        options = await asyncio.to_thread(self._options)
+        grace = limits.result if getattr(options, 'include_hook_events', False) else None
+        completion = _CompletionWatch(grace)
+        # The trial profile may build the client with its own transport. A failure there must
+        # surface before connect/query: falling back would skip that transport's boundary.
+        client = (
+            ClaudeSDKClient(options=options) if client_factory is None else client_factory(options)
+        )
+        began = time.time()
+        open_tools = 0  # tool calls whose result has not come back yet
+        got_first = False  # whether any event arrived yet (decides which cap applies)
+        try:
+            await self._queue_for_token_refresh()
+            await client.connect()
+            _track(client, self.tag, event_loop)
+            profile = getattr(self, 'trial_profile', None)
+            if profile is not None:
+                await profile.before_query()
+            await self._send_prompt(client, prompt)
+            replies = client.receive_response().__aiter__()
             while True:
-                # Watchdog parity với CLI: idle-timeout + trần wall-clock cho fork nền.
-                # Chốt trần VÀ lý do cùng lúc: trần nào cũng có thể bị đặt "không giới hạn",
-                # nên suy ngược lý do lúc hết giờ là đường dẫn tới thông báo sai (và tới
-                # int(None) nổ giữa lượt chat).
-                waiting_tool = tools_running > 0
-                if waiting_tool:
-                    tran, ly_do = TOOL_IDLE, "tool"
-                elif da_co_chu:
-                    tran, ly_do = IDLE, "im"
-                else:
-                    tran, ly_do = FIRST_IDLE, "dau"
-                if completion.deadline is not None:
-                    con_lai = max(0.0, completion.deadline - loop.time())
-                    if tran is None or con_lai < tran:
-                        tran, ly_do = con_lai, "ket"
-                if self.max_wall_s:
-                    con_lai = max(1.0, self.max_wall_s - (time.time() - started))
-                    if tran is None or con_lai < tran:
-                        tran, ly_do = con_lai, "wall"
+                limit, reason = self._next_wait(
+                    limits, open_tools, got_first, completion.deadline, event_loop.time(), began
+                )
                 try:
-                    msg = await asyncio.wait_for(agen.__anext__(), timeout=tran)
+                    reply = await asyncio.wait_for(replies.__anext__(), timeout=limit)
                 except StopAsyncIteration:
                     break
                 except asyncio.TimeoutError:
-                    if ly_do == "ket":
-                        print(f"[claude completion] tag={self.tag} session={self.session_id} "
-                              f"end_turn without result after {RESULT_IDLE}s", file=sys.stderr)
-                        # Giữ câu trả lời và mạch đã có. Không giả lập số token/chi phí,
-                        # không gửi lại prompt (tool gửi mail có thể đã chạy thành công).
-                        yield {"type": "final", "content": completion.text,
-                               "session_id": self.session_id, "completion_recovered": True}
+                    if reason == 'finish':
+                        print(
+                            f'[claude completion] tag={self.tag} session={self.session_id} '
+                            f'end_turn without result after {limits.result}s',
+                            file=sys.stderr,
+                        )
+                        # Keep the answer and the thread. No made-up token counts or cost, and the
+                        # prompt is not sent again (a mail tool may already have run).
+                        yield {
+                            'type': 'final',
+                            'content': completion.text,
+                            'session_id': self.session_id,
+                            'completion_recovered': True,
+                        }
                         break
-                    if ly_do == "wall":
-                        err = localefmt.chu(f"Fork vượt trần {int(self.max_wall_s)}s - đã dừng (cap wall-clock nền).",
-                                            f"Fork went over the {int(self.max_wall_s)}s limit - stopped (background wall-clock cap).")
-                    elif ly_do == "tool":
-                        err = localefmt.chu(
-                            f"Tool chạy quá {int(TOOL_IDLE)}s chưa xong - đã dừng để tránh treo server. "
-                            f"(tăng NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, "
-                            f"đặt 0 để bỏ hẳn trần)",
-                            f"A tool ran over {int(TOOL_IDLE)}s without finishing - stopped to avoid hanging the server. "
-                            f"(raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, "
-                            f"set 0 to remove the limit)")
-                    elif ly_do == "dau":
-                        err = localefmt.chu(
-                            f"Claude chưa trả lời gì sau {int(FIRST_IDLE)}s - đã dừng để tránh treo "
-                            f"server. Hay gặp khi hội thoại đã rất dài: lượt đầu phải nạp lại toàn bộ "
-                            f"ngữ cảnh nên lâu. Mở hội thoại mới thường hết ngay. "
-                            f"(NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn trần này)",
-                            f"Claude had not answered after {int(FIRST_IDLE)}s - stopped to avoid hanging the "
-                            f"server. Common when the conversation is very long: the first turn must reload the whole "
-                            f"context, which is slow. A new conversation usually fixes it. "
-                            f"(NAOTA_CLAUDE_FIRST_TIMEOUT=0 removes this limit)")
-                    else:
-                        err = localefmt.chu(
-                            f"Claude đang trả lời rồi im {int(IDLE)}s - đã dừng để tránh treo server. "
-                            f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)",
-                            f"Claude went silent for {int(IDLE)}s mid-answer - stopped to avoid hanging the server. "
-                            f"(NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)")
-                    try:
+                    with contextlib.suppress(Exception):
                         await client.interrupt()
-                    except Exception:
-                        pass
-                    yield {"type": "error", "content": err}
+                    yield {'type': 'error', 'content': self._timeout_message(reason, limits)}
                     break
-                da_co_chu = True   # có sự kiện đầu tiên → từ đây dùng trần ngắn IDLE
-                if trial_profile is not None:
-                    events, sid = trial_profile.observe(msg), getattr(msg, "session_id", None)
+                got_first = True
+                if profile is None:
+                    events, sid = map_message(reply)
                 else:
-                    events, sid = map_message(msg)
+                    events = profile.observe(reply)
+                    sid = getattr(reply, 'session_id', None)
                 if sid:
-                    if sid != self.session_id and self.naota_vault:
-                        # Nhãn dự án cho trang Token: log thô chỉ có cwd (= gốc project ở MỌI
-                        # phiên), nên ghi riêng phiên này thuộc brain nào. Xem session_brain.py.
-                        try:
-                            import session_brain
-                            session_brain.record(sid, self.naota_vault)
-                        except Exception:
-                            pass
-                    self.session_id = sid
-                for ev in events:
-                    if ev["type"] == "tool_call":
-                        tools_running += 1
-                    elif ev["type"] == "tool_result":
-                        tools_running = max(0, tools_running - 1)
-                    elif ev.get("resume_failed"):
-                        self.session_id = None   # id chết; giữ lại là lượt sau kẹt tiếp
-                    yield ev
-                completion.observe(msg, tools_running, loop.time())
-                if isinstance(msg, ResultMessage):
+                    self._adopt_session(sid)
+                for event in events:
+                    kind = event['type']
+                    if kind == 'tool_call':
+                        open_tools += 1
+                    elif kind == 'tool_result':
+                        open_tools = max(0, open_tools - 1)
+                    elif event.get('resume_failed'):
+                        self.session_id = None  # a dead id would trap the next turn as well
+                    yield event
+                completion.observe(reply, open_tools, event_loop.time())
+                if isinstance(reply, ResultMessage):
                     break
-        except Exception as e:
-            chan_doan = None
-            if "Control request timeout: initialize" in str(e):
-                # Hết giờ khởi động: lấy bằng chứng (claude có gọi tới hub không, nó in gì) để câu
-                # báo lỗi nêu đúng thủ phạm, và ghi đủ chi tiết vào log cho chủ soi lại sau.
-                chan_doan = self._startup_diagnosis(started)
-                print(f"[claude init timeout] tag={self.tag} sau={time.time() - started:.0f}s "
-                      f"chan_doan={chan_doan}", file=sys.stderr)
-            error_event = {"type": "error", "content": loi_de_hieu(e, tran_init, chan_doan)}
-            if getattr(self, "trial_profile", None) is not None:
-                status = getattr(e, "status_code", None)
-                error_event.update(error_type=type(e).__name__, status_code=status if type(status) is int else None)
-            yield error_event
+        except Exception as exc:
+            yield self._failure_event(exc, init_limit, began)
         finally:
-            with _LOCK:
-                _ACTIVE.pop(client, None)
-            try:
+            _untrack(client)
+            with contextlib.suppress(Exception):
                 await client.disconnect()
-            except Exception:
-                pass
-            self._cleanup_tmp()   # xoá file system prompt tạm của lượt này
+            self._cleanup_tmp()  # this turn's temporary system prompt file
+
+    def _failure_event(self, exc, init_limit, started):
+        """The error event for an exception that ended the turn."""
+        diagnosis = None
+        if 'Control request timeout: initialize' in str(exc):
+            # Startup timeout: collect the evidence (did claude reach the hub, what did it print)
+            # so the message names the real culprit, and log it in full for later.
+            diagnosis = self._startup_diagnosis(started)
+            waited = time.time() - started
+            print(
+                f'[claude init timeout] tag={self.tag} sau={waited:.0f}s chan_doan={diagnosis}',
+                file=sys.stderr,
+            )
+        event = {'type': 'error', 'content': loi_de_hieu(exc, init_limit, diagnosis)}
+        if getattr(self, 'trial_profile', None) is not None:
+            code = getattr(exc, 'status_code', None)
+            event['error_type'] = type(exc).__name__
+            event['status_code'] = code if type(code) is int else None
+        return event
+
+    def _next_wait(self, limits, tools_running, got_first, due, now, started):
+        """(seconds to wait or None, why), the same watchdog as the CLI engine.
+
+        The cap and its reason are fixed together: any cap may be "no limit", so working the
+        reason back out at timeout time leads to the wrong message (and once to int(None) blowing
+        up mid-chat). `due` is the completion watch's deadline on the loop clock `now`; the
+        wall-clock cap of background forks counts from `started`."""
+        if tools_running > 0:
+            limit, reason = limits.tool, 'tool'
+        elif got_first:
+            limit, reason = limits.idle, 'idle'
+        else:
+            limit, reason = limits.first, 'first'
+        shorter = []
+        if due is not None:
+            shorter.append((max(0.0, due - now), 'finish'))
+        if self.max_wall_s:
+            shorter.append((max(1.0, self.max_wall_s - (time.time() - started)), 'wall'))
+        for left, why in shorter:
+            if limit is None or left < limit:
+                limit, reason = left, why
+        return limit, reason
+
+    def _timeout_message(self, reason, limits):
+        """The error line for a watchdog cap that ran out, chosen by the reason fixed with it."""
+        if reason == 'wall':
+            cap = int(self.max_wall_s)
+            vi = f'Fork vượt trần {cap}s - đã dừng (cap wall-clock nền).'
+            en = f'Fork went over the {cap}s limit - stopped (background wall-clock cap).'
+        elif reason == 'tool':
+            cap = int(limits.tool)
+            vi = (
+                f'Tool chạy quá {cap}s chưa xong - đã dừng để tránh treo server. (tăng '
+                'NAOTA_CLAUDE_TOOL_TIMEOUT nếu tác vụ thật sự dài hơn, đặt 0 để bỏ hẳn trần)'
+            )
+            en = (
+                f'A tool ran over {cap}s without finishing - stopped to avoid hanging the '
+                'server. (raise NAOTA_CLAUDE_TOOL_TIMEOUT if the job really takes longer, '
+                'set 0 to remove the limit)'
+            )
+        elif reason == 'first':
+            cap = int(limits.first)
+            vi = (
+                f'Claude chưa trả lời gì sau {cap}s - đã dừng để tránh treo server. Hay gặp '
+                'khi hội thoại đã rất dài: lượt đầu phải nạp lại toàn bộ ngữ cảnh nên lâu. '
+                'Mở hội thoại mới thường hết ngay. (NAOTA_CLAUDE_FIRST_TIMEOUT=0 để bỏ hẳn '
+                'trần này)'
+            )
+            en = (
+                f'Claude had not answered after {cap}s - stopped to avoid hanging the server. '
+                'Common when the conversation is very long: the first turn must reload the '
+                'whole context, which is slow. A new conversation usually fixes it. '
+                '(NAOTA_CLAUDE_FIRST_TIMEOUT=0 removes this limit)'
+            )
+        else:
+            cap = int(limits.idle)
+            vi = (
+                f'Claude đang trả lời rồi im {cap}s - đã dừng để tránh treo server. '
+                '(NAOTA_CLAUDE_IDLE_TIMEOUT=0 để bỏ hẳn trần này)'
+            )
+            en = (
+                f'Claude went silent for {cap}s mid-answer - stopped to avoid hanging the '
+                'server. (NAOTA_CLAUDE_IDLE_TIMEOUT=0 removes this limit)'
+            )
+        return localefmt.chu(vi, en)

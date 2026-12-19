@@ -22,7 +22,7 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 const sw = read('dashboard/sw.js');
 check(
   'push and notification click are still there',
-  /addEventListener\("push"/.test(sw) && /addEventListener\("notificationclick"/.test(sw),
+  /addEventListener\(["']push["']/.test(sw) && /addEventListener\(["']notificationclick["']/.test(sw),
 );
 
 // Run sw.js in a fake worker: a cache store, a network we control.
@@ -129,20 +129,23 @@ const bad = (status) => ({
   const fr = read('dashboard/freshness.js');
   check(
     'freshness.js asks for the version soon after opening, retrying until the server answers',
-    /function kiemSom\(lan\)/.test(fr) &&
-      /setTimeout\(function \(\) \{ kiemSom\(0\); \}, 2500\);/.test(fr) &&
-      /if \(lan < 24\)/.test(fr),
+    /function earlyVersionCheck\(attempt\)/.test(fr) &&
+      /const EARLY_CHECK_DELAY_MS = 2500;/.test(fr) &&
+      /later\(\(\) => earlyVersionCheck\(0\), EARLY_CHECK_DELAY_MS\);/.test(fr) &&
+      /const EARLY_MAX_TRIES = 24;/.test(fr) &&
+      /if \(attempt < EARLY_MAX_TRIES\) later\(\(\) => earlyVersionCheck\(attempt \+ 1\)/.test(fr),
   );
   check(
     'a stale shell reloads by itself only on a fresh page with an empty chat box, at most once per 30 s',
-    /Date\.now\(\) - batDau < 120000 && !\(o && o\.value\.trim\(\)\) && Date\.now\(\) - luc > 30000/.test(
-      fr,
-    ),
+    /const YOUNG_PAGE_MS = 120000;/.test(fr) &&
+      /const AUTO_RELOAD_GAP_MS = 30000;/.test(fr) &&
+      /const typing = !!\(chatBox && chatBox\.value\.trim\(\)\);/.test(fr) &&
+      /now - openedAt < YOUNG_PAGE_MS && !typing && now - lastAuto > AUTO_RELOAD_GAP_MS/.test(fr),
   );
   check(
     'the worker is registered for everyone in a secure context (it used to be only with push on)',
-    /"serviceWorker" in navigator && window\.isSecureContext/.test(fr) &&
-      /register\("\/sw\.js", \{ scope: "\/" \}\)/.test(fr),
+    /'serviceWorker' in navigator && window\.isSecureContext/.test(fr) &&
+      /register\('\/sw\.js', \{ scope: '\/' \}\)/.test(fr),
   );
 
   if (fails.length) {

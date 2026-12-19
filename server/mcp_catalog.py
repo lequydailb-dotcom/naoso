@@ -1,54 +1,61 @@
-"""
-Catalog connector MCP - "kho kết nối" đi theo app (system/mcp-catalog.json).
-Connector = MẪU (URL/command, cách đăng nhập, phân loại tool đọc/ghi).
-Connection (mcp_store) = TÀI KHOẢN cụ thể user đã đấu theo mẫu đó.
+"""The MCP connector catalog that ships with the app (system/mcp-catalog.json).
 
-Phân quyền: mỗi connection có perm, mỗi lượt chạy có mode (loop nền) - hub lấy mức CHẶT hơn:
-  perm : readonly (chỉ tool đọc) | safe (thêm ghi thường, chặn danger) | full (tất cả)
-  mode : suggest → ép readonly | auto → ép tối đa safe | full → theo perm
-Tool đa hành động kiểu Pancake (1 tool, tham số action=list|create|...) phân loại theo
-THAM SỐ qua arg_rules - enforcement thật diễn ra lúc tools/call (có args).
+A connector is a TEMPLATE: its URL or command, how one signs in, and which of its tools read and
+which write. A connection (mcp_store) is one real ACCOUNT the owner wired up from a template.
+
+Permissions: every connection has a `perm`, every run has a `mode` (background loops), and the hub
+applies whichever is STRICTER:
+  perm : readonly (read tools only) | safe (ordinary writes too, danger blocked) | full (all)
+  mode : suggest -> forced to readonly | auto -> at most safe | full -> follows perm
+A multi-action tool in the Pancake style (one tool, an argument action=list|create|...) is classed
+by that ARGUMENT through arg_rules; the real enforcement happens at tools/call, once args exist.
 """
+
 import json
 import kept
 import re
 import sys
 from fnmatch import fnmatch
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).parent.parent
-CATALOG_PATH = ROOT / "system" / "mcp-catalog.json"
+CATALOG_PATH = ROOT / 'system' / 'mcp-catalog.json'
 
-# Heuristic tên tool → nghi là "ghi" (fallback khi connector không khai tool_meta - vd custom).
-# LƯU Ý: đây là denylist heuristic, connector lạ vẫn có thể lọt tool ghi tên khác thường -
-# catalog connector chính chủ luôn khai tool_meta tường minh, custom thì khuyến nghị deny_tools.
-WRITE_HINTS = ("create", "update", "delete", "add", "remove", "edit", "send", "set",
-               "cancel", "refund", "pay", "post", "write", "upsert", "order", "purchase", "transaction",
-               "reply", "accept", "invite", "join", "approve", "deploy", "publish", "upload",
-               "execute", "submit", "launch", "react", "block", "kick",
-               # Vá bảo mật những động từ này từng rơi vào "read" nên chạy được ở mức Chỉ đọc
-               # (forward mail, share file, trash, chuyển tiền). Thà chặn nhầm một tool đọc của connector
-               # tự thêm còn hơn để lọt một hành động; connector trong catalog khai tool_meta nên không bị ảnh hưởng.
-               "forward", "share", "trash", "transfer", "move", "archive", "assign", "withdraw", "revoke",
-               "grant", "rename", "insert", "patch", "replace", "merge", "subscribe", "enable", "disable",
-               "notify", "restore", "import",
-               # Supabase's apply_migration, reset_branch, rebase_branch,
-               # pause_project were read as reads, so a custom connection at Read only could migrate a database.
-               "apply", "migrat", "reset", "rebase", "pause", "rollback", "drop", "truncate", "purge", "wipe")
+# Tool-name fragments that suggest a WRITE, used when a connector declares no tool_meta (a custom
+# one, say). This is a heuristic denylist: an unusual connector can still slip a write tool past it
+# under an odd name. Catalog connectors always declare tool_meta; for custom ones deny_tools is the
+# advice.
+WRITE_HINTS = (
+    'create', 'update', 'delete', 'add', 'remove', 'edit', 'send', 'set',
+    'cancel', 'refund', 'pay', 'post', 'write', 'upsert', 'order', 'purchase', 'transaction',
+    'reply', 'accept', 'invite', 'join', 'approve', 'deploy', 'publish', 'upload',
+    'execute', 'submit', 'launch', 'react', 'block', 'kick',
+    # Security fix: these verbs used to count as reads and so ran at Read only (forwarding mail,
+    # sharing a file, trashing, moving money). Blocking a read tool of a hand-added connector by
+    # mistake beats letting an action through; catalog connectors declare tool_meta and are unaffected.
+    'forward', 'share', 'trash', 'transfer', 'move', 'archive', 'assign', 'withdraw', 'revoke',
+    'grant', 'rename', 'insert', 'patch', 'replace', 'merge', 'subscribe', 'enable', 'disable',
+    'notify', 'restore', 'import',
+    # Supabase's apply_migration, reset_branch, rebase_branch and pause_project were taken for reads,
+    # so a custom connection at Read only could migrate a database.
+    'apply', 'migrat', 'reset', 'rebase', 'pause', 'rollback', 'drop', 'truncate', 'purge', 'wipe',
+)  # fmt: skip
 
-PERM_RANK = {"readonly": 0, "safe": 1, "full": 2}
-# "gated" (team_gate.py): a Team step that needs the owner's approval for outside actions. Caps like auto, so
-# anything that does not know the gate fails closed; the hub lists the step's tools like full and asks the gate.
-_MODE_CAP = {"suggest": "readonly", "auto": "safe", "full": "full", "gated": "safe"}
+PERM_RANK = {'readonly': 0, 'safe': 1, 'full': 2}
+# "gated" (team_gate.py): a Team step whose outside actions wait for the owner's approval. It is
+# capped like auto, so anything unaware of the gate fails closed; the hub lists the step's tools as
+# for full and asks the gate.
+_MODE_CAP = {'suggest': 'readonly', 'auto': 'safe', 'full': 'full', 'gated': 'safe'}
 
-_cache = {"sig": None, "by_id": {}, "path": None}
+_cache = {'sig': None, 'by_id': {}, 'path': None}
 
-# How long a checked catalog is trusted without looking at the disk again. `load()` runs for every
-# connection of every tool list (mcp_hub.discover_all), for every Zalo message and every bot list, and each run used to
-# stat the catalog, the removed list and every pack folder. On the owner's VPS the disk sometimes took seconds per stat,
-# and all of that ran on the event loop: `packs.signature` under `load()` was the top freeze, 53 s in 15 minutes.
-# Changes made through Naota (installing or removing a pack, removing a connector) call `invalidate()` and show at once;
-# a hand edit of the files shows within this many seconds.
+# How long a checked catalog is trusted before the disk is looked at again. `load()` runs for every
+# connection of every tool list (mcp_hub.discover_all), for every Zalo message and every bot list,
+# and each run used to stat the catalog, the removed list and every pack folder. On the owner's VPS
+# one stat sometimes took seconds, all of it on the event loop: `packs.signature` under `load()` was
+# the worst freeze, 53 s in 15 minutes. Changes made through Naota (installing or removing a pack,
+# removing a connector) call `invalidate()` and show at once; a hand edit shows within this time.
 CHECK_S = 2.0
 
 
@@ -57,100 +64,116 @@ def invalidate() -> None:
     _LOADED.drop()
 
 
-def _da_go():
-    """Tập connector lõi người dùng đã GỠ. Rỗng nếu chưa gỡ gì, hoặc module lỗi.
+def _removed_core() -> set:
+    """The core connectors the owner REMOVED; empty when none were, or when that module fails.
 
-    Import lazy và bọc try/except có chủ ý: `mcp_catalog` là module nền mà nửa server phụ
-    thuộc vào, nên một file JSON lạ trong STATE_DIR không được phép làm nó ngừng nạp. Suy biến
-    nghiêng về "thấy đủ năng lực" chứ không phải "Naota trống rỗng"."""
+    Imported lazily and wrapped on purpose: half the server leans on `mcp_catalog`, so a strange JSON
+    file in STATE_DIR must not stop it from loading. When something breaks it errs toward "every
+    capability is there", never toward an empty Naota."""
     try:
         import core_off
-        return core_off.da_go("connectors")
-    except Exception as e:
-        print(f"[catalog] không đọc được danh sách đã gỡ: {e}", file=sys.stderr)
+
+        return core_off.da_go('connectors')
+    except Exception as exc:
+        print(f'[catalog] không đọc được danh sách đã gỡ: {exc}', file=sys.stderr)
         return set()
 
 
-def _lop_goi():
-    """Connector do GÓI trong STATE_DIR cung cấp. Rỗng nếu chưa cài gói nào, hoặc module lỗi.
+def _pack_connectors() -> dict:
+    """Connectors provided by PACKS in STATE_DIR; empty with no pack installed, or when that fails.
 
-    Import lazy và bọc try/except cùng lý do với `_da_go`: `mcp_catalog` là module nền mà nửa
-    server phụ thuộc vào, nên một thư mục lạ trong STATE_DIR không được phép làm nó ngừng nạp."""
+    Lazy and wrapped for the same reason as `_removed_core`: a strange folder in STATE_DIR must not
+    keep this base module from loading."""
     try:
         import packs
+
         return packs.connector_layers()
-    except Exception as e:
-        print(f"[catalog] không nạp được gói: {e}", file=sys.stderr)
+    except Exception as exc:
+        print(f'[catalog] không nạp được gói: {exc}', file=sys.stderr)
         return {}
 
 
-def _sig_goi():
+def _packs_signature():
     try:
         import packs
+
         return packs.signature()
     except Exception:
         return None
 
 
 def load():
-    """Nạp catalog. Trả dict id → connector: kho gốc, TRỪ cái người dùng gỡ, CỘNG cái gói thêm.
+    """The catalog as id -> connector: the core list, MINUS what the owner removed, PLUS what packs add.
 
-    Lọc ở ĐÂY, không ở `public_catalog()`. Lọc ở chỗ hiển thị thì thẻ mất khỏi giao diện nhưng
-    tool vẫn đi ra tới engine qua `mcp_store.resolved` -> `mcp_hub.discover_all`, tức là "đã
-    gỡ" thành một lời hứa sai. `load()` là nơi duy nhất mọi đường đi qua, nên nó là chỗ duy
-    nhất lọc được một lần cho tất cả.
+    The filtering happens HERE, not in `public_catalog()`. Filtered only where it is displayed, a card
+    would vanish from the screen while its tools still reached the engine through
+    `mcp_store.resolved` -> `mcp_hub.discover_all`, which makes "removed" a broken promise. Every path
+    goes through `load()`, so it is the one place that filters once for all of them.
 
-    Cache theo (chữ ký file catalog, chữ ký danh sách đã gỡ). Thiếu vế thứ hai thì gỡ một
-    connector sẽ không có hiệu lực cho tới khi ai đó sửa file catalog, tức là không bao giờ.
+    The cache is keyed on the catalog file's signature AND the removed list's (and the packs'). Without
+    the removed list, removing a connector would take effect only once somebody edited the catalog
+    file, which is to say never.
 
-    A checked catalog is trusted for CHECK_S; past that the event loop still gets it from memory while a helper
-    thread does the check (`_LOADED`, kept.py), so no caller on the loop waits for the disk."""
-    if _cache["sig"] is None:
-        _LOADED.drop()            # never loaded, or the cache was emptied by hand: look at the disk now
+    A checked catalog is trusted for CHECK_S; after that the event loop still reads it from memory
+    while a helper thread checks the disk (`_LOADED`, kept.py), so no caller on the loop waits."""
+    if _cache['sig'] is None:
+        _LOADED.drop()  # never loaded, or the cache was emptied by hand: go to the disk now
     return _LOADED.get()
 
 
+def _read_core(removed=frozenset()) -> dict:
+    """id -> connector from the catalog file, skipping entries with no id and ids in `removed`.
+
+    Raises when the file cannot be read or parsed; callers decide what that means."""
+    data = json.loads(CATALOG_PATH.read_text(encoding='utf-8'))
+    return {
+        entry['id']: entry
+        for entry in data.get('connectors', [])
+        if entry.get('id') and entry['id'] not in removed
+    }
+
+
 def _load_now():
-    """The check itself: three signatures from the disk, and a re-read only when one of them changed."""
+    """The check itself: three signatures from the disk, and a fresh read only when one changed."""
     try:
-        st = CATALOG_PATH.stat()
-        sig_file = (st.st_mtime_ns, st.st_size)
+        info = CATALOG_PATH.stat()
     except OSError:
         return {}
-    go = _da_go()
-    sig = (sig_file, tuple(sorted(go)), _sig_goi())
-    if _cache["sig"] == sig and _cache["path"] == str(CATALOG_PATH):
-        return _cache["by_id"]
+    removed = _removed_core()
+    signature = ((info.st_mtime_ns, info.st_size), tuple(sorted(removed)), _packs_signature())
+    if _cache['sig'] == signature and _cache['path'] == str(CATALOG_PATH):
+        return _cache['by_id']
     try:
-        data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-        by_id = {c["id"]: c for c in data.get("connectors", []) if c.get("id")
-                 and c["id"] not in go}
-    except Exception as e:
-        print(f"[catalog] lỗi đọc {CATALOG_PATH.name}: {e}", file=sys.stderr)
-        return _cache["by_id"]   # file hỏng → giữ bản cache cũ
-    # Gói PHỦ THÊM, không bao giờ ghi đè: `packs` đã từ chối mọi connector trùng id với kho
-    # gốc, nên `setdefault` ở đây chỉ là chốt thứ hai cho chắc. Ghi đè được nghĩa là một gói
-    # bẻ hướng được kết nối đang đăng nhập thật - xem `packs._kiem_connector`.
-    for cid, con in (_lop_goi() or {}).items():
-        by_id.setdefault(cid, con)
-    _cache.update(sig=sig, by_id=by_id, path=str(CATALOG_PATH))
+        by_id = _read_core(removed)
+    except Exception as exc:
+        print(f'[catalog] lỗi đọc {CATALOG_PATH.name}: {exc}', file=sys.stderr)
+        return _cache['by_id']  # a broken file keeps the last good copy
+    # Packs ADD, they never overwrite: `packs` already refuses any connector whose id is in the core
+    # list, so setdefault is only a second lock. Being able to overwrite would let a pack redirect a
+    # connection that is really signed in; see `packs._kiem_connector`.
+    for connector_id, connector in (_pack_connectors() or {}).items():
+        by_id.setdefault(connector_id, connector)
+    _cache.update(sig=signature, by_id=by_id, path=str(CATALOG_PATH))
     return by_id
 
 
-_LOADED = kept.Value(lambda: _load_now(), fresh_s=lambda: CHECK_S, key=lambda: str(CATALOG_PATH),
-                     name="mcp_catalog.load")
+_LOADED = kept.Value(
+    lambda: _load_now(),
+    fresh_s=lambda: CHECK_S,
+    key=lambda: str(CATALOG_PATH),
+    name='mcp_catalog.load',
+)
 
 
 def tat_ca():
-    """Catalog ĐẦY ĐỦ, KHÔNG trừ cái đã gỡ. Chỉ dùng cho trang Kết nối để vẽ khu "Đã gỡ".
+    """The WHOLE catalog, removed connectors INCLUDED. Only the Connect page uses it, to draw "Removed".
 
-    Tách hẳn khỏi `load()` để không ai vô tình dùng nó ở đường chạy: mọi chỗ quyết định tool
-    nào ra tới engine phải đi qua `load()`."""
+    Kept apart from `load()` so nobody reaches for it on a running path: whatever decides which
+    tools reach an engine must go through `load()`."""
     try:
-        data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
-        return {c["id"]: c for c in data.get("connectors", []) if c.get("id")}
-    except Exception as e:
-        print(f"[catalog] lỗi đọc {CATALOG_PATH.name}: {e}", file=sys.stderr)
+        return _read_core()
+    except Exception as exc:
+        print(f'[catalog] lỗi đọc {CATALOG_PATH.name}: {exc}', file=sys.stderr)
         return {}
 
 
@@ -158,334 +181,399 @@ def get(cid):
     return load().get(cid)
 
 
-def _icon_goi(con, gia_tri):
-    """Icon của connector từ gói: đường dẫn trong gói -> URL tuyệt đối. Khác thì giữ nguyên.
+_WEB_OR_ROOTED = ('http://', 'https://', '/')
 
-    Chấp nhận cả `assets/x.png` (đúng như manifest mẫu) lẫn `x.png`, và cắt tiền tố `assets/`
-    vì endpoint đã neo sẵn vào thư mục đó. Viết lại ở PHÍA SERVER nên `iconInner` trong
-    console.js (vốn đã route dấu / sang <img>) không phải biết gói là gì."""
-    v = str(gia_tri or "").strip()
-    pid = (con or {}).get("_pack")
-    if not pid or not v or v.startswith(("http://", "https://", "/")):
-        return v
-    v = v.lstrip("./")
-    if v.startswith("assets/"):
-        v = v[len("assets/"):]
-    return f"/packs/{pid}/asset/{v}"
+
+def _pack_asset_url(con, gia_tri):
+    """A pack connector's icon given as a path inside the pack -> an absolute URL; anything else as is.
+
+    Both `assets/x.png` (as in the sample manifest) and `x.png` are accepted, with `assets/` cut off
+    since the endpoint already points into that folder. The rewrite happens on the SERVER, so
+    `iconInner` in console.js (which already sends a value with a slash to <img>) never has to know
+    what a pack is."""
+    value = str(gia_tri or '').strip()
+    pack_id = (con or {}).get('_pack')
+    if not pack_id or not value or value.startswith(_WEB_OR_ROOTED):
+        return value
+    value = value.lstrip('./')
+    if value.startswith('assets/'):
+        value = value[len('assets/') :]
+    return f'/packs/{pack_id}/asset/{value}'
 
 
 def key_family(con):
     """Which connectors may lend each other a sign-in key ("" = none).
 
-    Every Google service signs in with the same kind of key: an OAuth client (client_id + client_secret) or a
-    service account file, made once in one Google Cloud project. Google shows a client secret only once, when it
-    is created, so a key the owner has lost can only come back from a connection that already holds it. The display
-    `group` alone used to decide this, and Google Ads, Analytics, Merchant Center and Search Console sit outside the
-    Google card (they are marketing tools), so their keys could neither be lent nor borrowed.
+    Every Google service signs in with the same kind of key, an OAuth client (client_id +
+    client_secret) or a service account file, made once in one Google Cloud project. Google shows a
+    client secret only once, when it is created, so a key the owner lost can only come back from a
+    connection that still holds it. The display `group` alone used to decide this, and Google Ads,
+    Analytics, Merchant Center and Search Console sit outside the Google card (they are marketing
+    tools), so their keys could be neither lent nor borrowed.
 
-    Order: an explicit `key_family`, then the display group, then "google" for a Google OAuth provider. Other
-    providers (Meta, Slack) stay out on purpose: nothing says their app keys carry over between connectors."""
-    c = con or {}
-    explicit = str(c.get("key_family") or "").strip()
-    if explicit:
-        return explicit
-    group = str(c.get("group") or "").strip()
-    if group:
-        return group
-    return "google" if str((c.get("auth") or {}).get("provider") or "").strip() == "google" else ""
+    Order: an explicit `key_family`, then the display group, then "google" for a Google OAuth
+    provider. Other providers (Meta, Slack) are left out on purpose: nothing says their app keys
+    carry over between connectors."""
+    connector = con or {}
+    for field in ('key_family', 'group'):
+        value = str(connector.get(field) or '').strip()
+        if value:
+            return value
+    provider = str((connector.get('auth') or {}).get('provider') or '').strip()
+    return 'google' if provider == 'google' else ''
 
 
 def is_api_gateway(connector) -> bool:
-    """The built-in custom API card (http_api_mcp.py), which has an API map and lets scripts write. A Store pack may
-    not use transport internal (packs._TRANSPORT_CAM), so one that copies the `internal` field is not it."""
-    return (isinstance(connector, dict) and connector.get("internal") == "http_api"
-            and connector.get("transport") == "internal")
+    """True for the built-in custom API card (http_api_mcp.py), which has an API map and lets scripts
+    write. A Store pack may not use the internal transport (packs._TRANSPORT_CAM), so a pack that
+    copies the `internal` field is not this card."""
+    if not isinstance(connector, dict):
+        return False
+    return connector.get('internal') == 'http_api' and connector.get('transport') == 'internal'
+
+
+def _clean_warnings(raw) -> list:
+    """The non-blank string warnings, at most 12."""
+    return [str(w) for w in (raw or []) if isinstance(w, str) and w.strip()][:12]
+
+
+def _public_field(field: dict) -> dict:
+    return {
+        'key': field.get('key'),
+        'label': field.get('label', field.get('key')),
+        'placeholder': field.get('placeholder', ''),
+        'optional': bool(field.get('optional')),
+        # A ready value for a TECHNICAL box an ordinary person would not know how to fill (Shopify's
+        # UCP agent profile URL, for one). The form fills it in so Connect just works, and it can
+        # still be changed to point at a profile of one's own.
+        'default': str(field.get('default', '') or ''),
+        'multiline': bool(field.get('multiline') or field.get('file')),
+    }
+
+
+def _public_step(step: dict) -> dict:
+    return {
+        'text': step.get('text', ''),
+        'link': step.get('link', ''),
+        'link_label': step.get('link_label', ''),
+        'copy': step.get('copy', ''),
+    }
+
+
+def _public_entry(connector: dict) -> dict:
+    """One connector as the UI sees it: enough to draw the card and the sign-in form, and nothing of
+    the internals (validate, arg_rules)."""
+    auth = connector.get('auth') or {}
+    from_pack = connector.get('_pack')
+    guide_url = auth.get('guide_url', '')
+    # A guide page shipped INSIDE a pack cannot be served in this version: it would have to be
+    # markdown rendered on the server into filtered HTML, because an unknown author's HTML page on the
+    # dashboard's origin sits one XSS away from the pack install endpoint. Empty beats a dead link;
+    # the `guide` text itself still shows.
+    if from_pack and not str(guide_url).startswith(('http://', 'https://')):
+        guide_url = ''
+    return {
+        'id': connector['id'],
+        'name': connector.get('name', connector['id']),
+        # A pack's icon and guide page are paths INSIDE the pack. They are rewritten into absolute
+        # URLs on the SERVER so `iconInner` (console.js) never has to know what a pack is.
+        'icon': _pack_asset_url(connector, connector.get('icon', '🔌')),
+        'category': connector.get('category', 'Khác'),
+        'description': connector.get('description', ''),
+        'status': connector.get('status', 'ready'),
+        'transport': connector.get('transport', 'http'),
+        'auth_type': auth.get('type', 'apikey'),
+        'fields': [_public_field(f) for f in (auth.get('fields') or [])],
+        'guide': auth.get('guide', ''),
+        'guide_url': guide_url,
+        'setup': auth.get('setup') or {},
+        # The store pack with this service's extra tools (Zalo -> naota.zalo): the QR flow offers it
+        # right after sign-in.
+        'companion_pack': str(connector.get('companion_pack') or ''),
+        # A display group (every Google service gathered on ONE card) plus a step-by-step wizard in
+        # place of a wall of guide text. steps: [{text, link?, link_label?, copy?}]; copy="redirect"
+        # adds a box to copy the Redirect URI at that step, copy="domain" one with the bare domain
+        # (for Facebook's App Domains).
+        'group': connector.get('group', ''),
+        'group_line': connector.get('group_line', ''),
+        # Connectors of one family may reuse each other's sign-in key (see `key_family`).
+        'key_family': key_family(connector),
+        'steps': [_public_step(s) for s in (auth.get('steps') or [])],
+        'risk': connector.get('risk', ''),
+        'default_perm': connector.get('default_perm', 'readonly'),
+        # QR sign-in through the connector's own command (qr_login.py), not Zalo's own path. The
+        # dashboard picks the sign-in endpoint from this and shows `warnings` before the QR.
+        'qr_login': bool(
+            str(auth.get('type') or '') == 'qr' and isinstance(auth.get('login'), dict)
+        ),
+        'warnings': _clean_warnings(auth.get('warnings')),
+        # A token store outside Naota: the UI offers "sign in to Google again (clear old access)".
+        # Only yes or no is sent, never the environment variable's name.
+        'cred_dir': bool(connector.get('cred_dir')),
+        # Where it comes from: a connector supplied by a PACK must never look exactly like a core one.
+        'pack': connector.get('_pack', ''),
+        'pack_name': connector.get('_pack_name', ''),
+        # The custom API card (http_api_mcp.py): its account menu shows the API map and a refresh.
+        'api_gateway': is_api_gateway(connector),
+    }
 
 
 def public_catalog():
-    """Bản cho UI - đủ vẽ kho + form đăng nhập, không lộ chi tiết nội bộ (validate/arg_rules)."""
-    out = []
-    for c in load().values():
-        auth = c.get("auth") or {}
-        out.append({
-            "id": c["id"], "name": c.get("name", c["id"]),
-            # Icon và trang hướng dẫn của gói là đường dẫn TRONG gói. Viết lại thành URL tuyệt
-            # đối ở PHÍA SERVER, nên `iconInner` (console.js, vốn đã route dấu / sang <img>)
-            # không phải biết gói là gì.
-            "icon": _icon_goi(c, c.get("icon", "🔌")),
-            "category": c.get("category", "Khác"), "description": c.get("description", ""),
-            "status": c.get("status", "ready"), "transport": c.get("transport", "http"),
-            "auth_type": auth.get("type", "apikey"),
-            # `default`: giá trị dựng sẵn cho ô KỸ THUẬT mà người thường không tự biết điền
-            # (vd URL hồ sơ agent UCP của Shopify). Form điền sẵn để user cứ bấm Kết nối là
-            # xong, nhưng vẫn sửa được khi cần trỏ sang hồ sơ riêng.
-            "fields": [{"key": f.get("key"), "label": f.get("label", f.get("key")),
-                        "placeholder": f.get("placeholder", ""), "optional": bool(f.get("optional")),
-                        "default": str(f.get("default", "") or ""),
-                        "multiline": bool(f.get("multiline") or f.get("file"))}
-                       for f in (auth.get("fields") or [])],
-            "guide": auth.get("guide", ""),
-            # Trang hướng dẫn NẰM TRONG gói chưa phục vụ được ở bản này: nó phải là markdown
-            # render phía server ra HTML đã lọc, vì một trang HTML của tác giả lạ chạy trên
-            # origin của dashboard thì chỉ cách endpoint cài gói đúng một lỗ XSS. Trả rỗng còn
-            # hơn render một link chết. Phần chữ `guide` vẫn hiện bình thường.
-            "guide_url": (auth.get("guide_url", "")
-                          if not c.get("_pack") or str(auth.get("guide_url", "")).startswith(
-                              ("http://", "https://")) else ""),
-            "setup": auth.get("setup") or {},
-            # Store pack holding this service's extra tools (Zalo -> naota.zalo): the QR flow offers it right after sign-in.
-            "companion_pack": str(c.get("companion_pack") or ""),
-            # Nhóm hiển thị (vd mọi dịch vụ Google gom về MỘT card) + wizard từng bước
-            # thay guide tường chữ. steps: [{text, link?, link_label?, copy?}] -
-            # copy="redirect" chèn ô sao chép Redirect URI ngay tại bước đó;
-            # copy="domain" chèn ô sao chép tên miền trần (cho App Domains của Facebook).
-            "group": c.get("group", ""), "group_line": c.get("group_line", ""),
-            # Connectors of one family may reuse each other's sign-in key (see `key_family`).
-            "key_family": key_family(c),
-            "steps": [{"text": s.get("text", ""), "link": s.get("link", ""),
-                       "link_label": s.get("link_label", ""), "copy": s.get("copy", "")}
-                      for s in (auth.get("steps") or [])],
-            "risk": c.get("risk", ""), "default_perm": c.get("default_perm", "readonly"),
-            # QR sign-in through the connector's own command (qr_login.py), as opposed to Zalo's own path.
-            # The dashboard picks the sign-in endpoint from this and shows `warnings` before the QR.
-            "qr_login": bool(str(auth.get("type") or "") == "qr" and isinstance(auth.get("login"), dict)),
-            "warnings": [str(w) for w in (auth.get("warnings") or []) if isinstance(w, str) and w.strip()][:12],
-            # Có kho token riêng ngoài Naota → UI hiện nút "Đăng nhập lại Google (xoá quyền cũ)".
-            # Chỉ trả CÓ hay KHÔNG (bool), không lộ tên biến môi trường ra frontend.
-            "cred_dir": bool(c.get("cred_dir")),
-            # Nguồn: connector do GÓI cấp không bao giờ được trông y hệt hàng chính chủ.
-            "pack": c.get("_pack", ""), "pack_name": c.get("_pack_name", ""),
-            # The custom API card (http_api_mcp.py): its account menu shows the API map and a refresh button.
-            "api_gateway": is_api_gateway(c),
-        })
-    import catalog_i18n   # lazy: catalog_i18n -> localefmt -> config, tránh vòng import
-    return catalog_i18n.phu(_pack_i18n(out))
+    """The catalog for the UI, translated for the interface language."""
+    entries = [_public_entry(connector) for connector in load().values()]
+    import catalog_i18n  # lazy: catalog_i18n -> localefmt -> config would be an import cycle
+
+    return catalog_i18n.phu(_pack_i18n(entries))
 
 
-_PACK_I18N_KEYS = ("name", "description", "guide", "risk")
+_PACK_I18N_KEYS = ('name', 'description', 'guide', 'risk')
 
 
 def _pack_i18n(entries: list) -> list:
-    """Overlay a pack connector's own translations (`i18n: {"en": {...}}` in its connector file) for the UI language.
+    """Lay a pack connector's own translations (`i18n: {"en": {...}}` in its connector file) over the
+    UI entries for the interface language.
 
-    The core catalog keeps its translations in `system/mcp-catalog.<lang>.json`, a file a pack cannot write. A pack
-    carries them inside its connector instead. Only display text is taken (name, description, guide, risk, warnings),
-    and a language the pack does not have falls back to the dashboard's fallback language (the catalog's own language
-    keeps the original)."""
+    The core catalog keeps its translations in `system/mcp-catalog.<lang>.json`, a file no pack can
+    write, so a pack carries them inside its connector instead. Only display text is taken (name,
+    description, guide, risk, warnings). A language the pack lacks falls back to the dashboard's
+    fallback language; the catalog's own language keeps the original."""
     try:
         import lang_registry
         import localefmt
-        lang = lang_registry.chuan_hoa(str(localefmt.ngon_ngu_giao_dien() or "")) or lang_registry.MAC_DINH
-        source, fallback = lang_registry.MAC_DINH, lang_registry.DU_PHONG_GIAO_DIEN
+
+        ui_lang = str(localefmt.ngon_ngu_giao_dien() or '')
+        lang = lang_registry.chuan_hoa(ui_lang) or lang_registry.MAC_DINH
+        source_lang, fallback_lang = lang_registry.MAC_DINH, lang_registry.DU_PHONG_GIAO_DIEN
     except Exception:  # noqa: BLE001
         return entries
-    cat = load()
-    for e in entries:
-        src = cat.get(e.get("id")) or {}
-        tr = src.get("i18n") if src.get("_pack") else None
-        if not isinstance(tr, dict):
+    catalog = load()
+    for entry in entries:
+        connector = catalog.get(entry.get('id')) or {}
+        translations = connector.get('i18n') if connector.get('_pack') else None
+        if not isinstance(translations, dict):
             continue
-        # Store packs write the catalog's own language first (lang_registry.MAC_DINH): that language without its own
-        # entry keeps the original; any other falls back to the dashboard's fallback language.
-        ov = tr.get(lang) or (tr.get(fallback) if lang != source else None)
-        if not isinstance(ov, dict):
+        # Store packs write the catalog's own language first (lang_registry.MAC_DINH): that language
+        # with no entry of its own keeps the original; any other falls back to the fallback language.
+        overlay = translations.get(lang)
+        if not overlay and lang != source_lang:
+            overlay = translations.get(fallback_lang)
+        if not isinstance(overlay, dict):
             continue
-        for k in _PACK_I18N_KEYS:
-            if isinstance(ov.get(k), str) and ov[k].strip():
-                e[k] = ov[k]
-        w = ov.get("warnings")
-        if isinstance(w, list) and [x for x in w if isinstance(x, str) and x.strip()]:
-            e["warnings"] = [str(x) for x in w if isinstance(x, str) and x.strip()][:12]
+        for key in _PACK_I18N_KEYS:
+            text = overlay.get(key)
+            if isinstance(text, str) and text.strip():
+                entry[key] = text
+        warnings = overlay.get('warnings')
+        if isinstance(warnings, list) and _clean_warnings(warnings):
+            entry['warnings'] = _clean_warnings(warnings)
     return entries
 
 
 def match_url(url):
-    """Đoán connector từ URL (dùng khi migrate registry cũ). So sánh prefix sau khi bỏ '/' cuối."""
-    u = (url or "").strip().rstrip("/")
-    if not u:
+    """Guess the connector from a URL (used when migrating the old registry): a prefix match once any
+    trailing '/' is dropped."""
+    wanted = (url or '').strip().rstrip('/')
+    if not wanted:
         return None
-    for c in load().values():
-        cu = (c.get("url") or "").strip().rstrip("/")
-        if cu and (u == cu or u.startswith(cu + "/")):
-            return c["id"]
+    for connector in load().values():
+        base = (connector.get('url') or '').strip().rstrip('/')
+        if base and (wanted == base or wanted.startswith(base + '/')):
+            return connector['id']
     return None
 
 
+def _auth_fields(connector):
+    return ((connector or {}).get('auth') or {}).get('fields', [])
+
+
+def _placeholder(key) -> str:
+    return '{' + key + '}'
+
+
 def build_headers(connector, secrets):
-    """Dựng headers thật từ template auth.fields (vd 'Authorization: Bearer {api_key}')."""
+    """Real headers from the auth.fields templates (e.g. 'Authorization: Bearer {api_key}')."""
+    values = secrets or {}
     headers = {}
-    for f in ((connector or {}).get("auth") or {}).get("fields", []):
-        tpl = f.get("header")
-        key = f.get("key")
-        if not tpl or not key:
+    for field in _auth_fields(connector):
+        template, key = field.get('header'), field.get('key')
+        if not template or not key:
             continue
-        name, _, val = tpl.partition(":")
-        if not name.strip():
-            continue
-        headers[name.strip()] = val.strip().replace("{" + key + "}", str((secrets or {}).get(key, "")))
+        name, _, value = template.partition(':')
+        name = name.strip()
+        if name:
+            headers[name] = value.strip().replace(_placeholder(key), str(values.get(key, '')))
     return headers
 
 
 def build_url(connector, secrets):
-    """Dựng URL thật cho connector khai `url_template` (vd '{base_url}/mcp-server/http').
+    """The real URL of a connector that declares `url_template` (e.g. '{base_url}/mcp-server/http').
 
-    Vì sao cần: hầu hết MCP có MỘT địa chỉ dùng chung nên catalog ghi cứng `url` là đủ. Nhưng
-    loại TỰ DỰNG (n8n, và mọi thứ self-host sau này) thì server nằm trên tên miền của chính
-    người dùng - địa chỉ là một phần THÔNG TIN ĐĂNG NHẬP, không phải hằng số của app. Cho khai
-    template rồi ghép từ ô người dùng gõ, thay vì bắt họ rơi sang connector "custom" (mất hướng
-    dẫn, mất phân loại quyền đọc/ghi, mất cảnh báo rủi ro).
+    Why: most MCP servers have ONE shared address, so a fixed `url` in the catalog is enough. A
+    SELF-HOSTED kind (n8n, and anything self-hosted later) lives on the owner's own domain, which
+    makes the address part of the SIGN-IN DETAILS, not an app constant. A template filled from the
+    box the owner types in beats sending them to the "custom" connector, which would lose the
+    guide, the read/write classes and the risk warning.
 
-    Trả "" khi connector không khai template hoặc ô nguồn còn trống - caller tự rơi về url tĩnh.
-    """
-    tpl = (connector or {}).get("url_template") or ""
-    if not tpl:
-        return ""
-    out = tpl
-    for f in ((connector or {}).get("auth") or {}).get("fields", []):
-        key = f.get("key")
-        if not key or ("{" + key + "}") not in out:
+    "" when the connector has no template or a box it needs is empty; the caller then falls back to
+    the fixed url."""
+    template = (connector or {}).get('url_template') or ''
+    if not template:
+        return ''
+    url = template
+    values = secrets or {}
+    for field in _auth_fields(connector):
+        key = field.get('key')
+        if not key or _placeholder(key) not in url:
             continue
-        val = str((secrets or {}).get(key, "")).strip()
-        if not val:
-            return ""                      # thiếu ô nguồn thì đừng đẻ ra URL cụt
-        if f.get("url_base"):
-            val = normalize_base_url(val)
-            if not val:
-                return ""
-        out = out.replace("{" + key + "}", val)
-    return "" if "{" in out else out
+        value = str(values.get(key, '')).strip()
+        if not value:
+            return ''  # a missing box must not produce a truncated URL
+        if field.get('url_base'):
+            value = normalize_base_url(value)
+            if not value:
+                return ''
+        url = url.replace(_placeholder(key), value)
+    return '' if '{' in url else url
+
+
+_HOST_CHARS = re.compile(r'[A-Za-z0-9._\-\[\]:%]+')
 
 
 def normalize_base_url(raw):
-    """Chuẩn hoá địa chỉ instance người dùng gõ. Trả "" nếu không dùng được.
+    """Tidy the instance address the owner typed; "" when it cannot be used.
 
-    Người ta gõ đủ kiểu: thiếu scheme ("cty.app.n8n.cloud"), thừa gạch chéo cuối, hoặc dán
-    nguyên URL đang mở trên trình duyệt kèm đường dẫn và tham số. Cắt về đúng scheme + host
-    (+ cổng) thì ghép template mới ra địa chỉ đúng, thay vì để người dùng tự mò khi Test đỏ.
-    """
-    u = (raw or "").strip()
-    if not u or re.search(r"\s", u):
-        return ""                          # có khoảng trắng thì chắc chắn không phải địa chỉ
-    if "://" not in u:
-        u = "https://" + u
+    People type every variant: no scheme ("cty.app.n8n.cloud"), a trailing slash, or the whole URL
+    from the browser with a path and parameters. Cutting it back to scheme + host (+ port) makes the
+    template come out right, instead of leaving the owner to puzzle over a red Test."""
+    url = (raw or '').strip()
+    if not url or re.search(r'\s', url):
+        return ''  # whitespace means this is certainly not an address
+    if '://' not in url:
+        url = 'https://' + url
     try:
-        from urllib.parse import urlsplit
-        p = urlsplit(u)
+        parts = urlsplit(url)
     except Exception:
-        return ""
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return ""
-    # urlsplit rất dễ dãi, gần như chuỗi nào cũng ra được "hostname". Siết bằng bộ ký tự hợp lệ
-    # của tên miền/IP (ngoặc vuông cho IPv6), nếu không thì chữ gõ nhầm lọt thành URL rồi tới
-    # lúc Test mới báo lỗi khó hiểu.
-    if not re.fullmatch(r"[A-Za-z0-9._\-\[\]:%]+", p.netloc):
-        return ""
-    return f"{p.scheme}://{p.netloc.lower()}"
+        return ''
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        return ''
+    # urlsplit is lenient: almost any string yields a "hostname". Hold it to the characters of a
+    # domain or IP (square brackets for IPv6), or a typo becomes a URL that only fails, obscurely,
+    # at Test time.
+    if not _HOST_CHARS.fullmatch(parts.netloc):
+        return ''
+    return f'{parts.scheme}://{parts.netloc.lower()}'
+
+
+_TEMPLATE_KEY = re.compile(r'\{([A-Za-z0-9_]+)\}')
 
 
 def _fill_tpl(node, vals):
-    """Thay {key} trong MỌI chuỗi của một cây dict/list. Trả (cây_mới, thiếu_ô_nào)."""
-    thieu = []
-    if isinstance(node, dict):
-        out = {}
-        for k, v in node.items():
-            sub, t = _fill_tpl(v, vals)
-            thieu += t
-            if sub is not None:
-                out[k] = sub
-        return (out or None), thieu
-    if isinstance(node, list):
-        out = []
-        for v in node:
-            sub, t = _fill_tpl(v, vals)
-            thieu += t
-            if sub is not None:
-                out.append(sub)
-        return (out or None), thieu
+    """Replace {key} in EVERY string of a dict/list tree: (new tree, keys that had no value).
+
+    A string whose value is missing is DROPPED with its branch (an emptied dict or list goes too),
+    rather than sending a raw "{profile}" to the server."""
+    missing = []
+    if isinstance(node, (dict, list)):
+        pairs = node.items() if isinstance(node, dict) else enumerate(node)
+        kept_items = []
+        for key, child in pairs:
+            filled, lacking = _fill_tpl(child, vals)
+            missing += lacking
+            if filled is not None:
+                kept_items.append((key, filled))
+        if isinstance(node, dict):
+            rebuilt = dict(kept_items)
+        else:
+            rebuilt = [filled for _, filled in kept_items]
+        return (rebuilt or None), missing
     if not isinstance(node, str):
-        return node, thieu
-    out = node
-    for key in re.findall(r"\{([A-Za-z0-9_]+)\}", node):
-        val = str(vals.get(key, "") or "").strip()
-        if not val:
-            thieu.append(key)
-            return None, thieu      # thiếu ô nguồn thì BỎ HẲN nhánh, đừng gửi "{profile}" thô
-        out = out.replace("{" + key + "}", val)
-    return out, thieu
+        return node, missing
+    text = node
+    for key in _TEMPLATE_KEY.findall(node):
+        value = str(vals.get(key, '') or '').strip()
+        if not value:
+            missing.append(key)
+            return None, missing
+        text = text.replace(_placeholder(key), value)
+    return text, missing
 
 
 def build_inject_args(connector, secrets):
-    """Tham số MẶC ĐỊNH connector tự chèn vào MỌI tools/call (catalog khai `inject_args`).
+    """DEFAULT arguments the connector adds to EVERY tools/call (catalog field `inject_args`).
 
-    Vì sao cần: đa số MCP nhận tham số thuần từ model. Nhưng có giao thức bắt MỖI lời gọi
-    phải kèm một khối kỹ thuật CỐ ĐỊNH mà model không có cách nào biết - Shopify/UCP đòi
-    `meta["ucp-agent"].profile` là URL hồ sơ agent, thiếu là 400 ở mọi tool. Bắt model tự
-    điền thì (a) nó không biết điền gì, (b) sai một lần là hỏng cả phiên, (c) tốn token lặp
-    lại ở từng lời gọi. Khai một lần trong catalog rồi để tầng client ghép vào thì mọi bộ
-    não - Claude Code, Codex, engine API - đều gọi được mà không phải biết chuyện này.
+    Why: most MCP servers take plain arguments from the model, but some protocols require a FIXED
+    technical block on EVERY call that the model has no way to know. Shopify/UCP wants
+    `meta["ucp-agent"].profile` set to an agent profile URL and answers 400 on every tool without it.
+    Leaving that to the model means (a) it does not know what to put, (b) one mistake breaks the
+    session, (c) it pays tokens for it on each call. Declared once in the catalog and merged in by
+    the client layer, every brain (Claude Code, Codex, the API engines) can call it unaware.
 
-    Giá trị lấy từ ô đăng nhập user gõ; ô để trống thì rơi về `default` khai trong catalog.
-    Placeholder không có nguồn -> BỎ nhánh đó (đừng gửi "{...}" thô cho server).
-    """
-    tpl = (connector or {}).get("inject_args") or {}
-    if not tpl:
+    Values come from the sign-in boxes the owner filled; an empty box falls back to the `default`
+    declared in the catalog. A placeholder with no value DROPS its branch (no raw "{...}" is sent)."""
+    template = (connector or {}).get('inject_args') or {}
+    if not template:
         return {}
-    vals = {}
-    for f in ((connector or {}).get("auth") or {}).get("fields", []):
-        key = f.get("key")
+    values = {}
+    typed = secrets or {}
+    for field in _auth_fields(connector):
+        key = field.get('key')
         if not key:
             continue
-        vals[key] = (str((secrets or {}).get(key, "") or "").strip()
-                     or str(f.get("default", "") or "").strip())
-    out, _ = _fill_tpl(tpl, vals)
-    return out or {}
+        own = str(typed.get(key, '') or '').strip()
+        values[key] = own or str(field.get('default', '') or '').strip()
+    filled, _ = _fill_tpl(template, values)
+    return filled or {}
 
 
 def merge_inject_args(base, extra):
-    """Ghép `extra` (mặc định của connector) XUỐNG DƯỚI `base` (model đưa) - base luôn thắng.
+    """Merge `extra` (the connector's defaults) UNDER `base` (what the model sent): base always wins.
 
-    Deep-merge theo dict để model ghi đè được đúng một nhánh con (vd tự đặt meta khác) mà
-    không xoá mất phần còn lại. Không đụng list: thay cả list là ý định rõ ràng của model.
-    """
+    A deep merge over dicts, so the model can override one sub-branch (its own meta, say) without
+    wiping the rest. Lists are left alone: replacing a whole list is a clear choice of the model."""
     if not isinstance(extra, dict):
         return base
-    out = dict(base or {})
-    for k, v in extra.items():
-        if k in out:
-            if isinstance(out[k], dict) and isinstance(v, dict):
-                out[k] = merge_inject_args(out[k], v)
-            continue                    # model đã đưa giá trị -> giữ nguyên
-        out[k] = v
-    return out
+    merged = dict(base or {})
+    for key, default in extra.items():
+        if key not in merged:
+            merged[key] = default
+        elif isinstance(merged[key], dict) and isinstance(default, dict):
+            merged[key] = merge_inject_args(merged[key], default)
+        # otherwise the model already gave a value: keep it
+    return merged
 
 
 def build_env(connector, secrets):
-    """Dựng env thật từ auth.fields có khai 'env' (vd WEBCAKE_JWT). Bỏ qua giá trị rỗng.
-    Field 'file' (dán nội dung file, vd service account JSON) KHÔNG map ở đây -
-    mcp_store.resolved ghi ra file rồi mới gán env = đường dẫn.
+    """Real environment variables from auth.fields that declare 'env' (e.g. WEBCAKE_JWT); empty
+    values are skipped. A 'file' field (pasted file contents, such as a service account JSON) is
+    NOT mapped here: mcp_store.resolved writes it to a file first and sets the env to its path.
 
-    Connector còn khai được khối `env` TĨNH (hằng số kỹ thuật, KHÔNG phải secret) làm
-    MẶC ĐỊNH - vd webcake-landing cần WEBCAKE_ENV=prod để package tự điền base URL API.
-    Thứ hạng: ô đăng nhập user gõ > env tĩnh catalog; và env user tự đặt ở connection
-    thắng cả hai (mcp_store.resolved đặt env connection trước rồi mới setdefault).
-    Có khối này để KHỎI đẻ thêm ô nhập bắt user gõ URL kỹ thuật, cũng khỏi bắt user chạy
-    lệnh login ngoài Naota."""
+    A connector may also declare a STATIC `env` block (technical constants, NOT secrets) as
+    DEFAULTS; webcake-landing, for one, needs WEBCAKE_ENV=prod so the package fills in its API base
+    URL. Precedence: the owner's sign-in boxes beat the catalog's static env, and env set on the
+    connection itself beats both (mcp_store.resolved sets the connection env first, then setdefault).
+    This block spares the owner extra boxes asking for technical URLs, and spares them running a
+    login command outside Naota."""
     env = {}
-    for k, v in ((connector or {}).get("env") or {}).items():
-        if k and v not in (None, ""):
-            env[str(k)] = str(v)
-    for f in ((connector or {}).get("auth") or {}).get("fields", []):
-        ev = f.get("env")
-        key = f.get("key")
-        if not ev or not key or f.get("file"):
+    static_env = (connector or {}).get('env') or {}
+    for name, value in static_env.items():
+        if name and value not in (None, ''):
+            env[str(name)] = str(value)
+    typed = secrets or {}
+    for field in _auth_fields(connector):
+        env_name, key = field.get('env'), field.get('key')
+        if not env_name or not key or field.get('file'):
             continue
-        val = str((secrets or {}).get(key, "") or "")
-        if val:
-            env[ev] = val
+        value = str(typed.get(key, '') or '')
+        if value:
+            env[env_name] = value
     return env
 
 
-_MUC = {"read": 0, "write": 1, "danger": 2}
+_MUC = {'read': 0, 'write': 1, 'danger': 2}
+
+
+def _word_split(text) -> list:
+    return [w for w in re.split(r'[^A-Za-z0-9]+', str(text).upper()) if w]
 
 
 def _join_words(words, joined):
@@ -494,180 +582,198 @@ def _join_words(words, joined):
     A tool slug is "<APP>_<VERB>_...", and an app name split on "_" can contain a verb: SharePoint
     tools start with SHARE, a write verb, so every SharePoint read was classed danger. Merged, the
     app name ("SHAREPOINT") matches no verb list. Only the exact consecutive words merge, so
-    SHARE_POINT_SHARE_FILE still keeps its own SHARE.
-    """
-    phrases = []
-    for j in joined or []:
-        parts = [w for w in re.split(r"[^A-Za-z0-9]+", str(j).upper()) if w]
-        if len(parts) > 1:
-            phrases.append(parts)
+    SHARE_POINT_SHARE_FILE still keeps its own SHARE."""
+    phrases = [parts for parts in (_word_split(name) for name in joined or []) if len(parts) > 1]
     if not phrases:
         return words
-    out, i = [], 0
-    while i < len(words):
-        for parts in phrases:
-            if words[i:i + len(parts)] == parts:
-                out.append("".join(parts))
-                i += len(parts)
-                break
+    merged = []
+    at = 0
+    while at < len(words):
+        phrase = next((p for p in phrases if words[at : at + len(p)] == p), None)
+        if phrase is None:
+            merged.append(words[at])
+            at += 1
         else:
-            out.append(words[i])
-            i += 1
-    return out
+            merged.append(''.join(phrase))
+            at += len(phrase)
+    return merged
 
 
-def _loai_hanh_dong_con(rule, item):
-    """Phân loại MỘT hành động con bên trong tool cổng (xem `call_rules`). Fail-closed: không
-    nhận ra là đọc thì trả mức `else` của luật (mặc định danger)."""
-    tren_loi = str(rule.get("else") or "danger")
+def _matches_any(value: str, listed) -> bool:
+    """`value` equals one of `listed`, ignoring case."""
+    lowered = value.lower()
+    return any(str(x).lower() == lowered for x in listed)
+
+
+def _classify_sub_action(rule, item):
+    """Class of ONE sub-action inside a gateway tool (see `call_rules`). Fail closed: anything not
+    recognised as a read gets the rule's `else` level (danger by default)."""
+    fallback = str(rule.get('else') or 'danger')
     if not isinstance(item, dict):
-        return tren_loi
-    key = rule.get("key") or ""
-    v = item.get(key)
-    if v is None:
-        v = rule.get("default")
-    if v is None:
-        return tren_loi
-    v = str(v).strip()
-    if [x for x in rule.get("read_values", []) if str(x).lower() == v.lower()]:
-        return "read"
-    # Tool gộp nhiều lệnh theo một tham số (GitHub `label_write`: method create/update/delete):
-    # khai lệnh nào là ghi, lệnh nào nguy hiểm, để tạo nhãn chạy ở Ghi nháp mà xoá nhãn vẫn cần
-    # Toàn quyền. Lệnh lạ (bên thứ 3 thêm sau) không có trong danh sách nào thì rơi về `else`.
-    if [x for x in rule.get("danger_values", []) if str(x).lower() == v.lower()]:
-        return "danger"
-    if [x for x in rule.get("write_values", []) if str(x).lower() == v.lower()]:
-        return "write"
-    tu = set(_join_words([w for w in re.split(r"[^A-Za-z0-9]+", v.upper()) if w], rule.get("joined_words")))
-    doc = {str(x).upper() for x in rule.get("read_tokens", [])}
-    ghi = {str(x).upper() for x in rule.get("write_tokens", [])}
-    # Đọc chỉ khi có động từ đọc VÀ không dính một động từ ghi nào: `GMAIL_FETCH_EMAILS` là đọc,
-    # `GMAIL_LIST_AND_DELETE` thì không. Tên lạ không có động từ nào quen cũng không phải đọc.
-    if doc and (tu & doc) and not (tu & ghi):
-        return "read"
-    return tren_loi
+        return fallback
+    name = item.get(rule.get('key') or '')
+    if name is None:
+        name = rule.get('default')
+    if name is None:
+        return fallback
+    name = str(name).strip()
+    if _matches_any(name, rule.get('read_values', [])):
+        return 'read'
+    # A tool that bundles several commands behind one argument (GitHub `label_write`: method
+    # create/update/delete) can say which are writes and which are dangerous, so creating a label
+    # runs at Draft while deleting one still needs Full. A command nobody listed (a third party added
+    # it later) falls to `else`.
+    if _matches_any(name, rule.get('danger_values', [])):
+        return 'danger'
+    if _matches_any(name, rule.get('write_values', [])):
+        return 'write'
+    words = set(_join_words(_word_split(name), rule.get('joined_words')))
+    read_verbs = {str(x).upper() for x in rule.get('read_tokens', [])}
+    write_verbs = {str(x).upper() for x in rule.get('write_tokens', [])}
+    # A read needs a read verb AND no write verb at all: `GMAIL_FETCH_EMAILS` reads,
+    # `GMAIL_LIST_AND_DELETE` does not. A name with no familiar verb is not a read either.
+    if read_verbs and words & read_verbs and not words & write_verbs:
+        return 'read'
+    return fallback
 
 
-def _loai_theo_call_rule(rule, args):
-    """Mức NẶNG NHẤT trong danh sách hành động con của một lời gọi tool cổng. Danh sách rỗng,
-    sai kiểu hoặc vắng hẳn đều fail-closed về mức `else`."""
-    tren_loi = str(rule.get("else") or "danger")
-    # Luật KHÔNG khai `items`: tool cổng chạy MỘT hành động con, tên nằm ngay ở cấp ngoài của
-    # args (Hostinger 2.x `execute`: {"operation": ..., "params": ...}), nên chính args là món.
+def _class_by_call_rule(rule, args):
+    """The HEAVIEST class among the sub-actions of one gateway tool call. An empty list, the wrong
+    type, or no list at all fails closed to the `else` level."""
+    # A rule with no `items` is a gateway tool running ONE sub-action named at the top level of the
+    # args (Hostinger 2.x `execute`: {"operation": ..., "params": ...}), so the args are the item.
     items = _call_rule_items(rule, args)
     if items is None:
-        return tren_loi
-    muc = "read"
-    for it in items:
-        loai = _loai_hanh_dong_con(rule, it)
-        if _MUC.get(loai, 2) > _MUC.get(muc, 0):
-            muc = loai
-    return muc
+        return str(rule.get('else') or 'danger')
+    heaviest = 'read'
+    for item in items:
+        level = _classify_sub_action(rule, item)
+        if _MUC.get(level, 2) > _MUC.get(heaviest, 0):
+            heaviest = level
+    return heaviest
 
 
 def _call_rule_items(rule, args):
-    """Danh sách hành động con của một lời gọi theo luật, hoặc None khi args sai kiểu."""
-    items = args.get(rule["items"]) if rule.get("items") else [args]
-    return items if isinstance(items, list) and items else None
+    """The sub-actions of one call under this rule, or None when the args have the wrong shape."""
+    items = args.get(rule['items']) if rule.get('items') else [args]
+    if isinstance(items, list) and items:
+        return items
+    return None
 
 
 def call_rule_floor(rule):
-    """Mức NHẸ NHẤT mà một luật `call_rules` có thể cho ra. Dùng lúc LIỆT KÊ tool (chưa có args):
-    tool có lệnh đọc thì hiện ở mức Chỉ đọc, tool chỉ có lệnh ghi (vd `label_write`) thì chỉ hiện
-    từ mức Ghi nháp. Hiện nó ở mức Chỉ đọc là mời model gọi một tool chắc chắn bị chặn."""
-    if rule.get("read_values") or rule.get("read_tokens"):
-        return "read"
-    if rule.get("write_values") or str(rule.get("else") or "danger") == "write":
-        return "write"
-    if str(rule.get("else") or "danger") == "read":
-        return "read"
-    return "danger"
+    """The LIGHTEST class a `call_rules` rule can give. Used when LISTING tools (no args yet): a tool
+    with a read command shows at Read only, a tool with only write commands (e.g. `label_write`) only
+    from Draft. Showing it at Read only would invite the model to call a tool that is sure to be
+    blocked."""
+    otherwise = str(rule.get('else') or 'danger')
+    if rule.get('read_values') or rule.get('read_tokens'):
+        return 'read'
+    if rule.get('write_values') or otherwise == 'write':
+        return 'write'
+    return 'read' if otherwise == 'read' else 'danger'
 
 
 def call_rule(connector, tool):
-    """Luật phân loại theo hành động con của tool cổng, hoặc None."""
-    rules = (connector or {}).get("call_rules") or {}
-    t = (tool or "").lower()
-    for ten, rule in rules.items():
-        if fnmatch(t, str(ten).lower()):
+    """The sub-action classing rule for a gateway tool, or None."""
+    rules = (connector or {}).get('call_rules') or {}
+    name = (tool or '').lower()
+    for pattern, rule in rules.items():
+        if fnmatch(name, str(pattern).lower()):
             return rule
     return None
 
 
 # ---- SQL reads on a server that enforces read-only itself --------------------------------
-# Supabase's official MCP server, opened with `read_only=true` on its URL, runs every query in a read-only Postgres
-# transaction. Its one SQL tool is `execute_sql`, which the name heuristic files as a write ("execute"), so a
-# connection set to Read only could not even SELECT. A tool listed in `sql_read_tools` is a read when its query is ONE
-# plain SELECT (checked below); anything else keeps the old class. Both locks stay: the server's read-only transaction,
-# and this parse. Only a URL that proves the lock (`with_server_read_only`) gets the list; no other connector changes.
-SUPABASE_MCP_HOSTS = ("mcp.supabase.com",)
-_SQL_WRITE_WORDS = __import__("re").compile(
-    r"\b(insert|update|delete|merge|upsert|truncate|drop|alter|create|grant|revoke|copy|into|vacuum|analyze|"
-    r"reindex|cluster|refresh|listen|notify|unlisten|prepare|deallocate|discard|reset|security\s+definer|"
-    r"comment\s+on|lock\s+table|for\s+(update|share|no\s+key\s+update|key\s+share))\b", __import__("re").I)
-# Functions that act although a SELECT calls them: end sessions, change settings, sleep, touch files or the network.
-_SQL_ACTING_FUNCS = __import__("re").compile(
-    r"\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_switch_wal|"
-    r"pg_create_restore_point|set_config|pg_sleep\w*|lo_import|lo_export|lo_unlink|lo_create|dblink\w*|"
-    r"pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|nextval|setval|pg_advisory\w*|pg_notify|"
-    r"pg_logical_emit_message|http\w*|net\.\w+|query_to_xml\w*)\s*\(", __import__("re").I)
-_SQL_START = __import__("re").compile(r"^\(*\s*(select|with|explain|values|table)\b", __import__("re").I)
+# Supabase's official MCP server, opened with `read_only=true` in its URL, runs every query inside a
+# read-only Postgres transaction. Its one SQL tool, `execute_sql`, is filed as a write by the name
+# heuristic ("execute"), so a connection at Read only could not even SELECT. A tool listed in
+# `sql_read_tools` counts as a read when its query is ONE plain SELECT (checked below); anything
+# else keeps its old class. Both locks stay: the server's read-only transaction and this parse. Only
+# a URL that proves the lock (`with_server_read_only`) gets the list; no other connector changes.
+SUPABASE_MCP_HOSTS = ('mcp.supabase.com',)
+_SQL_WRITE_WORDS = re.compile(
+    r'\b(insert|update|delete|merge|upsert|truncate|drop|alter|create|grant|revoke|copy|into|vacuum|analyze|'
+    r'reindex|cluster|refresh|listen|notify|unlisten|prepare|deallocate|discard|reset|security\s+definer|'
+    r'comment\s+on|lock\s+table|for\s+(update|share|no\s+key\s+update|key\s+share))\b',
+    re.I,
+)
+# Functions that act even when a SELECT calls them: end sessions, change settings, sleep, reach files
+# or the network.
+_SQL_ACTING_FUNCS = re.compile(
+    r'\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_switch_wal|'
+    r'pg_create_restore_point|set_config|pg_sleep\w*|lo_import|lo_export|lo_unlink|lo_create|dblink\w*|'
+    r'pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|nextval|setval|pg_advisory\w*|pg_notify|'
+    r'pg_logical_emit_message|http\w*|net\.\w+|query_to_xml\w*)\s*\(',
+    re.I,
+)
+_SQL_START = re.compile(r'^\(*\s*(select|with|explain|values|table)\b', re.I)
+_DOLLAR_TAG = re.compile(r'\$([A-Za-z_][A-Za-z0-9_]*)?\$')
+
+
+def _closing_quote(sql: str, quote: str, start: int) -> int:
+    """Index of the quote closing a literal opened just before `start` (a doubled quote is an escaped
+    one), or -1 when it never closes."""
+    at = start
+    while True:
+        at = sql.find(quote, at)
+        if at < 0:
+            return -1
+        if at + 1 < len(sql) and sql[at + 1] == quote:
+            at += 2
+            continue
+        return at
 
 
 def _sql_strip(sql: str) -> str:
-    """The query without comments, string literals, dollar-quoted bodies and quoted identifiers (so 'delete' inside a
-    string or a column named "update" is not read as a statement). Unterminated quoting returns "" (refused)."""
-    import re
-    s = str(sql or "")
-    out, i, n = [], 0, len(s)
-    while i < n:
-        c = s[i]
-        if s.startswith("--", i):
-            j = s.find("\n", i)
-            i = n if j < 0 else j
-            out.append(" ")
-            continue
-        if s.startswith("/*", i):
-            j = s.find("*/", i + 2)
-            if j < 0:
-                return ""
-            i = j + 2
-            out.append(" ")
-            continue
-        if c in ("'", '"'):
-            j = i + 1
-            while True:
-                j = s.find(c, j)
-                if j < 0:
-                    return ""
-                if j + 1 < n and s[j + 1] == c:
-                    j += 2
-                    continue
-                break
-            i = j + 1
-            out.append(" x ")
-            continue
-        m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", s[i:])
-        if c == "$" and m:
-            tag = m.group(0)
-            j = s.find(tag, i + len(tag))
-            if j < 0:
-                return ""
-            i = j + len(tag)
-            out.append(" x ")
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+    """The query with comments, string literals, dollar-quoted bodies and quoted identifiers blanked
+    out (so 'delete' inside a string, or a column named "update", is not read as a statement).
+    Quoting that never closes gives "" (refused)."""
+    text = str(sql or '')
+    size = len(text)
+    kept_chars = []
+    at = 0
+    while at < size:
+        char = text[at]
+        if text.startswith('--', at):
+            line_end = text.find('\n', at)
+            at = size if line_end < 0 else line_end
+            kept_chars.append(' ')
+        elif text.startswith('/*', at):
+            close = text.find('*/', at + 2)
+            if close < 0:
+                return ''
+            at = close + 2
+            kept_chars.append(' ')
+        elif char in ('"', "'"):
+            close = _closing_quote(text, char, at + 1)
+            if close < 0:
+                return ''
+            at = close + 1
+            kept_chars.append(' x ')
+        else:
+            tag = _DOLLAR_TAG.match(text, at) if char == '$' else None
+            if tag:
+                marker = tag.group(0)
+                close = text.find(marker, at + len(marker))
+                if close < 0:
+                    return ''
+                at = close + len(marker)
+                kept_chars.append(' x ')
+            else:
+                kept_chars.append(char)
+                at += 1
+    return ''.join(kept_chars)
 
 
 def is_read_only_sql(sql) -> bool:
-    """True only for ONE statement that reads: SELECT / WITH ... SELECT / EXPLAIN (not ANALYZE) / VALUES / TABLE, with
-    no data-modifying CTE, SELECT INTO, row lock or acting function. Anything unclear is False (fail closed)."""
+    """True only for ONE statement that reads: SELECT / WITH ... SELECT / EXPLAIN (not ANALYZE) /
+    VALUES / TABLE, with no data-changing CTE, SELECT INTO, row lock or acting function. Anything
+    unclear is False (fail closed)."""
     body = _sql_strip(sql).strip()
-    while body.endswith(";"):
+    while body.endswith(';'):
         body = body[:-1].rstrip()
-    if not body or ";" in body or len(body) > 20000:
+    if not body or ';' in body or len(body) > 20000:
         return False
     if not _SQL_START.match(body):
         return False
@@ -675,119 +781,137 @@ def is_read_only_sql(sql) -> bool:
 
 
 def supabase_read_only(url) -> bool:
-    """The URL is Supabase's official MCP server locked to read-only and to one project."""
-    from urllib.parse import parse_qs, urlsplit
+    """True when the URL is Supabase's official MCP server locked to read-only and to one project."""
     try:
-        u = urlsplit(str(url or "").strip())
+        parts = urlsplit(str(url or '').strip())
     except ValueError:
         return False
-    if u.scheme != "https" or (u.hostname or "").lower() not in SUPABASE_MCP_HOSTS:
+    if parts.scheme != 'https' or (parts.hostname or '').lower() not in SUPABASE_MCP_HOSTS:
         return False
-    q = {k.lower(): v for k, v in parse_qs(u.query).items()}
-    ro = [str(v).strip().lower() for v in q.get("read_only", [])]
-    return ro == ["true"] and bool([v for v in q.get("project_ref", []) if str(v).strip()])
+    query = {name.lower(): values for name, values in parse_qs(parts.query).items()}
+    read_only = [str(v).strip().lower() for v in query.get('read_only', [])]
+    has_project = any(str(v).strip() for v in query.get('project_ref', []))
+    return read_only == ['true'] and has_project
 
 
 def with_server_read_only(connector, conn):
-    """`connector` plus `sql_read_tools` when this connection's server enforces read-only itself; else unchanged."""
-    if not supabase_read_only((conn or {}).get("url")):
+    """`connector` plus `sql_read_tools` when this connection's server enforces read-only itself;
+    otherwise unchanged."""
+    if not supabase_read_only((conn or {}).get('url')):
         return connector
-    return {**(connector or {}), "sql_read_tools": ["execute_sql"]}
+    return {**(connector or {}), 'sql_read_tools': ['execute_sql']}
 
 
 def classify(connector, tool, args=None):
-    """'read' | 'write' | 'danger' cho MỘT lời gọi tool (tên GỐC, không namespace).
-    args=None (lúc tools/list) → tool đa hành động tạm coi 'read' để còn LIỆT KÊ được;
-    chặn thật diễn ra lúc tools/call khi đã có args."""
+    """'read' | 'write' | 'danger' for ONE tool call (the ORIGINAL name, no namespace).
+
+    With args=None (at tools/list) a multi-action tool counts as 'read' for now so it can still be
+    LISTED; the real block happens at tools/call, once the args are there."""
     c = connector or {}
-    meta = c.get("tool_meta") or {}
-    t = (tool or "").lower()
+    meta = c.get('tool_meta') or {}
+    name = (tool or '').lower()
 
-    def _in(patterns):
-        return any(fnmatch(t, str(p).lower()) for p in (patterns or []))
+    def listed(patterns):
+        return any(fnmatch(name, str(p).lower()) for p in (patterns or []))
 
-    if _in(meta.get("read")):
-        return "read"
-    if t in [str(x).lower() for x in (c.get("sql_read_tools") or [])]:
-        # Listed only when the server itself runs read-only (see `with_server_read_only`): listing it is safe, and a
-        # call is a read only for one plain SELECT. Any other query keeps the old class, so Read only still blocks it.
+    if listed(meta.get('read')):
+        return 'read'
+    if name in [str(x).lower() for x in (c.get('sql_read_tools') or [])]:
+        # Listed only when the server itself runs read-only (see `with_server_read_only`): listing it
+        # is safe, and a call is a read only for one plain SELECT. Any other query keeps the old
+        # class, so Read only still blocks it.
+        if not isinstance(args, dict) or is_read_only_sql(args.get('query', args.get('sql'))):
+            return 'read'
+        return 'write'
+
+    # A GATEWAY tool (e.g. COMPOSIO_MULTI_EXECUTE_TOOL) runs a BATCH of sub-actions, each named in
+    # the args (tools[].tool_slug). Classing it by the gateway's own name leaves two bad choices:
+    # danger (Read only could read nothing: Naota was once left with only Composio's search and
+    # could not read a connected calendar) or read (a send-mail slips through). `call_rules` classes
+    # EACH sub-action and takes the heaviest.
+    rule = call_rule(c, tool)
+    if rule is not None:
         if not isinstance(args, dict):
-            return "read"
-        if is_read_only_sql(args.get("query", args.get("sql"))):
-            return "read"
-        return "write"
+            return call_rule_floor(
+                rule
+            )  # while LISTING: the lightest possible; the real block is at call
+        return _class_by_call_rule(rule, args)
 
-    # TOOL CỔNG (vd COMPOSIO_MULTI_EXECUTE_TOOL): một tool chạy HÀNG LOẠT hành động con, mỗi cái
-    # một tên riêng nằm trong args (tools[].tool_slug). Phân loại theo tên tool cổng thì chỉ có
-    # hai lựa chọn tệ: coi là nguy hiểm (mức Chỉ đọc không đọc được gì, vụ từng gặp: Naota chỉ còn
-    # công cụ tìm kiếm của Composio nên không đọc nổi lịch dù đã nối) hoặc coi là đọc (lọt lệnh
-    # gửi mail). Luật `call_rules` phân loại TỪNG hành động con rồi lấy mức nặng nhất.
-    cr = call_rule(c, tool)
-    if cr is not None:
-        if not isinstance(args, dict):
-            return call_rule_floor(cr)   # lúc LIỆT KÊ: mức nhẹ nhất có thể, chặn thật lúc gọi
-        return _loai_theo_call_rule(cr, args)
-
-    rules = c.get("arg_rules") or {}
-    param = rules.get("param")
-    # args=None (lúc tools/list) → rơi xuống phân loại TĨNH (danger/write list + heuristic).
-    # Tool đa hành động muốn được liệt kê ở mức readonly thì hub tự kiểm schema (xem discover_all).
-    # args là dict nhưng THIẾU param → cũng rơi xuống tĩnh (fail-closed: pos_order thiếu action = danger).
+    arg_rules = c.get('arg_rules') or {}
+    param = arg_rules.get('param')
+    # args=None (tools/list) falls through to the STATIC class (danger/write lists + heuristic). A
+    # multi-action tool that wants listing at readonly has its schema checked by the hub (see
+    # discover_all). A dict of args WITHOUT the param falls through as well (fail closed: pos_order
+    # with no action is danger).
     if param and isinstance(args, dict) and args.get(param) is not None:
-        v = str(args.get(param)).lower()
-        if v in [str(x).lower() for x in rules.get("read_values", [])]:
-            return "read"
-        if any(v == p or v.startswith(p) for p in [str(x).lower() for x in rules.get("read_prefixes", [])]):
-            return "read"
-        return "danger" if _in(meta.get("danger")) else "write"
+        action = str(args.get(param)).lower()
+        read_values = [str(x).lower() for x in arg_rules.get('read_values', [])]
+        read_prefixes = [str(x).lower() for x in arg_rules.get('read_prefixes', [])]
+        if action in read_values or any(action == p or action.startswith(p) for p in read_prefixes):
+            return 'read'
+        return 'danger' if listed(meta.get('danger')) else 'write'
 
-    if _in(meta.get("danger")):
-        return "danger"
-    if _in(meta.get("write")):
-        return "write"
+    if listed(meta.get('danger')):
+        return 'danger'
+    if listed(meta.get('write')):
+        return 'write'
     if param and not isinstance(args, dict):
-        return "read"   # đa hành động, chưa có args → xem ghi chú docstring
-    if any(h in t for h in WRITE_HINTS):
-        return "write"
-    return "read"
+        return 'read'  # multi-action with no args yet: see the docstring
+    if any(hint in name for hint in WRITE_HINTS):
+        return 'write'
+    return 'read'
 
 
 def effective_perm(perm, mode):
-    """Mức quyền HIỆU LỰC = chặt hơn giữa perm của connection và trần của mode."""
-    perm = perm if perm in PERM_RANK else "full"
-    cap = _MODE_CAP.get((mode or "full").strip().lower(), "full")
+    """The EFFECTIVE permission: the stricter of the connection's perm and the mode's cap."""
+    perm = perm if perm in PERM_RANK else 'full'
+    cap = _MODE_CAP.get((mode or 'full').strip().lower(), 'full')
     return perm if PERM_RANK[perm] <= PERM_RANK[cap] else cap
 
 
+def _blocked_sub_actions(rule, args, effective) -> list:
+    """Names of the sub-actions of a gateway call that go BEYOND the effective level: anything not a
+    read at Read only, anything dangerous at Draft."""
+    ceiling = _MUC['read'] if effective == 'readonly' else _MUC['write']
+    key = rule.get('key') or ''
+    names = []
+    for item in _call_rule_items(rule, args) or []:
+        if _MUC.get(_classify_sub_action(rule, item), 2) > ceiling:
+            names.append(str((item or {}).get(key) or rule.get('default') or '?'))
+    return names
+
+
 def allowed(connector, perm, mode, tool, args=None):
-    """(ok, lý_do_chặn_tiếng_Việt). Lớp CỨNG - không phụ thuộc prompt."""
-    eff = effective_perm(perm, mode)
-    if eff == "full":
-        return True, ""
-    cls = classify(connector, tool, args)
-    if cls == "read":
-        return True, ""
-    if eff == "safe" and cls == "write":
-        return True, ""
-    vi_sao = ("loop/chạy nền đang ở chế độ giới hạn" if (mode or "full") in ("suggest", "auto")
-              else "kết nối đang đặt mức quyền hạn chế")
-    loai = "NGUY HIỂM (tiền/đơn/gửi tin)" if cls == "danger" else "ghi"
-    # Tool cổng: nêu đúng lệnh con bị chặn. Chỉ nói "COMPOSIO_MULTI_EXECUTE_TOOL bị chặn" thì
-    # model tưởng cả cổng hỏng, trong khi các lệnh đọc đi cùng cổng đó vẫn chạy được.
-    cr = call_rule(connector, tool)
-    if cr is not None and isinstance(args, dict):
-        # Lệnh con VƯỢT mức hiệu lực: ở Chỉ đọc là mọi lệnh không đọc, ở Ghi nháp là lệnh nguy hiểm.
-        tran = _MUC["read"] if eff == "readonly" else _MUC["write"]
-        ten = [str((it or {}).get(cr.get("key") or "") or cr.get("default") or "?")
-               for it in (_call_rule_items(cr, args) or [])
-               if _MUC.get(_loai_hanh_dong_con(cr, it), 2) > tran]
-        if ten:
-            con_chay = ("Lệnh đọc vẫn chạy được ở mức này" if eff == "readonly"
-                        else "Lệnh đọc và lệnh ghi thường vẫn chạy được ở mức này")
-            if cr.get("items") and eff == "readonly":
-                con_chay = "Lệnh đọc (LIST, GET, FETCH, SEARCH...) vẫn chạy được ở mức này"
-            return False, (f"Lệnh {', '.join(ten[:8])} qua '{tool}' bị chặn: thao tác {loai} trong khi "
-                           f"{vi_sao} (mức hiệu lực: {eff}). {con_chay}. Muốn sửa/gửi/xoá thì bảo "
-                           f"người dùng nâng quyền ở trang Kết nối.")
-    return False, (f"Tool '{tool}' bị chặn: thao tác {loai} trong khi {vi_sao} (mức hiệu lực: {eff}). "
-                   f"Nâng quyền ở trang Kết nối nếu thật sự cần.")
+    """(ok, reason for the block, in Vietnamese). A HARD layer that does not depend on any prompt."""
+    effective = effective_perm(perm, mode)
+    if effective == 'full':
+        return True, ''
+    kind = classify(connector, tool, args)
+    if kind == 'read' or (effective == 'safe' and kind == 'write'):
+        return True, ''
+    if (mode or 'full') in ('suggest', 'auto'):
+        why = 'loop/chạy nền đang ở chế độ giới hạn'
+    else:
+        why = 'kết nối đang đặt mức quyền hạn chế'
+    action = 'NGUY HIỂM (tiền/đơn/gửi tin)' if kind == 'danger' else 'ghi'
+    # A gateway tool: name the exact sub-actions blocked. "COMPOSIO_MULTI_EXECUTE_TOOL is blocked"
+    # alone makes the model think the whole gateway is broken, while the reads through it still run.
+    rule = call_rule(connector, tool)
+    if rule is not None and isinstance(args, dict):
+        blocked = _blocked_sub_actions(rule, args, effective)
+        if blocked:
+            if effective != 'readonly':
+                still_runs = 'Lệnh đọc và lệnh ghi thường vẫn chạy được ở mức này'
+            elif rule.get('items'):
+                still_runs = 'Lệnh đọc (LIST, GET, FETCH, SEARCH...) vẫn chạy được ở mức này'
+            else:
+                still_runs = 'Lệnh đọc vẫn chạy được ở mức này'
+            return False, (
+                f'Lệnh {", ".join(blocked[:8])} qua \'{tool}\' bị chặn: thao tác {action} trong khi '
+                f'{why} (mức hiệu lực: {effective}). {still_runs}. Muốn sửa/gửi/xoá thì bảo '
+                f'người dùng nâng quyền ở trang Kết nối.'
+            )
+    return False, (
+        f"Tool '{tool}' bị chặn: thao tác {action} trong khi {why} (mức hiệu lực: {effective}). "
+        f'Nâng quyền ở trang Kết nối nếu thật sự cần.'
+    )

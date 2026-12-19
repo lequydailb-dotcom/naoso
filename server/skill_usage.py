@@ -1,23 +1,24 @@
-"""
-skill_usage.py - Sidecar TELEMETRY cho skill: đo skill nào THẬT SỰ được dùng.
+"""Skill usage telemetry kept in a sidecar file: which skills are really used.
 
-Vị trí: <brain>/Naota/skill-usage.json. Đặt cạnh Naota/loop-state.json theo đúng quy ước
-đã có của Naota ("STATE runtime tách riêng, server sở hữu" - xem self_improve.py). KHÔNG
-nhét vào frontmatter SKILL.md: brain là git repo, mỗi lần dùng skill sẽ đẻ một commit rác
-và tạo áp lực xung đột lên file do người viết.
+The file is <brain>/Naota/skill-usage.json, next to Naota/loop-state.json, following Naota's existing rule that
+runtime state lives apart and belongs to the server (see self_improve.py). It is NOT written into SKILL.md
+frontmatter: the brain is a git repository, so every use would create a junk commit and invite conflicts with
+files people write by hand.
 
-TÍN HIỆU DƯƠNG MỘT CHIỀU. Bộ đếm chỉ bump ở tool naota_use_skill (mcp_hub). Claude Code
-nạp skill NATIVE qua bản mirror <brain>/.claude/skills KHÔNG đi qua đó, nên:
-  - use_count > 0  → skill CHẮC CHẮN có dùng.
-  - use_count == 0 → KHÔNG có bằng chứng. TUYỆT ĐỐI không suy ra "vô dụng", không tự tắt,
-    không tự archive. Nhãn stale chỉ để hiển thị tham khảo cho người, người tự quyết.
+The signal only points one way. The counter is bumped solely by the naota_use_skill tool (mcp_hub). Claude Code
+also loads skills natively from the mirror in <brain>/.claude/skills without passing through that tool, so:
 
-Mọi hàm BEST-EFFORT: sidecar thiếu/hỏng/không ghi được thì trả rỗng và đi tiếp. Sidecar
-hỏng KHÔNG BAO GIỜ được làm gãy lời gọi skill.
+- use_count > 0 means the skill was certainly used;
+- use_count == 0 means there is no evidence either way. Never conclude the skill is useless, never switch it off
+  or archive it automatically. The stale label is only a hint shown to people, who decide for themselves.
+
+Every function is best effort: a missing, damaged or unwritable sidecar yields an empty result and work goes on.
+A broken sidecar must never break a skill call.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -27,113 +28,115 @@ import time
 from pathlib import Path
 from typing import Optional
 
-# Skill chưa có tín hiệu dùng nào và đã quá ngần này ngày thì gắn nhãn "chưa thấy dùng".
-# Ngưỡng rộng tay có chủ đích: skill mới đơn giản là chưa gặp trigger (luật của Hermes).
+# A skill with no recorded use that is older than this many days gets the "not seen in use" label. The margin is
+# generous on purpose: a new skill may simply not have met its trigger yet (a rule borrowed from Hermes).
 SKILL_STALE_AFTER_DAYS = 30
+_DAY_S = 86400
 
-_LOCK = threading.Lock()  # serialize read-modify-write trong process
+# read-modify-write of the sidecar is serialised within this process
+_WRITE_LOCK = threading.Lock()
 
 
 def usage_path(brain_root) -> Path:
-    return Path(brain_root) / 'Naota' / 'skill-usage.json'
+    return Path(brain_root).joinpath('Naota', 'skill-usage.json')
 
 
 def read_usage(brain_root) -> dict:
-    """{slug: {...}}. Thiếu file / JSON hỏng / lỗi đọc → {} (không raise)."""
+    """The sidecar as {slug: record}; {} when it is missing, unreadable or not a JSON object. Never raises."""
     try:
-        p = usage_path(brain_root)
-        if not p.is_file():
+        target = usage_path(brain_root)
+        if not target.is_file():
             return {}
-        data = json.loads(p.read_text(encoding='utf-8'))
-        return data if isinstance(data, dict) else {}
+        loaded = json.loads(target.read_text(encoding='utf-8'))
     except Exception:
         return {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
-def _write_atomic(p: Path, text: str) -> None:
-    """Ghi atomic: .tmp cạnh đích rồi os.replace (cùng ổ đĩa → rename nguyên tử)."""
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix='.skill-usage-', suffix='.tmp')
+def _replace_file(target: Path, text: str) -> None:
+    """Write `text` to a temp file beside `target`, fsync it, then os.replace it into place (an atomic rename on the
+    same drive). The temp file is removed if anything fails."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, staging = tempfile.mkstemp(
+        dir=str(target.parent), prefix='.skill-usage-', suffix='.tmp'
+    )
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, p)
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(staging, target)
     except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            os.unlink(staging)
         raise
 
 
-def bump(brain_root, slug: str, created_by: str = '') -> None:
-    """Đếm 1 lần dùng skill. BEST-EFFORT: nuốt mọi lỗi, chỉ log stderr.
-    Gọi ở ĐIỂM THÀNH CÔNG của handler _skill (mcp_hub) - không gọi khi slug sai.
+def _count_of(record: dict) -> int:
+    """The record's use_count, with a damaged value (for example the text "abc") read as 0."""
+    try:
+        return int(record.get('use_count', 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
-    ⚠ HÀM NÀY CHẶN (blocking): giữ _LOCK trong lúc đọc + ghi đĩa + os.fsync. Gọi thẳng từ
-    handler async sẽ chẹn event loop. Bên gọi async nên đẩy qua thread (vd
-    asyncio.to_thread / run_in_executor).
+
+def _fresh_record(now: float, created_by: str) -> dict:
+    return {
+        'use_count': 0,
+        'created_at': now,
+        'created_by': created_by,
+        'first_used_at': None,
+        'last_used_at': None,
+        'pinned': False,
+    }
+
+
+def bump(brain_root, slug: str, created_by: str = '') -> None:
+    """Count one use of a skill. Best effort: every error is swallowed and only logged to stderr.
+    Call it where the mcp_hub _skill handler succeeds, never for an unknown slug.
+
+    This function BLOCKS: it holds the lock while reading, writing and fsyncing the file. Calling it straight
+    from an async handler stalls the event loop, so async callers should hand it to a thread
+    (asyncio.to_thread or run_in_executor).
     """
-    slug = str(slug or '').strip()
-    if not slug:
+    name = str(slug or '').strip()
+    if not name:
         return
     try:
         now = time.time()
-        with _LOCK:
-            data = read_usage(brain_root)
-            rec = data.get(slug)
-            if not isinstance(rec, dict):
-                rec = {
-                    'use_count': 0,
-                    'created_at': now,
-                    'created_by': created_by,
-                    'first_used_at': None,
-                    'last_used_at': None,
-                    'pinned': False,
-                }
-            try:
-                cur_count = int(rec.get('use_count', 0) or 0)
-            except (TypeError, ValueError):
-                # use_count hỏng (vd chuỗi "abc") -> coi như 0 và GHI ĐÈ ngay dưới đây, tự lành
-                # bản ghi hỏng ở lần bump kế tiếp thay vì hỏng vĩnh viễn.
-                cur_count = 0
-            rec['use_count'] = cur_count + 1
-            rec['last_used_at'] = now
-            if not rec.get('first_used_at'):
-                rec['first_used_at'] = now
-            if not rec.get('created_at'):
-                rec['created_at'] = now
-            data[slug] = rec
-            _write_atomic(usage_path(brain_root), json.dumps(data, ensure_ascii=False, indent=2))
-    except Exception as e:
-        print(f'[skill usage] bump {slug}: {type(e).__name__}: {e}', file=sys.stderr)
+        with _WRITE_LOCK:
+            usage = read_usage(brain_root)
+            record = usage.get(name)
+            if not isinstance(record, dict):
+                record = _fresh_record(now, created_by)
+            # a damaged count restarts from 0 and is overwritten right here, so the record heals itself
+            record['use_count'] = _count_of(record) + 1
+            record['last_used_at'] = now
+            for stamp in ('first_used_at', 'created_at'):
+                if not record.get(stamp):
+                    record[stamp] = now
+            usage[name] = record
+            _replace_file(usage_path(brain_root), json.dumps(usage, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        print(f'[skill usage] bump {name}: {type(exc).__name__}: {exc}', file=sys.stderr)
 
 
 def is_stale(rec: dict, skill_md_mtime: Optional[float], now: Optional[float] = None) -> bool:
-    """Hàm THUẦN. True = "chưa thấy dùng và đã đủ già" - CHỈ để hiển thị, KHÔNG để tự tắt.
+    """Pure function. True means "no use seen and old enough", for display only, never for switching off.
 
-    Luật:
-      - pinned → không bao giờ stale.
-      - use_count > 0 → không bao giờ stale, BẤT KỂ last_used_at cũ đến đâu (điểm mù native
-        khiến last_used_at không đủ tin làm căn cứ phủ định).
-      - Không có created_at (skill có từ trước khi có tính năng này) → fallback mtime của
-        SKILL.md. Không có cả mtime → False (không đủ căn cứ thì không phán).
+    Rules:
+    - a pinned skill is never stale;
+    - a skill with use_count > 0 is never stale, however old last_used_at is (native loads are invisible here,
+      so last_used_at cannot be trusted as evidence of disuse);
+    - with no created_at (skills older than this feature) the SKILL.md mtime is used instead; with neither, the
+      answer is False, since there is nothing to judge by.
+    A damaged use_count counts as 0 and the age rule still applies.
     """
-    now = time.time() if now is None else now
-    rec = rec if isinstance(rec, dict) else {}
-    if rec.get('pinned'):
+    record = rec if isinstance(rec, dict) else {}
+    if record.get('pinned') or _count_of(record) > 0:
         return False
-    try:
-        use_count = int(rec.get('use_count', 0) or 0)
-    except (TypeError, ValueError):
-        # use_count hỏng (vd chuỗi "abc") -> không đủ căn cứ coi là "có dùng", nhưng cũng
-        # không sập: coi như 0 rồi đi tiếp xét theo tuổi bản ghi.
-        use_count = 0
-    if use_count > 0:
-        return False
-    born = rec.get('created_at') or skill_md_mtime
+    born = record.get('created_at') or skill_md_mtime
     if not born:
         return False
-    return (now - float(born)) > SKILL_STALE_AFTER_DAYS * 86400
+    current = time.time() if now is None else now
+    return current - float(born) > SKILL_STALE_AFTER_DAYS * _DAY_S

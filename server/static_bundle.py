@@ -1,35 +1,34 @@
-"""One bundle for the dashboard's startup scripts, built when the page is served.
+"""Serve the dashboard's start-up scripts as one bundle, assembled when the page is sent.
 
-WHY
-index.html loads about 110 classic scripts before the app can draw anything. Measured with the page set to
-the Partners page: 1.3 MB in all, so bandwidth is not the cost, but every file is one request. Over plain HTTP/1.1 (Naota
-reached at http://<vps-ip>:7777) the browser opens 6 connections per host, so 110 files queue in about 19 rounds, and
-each request also walks the server's whole Python middleware stack. With 150 ms to the VPS the list showed after 4.7 s;
-the same files as one bundle: 1.7 s (60 ms: 2.1 s down to 0.95 s), with no page error.
+Why: index.html pulls in roughly 110 classic scripts before anything is drawn. Size is not the
+problem (about 1.3 MB measured on the Partners page), the request count is. Over plain HTTP/1.1
+(Naota at http://<vps-ip>:7777) a browser opens six connections per host, so the files queue in
+about 19 rounds, and each one also passes the whole Python middleware stack. At 150 ms from the VPS
+the page listed after 4.7 s; bundled it took 1.7 s (at 60 ms: 2.1 s down to 0.95 s), without errors.
 
-WHAT
-`apply(html, dashboard_dir)` takes the page as root() is about to send it (every `?v=` already the file's crc) and
-replaces each run of consecutive plain `<script src="/static/x.js?v=crc"></script>` tags with ONE tag for a bundle served
-at /static/_bundle/<id>.js, placed where the LAST tag of the run stood. The source tree does not change: files stay
-separate for reading and editing, and tests that read index.html keep working.
+How: `apply(html, dashboard_dir)` receives the page right before root() sends it (each `?v=`
+already the file's crc). Every run of back-to-back plain `<script src="/static/x.js?v=crc"></script>`
+tags becomes ONE tag for /static/_bundle/<id>.js, placed where the run's last tag was. The files on
+disk stay separate, so editing them and tests that read index.html are unaffected.
 
-RULES THAT KEEP THE OLD BEHAVIOUR
-- A run is broken by any script that executes in place (inline code, a script with other attributes such as `id` or
-  `type="module"`). JSON data blocks and `defer` scripts do not break it: they do not run where they stand.
-- Files keep their order. Moving a script later in the page only means more of the page exists when it runs.
-- Error isolation, which separate files gave for free: the bundle counts each file it finishes
-  (`window.__naotaBundle[id] = n`) and a small inline script right after it loads, one by one in order, every file the
-  bundle did not finish: after a file that threw, the ones after it; after a syntax error, a missing bundle or a network
-  failure, all of them. So one broken file still costs only itself, as before.
-- The first statement of the bundle is that counter, so a file's leading "use strict" can never turn the whole bundle
-  strict.
-- Line numbers: the minifier keeps every file's line count, and the bundle starts with a table of where each file
-  begins (`window.__naotaBundleMap`); loi-may-khach.js uses it to report errors against the original file and line.
-- freshness.js checks what the browser runs against the server: bundled files are replaced in `naota-fresh` by the
-  bundle itself (`_bundle/<id>.js`), fetched from cache under the same URL the page used.
+Guarantees that keep the old behaviour:
+- A run ends at any script that executes where it stands (inline code, extra attributes such as
+  `id` or `type="module"`). JSON data blocks and `defer` scripts do not end it, they do not run in place.
+- File order is kept; a script that moves later only finds more of the page already built.
+- Separate files used to isolate errors for free. The bundle now counts each file it completes
+  (`window.__naotaBundle[id] = n`), and a small inline script after it loads, in order, every file
+  the bundle did not complete: those after a file that threw, or all of them after a syntax error,
+  a missing bundle or a network failure. A broken file still costs only itself.
+- That counter is the bundle's first statement, so no file's leading "use strict" can make the
+  whole bundle strict.
+- The minifier keeps each file's line count, and the bundle opens with a table of where each file
+  starts (`window.__naotaBundleMap`); loi-may-khach.js maps errors back to the original file and line.
+- freshness.js compares what the browser runs with the server: in `naota-fresh` the bundled files
+  give way to the bundle itself (`_bundle/<id>.js`), fetched from cache under the page's own URL.
 
-Switch off with NAOTA_BUNDLE=0 (the page then loads every file separately, exactly as before).
+NAOTA_BUNDLE=0 turns this off and the page loads every file on its own, exactly as before.
 """
+
 from __future__ import annotations
 
 import gzip
@@ -43,159 +42,206 @@ from typing import Dict, List, Optional, Tuple
 
 import tinh_gon
 
-PREFIX = "_bundle/"
-MAX_KEPT = 8                     # bundles kept in memory (an update makes a new one; old tabs may still ask once)
+PREFIX = '_bundle/'
+# Bundles held in memory. An update builds a new one, and an old tab may still ask for its own once.
+MAX_KEPT = 8
 
-_TOKEN = re.compile(r"<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)</script>", re.I)
-_PLAIN_SRC = re.compile(r'\s*src="/static/([\w./-]+\.js)\?v=([\w.]+)"\s*', re.I)
-_TYPE = re.compile(r'\btype\s*=\s*"([^"]*)"', re.I)
+_SCRIPT_OR_COMMENT = re.compile(r'<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)</script>', re.I)
+_BUNDLEABLE_ATTRS = re.compile(r'\s*src="/static/([\w./-]+\.js)\?v=([\w.]+)"\s*', re.I)
+_TYPE_ATTR = re.compile(r'\btype\s*=\s*"([^"]*)"', re.I)
+_SCRIPT_TYPES = ('', 'text/javascript', 'application/javascript', 'module')
+_OFF_VALUES = ('0', 'false', 'no', 'off')
 
-_bundles: Dict[str, Tuple[bytes, bytes, str]] = {}   # file name -> (bytes, gzip, crc)
+# bundle file name -> (raw bytes, gzipped bytes, crc)
+_bundles: Dict[str, Tuple[bytes, bytes, str]] = {}
 _lock = threading.Lock()
 
 
 def enabled() -> bool:
-    return os.environ.get("NAOTA_BUNDLE", "1").strip().lower() not in ("0", "false", "no", "off")
+    setting = os.environ.get('NAOTA_BUNDLE', '1')
+    return setting.strip().lower() not in _OFF_VALUES
 
 
-def _is_data_block(attrs: str) -> bool:
-    m = _TYPE.search(attrs or "")
-    if not m:
+def _crc_hex(data: bytes) -> str:
+    return format(zlib.crc32(data) & 0xFFFFFFFF, '08x')
+
+
+def _holds_data(attrs: str) -> bool:
+    """A `type` that is not JavaScript (JSON, templates...): the browser never runs it."""
+    declared = _TYPE_ATTR.search(attrs or '')
+    if declared is None:
         return False
-    t = m.group(1).strip().lower()
-    return t not in ("", "text/javascript", "application/javascript", "module")
+    return declared.group(1).strip().lower() not in _SCRIPT_TYPES
 
 
-def _runs_in_place(attrs: str, body: str) -> bool:
-    """Does this <script> execute where it stands (so it must keep its order against the bundled files)?"""
-    if _is_data_block(attrs):
+def _executes_here(attrs: str, body: str) -> bool:
+    """True when this <script> runs at its own position, so bundled files must not cross it."""
+    if _holds_data(attrs):
         return False
-    a = (attrs or "").lower()
-    if re.search(r"\bsrc\s*=", a) and re.search(r"\b(defer|async)\b", a) and not body.strip():
-        return False
-    return True
+    lowered = (attrs or '').lower()
+    deferred_file = (
+        re.search(r'\bsrc\s*=', lowered) is not None
+        and re.search(r'\b(defer|async)\b', lowered) is not None
+        and not body.strip()
+    )
+    return not deferred_file
 
 
 def find_runs(html: str) -> List[List[Tuple[int, int, str, str]]]:
-    """Runs of bundleable tags: lists of (start, end, rel, crc), in page order, two or more tags each."""
-    runs, cur = [], []
-    for m in _TOKEN.finditer(html):
-        if m.group(0).startswith("<!--"):
+    """Runs of two or more bundleable tags in page order, each tag as (start, end, rel, crc)."""
+    runs: List[List[Tuple[int, int, str, str]]] = []
+    current: List[Tuple[int, int, str, str]] = []
+
+    def close_run():
+        if len(current) >= 2:
+            runs.append(list(current))
+        current.clear()
+
+    for tag in _SCRIPT_OR_COMMENT.finditer(html):
+        if tag.group(0).startswith('<!--'):
             continue
-        attrs, body = m.group(1) or "", m.group(2) or ""
-        pm = _PLAIN_SRC.fullmatch(attrs)
-        if pm and not body.strip():
-            cur.append((m.start(), m.end(), pm.group(1), pm.group(2)))
-            continue
-        if _runs_in_place(attrs, body):
-            if len(cur) >= 2:
-                runs.append(cur)
-            cur = []
-    if len(cur) >= 2:
-        runs.append(cur)
+        attrs = tag.group(1) or ''
+        body = tag.group(2) or ''
+        plain = _BUNDLEABLE_ATTRS.fullmatch(attrs)
+        if plain is not None and not body.strip():
+            current.append((tag.start(), tag.end(), plain.group(1), plain.group(2)))
+        elif _executes_here(attrs, body):
+            close_run()
+    close_run()
     return runs
 
 
 def _line_count(data: bytes) -> int:
-    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    newlines = data.count(b'\n')
+    return newlines if data.endswith(b'\n') else newlines + 1
+
+
+def _bundle_id(files: List[Tuple[str, bytes]]) -> str:
+    joined = b'\0'.join(rel.encode() + b'\1' + data for rel, data in files)
+    return _crc_hex(joined)
 
 
 def build(files: List[Tuple[str, bytes]]) -> Tuple[bytes, str, str, List[list]]:
-    """The bundle for [(rel, served bytes)]: (bytes, crc, id, [[first line, rel], ...]). `id` names the run in the
-    counter and the line table; it depends on the files only."""
-    ident = format(zlib.crc32(b"\0".join(r.encode() + b"\1" + d for r, d in files)) & 0xFFFFFFFF, "08x")
-    # Line 1: the counter and the line table. Each file then starts on its own line and is followed by one line that
-    # bumps the counter, so a file's line k sits at bundle line start + k - 1.
-    table: List[list] = []
-    parts: List[bytes] = []
-    line = 2
-    for i, (rel, data) in enumerate(files):
-        table.append([line, rel])
-        body = data if data.endswith(b"\n") else data + b"\n"
-        parts.append(body)
-        parts.append(f';window.__naotaBundle["{ident}"]={i + 1};\n'.encode())
-        line += _line_count(data) + 1
-    head = ('window.__naotaBundle=window.__naotaBundle||{};window.__naotaBundle["%s"]=0;'
-            'window.__naotaBundleMap=window.__naotaBundleMap||{};window.__naotaBundleMap["%s"]=%s;\n'
-            % (ident, ident, json.dumps(table, ensure_ascii=False, separators=(",", ":")))).encode()
-    data = head + b"".join(parts)
-    crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
-    return data, crc, ident, table
+    """Assemble the bundle for [(rel, served bytes)] into (bytes, crc, id, [[first line, rel], ...]).
+
+    `id` depends only on the files; it keys the completion counter and the line table.
+    """
+    ident = _bundle_id(files)
+    # Line 1 holds the counter and the line table. Each file starts on a fresh line and is followed
+    # by one counter line, so line k of a file is bundle line (its start + k - 1).
+    line_table: List[list] = []
+    chunks: List[bytes] = []
+    next_line = 2
+    for done, (rel, data) in enumerate(files, start=1):
+        line_table.append([next_line, rel])
+        chunks.append(data if data.endswith(b'\n') else data + b'\n')
+        chunks.append(f';window.__naotaBundle["{ident}"]={done};\n'.encode())
+        next_line += _line_count(data) + 1
+    table_json = json.dumps(line_table, ensure_ascii=False, separators=(',', ':'))
+    preamble = (
+        f'window.__naotaBundle=window.__naotaBundle||{{}};window.__naotaBundle["{ident}"]=0;'
+        f'window.__naotaBundleMap=window.__naotaBundleMap||{{}};'
+        f'window.__naotaBundleMap["{ident}"]={table_json};\n'
+    )
+    bundle = preamble.encode() + b''.join(chunks)
+    return bundle, _crc_hex(bundle), ident, line_table
 
 
 def _fallback(ident: str, urls: List[str]) -> str:
-    """Inline script after the bundle tag: load, in order, every file the bundle did not finish (see module doc)."""
-    return ('<script>(function(i,L){var d=(window.__naotaBundle||{})[i];if(d===L.length)return;'
-            'for(var k=(typeof d==="number"?d+1:0);k<L.length;k++)'
-            'document.write(\'<script src="\'+L[k]+\'"><\\/script>\');})(%s,%s);</script>'
-            % (json.dumps(ident), json.dumps(urls)))
+    """Inline script placed after the bundle tag: loads, in order, each file the bundle left unfinished."""
+    loader = (
+        '(function(i,L){var d=(window.__naotaBundle||{})[i];if(d===L.length)return;'
+        'for(var k=(typeof d==="number"?d+1:0);k<L.length;k++)'
+        "document.write('<script src=\"'+L[k]+'\"><\\/script>');})"
+    )
+    return f'<script>{loader}({json.dumps(ident)},{json.dumps(urls)});</script>'
+
+
+def _served_files(run, dashboard_dir: Path) -> List[Tuple[str, bytes]]:
+    """Served bytes of every file in a run; ValueError when one changed since it was fingerprinted."""
+    collected = []
+    for _start, _end, rel, expected_crc in run:
+        data, actual_crc = tinh_gon.ban_phuc_vu(dashboard_dir / rel, rel)
+        if actual_crc != expected_crc:
+            raise ValueError(rel)
+        collected.append((rel, data))
+    return collected
+
+
+def _remember(name: str, data: bytes, crc: str) -> None:
+    with _lock:
+        if name in _bundles:
+            return
+        if len(_bundles) >= MAX_KEPT:
+            oldest = next(iter(_bundles))
+            del _bundles[oldest]
+        packed = gzip.compress(data, tinh_gon.GZIP_LEVEL, mtime=0)
+        _bundles[name] = (data, packed, crc)
 
 
 def apply(html: str, dashboard_dir: Path) -> Tuple[str, Dict[str, str]]:
-    """(page with each run replaced by one bundle tag, {bundled rel: None, bundle rel: crc}) for naota-fresh.
+    """Return the page with each run swapped for one bundle tag, and the naota-fresh changes.
 
-    The second value tells root() how to fix the `naota-fresh` asset list: bundled files drop out (value None) and the
-    bundle comes in. Any problem (a file missing, a read error) leaves that run as separate tags."""
-    if not enabled():
-        return html, {}
-    runs = find_runs(html)
+    The mapping tells root() how to adjust the `naota-fresh` asset list: each bundled file maps to
+    None (it drops out) and the bundle maps to its crc. A run with any problem (missing file, read
+    error, changed file) is left as separate tags.
+    """
+    runs = find_runs(html) if enabled() else []
     if not runs:
         return html, {}
-    fresh: Dict[str, Optional[str]] = {}
-    out, pos = [], 0
+    swaps: Dict[str, Optional[str]] = {}
+    pieces: List[str] = []
+    copied_to = 0
     for run in runs:
-        files = []
         try:
-            for _s, _e, rel, crc in run:
-                data, real = tinh_gon.ban_phuc_vu(dashboard_dir / rel, rel)
-                if real != crc:          # the file changed between fingerprint and now: keep this run as it is
-                    raise ValueError(rel)
-                files.append((rel, data))
+            files = _served_files(run, dashboard_dir)
         except (OSError, ValueError):
             continue
-        data, crc, ident, _table = build(files)
-        name = ident + ".js"     # loi-may-khach.js finds the line table by this name
-        with _lock:
-            if name not in _bundles:
-                if len(_bundles) >= MAX_KEPT:
-                    _bundles.pop(next(iter(_bundles)))
-                _bundles[name] = (data, gzip.compress(data, tinh_gon.GZIP_LEVEL, mtime=0), crc)
-        urls = ["/static/%s?v=%s" % (rel, c) for _s, _e, rel, c in run]
-        tag = '<script src="/static/%s%s?v=%s"></script>%s' % (PREFIX, name, crc, _fallback(ident, urls))
-        for i, (s, e, rel, _c) in enumerate(run):
-            out.append(html[pos:s])
-            if i == len(run) - 1:
-                out.append(tag)
-            pos = e
-            fresh[rel] = None
-        fresh[PREFIX + name] = crc
-    out.append(html[pos:])
-    return "".join(out), fresh
+        bundle, crc, ident, _lines = build(files)
+        name = ident + '.js'  # loi-may-khach.js looks the line table up by this name
+        _remember(name, bundle, crc)
+        urls = [f'/static/{rel}?v={file_crc}' for _s, _e, rel, file_crc in run]
+        bundle_tag = f'<script src="/static/{PREFIX}{name}?v={crc}"></script>' + _fallback(
+            ident, urls
+        )
+        for start, end, rel, _crc in run:
+            pieces.append(html[copied_to:start])
+            copied_to = end
+            swaps[rel] = None
+        pieces.append(bundle_tag)
+        swaps[PREFIX + name] = crc
+    pieces.append(html[copied_to:])
+    return ''.join(pieces), swaps
 
 
 def get(rel: str) -> Optional[Tuple[bytes, bytes, str]]:
-    """(bytes, gzip, crc) of a bundle by its path under /static/ (`_bundle/<id>.js`), or None."""
+    """(bytes, gzip, crc) of a bundle addressed by its /static/ path (`_bundle/<id>.js`), or None."""
     if not rel.startswith(PREFIX):
         return None
     with _lock:
-        return _bundles.get(rel[len(PREFIX):])
+        return _bundles.get(rel[len(PREFIX) :])
+
+
+def _warmable(rel: str) -> bool:
+    if not rel.endswith(('.js', '.css')):
+        return False
+    return not any(part.startswith('.') or part == 'node_modules' for part in rel.split('/'))
 
 
 def warm(dashboard_dir: Path) -> dict:
-    """Minify and gzip every dashboard script and style once, so the first page after a restart or an update finds them
-    ready; then drop cached outputs of files that no longer exist. Runs on a worker thread at startup; main.py then
-    renders the page once so the bundle is ready too."""
-    n = 0
-    for f in sorted(dashboard_dir.rglob("*")):
+    """Minify and gzip every dashboard script and stylesheet once, then prune cache entries of files
+    that are gone, so the first page after a restart or update finds everything ready.
+
+    Runs on a worker thread at start-up; main.py then renders the page once so the bundle exists too.
+    """
+    prepared = 0
+    for path in sorted(dashboard_dir.rglob('*')):
         try:
-            rel = f.relative_to(dashboard_dir).as_posix()
-            if not f.is_file() or not (rel.endswith(".js") or rel.endswith(".css")):
+            rel = path.relative_to(dashboard_dir).as_posix()
+            if not path.is_file() or not _warmable(rel):
                 continue
-            if any(p.startswith(".") or p == "node_modules" for p in rel.split("/")):
-                continue
-            tinh_gon.gzip_of(f, rel)
-            n += 1
+            tinh_gon.gzip_of(path, rel)
         except OSError:
             continue
-    pruned = tinh_gon.prune_disk_cache()
-    return {"files": n, "pruned": pruned}
+        prepared += 1
+    return {'files': prepared, 'pruned': tinh_gon.prune_disk_cache()}

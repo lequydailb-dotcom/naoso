@@ -1,18 +1,20 @@
-"""webhook_staging_rehearsal.py - the staging pack's parts 1, 2 and 4 against the REAL host app, locally.
+"""webhook_staging_rehearsal.py: parts 1, 2 and 4 of the staging pack, run locally against the REAL host app.
 
     .venv/bin/python tools/webhook_staging_rehearsal.py [--out report.json]
 
-What it runs (docs/webhook-platform/staging-pilot-pack.md):
-  - `main.app` under uvicorn in a CHILD process, a fresh temporary NAOTA_STATE_DIR, real HTTP sockets, real SQLite.
-  - Local receivers on 127.0.0.1 (`allow_private` actions): one answers at once, one waits 6 s, one answers 500.
-  - The child refuses every model path (run_task, run_workflow, incident triage): a call is written to a marker file
-    and fails the run.
-  - Real process kills: SIGKILL in the middle of a burst and in the middle of a slow delivery, then a restart on the
-    same state folder.
+What it exercises (docs/webhook-platform/staging-pilot-pack.md):
+  - `main.app` served by uvicorn in a CHILD process with a fresh temporary NAOTA_STATE_DIR, real HTTP
+    sockets and real SQLite.
+  - Local receivers on 127.0.0.1 (`allow_private` actions): one replies at once, one after 6 s, one
+    with a 500.
+  - Every model path (run_task, run_workflow, incident triage) is refused inside the child: a call is
+    noted in a marker file and the run fails.
+  - Real process kills: SIGKILL halfway through a burst and halfway through a slow delivery, each
+    followed by a restart on the same state folder.
 
-What it does NOT cover (needs a real source, part 3 of the pack): POSCake, Apps Script (its address must be
-script.google.com), plugins on a real thread, Stripe, GitHub, Shopify, Systeme.io. A pass here is not "production
-verified" for any adapter.
+What it does NOT cover (that needs a real source, part 3 of the pack): POSCake, Apps Script (whose
+address must be script.google.com), plugins on a real thread, Stripe, GitHub, Shopify, Systeme.io.
+Passing here does not make any adapter "production verified".
 """
 
 from __future__ import annotations
@@ -37,18 +39,32 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / 'server'
 
+# Source run by the child interpreter: patch every model entry point to fail loudly, then serve.
 CHILD = r"""
-import os, sys, json
-marker = os.environ["REHEARSAL_MODEL_MARKER"]
-def boom(*a, **k):
-    with open(marker, "a") as f:
-        f.write("model path reached\n")
+import os
+
+marker_path = os.environ["REHEARSAL_MODEL_MARKER"]
+
+
+def refuse_model(*args, **kwargs):
+    with open(marker_path, "a") as marker:
+        marker.write("model path reached\n")
     raise RuntimeError("FAIL-FAST: a real model path was reached")
-import main, uvicorn
-main.webhook_feature.deps.run_task = boom
-main.webhook_feature.deps.run_workflow = boom
-main.incident_desk.deps.ask = boom
-uvicorn.run(main.app, host="127.0.0.1", port=int(os.environ["REHEARSAL_PORT"]), log_level="warning", access_log=False)
+
+
+import main
+import uvicorn
+
+main.webhook_feature.deps.run_task = refuse_model
+main.webhook_feature.deps.run_workflow = refuse_model
+main.incident_desk.deps.ask = refuse_model
+uvicorn.run(
+    main.app,
+    host="127.0.0.1",
+    port=int(os.environ["REHEARSAL_PORT"]),
+    log_level="warning",
+    access_log=False,
+)
 """
 
 ORDER = {
@@ -59,20 +75,16 @@ ORDER = {
     'bill_phone_number': '0912345678',
     'items': [{'name': 'Nuoc mam'}, {'name': 'Goi TRO LY AI NAOTA 12 thang'}],
 }
+_PRODUCT_CONDITION = {
+    'path': 'items[*].name',
+    'op': 'contains',
+    'value': 'TRO LY AI NAOTA',
+    'quantifier': 'any',
+    'case_sensitive': False,
+    'reason': 'product_not_found',
+}
 RULES = {
-    'filter': {
-        'all': [
-            {'path': 'status', 'op': 'eq', 'value': 1},
-            {
-                'path': 'items[*].name',
-                'op': 'contains',
-                'value': 'TRO LY AI NAOTA',
-                'quantifier': 'any',
-                'case_sensitive': False,
-                'reason': 'product_not_found',
-            },
-        ]
-    },
+    'filter': {'all': [{'path': 'status', 'op': 'eq', 'value': 1}, _PRODUCT_CONDITION]},
     'dedup': {
         'policy_version': 1,
         'business_paths': ['shop_id', 'id', 'status'],
@@ -99,13 +111,14 @@ results: list = []
 
 
 def check(name: str, ok: bool, detail='') -> None:
-    results.append({'step': name, 'pass': bool(ok), 'detail': detail if not ok else ''})
-    print(
-        ('PASS ' if ok else 'FAIL ') + name + ('' if ok else f'  {str(detail)[:600]}'), flush=True
-    )
+    passed = bool(ok)
+    results.append({'step': name, 'pass': passed, 'detail': '' if passed else detail})
+    line = f'PASS {name}' if passed else f'FAIL {name}  {str(detail)[:600]}'
+    print(line, flush=True)
 
 
-# ── local receivers ──
+# Local receivers
+
 LOG: list = []
 LOG_LOCK = threading.Lock()
 
@@ -115,58 +128,77 @@ class Receiver(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        n = int(self.headers.get('content-length') or 0)
-        body = self.rfile.read(n) if n else b''
-        did = self.headers.get('X-Naota-Delivery-Id') or self.headers.get('X-Naota-Event-Id') or ''
+        length = int(self.headers.get('content-length') or 0)
+        payload = self.rfile.read(length) if length else b''
+        event_id = self.headers.get('X-Naota-Event-Id') or ''
+        delivery_id = self.headers.get('X-Naota-Delivery-Id') or event_id
         with LOG_LOCK:
             LOG.append(
                 {
                     'path': self.path,
-                    'delivery': did,
-                    'event': self.headers.get('X-Naota-Event-Id') or '',
+                    'delivery': delivery_id,
+                    'event': event_id,
                     'at': time.time(),
-                    'len': len(body),
+                    'len': len(payload),
                 }
             )
         if self.path.startswith('/slow'):
             time.sleep(6)
-        code = 500 if self.path.startswith('/fail') else 200
-        out = json.dumps({'ok': code == 200}).encode()
-        self.send_response(code)
+        status = 500 if self.path.startswith('/fail') else 200
+        reply = json.dumps({'ok': status == 200}).encode()
+        self.send_response(status)
         self.send_header('content-type', 'application/json')
-        self.send_header('content-length', str(len(out)))
+        self.send_header('content-length', str(len(reply)))
         self.end_headers()
         try:
-            self.wfile.write(out)
+            self.wfile.write(reply)
         except (BrokenPipeError, ConnectionResetError):
-            pass  # the host was killed mid-call (part 1.2): that is the point
+            # The host was killed during the call (part 1.2), which is exactly what is tested.
+            pass
 
 
 def hits(prefix: str) -> list:
     with LOG_LOCK:
-        return [x for x in LOG if x['path'].startswith(prefix)]
+        return [entry for entry in LOG if entry['path'].startswith(prefix)]
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def _decoded(response):
+    """(status code, JSON body), or the raw text when the body is not JSON."""
+    try:
+        return response.status_code, response.json()
+    except ValueError:
+        return response.status_code, response.text
 
 
 class Host:
     def __init__(self, state: Path, marker: Path):
-        self.state, self.marker, self.port, self.proc = state, marker, free_port(), None
+        self.state = state
+        self.marker = marker
+        self.port = free_port()
+        self.proc = None
         self.base = f'http://127.0.0.1:{self.port}'
 
+    def _ready(self) -> bool:
+        try:
+            return httpx.get(f'{self.base}/webhooks', timeout=2).status_code < 500
+        except httpx.HTTPError:
+            return False
+
     def start(self) -> None:
-        env = dict(
-            os.environ,
-            NAOTA_STATE_DIR=str(self.state),
-            REHEARSAL_PORT=str(self.port),
-            REHEARSAL_MODEL_MARKER=str(self.marker),
-            PYTHONPATH=str(SERVER),
-            NAOTA_REQUIRE_LOGIN='0',
-        )
+        env = {
+            **os.environ,
+            'NAOTA_STATE_DIR': str(self.state),
+            'REHEARSAL_PORT': str(self.port),
+            'REHEARSAL_MODEL_MARKER': str(self.marker),
+            'PYTHONPATH': str(SERVER),
+            'NAOTA_REQUIRE_LOGIN': '0',
+        }
         self.proc = subprocess.Popen(
             [sys.executable, '-c', CHILD],
             env=env,
@@ -174,12 +206,10 @@ class Host:
             stdout=subprocess.DEVNULL,
             stderr=open(self.state / 'host.log', 'ab'),
         )
+        # Up to about a minute for the app to answer.
         for _ in range(300):
-            try:
-                if httpx.get(self.base + '/webhooks', timeout=2).status_code < 500:
-                    return
-            except httpx.HTTPError:
-                pass
+            if self._ready():
+                return
             time.sleep(0.2)
         raise RuntimeError('the host did not start (see host.log)')
 
@@ -188,276 +218,325 @@ class Host:
         self.proc.wait(timeout=10)
 
     def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.kill9()
+        if not self.proc or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.kill9()
 
     def api(self, method: str, path: str, **kw):
-        r = httpx.request(method, self.base + path, timeout=30, headers={'origin': self.base}, **kw)
-        try:
-            return r.status_code, r.json()
-        except ValueError:
-            return r.status_code, r.text
+        response = httpx.request(
+            method, self.base + path, timeout=30, headers={'origin': self.base}, **kw
+        )
+        return _decoded(response)
 
     def hook(self, **cfg) -> tuple:
-        code, d = self.api(
-            'POST', '/webhooks', json=dict({'target': '', 'text': '', 'level': 'full'}, **cfg)
-        )
-        assert code == 200 and d.get('ok'), (code, d)
-        return d['hook']['id'], d['token']
+        config = {'target': '', 'text': '', 'level': 'full', **cfg}
+        status, created = self.api('POST', '/webhooks', json=config)
+        assert status == 200 and created.get('ok'), (status, created)
+        return created['hook']['id'], created['token']
 
     def send(self, hid: str, token: str, doc, key: str = '') -> tuple:
-        h = {'X-Naota-Token': token, 'content-type': 'application/json'}
+        headers = {'X-Naota-Token': token, 'content-type': 'application/json'}
         if key:
-            h['Idempotency-Key'] = key
-        r = httpx.post(
-            self.base + f'/hooks/{hid}', content=json.dumps(doc).encode(), headers=h, timeout=30
+            headers['Idempotency-Key'] = key
+        response = httpx.post(
+            f'{self.base}/hooks/{hid}',
+            content=json.dumps(doc).encode(),
+            headers=headers,
+            timeout=30,
         )
-        try:
-            return r.status_code, r.json()
-        except ValueError:
-            return r.status_code, r.text
+        return _decoded(response)
 
     def event(self, eid: str) -> dict:
-        code, d = self.api('GET', f'/webhooks/events/{eid}')
-        return d.get('event') if code == 200 and isinstance(d, dict) else {}
+        status, body = self.api('GET', f'/webhooks/events/{eid}')
+        if status == 200 and isinstance(body, dict):
+            return body.get('event')
+        return {}
 
     def wait(self, eids, timeout=240.0, want=FINAL) -> dict:
-        end, last = time.time() + timeout, {}
-        while time.time() < end:
-            last = {e: self.event(e) for e in eids}
-            if all((v or {}).get('status') in want for v in last.values()):
-                return last
+        """Poll until every event is in one of `want`; the last snapshot either way."""
+        deadline = time.time() + timeout
+        snapshot = {}
+        while time.time() < deadline:
+            snapshot = {eid: self.event(eid) for eid in eids}
+            if all((event or {}).get('status') in want for event in snapshot.values()):
+                break
             time.sleep(1)
-        return last
+        return snapshot
 
 
 def http_action(aid: str, path: str, rport: int, **kw) -> dict:
-    return dict(
-        {
-            'id': aid,
-            'kind': 'http',
-            'url': f'http://127.0.0.1:{rport}{path}',
-            'allow_private': True,
-        },
-        **kw,
+    action = {
+        'id': aid,
+        'kind': 'http',
+        'url': f'http://127.0.0.1:{rport}{path}',
+        'allow_private': True,
+    }
+    action.update(kw)
+    return action
+
+
+def _status(event) -> str | None:
+    return (event or {}).get('status')
+
+
+def _wait_one(host: Host, eid, **kw) -> dict:
+    return host.wait([eid], **kw)[eid] or {}
+
+
+def _wait_until(predicate, seconds: float, pause: float):
+    deadline = time.time() + seconds
+    while time.time() < deadline and not predicate():
+        time.sleep(pause)
+
+
+def _part1_burst(host: Host, rport: int) -> None:
+    # 20 events; the server is SIGKILLed after 10 and restarted on the same state.
+    hid, token = host.hook(
+        name='Burst',
+        rules={'filter': {'all': [{'path': 'n', 'op': 'exists'}]}},
+        actions=[http_action('fwd', '/ok', rport, retry='safe')],
+    )
+    accepted = []
+    for number in range(20):
+        if number == 10:
+            host.kill9()
+            host.start()
+        status, body = host.send(hid, token, {'n': number})
+        if status == 202:
+            accepted.append(body['event_id'])
+    events = host.wait(accepted)
+    unsettled = {
+        eid: _status(event) for eid, event in events.items() if _status(event) not in FINAL
+    }
+    check(
+        '1.1 20 events, SIGKILL after 10 and a restart: every 202 has an event with a final or waiting state',
+        len(accepted) == 20 and not unsettled,
+        {'accepted': len(accepted), 'not_final': unsettled},
+    )
+    delivered = {entry['event'] for entry in hits('/ok')}
+    check(
+        '1.1 every accepted event reached the receiver',
+        set(accepted) <= delivered,
+        sorted(set(accepted) - delivered)[:5],
     )
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--out', default='')
-    ap.add_argument(
+def _owner_notices(state: Path, eid) -> list:
+    with sqlite3.connect(state / 'webhook_events.sqlite3') as db:
+        return db.execute(
+            'SELECT status, text FROM notifications WHERE event_id=?', (eid,)
+        ).fetchall()
+
+
+def _part1_slow_kill(host: Host, rport: int, state: Path) -> None:
+    # SIGKILL while a slow delivery is in flight (manual_on_ambiguous): unknown after the restart.
+    hid, token = host.hook(name='Slow', actions=[http_action('slow', '/slow', rport)])
+    status, body = host.send(hid, token, {'n': 'slow'})
+    eid = body.get('event_id') if isinstance(body, dict) else ''
+    _wait_until(lambda: hits('/slow'), 30, 0.1)
+    host.kill9()
+    host.start()
+    event = _wait_one(host, eid, timeout=400, want=('unknown', 'done', 'failed'))
+    branch = (event.get('branches') or [{}])[0]
+    slow_sends = len(hits('/slow'))
+    check(
+        '1.2 SIGKILL during a slow delivery: after the restart it is unknown, sent once, never resent alone',
+        status == 202 and branch.get('status') == 'unknown' and slow_sends == 1,
+        {
+            'event': event.get('status'),
+            'delivery': branch.get('status'),
+            'detail': branch.get('detail'),
+            'sends': slow_sends,
+        },
+    )
+    notices = []
+    deadline = time.time() + 60
+    while time.time() < deadline and not notices:
+        notices = _owner_notices(state, eid)
+        time.sleep(1)
+    check(
+        '1.2 the owner is told (a notice queued and sent for that event)',
+        bool(notices) and notices[0][0] == 'sent',
+        notices,
+    )
+
+
+def _part1_quota(host: Host, rport: int) -> None:
+    # A 429 first, then the same Idempotency-Key once the window has room again.
+    hid, token = host.hook(
+        name='Quota',
+        limits={'per_minute': 1, 'burst': 1},
+        actions=[http_action('fwd', '/ok', rport, retry='safe')],
+    )
+    first, _ = host.send(hid, token, {'n': 1}, key='k-1')
+    second, _ = host.send(hid, token, {'n': 2}, key='k-2')
+    time.sleep(62)
+    resent, resent_body = host.send(hid, token, {'n': 2}, key='k-2')
+    duplicate = isinstance(resent_body, dict) and resent_body.get('duplicate')
+    check(
+        '1.3 a 429, then the same Idempotency-Key is received (202), not a duplicate',
+        (first, second, resent) == (202, 429, 202) and not duplicate,
+        {'first': first, 'second': second, 'resend': resent, 'resend_body': resent_body},
+    )
+
+
+def _part2_rules(host: Host, rport: int):
+    """Returns the hook id, whose events the export checks of part 4 read."""
+    hid, token = host.hook(
+        name='POSCake-like',
+        rules=RULES,
+        actions=[http_action('fwd', '/ok', rport, retry='safe')],
+    )
+    sim_status, simulated = host.api(
+        'POST', '/webhooks/simulate', json={'id': hid, 'payload': json.dumps(ORDER)}
+    )
+    _, body = host.send(hid, token, ORDER, key='order-a')
+    first = _wait_one(host, body['event_id'])
+    decision = (simulated or {}).get('decision') if isinstance(simulated, dict) else None
+    check(
+        "2.1 the decision on receipt equals the simulation's (run)",
+        sim_status == 200 and decision == 'run' and first.get('status') == 'done',
+        {'simulate': decision, 'event': first.get('status')},
+    )
+    status, body = host.send(hid, token, ORDER, key='order-b')
+    again = _wait_one(host, body['event_id'])
+    check(
+        '2.2 the same order with another idempotency key is a duplicate of the first',
+        status in (200, 202) and again.get('status') == 'duplicate',
+        {'code': status, 'event': again.get('status')},
+    )
+    forwarded_before = len(hits('/ok'))
+    rejected = []
+    for doc in (dict(ORDER, id=2001, status='1'), dict(ORDER, id=2002, items=[{'sku': 'x'}])):
+        _, body = host.send(hid, token, doc)
+        rejected.append(_wait_one(host, body['event_id']))
+    reasons = [
+        (event.get('status'), event.get('reason') or event.get('error') or '') for event in rejected
+    ]
+    # Types are strict: the text "1" is not the number 1, so the status condition fails (spec §5 calls
+    # the reason status_mismatch); items without a name fail the product condition (its own label).
+    check(
+        '2.3 status as text, or an item without a name: ignored with its reason, never run',
+        [state for state, _ in reasons] == ['filtered', 'filtered']
+        and len(hits('/ok')) == forwarded_before
+        and reasons[0][1] == 'status_mismatch'
+        and reasons[1][1] == 'product_not_found',
+        reasons,
+    )
+    return hid
+
+
+def _part4_breaker(host: Host, rport: int) -> None:
+    hid, token = host.hook(name='Breaker', actions=[http_action('bad', '/fail', rport)])
+    for number in range(7):
+        _, body = host.send(hid, token, {'n': number})
+        host.wait([body['event_id']], timeout=60, want=FINAL + ('retry', 'queued'))
+    time.sleep(3)
+    _, health = host.api('GET', '/webhooks/health')
+    failures = len(hits('/fail'))
+    check(
+        '4.2 a receiver answering 500: after 5 failures sending pauses, no sends during the pause',
+        failures == 5,
+        {'sends': failures, 'health': str(health)[:300]},
+    )
+
+
+def _part4_ai_budget(host: Host, marker: Path) -> None:
+    hid, token = host.hook(
+        name='AI zero',
+        target='task',
+        text='Ghi chu don',
+        ai_per_hour=0,
+        actions=[{'id': 'ai', 'kind': 'ai'}],
+    )
+    _, body = host.send(hid, token, {'n': 1})
+    event = _wait_one(host, body['event_id'], timeout=60)
+    check(
+        '4.3 ai_per_hour 0: the AI delivery is blocked before any model is called',
+        event.get('status') == 'blocked' and not marker.exists(),
+        {'event': event.get('status')},
+    )
+
+
+def _part4_export(host: Host, hid) -> None:
+    status, exported = host.api('GET', f'/webhooks/events/export?hook={hid}&format=csv')
+    text = exported if isinstance(exported, str) else json.dumps(exported)
+    cells = [cell.strip('"') for row in text.splitlines()[1:] for cell in row.split(',')]
+    formulas = [cell for cell in cells if cell[:1] in ('=', '+', '@')]
+    check(
+        '4.4 CSV export: customer phone masked, no cell starts a formula',
+        status == 200 and '0912345678' not in text and not formulas,
+        text[:300],
+    )
+    status, _ = host.api('GET', f'/webhooks/events/export?hook={hid}&format=csv&raw=1&body=1')
+    _, audit = host.api('GET', '/webhooks/audit')
+    check(
+        '4.4 raw=1 export is written to the audit log',
+        status == 200 and 'export_raw' in json.dumps(audit),
+        '',
+    )
+
+
+def _part4_narrow_ui(host: Host, state: Path) -> None:
+    screenshots = state / 'ui'
+    screenshots.mkdir()
+    browser = os.environ.get('CHROMIUM_PATH', '/opt/pw-browsers/chromium')
+    script = ROOT / 'tools' / 'webhook_ui_narrow_check.mjs'
+    finished = subprocess.run(
+        ['node', str(script), host.base, str(screenshots)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env={**os.environ, 'CHROMIUM_PATH': browser},
+    )
+    check(
+        '4.5 UI at 390 px: no sideways scroll, nothing under 16px, no page error',
+        finished.returncode == 0,
+        (finished.stdout + finished.stderr)[-500:],
+    )
+
+
+def _short_sha() -> str:
+    found = subprocess.run(
+        ['git', '-C', str(ROOT), 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True
+    )
+    return found.stdout.strip()
+
+
+def _arguments():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--out', default='')
+    parser.add_argument(
         '--keep',
         action='store_true',
         help='keep the state folder (SQLite, host.log) even when all pass',
     )
-    args = ap.parse_args()
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = _arguments()
     rport = free_port()
-    srv = ThreadingHTTPServer(('127.0.0.1', rport), Receiver)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    receivers = ThreadingHTTPServer(('127.0.0.1', rport), Receiver)
+    threading.Thread(target=receivers.serve_forever, daemon=True).start()
     state = Path(tempfile.mkdtemp(prefix='naota-rehearsal-'))
     marker = state / 'model-calls.txt'
     host = Host(state, marker)
-    t0 = time.time()
+    began = time.time()
     try:
         host.start()
-
-        # ── part 1.1: 20 events, the server killed (SIGKILL) after 10, then restarted on the same state ──
-        hid, tok = host.hook(
-            name='Burst',
-            rules={'filter': {'all': [{'path': 'n', 'op': 'exists'}]}},
-            actions=[http_action('fwd', '/ok', rport, retry='safe')],
-        )
-        accepted = []
-        for i in range(20):
-            if i == 10:
-                host.kill9()
-                host.start()
-            code, d = host.send(hid, tok, {'n': i})
-            if code == 202:
-                accepted.append(d['event_id'])
-        evs = host.wait(accepted)
-        not_final = {
-            e: (v or {}).get('status')
-            for e, v in evs.items()
-            if (v or {}).get('status') not in FINAL
-        }
-        check(
-            '1.1 20 events, SIGKILL after 10 and a restart: every 202 has an event with a final or waiting state',
-            len(accepted) == 20 and not not_final,
-            {'accepted': len(accepted), 'not_final': not_final},
-        )
-        got = {x['event'] for x in hits('/ok')}
-        check(
-            '1.1 every accepted event reached the receiver',
-            set(accepted) <= got,
-            sorted(set(accepted) - got)[:5],
-        )
-
-        # ── part 1.2: SIGKILL while a slow delivery runs (manual_on_ambiguous): unknown after the restart ──
-        hid2, tok2 = host.hook(name='Slow', actions=[http_action('slow', '/slow', rport)])
-        code, d = host.send(hid2, tok2, {'n': 'slow'})
-        eid2 = d.get('event_id') if isinstance(d, dict) else ''
-        end = time.time() + 30
-        while time.time() < end and not hits('/slow'):
-            time.sleep(0.1)
-        host.kill9()
-        host.start()
-        ev = host.wait([eid2], timeout=400, want=('unknown', 'done', 'failed'))[eid2] or {}
-        br = (ev.get('branches') or [{}])[0]
-        check(
-            '1.2 SIGKILL during a slow delivery: after the restart it is unknown, sent once, never resent alone',
-            code == 202 and br.get('status') == 'unknown' and len(hits('/slow')) == 1,
-            {
-                'event': ev.get('status'),
-                'delivery': br.get('status'),
-                'detail': br.get('detail'),
-                'sends': len(hits('/slow')),
-            },
-        )
-        told, end = [], time.time() + 60
-        while time.time() < end and not told:
-            with sqlite3.connect(state / 'webhook_events.sqlite3') as db:
-                told = db.execute(
-                    'SELECT status, text FROM notifications WHERE event_id=?', (eid2,)
-                ).fetchall()
-            time.sleep(1)
-        check(
-            '1.2 the owner is told (a notice queued and sent for that event)',
-            bool(told) and told[0][0] == 'sent',
-            told,
-        )
-
-        # ── part 1.3: a 429, then the same Idempotency-Key once the window has room again ──
-        hid3, tok3 = host.hook(
-            name='Quota',
-            limits={'per_minute': 1, 'burst': 1},
-            actions=[http_action('fwd', '/ok', rport, retry='safe')],
-        )
-        c1, _ = host.send(hid3, tok3, {'n': 1}, key='k-1')
-        c2, _ = host.send(hid3, tok3, {'n': 2}, key='k-2')
-        time.sleep(62)
-        c3, d3 = host.send(hid3, tok3, {'n': 2}, key='k-2')
-        check(
-            '1.3 a 429, then the same Idempotency-Key is received (202), not a duplicate',
-            c1 == 202
-            and c2 == 429
-            and c3 == 202
-            and not (isinstance(d3, dict) and d3.get('duplicate')),
-            {'first': c1, 'second': c2, 'resend': c3, 'resend_body': d3},
-        )
-
-        # ── part 2: rules ──
-        hid4, tok4 = host.hook(
-            name='POSCake-like',
-            rules=RULES,
-            actions=[http_action('fwd', '/ok', rport, retry='safe')],
-        )
-        code, sim = host.api(
-            'POST', '/webhooks/simulate', json={'id': hid4, 'payload': json.dumps(ORDER)}
-        )
-        c, d = host.send(hid4, tok4, ORDER, key='order-a')
-        ev4 = host.wait([d['event_id']])[d['event_id']] or {}
-        decision = (sim or {}).get('decision') if isinstance(sim, dict) else None
-        check(
-            "2.1 the decision on receipt equals the simulation's (run)",
-            code == 200 and decision == 'run' and ev4.get('status') == 'done',
-            {'simulate': decision, 'event': ev4.get('status')},
-        )
-        c, d = host.send(hid4, tok4, ORDER, key='order-b')
-        ev5 = host.wait([d['event_id']])[d['event_id']] or {}
-        check(
-            '2.2 the same order with another idempotency key is a duplicate of the first',
-            c in (200, 202) and ev5.get('status') == 'duplicate',
-            {'code': c, 'event': ev5.get('status')},
-        )
-        sent_before = len(hits('/ok'))
-        bad = []
-        for doc in (dict(ORDER, id=2001, status='1'), dict(ORDER, id=2002, items=[{'sku': 'x'}])):
-            c, d = host.send(hid4, tok4, doc)
-            bad.append(host.wait([d['event_id']])[d['event_id']] or {})
-        why = [(e.get('status'), e.get('reason') or e.get('error') or '') for e in bad]
-        # Strict types: the text "1" is not the number 1, so the status condition fails (spec §5 names the reason
-        # status_mismatch); an item list without a name fails the product condition (its own label).
-        check(
-            '2.3 status as text, or an item without a name: ignored with its reason, never run',
-            [s for s, _ in why] == ['filtered', 'filtered']
-            and len(hits('/ok')) == sent_before
-            and why[0][1] == 'status_mismatch'
-            and why[1][1] == 'product_not_found',
-            why,
-        )
-
-        # ── part 4: operations ──
-        hid6, tok6 = host.hook(name='Breaker', actions=[http_action('bad', '/fail', rport)])
-        e6 = []
-        for i in range(7):
-            c, d = host.send(hid6, tok6, {'n': i})
-            e6.append(d['event_id'])
-            host.wait([d['event_id']], timeout=60, want=FINAL + ('retry', 'queued'))
-        time.sleep(3)
-        code, health = host.api('GET', '/webhooks/health')
-        check(
-            '4.2 a receiver answering 500: after 5 failures sending pauses, no sends during the pause',
-            len(hits('/fail')) == 5,
-            {'sends': len(hits('/fail')), 'health': str(health)[:300]},
-        )
-
-        hid7, tok7 = host.hook(
-            name='AI zero',
-            target='task',
-            text='Ghi chu don',
-            ai_per_hour=0,
-            actions=[{'id': 'ai', 'kind': 'ai'}],
-        )
-        c, d = host.send(hid7, tok7, {'n': 1})
-        ev7 = host.wait([d['event_id']], timeout=60)[d['event_id']] or {}
-        check(
-            '4.3 ai_per_hour 0: the AI delivery is blocked before any model is called',
-            ev7.get('status') == 'blocked' and not marker.exists(),
-            {'event': ev7.get('status')},
-        )
-
-        code, csv = host.api('GET', f'/webhooks/events/export?hook={hid4}&format=csv')
-        txt = csv if isinstance(csv, str) else json.dumps(csv)
-        cells = [c.strip('"') for line in txt.splitlines()[1:] for c in line.split(',')]
-        check(
-            '4.4 CSV export: customer phone masked, no cell starts a formula',
-            code == 200
-            and '0912345678' not in txt
-            and not [c for c in cells if c[:1] in ('=', '+', '@')],
-            txt[:300],
-        )
-        code, _ = host.api('GET', f'/webhooks/events/export?hook={hid4}&format=csv&raw=1&body=1')
-        _, audit = host.api('GET', '/webhooks/audit')
-        check(
-            '4.4 raw=1 export is written to the audit log',
-            code == 200 and 'export_raw' in json.dumps(audit),
-            '',
-        )
-
-        shots = state / 'ui'
-        shots.mkdir()
-        ui = subprocess.run(
-            ['node', str(ROOT / 'tools' / 'webhook_ui_narrow_check.mjs'), host.base, str(shots)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env=dict(
-                os.environ,
-                CHROMIUM_PATH=os.environ.get('CHROMIUM_PATH', '/opt/pw-browsers/chromium'),
-            ),
-        )
-        check(
-            '4.5 UI at 390 px: no sideways scroll, nothing under 16px, no page error',
-            ui.returncode == 0,
-            (ui.stdout + ui.stderr)[-500:],
-        )
-
+        _part1_burst(host, rport)
+        _part1_slow_kill(host, rport, state)
+        _part1_quota(host, rport)
+        rules_hook = _part2_rules(host, rport)
+        _part4_breaker(host, rport)
+        _part4_ai_budget(host, marker)
+        _part4_export(host, rules_hook)
+        _part4_narrow_ui(host, state)
         check(
             'no model path reached in the whole run',
             not marker.exists(),
@@ -465,28 +544,29 @@ def main() -> int:
         )
     finally:
         host.stop()
-        srv.shutdown()
-    rep = {
-        'sha': subprocess.run(
-            ['git', '-C', str(ROOT), 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True
-        ).stdout.strip(),
-        'seconds': round(time.time() - t0),
+        receivers.shutdown()
+    report = {
+        'sha': _short_sha(),
+        'seconds': round(time.time() - began),
         'state_dir': str(state),
         'results': results,
     }
     if args.out:
-        Path(args.out).write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding='utf-8')
-    bad = [r['step'] for r in results if not r['pass']]
-    if not (bad or args.keep):
-        shutil.rmtree(
-            state, ignore_errors=True
-        )  # a failed run keeps its state folder to read host.log
-    print(
-        f"\n{len(results) - len(bad)} of {len(results)} passed in {rep['seconds']} s"
-        + (f'; FAILED: {bad}' if bad else '')
-        + (f'; state kept in {state}' if bad or args.keep else '')
-    )
-    return 1 if bad else 0
+        Path(args.out).write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8'
+        )
+    failed = [entry['step'] for entry in results if not entry['pass']]
+    keep_state = bool(failed) or args.keep
+    if not keep_state:
+        # A failed run keeps its state folder so host.log can be read.
+        shutil.rmtree(state, ignore_errors=True)
+    summary = f'\n{len(results) - len(failed)} of {len(results)} passed in {report["seconds"]} s'
+    if failed:
+        summary += f'; FAILED: {failed}'
+    if keep_state:
+        summary += f'; state kept in {state}'
+    print(summary)
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

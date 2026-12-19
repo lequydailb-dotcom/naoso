@@ -99,7 +99,7 @@ check(
 );
 check(
   'code-term.js tự chèn thẻ script xterm khi mở tab lần đầu',
-  /vendor\/xterm-5\.5\.0\.min\.js/.test(CODE_CODE) && /createElement\("script"\)/.test(CODE_CODE),
+  /vendor\/xterm-5\.5\.0\.min\.js/.test(CODE_CODE) && /createElement\('script'\)/.test(CODE_CODE),
 );
 check(
   'nạp xong thì nhớ lại, lần sau không tải nữa',
@@ -129,43 +129,47 @@ check(
 );
 check(
   'huy() đóng WebSocket của MỌI tab và ngắt ResizeObserver',
-  /huy: function[\s\S]{0,400}ngatWs\(tb\)/.test(CODE_CODE) && /ro\.disconnect\(\)/.test(CODE_CODE),
+  /stop: function[\s\S]{0,400}dropSocket\(tab\)/.test(CODE_CODE) &&
+    /observer\.disconnect\(\)/.test(CODE_CODE),
 );
 // Gỡ handler TRƯỚC khi close, nếu không thì onclose (hàm tự-nối-lại) vẫn nổ sau đó và đẻ ra
 // một socket thứ hai - hai shell ghi chung một màn hình.
 check(
   'ngatWs() gỡ handler rồi mới đóng (chống hai socket cùng chạy)',
-  /function ngatWs\(tb\)[\s\S]{0,260}ws\.onclose = null[\s\S]{0,160}ws\.close\(\)/.test(CODE_CODE),
+  /function dropSocket\(tab\)[\s\S]{0,260}socket\.onclose = socket\.onmessage = socket\.onerror = null[\s\S]{0,160}socket\.close\(\)/.test(
+    CODE_CODE,
+  ),
 );
 check(
   'huy() gỡ luôn listener đổi tông (không thì mỗi lần vào tab lại chồng một cái)',
-  /removeEventListener\("naota-theme-change"/.test(CODE_CODE),
+  /removeEventListener\('naota-theme-change'/.test(CODE_CODE),
 );
 // lastIndexOf, không phải indexOf: "huy: function" xuất hiện mấy lần (veTerminal có một cái
 // tạm), cái CUỐI mới là hàm dọn thật của dungTerminal.
 check(
   'CANARY: rời trang KHÔNG gọi /terminal/close (shell mọi tab phải chạy tiếp)',
-  !/\/terminal\/close/.test(CODE_CODE.slice(CODE_CODE.lastIndexOf('huy: function'))),
+  !/\/terminal\/close/.test(CODE_CODE.slice(CODE_CODE.lastIndexOf('stop: function'))),
 );
 check(
   "nút 'Khởi động lại' (termNew) đóng hẳn phiên của tab đang xem",
-  /termNew[\s\S]{0,700}\/terminal\/close/.test(CODE_CODE),
+  /termNew[\s\S]{0,700}closeServerSession\(previous\)/.test(CODE_CODE) &&
+    /function closeServerSession\(sessionId\)[\s\S]{0,200}\/terminal\/close/.test(CODE_CODE),
 );
 check(
   'mất kết nối thì tự nối lại (shell vẫn sống ở server)',
-  /onclose[\s\S]{0,320}noi\(tb\)/.test(CODE_CODE),
+  /onclose[\s\S]{0,320}connect\(tab\)/.test(CODE_CODE),
 );
 
 // ============================================================
 // 4. Chế độ ống (Windows): phải nói thật + tự lo phần việc của tty
 // ============================================================
-check('có nhận biết chế độ ống', /st\.che_do === "ong"/.test(CODE_CODE));
+check('có nhận biết chế độ ống', /status\.che_do === 'ong'/.test(CODE_CODE));
 // Lỗi thật, đã ra tới tay người dùng: cả màn `git help` trôi xiên sang phải.
 // Chế độ ống không có tty driver đổi "\n" thành "\r\n", mà với xterm "\n" chỉ xuống dòng chứ
 // KHÔNG về đầu dòng - nên mỗi dòng bắt đầu ở chỗ dòng trước kết thúc.
 check(
   'CANARY: convertEol bật ở chế độ ống (không thì output Windows thành bậc thang)',
-  /convertEol:\s*ong\b/.test(CODE_CODE),
+  /convertEol:\s*pipeMode\b/.test(CODE_CODE),
 );
 check(
   "CANARY: convertEol KHÔNG bật cứng (bật ở pty là cướp mất '\\n' trần của chương trình TUI)",
@@ -177,14 +181,14 @@ check(
 // thì gỡ hẳn lời cảnh báo khỏi giao diện vẫn xanh.
 check(
   'chế độ ống hiện lời cảnh báo cho người dùng, không im lặng',
-  CODE.indexOf('"term.simple_title"') !== -1 &&
+  CODE.indexOf("'term.simple_title'") !== -1 &&
     (VI_JSON['term.simple_title'] || '').indexOf('Chế độ đơn giản (Windows)') !== -1,
 );
 check(
   'chế độ ống tự hiện chữ vừa gõ + Backspace + gom dòng rồi mới gửi',
-  /\\x7f/.test(CODE_CODE) && /boDem \+ "\\n"/.test(CODE_CODE),
+  /\\x7f/.test(CODE_CODE) && /lineBuffer \+ '\\n'/.test(CODE_CODE),
 );
-check('Ctrl-C ở chế độ ống đi bằng gói tín hiệu riêng', /type: "sig", name: "int"/.test(CODE_CODE));
+check('Ctrl-C ở chế độ ống đi bằng gói tín hiệu riêng', /type: 'sig', name: 'int'/.test(CODE_CODE));
 
 // ============================================================
 // 5. Nhiều tab phiên: mỗi tab một shell riêng, F5 không mất
@@ -193,28 +197,31 @@ check(
   'có dải tab phiên (term-tabs) và nút mở thêm tab',
   /term-tabs/.test(CODE_CODE) && /termTabAdd/.test(CODE_CODE) && /\.term-tabs/.test(CSS),
 );
-check('trần số tab lấy từ server (max_phien), không viết cứng', /st\.max_phien/.test(CODE_CODE));
+check(
+  'trần số tab lấy từ server (max_phien), không viết cứng',
+  /status\.max_phien/.test(CODE_CODE),
+);
 check(
   "chạm trần thì nút '+' bị khoá chứ không lặng lẽ mở thêm",
-  /tabs\.length >= maxTab/.test(CODE_CODE) && /disabled/.test(CODE_CODE),
+  /tabs\.length >= tabLimit/.test(CODE_CODE) && /disabled/.test(CODE_CODE),
 );
 check(
   'danh sách tab lưu ở sessionStorage để F5/đổi trang quay lại còn nguyên',
-  /naota\.code\.tabs/.test(CODE_CODE) && /function ghiTabs\(\)/.test(CODE_CODE),
+  /naota\.code\.tabs/.test(CODE_CODE) && /function saveTabs\(\)/.test(CODE_CODE),
 );
 check(
   'di cư được khoá một-phiên cũ (naota.code.phien) sang tab đầu tiên',
-  /naota\.code\.phien/.test(CODE_CODE) && /function docTabs\(\)/.test(CODE_CODE),
+  /naota\.code\.phien/.test(CODE_CODE) && /function readSavedTabs\(\)/.test(CODE_CODE),
 );
 // Đóng TAB (dấu x) là chủ ý "xong việc với shell này" nên phải đóng hẳn phiên ở server -
 // khác với rời trang (chỉ thôi xem). Không đóng thì shell mồ côi chiếm suất trong trần 4 phiên.
 check(
   'đóng tab (dấu x) gọi /terminal/close để giết shell của tab đó',
-  /function dongTab\(i\)[\s\S]{0,700}\/terminal\/close/.test(CODE_CODE),
+  /function closeTab\(index\)[\s\S]{0,700}closeServerSession\(tab\.sid\)/.test(CODE_CODE),
 );
 check(
   'đóng tab cuối cùng thì tự mở tab mới (luôn còn ít nhất một tab)',
-  /if \(!tabs\.length\) \{ themTab\(\); return; \}/.test(CODE_CODE),
+  /if \(!tabs\.length\) \{\s*addTab\(\);\s*return;\s*\}/.test(CODE_CODE),
 );
 // Khung ẩn phải CÓ kích thước để xterm đo được cột/dòng: ẩn bằng visibility, cấm display:none.
 check(
@@ -227,9 +234,9 @@ check(
 // ============================================================
 check(
   'danh sách chức năng khai thành mảng (thêm chức năng sau = thêm một dòng)',
-  /var CHUC_NANG = \[/.test(CODE_CODE),
+  /var FEATURES = \[/.test(CODE_CODE) && /CHUC_NANG: FEATURES/.test(CODE_CODE),
 );
-check('Terminal là chức năng đầu tiên', /\{ id: "terminal"/.test(CODE_CODE));
+check('Terminal là chức năng đầu tiên', /\{ id: 'terminal'/.test(CODE_CODE));
 check('render nhận id để biết mở chức năng nào', /function render\(el, id\)/.test(CODE_CODE));
 // Mỗi chức năng Code là MỘT MỤC trên rail, nên dải tab ĐIỀU HƯỚNG trong trang là thừa - hai
 // tầng điều hướng cho cùng một thứ chỉ làm người dùng phải nhớ chức năng nằm ở tầng nào.

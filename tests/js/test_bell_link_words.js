@@ -9,12 +9,12 @@ const path = require('path');
 
 const D = path.join(__dirname, '..', '..', 'dashboard');
 const src = fs.readFileSync(path.join(D, 'notifications.js'), 'utf8');
-const helper = src.match(/ {2}function plainLinks\(s\) \{[\s\S]*?\n {2}\}\n/);
-assert.ok(helper, 'plainLinks() is in notifications.js');
-const line = src.match(/ {2}function dongPhu\(item\) \{[\s\S]*?\n {2}\}\n/);
-assert.ok(line, 'dongPhu() is in notifications.js');
+const helper = src.match(/\tfunction linkWords\(s\) \{[\s\S]*?\n\t\}\n/);
+assert.ok(helper, 'linkWords() is in notifications.js');
+const line = src.match(/\tfunction secondLine\(item\) \{[\s\S]*?\n\t\}\n/);
+assert.ok(line, 'secondLine() is in notifications.js');
 const fns = new Function(
-  helper[0] + line[0] + '; return { plainLinks: plainLinks, dongPhu: dongPhu };',
+  helper[0] + line[0] + '; return { plainLinks: linkWords, dongPhu: secondLine };',
 )();
 
 const RAW =

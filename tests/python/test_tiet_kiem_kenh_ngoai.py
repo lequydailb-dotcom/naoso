@@ -340,7 +340,8 @@ main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 outside_turn = main_source[main_source.index('async def _tg_answer_engine') :]
 check(
     'an outside-channel turn passes the channel VARIABLE to the shortcut',
-    '_FAST_PATH.prepare, runtime_trace, text, _brain_root(brain), channel, prov' in outside_turn,
+    'root = _brain_root(brain)' in outside_turn
+    and '_FAST_PATH.prepare, runtime_trace, text, root, channel, prov' in outside_turn,
 )
 check(
     'an outside-channel turn passes the channel VARIABLE to Phase 8',

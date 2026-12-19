@@ -1,70 +1,65 @@
-/* voice-live-worklet.js - microphone capture for Live calls over an API key.
+/* Microphone capture for API-key Live calls, running inside an AudioWorklet.
 
-   Runs on the audio rendering thread, not the page's main thread: a busy dashboard (a long chat
-   render, a big table) used to stall ScriptProcessorNode and the provider heard gaps in the voice.
-   Same output as before: PCM16 mono 16 kHz, one message per 4096 input frames.
+   The audio thread keeps capturing even while the page is busy rendering a long chat or a
+   large table; the old ScriptProcessorNode on the main thread dropped samples in those moments.
+   Every 4096 captured frames the processor posts one buffer of 16 kHz mono PCM16.
 
-   Loaded twice: by AudioWorklet.addModule (registers the processor) and by node tests through
-   module.exports (the pure helpers). Neither environment has the other's globals. */
-var NAOTA_MIC_BLOCK = 4096,
-	NAOTA_MIC_RATE = 16000;
+   The file has two hosts: AudioWorklet.addModule registers the processor, and node tests read
+   the pure helpers from module.exports. Each host lacks the other's globals, hence the guards. */
+const CAPTURE_FRAMES = 4096;
+const TARGET_RATE = 16000;
 
-// Nearest-sample decimation, as voice-live.js did on the main thread.
-function naotaDownsample(f32, from, to) {
-	if (from === to) return f32;
-	var ratio = from / to,
-		n = Math.floor(f32.length / ratio),
-		out = new Float32Array(n);
-	for (var i = 0; i < n; i++) out[i] = f32[Math.floor(i * ratio)];
-	return out;
+// Pick every n-th sample (nearest neighbour), the same reduction the main thread used to do.
+function resampleNearest(samples, inputRate, outputRate) {
+	if (inputRate === outputRate) return samples;
+	const step = inputRate / outputRate;
+	const length = Math.floor(samples.length / step);
+	return Float32Array.from({ length }, (_, index) => samples[Math.floor(index * step)]);
 }
 
-function naotaToPcm16(f32) {
-	var out = new Int16Array(f32.length);
-	for (var i = 0; i < f32.length; i++) {
-		var s = Math.max(-1, Math.min(1, f32[i]));
-		out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-	}
-	return out;
-}
+// Clamp to [-1, 1] and scale; storing into the typed array truncates toward zero.
+const clampUnit = (sample) => Math.min(1, Math.max(-1, sample));
+const floatToInt16 = (samples) =>
+	Int16Array.from(samples, (sample) => {
+		const level = clampUnit(sample);
+		return level * (level < 0 ? 0x8000 : 0x7fff);
+	});
 
-if (typeof registerProcessor === 'function') {
-	class NaotaMicProcessor extends AudioWorkletProcessor {
-		constructor() {
-			super();
-			this.buf = new Float32Array(NAOTA_MIC_BLOCK);
-			this.n = 0;
-			this.alive = true;
-			this.port.onmessage = (e) => {
-				if (e.data === 'stop') this.alive = false;
-			};
-		}
+const CaptureProcessor =
+	typeof AudioWorkletProcessor === 'function'
+		? class extends AudioWorkletProcessor {
+				constructor() {
+					super();
+					this.pending = new Float32Array(CAPTURE_FRAMES);
+					this.filled = 0;
+					this.running = true;
+					this.port.onmessage = (event) => {
+						if (event.data === 'stop') this.running = false;
+					};
+				}
 
-		process(inputs) {
-			var ch = inputs[0] && inputs[0][0];
-			if (ch) {
-				for (var i = 0; i < ch.length; i++) {
-					this.buf[this.n++] = ch[i];
-					if (this.n === NAOTA_MIC_BLOCK) {
-						// `sampleRate` is the AudioWorkletGlobalScope's context rate.
-						var pcm = naotaToPcm16(naotaDownsample(this.buf, sampleRate, NAOTA_MIC_RATE));
-						this.port.postMessage(pcm.buffer, [pcm.buffer]);
-						this.buf = new Float32Array(NAOTA_MIC_BLOCK);
-						this.n = 0;
-					}
+				process(inputs) {
+					const channel = inputs[0] ? inputs[0][0] : undefined;
+					(channel || []).forEach((sample) => {
+						this.pending[this.filled++] = sample;
+						if (this.filled < CAPTURE_FRAMES) return;
+						// `sampleRate` belongs to the AudioWorkletGlobalScope (the context's rate).
+						const chunk = floatToInt16(resampleNearest(this.pending, sampleRate, TARGET_RATE));
+						this.port.postMessage(chunk.buffer, [chunk.buffer]);
+						this.pending = new Float32Array(CAPTURE_FRAMES);
+						this.filled = 0;
+					});
+					return this.running;
 				}
 			}
-			return this.alive;
-		}
-	}
-	registerProcessor('naota-mic', NaotaMicProcessor);
-}
+		: null;
 
-if (typeof module !== 'undefined' && module.exports) {
-	module.exports = {
-		downsample: naotaDownsample,
-		toPcm16: naotaToPcm16,
-		BLOCK: NAOTA_MIC_BLOCK,
-		RATE: NAOTA_MIC_RATE,
-	};
-}
+if (typeof registerProcessor === 'function') registerProcessor('naota-mic', CaptureProcessor);
+
+const helpers = {
+	downsample: resampleNearest,
+	toPcm16: floatToInt16,
+	BLOCK: CAPTURE_FRAMES,
+	RATE: TARGET_RATE,
+};
+if (typeof module !== 'undefined' && module.exports) module.exports = helpers;

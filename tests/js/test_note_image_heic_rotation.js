@@ -38,7 +38,7 @@ check('HEIC extension is kept', NI.extForType('image/heic', '') === '.heic');
 check(
   'CANARY: HEIC that cannot be decoded is REFUSED, the original is not sent',
   /if \(isHeic\(file\.type, file\.name\)\) return \{ heic: true \}/.test(SRC) &&
-    /if \(res\.heic\) \{ showStatus\(tw\("nimg\.heic"\), "err"\); return false; \}/.test(SRC),
+    /if \(packed\.heic\) return refuse\('nimg\.heic'\);/.test(SRC),
 );
 check(
   'i18n key nimg.heic exists in both vi and en',
@@ -46,14 +46,14 @@ check(
 );
 
 // 2. EXIF rotation
-check('CANARY: decoding rotates by EXIF', /imageOrientation: "from-image"/.test(SRC));
+check('CANARY: decoding rotates by EXIF', /imageOrientation: 'from-image'/.test(SRC));
 check(
   'a browser that rejects that option still decodes',
-  /\.catch\(function \(\) \{ return open\(\); \}\)/.test(SRC),
+  /\.catch\(function \(\) \{\s*return viaBitmap\(\);\s*\}\)/.test(SRC),
 );
 check(
   'a broken createImageBitmap falls back to an <img> tag',
-  /return decodeWithTag\(file\);/.test(SRC),
+  /return decodeViaImgTag\(file\);/.test(SRC),
 );
 
 check('does NOT use the em dash character', !SRC.includes('\u2014'));

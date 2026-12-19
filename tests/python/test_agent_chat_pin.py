@@ -23,6 +23,7 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -433,24 +434,29 @@ check(
 mp = (ROOT / 'dashboard' / 'model-picker.js').read_text(encoding='utf-8')
 check(
     "the chip reads where the model of an assistant's chat comes from",
-    'pinSource = (d && d.pin_source) || "";' in mp,
+    "pinOrigin = meta.pin_source || '';" in mp,
 )
 check(
     "the chip explains the assistant's chat pin and the assistant's settings apart",
-    '"mpick.agent_chat_pin_title"' in mp and '"mpick.agent_model_title"' in mp,
+    "'mpick.agent_chat_pin_title'" in mp and "'mpick.agent_model_title'" in mp,
 )
 check(
     "'Follow the assistant's settings' shows only when the chat runs on something else, its level included",
-    '(sessionPin && (pinSource === "window" || pinSource === "agent_chat")) || sessionEff || agentEff.pinned'
-    in mp,
+    "const ownPick = chatPin && (pinOrigin === 'window' || pinOrigin === 'agent_chat');" in mp
+    and 'return !!(ownPick || chatEffort || agentChat.pinned);' in mp,
 )
 check(
     "the chip reads whether the assistant's level is its chat pin",
-    'pinned: !!d.agent_reasoning_pinned' in mp,
+    'pinned: !!meta.agent_reasoning_pinned' in mp,
 )
 check(
     "after following, the chip reads the chat again (it shows the assistant's model, not the main one)",
-    'await loadState(); await loadSessionPin(); renderBar(); close();' in mp,
+    re.search(
+        r'async function followDefault\(\) \{[^}]*?await fetchSettings\(\);\s*await fetchChatPin\(\);'
+        r'\s*drawChips\(\);\s*closeModelList\(\);',
+        mp,
+    )
+    is not None,
 )
 for lang in ('vi', 'en'):
     d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))

@@ -174,13 +174,14 @@ check(
 # _chat_provider_kenh.
 check(
     'CANARY: bot chuyên trách KHÔNG ăn theo ghim của chủ',
-    '_chat_provider_bot(mcfg, bot) if bot' in _tg
-    and 'else _chat_provider_kenh(mcfg, channel, str(chat_id))' in _tg,
+    'if bot:\n        prov, kind, api_key, api_model = _chat_provider_bot(mcfg, bot)\n    else:\n'
+    '        prov, kind, api_key, api_model = _owner_turn_route(mcfg, channel, chat_id, agent)' in _tg
+    and '    return _chat_provider_kenh(mcfg, channel, str(chat_id))' in _tg,
 )
 _cb = _src.split('async def _tg_callback(', 1)[1].split('\nasync def _tg_command(', 1)[0]
 check(
     'nút chọn model trên Telegram cũng ghi qua _tg_dat_model, cho đúng chat',
-    '_tg_dat_model(s, pid, mdl, chat_key)' in _cb,
+    '_tg_dat_model(settings, pid, picked, chat_key)' in _cb,
 )
 _help = chay(main._tg_help_text('brain'))
 check('/help có nhắc /model ghim', '/model ghim' in _help)

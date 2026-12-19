@@ -85,7 +85,12 @@ check(
     not aux_engine._ApiAuxEngine('openai', 'm', mode='auto', terminal=True).terminal,
 )
 _src = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
-check('cả hai chỗ dựng engine API đều quyết theo cli_cho_bash', _src.count('cli_cho_bash(') == 3)
+check(
+    'cả hai chỗ dựng engine API đều quyết theo cli_cho_bash',
+    _src.count('cli_cho_bash(') == 2
+    and "terminal=level == 'full' and cli_cho_bash(cli)" in _src
+    and _src.count('_api_link(') == 3,
+)
 
 
 # ---- 2. Chạy một lượt thật qua hub (model giả, tool thật) ----

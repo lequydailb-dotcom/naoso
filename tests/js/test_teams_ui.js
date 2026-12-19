@@ -2023,7 +2023,7 @@ const notiJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'notifications.js'),
 check(
   'hộp thư nhận ra thư của nhóm (kênh team:) và mở nhóm đó ở trang Nhóm, trước nhánh mở khung chat chính',
   /\/\^team:\(\.\+\)\$\/\.exec/.test(notiJs) &&
-    /window\.NaotaTeams\.open\(nhom\)/.test(notiJs) &&
+    /window\.NaotaTeams\.open\(teamId\)/.test(notiJs) &&
     notiJs.indexOf('NaotaTeams.open(') <
       notiJs.indexOf('window.NaotaSessions.open(item.session_id)'),
 );
@@ -2535,7 +2535,7 @@ check(
     const ghJs = fs.readFileSync(path.join(ROOT, 'dashboard', 'github-connect.js'), 'utf8');
     check(
       'GitHub logo: github-connect.js shares its logo',
-      /current: function \(\) \{ return attached\.slice\(\); \}, logo: LOGO, list: repoList \}/.test(
+      /current: \(\) => chatRepos\.slice\(\),\s*logo: GITHUB_MARK,\s*list: mountRepoList,/.test(
         ghJs,
       ),
     );

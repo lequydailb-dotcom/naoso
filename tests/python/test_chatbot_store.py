@@ -607,11 +607,11 @@ check('kênh có chốt chặn chạy TRƯỚC khi tốn một lượt', 'self.p
 check(
     'chốt chặn đứng trước cả tin trạng thái', 'if self.precheck_fn and not text.startswith' in _GW
 )
-check('lệnh KHÔNG bị chốt chặn (còn /id để lấy id nhóm)', 'not text.startswith("/")' in _GW)
+check('lệnh KHÔNG bị chốt chặn (còn /id để lấy id nhóm)', "not text.startswith('/')" in _GW)
 check(
     'im lặng có chủ ý khác câu trả lời rỗng',
-    'im_lang = bool(reply.get("im_lang"))' in _TG
-    and 'if im_lang and not str(reply or "").strip() and not files:' in _TG,
+    "bool(reply.get('im_lang'))" in _TG
+    and 'if deliberate_silence and not has_text and not files:' in _TG,
 )
 check(
     'bộ giám sát nối chốt chặn vào poller của bot',
@@ -620,10 +620,10 @@ check(
 )
 check(
     'kênh nghe tin dịch vụ của nhóm (vào nhóm / bị đá / đổi id)',
-    'async def _bao_su_kien' in _TG and '"migrate_to_chat_id"' in _TG,
+    'async def _bao_su_kien' in _TG and "'migrate_to_chat_id'" in _TG,
 )
 check(
-    'đọc được chế độ riêng tư của Telegram từ getMe', 'me.get("can_read_all_group_messages")' in _TG
+    'đọc được chế độ riêng tư của Telegram từ getMe', "me.get('can_read_all_group_messages')" in _TG
 )
 
 # CANARY - getMe hỏng thì bot KHÔNG biết @username của chính nó, `_co_nhac_ten` trả False cho
@@ -632,7 +632,7 @@ check(
 # nuốt nó bằng đúng một dòng stderr rồi đặt trạng thái "polling" - thẻ xanh, không ai đoán ra.
 check(
     'getMe có thử lại chứ không bỏ cuộc sau một cú mạng hỏng',
-    'async def _hoi_danh_tinh' in _TG and 'lan=3' in _TG,
+    'async def _hoi_danh_tinh' in _TG and 'attempts=3' in _TG,
 )
 check(
     'getMe hỏng thì GIỮ LẠI lý do cho trang Chatbot nói ra',
@@ -640,12 +640,12 @@ check(
 )
 check(
     'lý do đó tách khỏi last_error (vòng lặp xoá last_error mỗi lượt poll)',
-    'self.status = "polling"; self.last_error = ""' in _TG
-    and 'loi_danh_tinh' not in _TG.split('self.last_error = ""')[1].split('\n')[0],
+    "self.status = 'polling'\n                    self.last_error = ''\n" in _TG
+    and _TG.count("self.loi_danh_tinh = ''") == 2,  # __init__ and a successful getMe only
 )
 check(
     'mất danh tính thì hỏi lại định kỳ, không đợi người tắt bật tay',
-    'if not self.bot_id and time.monotonic() - self._lan_hoi_danh_tinh > 60' in _TG,
+    'if not self.bot_id and time.monotonic() - self._identity_checked_at > 60' in _TG,
 )
 _RT = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check('trạng thái phơi lý do mất danh tính ra giao diện', "'loi_danh_tinh'" in _RT)
@@ -655,7 +655,7 @@ check(
 )
 check(
     'lệnh nhận được meta để chẩn đoán đúng nhóm đang đứng',
-    'res = await self.command_fn(cmd, arg, chat, meta)' in _GW
+    'result = await self.command_fn(cmd, arg, chat, meta)' in _GW
     and 'async def _cmd(cmd: str, arg: str, chat: Any, meta: Optional[TurnMeta] = None)' in _RT,
 )
 

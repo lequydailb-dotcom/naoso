@@ -1,556 +1,717 @@
-"""Plan usage limits: how much of the subscription's 5-hour and weekly allowance is used.
+"""How much of a paid plan's allowance is used: the 5-hour window and the weekly window.
 
-The composer ring shows these two meters for the brains that run on a plan the user already pays
-for: Claude Code signed in to Pro/Max, and ChatGPT through Codex. Naota never reads either login
-token, so the numbers come from what the two CLIs report on their own:
+The ring next to the composer draws these two meters for the brains that run on a subscription
+the user already has: Claude Code signed in to Pro/Max, and ChatGPT through Codex. Naota reads
+neither login token. The numbers come from what each CLI reports by itself:
 
-- Claude Code sends a `rate_limit_event` in its stream after each request (hooked by `cai_vao_claude_sdk`). `rate_limit_info.raw`
-  carries `unifiedWindows.five_hour` and `.seven_day` (utilization 0-1, resetsAt in epoch seconds).
-  Older CLIs send only the window that bound (`rateLimitType` plus `utilization`), merged here.
-- Codex app-server sends `account/rateLimits/updated` (camelCase), and every `token_count` line of a
-  Codex rollout file carries `rate_limits` (snake_case). Both are `primary` and `secondary` windows,
-  told apart by their length in minutes (300 is the 5-hour one, 10080 the weekly one).
+- Claude Code emits a `rate_limit_event` after each request (caught by `cai_vao_claude_sdk`). Its
+  `rate_limit_info.raw` holds `unifiedWindows.five_hour` and `.seven_day`, each with a utilization
+  between 0 and 1 and a resetsAt in epoch seconds. Older CLIs only name the window that bound
+  (`rateLimitType` and `utilization`); those are merged in too.
+- Codex app-server emits `account/rateLimits/updated` (camelCase), and each `token_count` line of
+  a Codex rollout file carries `rate_limits` (snake_case). Both give a `primary` and a `secondary`
+  window, identified by their length in minutes (300 means 5 hours, 10080 means a week).
 
-The last snapshot of each brain is kept in STATE_DIR/plan_limits.json, so the ring survives a
-restart. A window whose reset time has passed reads as 0%: the plan has started a fresh window.
+Each brain's latest snapshot is saved in STATE_DIR/plan_limits.json so the ring survives a restart.
+Once a window's reset time is past it shows 0%: the plan has opened a new window.
 
-Grok Build and Antigravity report no meter at all (only token counts). For them, and for the two
-above, `ghi_het` records the moment the CLI refused a turn for running out of plan quota (the chat
-turn's limit detector calls it), so the ring can at least turn red then. It stays red until the
-reset time the CLI gave, or for an hour when it gave none.
+Grok Build and Antigravity report no meter, only token counts. For those, and for the two above,
+`ghi_het` notes when the CLI refused a turn for lack of plan quota (the chat turn's limit detector
+calls it), so the ring can at least go red. It stays red until the reset time the CLI gave, or for
+one hour if it gave none.
 
-A refusal remembers the model it happened on (a report: Claude Code on a Team plan, the ring red at
-66% and 58% after a refusal on one model, and still red after switching to another). It goes when the owner picks a
-model on purpose (`clear_het`, through main._clear_pin_limit) or when a later turn of the same brain succeeds
-(`lift_het`). A success on ANOTHER model proves the refusal was that model's own limit: the refusal is then `scoped`,
-the ring follows the meters, and only the model that was refused stays marked.
+A refusal also records the model it hit. (Reported case: Claude Code on a Team plan, ring red at
+66% and 58% after one model was refused, and still red after the owner switched model.) The mark
+is cleared when the owner deliberately picks a model (`clear_het`, via main._clear_pin_limit) or
+when a later turn of the same brain succeeds (`lift_het`). Success on a DIFFERENT model shows the
+refusal was that model's own limit: the refusal becomes `scoped`, the ring follows the meters
+again, and only the refused model stays flagged.
 """
+
 from __future__ import annotations
 
+import contextlib
 import glob
+import itertools
 import json
 import os
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Optional
 
-import config as cfgmod
+import config
 
-NAM_GIO = "five_hour"
-TUAN = "seven_day"
-CANH_BAO = 50     # % from which the ring turns amber
-SAT = 80          # % from which it turns red: close to the 5-hour or the weekly limit
+FIVE_HOUR = 'five_hour'
+SEVEN_DAY = 'seven_day'
+_WINDOW_NAMES = (FIVE_HOUR, SEVEN_DAY)
+CANH_BAO = 50  # percent where the ring turns amber
+SAT = 80  # percent where it turns red: close to the 5-hour or the weekly limit
 
-HET_MAC_DINH_S = 3600   # how long "ran out" stays red when the CLI gave no reset time
-# Claude Code limit windows that bind ONE model family (or its usage credits), not the whole plan: a rejection on one
-# of them leaves every other model usable, so it never paints the plan red.
-MODEL_WINDOWS = ("seven_day_opus", "seven_day_sonnet", "seven_day_overage_included", "overage")
-# Engine names of the chat turn's limit detector (limit_learner) -> brain keys here.
-BRAIN_THEO_ENGINE = {"claude-code": "claude", "codex": "codex", "grok-cli": "grok", "antigravity-cli": "agy"}
-BRAINS = ("claude", "codex", "grok", "agy")
-# Plain words a Grok or Antigravity error uses when the plan pushed back. Only checked for those two
-# engines, after the shared detector found nothing: they print no fixed sentence for it.
-_HET_RE = re.compile(r"usage\s+limit|rate[\s_-]?limit|too\s+many\s+requests|\b429\b|quota|resource[\s_]+exhausted"
-                     r"|out\s+of\s+credits|limit\s+(?:reached|exceeded)", re.I)
+# How long a refusal keeps the ring red when the CLI named no reset time.
+RED_WITHOUT_RESET_S = 3600
+# Claude Code windows that limit ONE model family (or its usage credits) rather than the whole
+# plan. Hitting one leaves every other model usable, so it never turns the plan red.
+_MODEL_ONLY_WINDOWS = frozenset(
+    {'seven_day_opus', 'seven_day_sonnet', 'seven_day_overage_included', 'overage'}
+)
+# Engine names used by the chat turn's limit detector (limit_learner) -> brain keys of this file.
+ENGINE_BRAINS = {
+    'claude-code': 'claude',
+    'codex': 'codex',
+    'grok-cli': 'grok',
+    'antigravity-cli': 'agy',
+}
+# Provider ids of the Models page -> brain keys of this file.
+PROVIDER_BRAINS = {
+    'anthropic-cli': 'claude',
+    'openai-oauth': 'codex',
+    'grok-cli': 'grok',
+    'antigravity-cli': 'agy',
+}
+_BRAIN_KEYS = ('claude', 'codex', 'grok', 'agy')
 
-_lock = threading.Lock()
-_codex_cache: dict = {}   # path -> (mtime, snapshot) of the rollout last read
+# Phrases a Grok or Antigravity error uses when the plan pushes back. They have no fixed wording,
+# so these are only tried for those two engines, after the shared detector found nothing.
+_QUOTA_PHRASES = (
+    r'usage\s+limit',
+    r'rate[\s_-]?limit',
+    r'too\s+many\s+requests',
+    r'\b429\b',
+    r'quota',
+    r'resource[\s_]+exhausted',
+    r'out\s+of\s+credits',
+    r'limit\s+(?:reached|exceeded)',
+)
+_QUOTA_RE = re.compile('|'.join(_QUOTA_PHRASES), re.I)
+
+# Only this much of a rollout file's tail is read when looking for its last meter line.
+_ROLLOUT_TAIL_BYTES = 262144
+
+_state_lock = threading.Lock()
+_codex_cache: dict = {}  # rollout path -> (mtime, snapshot) from the last time it was read
+
+
+# Storage ---------------------------------------------------------------------------------------
 
 
 def _file() -> Path:
-    return Path(cfgmod.STATE_DIR) / "plan_limits.json"
+    return Path(config.STATE_DIR).joinpath('plan_limits.json')
 
 
-def _doc_file() -> dict:
+def _load_all() -> dict:
     try:
-        d = json.loads(_file().read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:   # noqa: BLE001 - missing or damaged: start over
-        return {}
+        stored = json.loads(_file().read_text(encoding='utf-8'))
+    except Exception:  # noqa: BLE001 - absent or corrupt file: begin again
+        stored = None
+    return stored if isinstance(stored, dict) else {}
 
 
-def _ghi_file(d: dict):
-    p = _file()
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, p)
-    except OSError:
-        pass
+def _save_all(everything: dict) -> None:
+    target = _file()
+    staging = target.with_suffix('.tmp')
+    # A meter that cannot be saved is only lost until the next report: never raise for it.
+    with contextlib.suppress(OSError):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staging.write_text(json.dumps(everything, ensure_ascii=False), encoding='utf-8')
+        os.replace(staging, target)
 
 
-def _so(x) -> Optional[float]:
-    try:
-        return float(x)
-    except (TypeError, ValueError):
-        return None
+def _record_for(everything: dict, brain: str, account: str) -> dict:
+    """A copy of one brain's record; empty when it was measured on another Claude account."""
+    stored = everything.get(brain)
+    record = dict(stored) if isinstance(stored, dict) else {}
+    if account and record.get('acc') and record.get('acc') != account:
+        # Never mix two accounts' meters: start the record over.
+        record = {}
+    return record
 
 
-def _cua_so(pct, resets_at) -> Optional[dict]:
-    p = _so(pct)
-    if p is None:
-        return None
-    r = _so(resets_at)
-    return {"pct": max(0.0, min(100.0, p)), "resets_at": int(r) if r else 0}
+# Reading the CLIs' reports ---------------------------------------------------------------------
+
+
+def _as_float(value) -> float | None:
+    with contextlib.suppress(TypeError, ValueError):
+        return float(value)
+    return None
+
+
+def _window(pct, resets_at) -> dict | None:
+    used, reset = _as_float(pct), _as_float(resets_at)
+    meter = None
+    if used is not None:
+        meter = {'pct': max(0.0, min(100.0, used)), 'resets_at': int(reset) if reset else 0}
+    return meter
 
 
 def tu_claude(info: dict) -> dict:
-    """`rate_limit_info` of a Claude Code rate_limit_event (the raw dict) -> {five_hour, seven_day, status}."""
-    info = info if isinstance(info, dict) else {}
-    out = {"status": str(info.get("status") or ""), "limit_type": str(info.get("rateLimitType") or "")}
-    uw = info.get("unifiedWindows")
-    if isinstance(uw, dict):
-        for k in (NAM_GIO, TUAN):
-            w = uw.get(k)
-            if isinstance(w, dict) and _so(w.get("utilization")) is not None:
-                out[k] = _cua_so(_so(w.get("utilization")) * 100, w.get("resetsAt"))
-    else:
-        k = info.get("rateLimitType")
-        u = _so(info.get("utilization"))
-        if k in (NAM_GIO, TUAN) and u is not None:
-            out[k] = _cua_so(u * 100, info.get("resetsAt"))
-    return out
+    """Raw `rate_limit_info` of a Claude Code rate_limit_event -> {five_hour, seven_day, status}."""
+    raw = info if isinstance(info, dict) else {}
+    parsed = {
+        'status': str(raw.get('status') or ''),
+        'limit_type': str(raw.get('rateLimitType') or ''),
+    }
+    unified = raw.get('unifiedWindows')
+    if not isinstance(unified, dict):
+        # Older CLI: only the window that bound, at the top level.
+        bound = raw.get('rateLimitType')
+        share = _as_float(raw.get('utilization'))
+        if bound in _WINDOW_NAMES and share is not None:
+            parsed[bound] = _window(share * 100, raw.get('resetsAt'))
+        return parsed
+    for name in _WINDOW_NAMES:
+        entry = unified.get(name)
+        share = _as_float(entry.get('utilization')) if isinstance(entry, dict) else None
+        if share is not None:
+            parsed[name] = _window(share * 100, entry.get('resetsAt'))
+    return parsed
+
+
+def _codex_window_name(minutes, fallback: str) -> str:
+    if not minutes:
+        return fallback
+    return FIVE_HOUR if minutes <= 12 * 60 else SEVEN_DAY
 
 
 def tu_codex(snap: dict) -> dict:
-    """Codex RateLimitSnapshot, camelCase (app-server) or snake_case (rollout) -> {five_hour, seven_day}."""
-    snap = snap if isinstance(snap, dict) else {}
-    snap = snap.get("rateLimits") if isinstance(snap.get("rateLimits"), dict) else snap
-    out = {"status": "", "goi": str(snap.get("planType") or snap.get("plan_type") or "")}
-    for ten, mac_dinh in (("primary", NAM_GIO), ("secondary", TUAN)):
-        w = snap.get(ten)
-        if not isinstance(w, dict):
+    """Codex RateLimitSnapshot (camelCase from app-server, snake_case from a rollout) -> windows."""
+    source = snap if isinstance(snap, dict) else {}
+    if isinstance(source.get('rateLimits'), dict):
+        source = source['rateLimits']
+    parsed = {'status': '', 'goi': str(source.get('planType') or source.get('plan_type') or '')}
+    slots = (('primary', FIVE_HOUR), ('secondary', SEVEN_DAY))
+    for fallback, entry in ((name, source.get(slot)) for slot, name in slots):
+        if not isinstance(entry, dict):
             continue
-        pct = w.get("usedPercent", w.get("used_percent"))
-        phut = _so(w.get("windowDurationMins", w.get("window_minutes")))
-        reset = w.get("resetsAt", w.get("resets_at"))
-        if reset is None and _so(w.get("resets_in_seconds")) is not None:
-            reset = time.time() + _so(w.get("resets_in_seconds"))
-        k = mac_dinh if not phut else (NAM_GIO if phut <= 12 * 60 else TUAN)
-        cs = _cua_so(pct, reset)
-        if cs:
-            out[k] = cs
-    return out
+        minutes = _as_float(entry.get('windowDurationMins', entry.get('window_minutes')))
+        resets = entry.get('resetsAt', entry.get('resets_at'))
+        countdown = _as_float(entry.get('resets_in_seconds'))
+        if resets is None and countdown is not None:
+            resets = time.time() + countdown
+        meter = _window(entry.get('usedPercent', entry.get('used_percent')), resets)
+        if meter:
+            parsed[_codex_window_name(minutes, fallback)] = meter
+    return parsed
 
 
 def _usable_again(snap: dict, merged: dict, now: float) -> bool:
-    """Does this report say the plan takes requests again? Claude Code states it in `status`.
+    """Does this report show the plan accepting requests again?
 
-    Codex sends no status, so its numbers decide: every window still running must read below the red mark (SAT).
-    Usage inside a window only grows, so a low number after a refusal means the plan was reset. Merely "below
-    100%" is not enough: the last report before the refusal reads just under it, and a rollout file can carry
-    that report with a later timestamp."""
-    status = str(snap.get("status") or "")
-    if status:
-        return status in ("allowed", "allowed_warning") or (
-            status == "rejected" and str(snap.get("limit_type") or "") in MODEL_WINDOWS)
-    live = [w for w in (merged.get(k) for k in (NAM_GIO, TUAN))
-            if isinstance(w, dict) and not (w.get("resets_at") and w["resets_at"] <= now)]
-    return bool(live) and all(float(w.get("pct") or 0) < SAT for w in live)
+    Claude Code says so in `status`. Codex sends no status, so its numbers decide: every window
+    still open must be under the red mark (SAT). Usage within a window only grows, so a low value
+    after a refusal means the plan was reset. Just "under 100%" would not do: the last report
+    before a refusal sits right below it, and a rollout file can repeat that report later.
+    """
+    reported = str(snap.get('status') or '')
+    if reported:
+        model_only = str(snap.get('limit_type') or '') in _MODEL_ONLY_WINDOWS
+        return reported in ('allowed', 'allowed_warning') or (reported == 'rejected' and model_only)
+    candidates = (merged.get(name) for name in _WINDOW_NAMES)
+    open_windows = [
+        entry
+        for entry in candidates
+        if isinstance(entry, dict) and not (entry.get('resets_at') and entry['resets_at'] <= now)
+    ]
+    return bool(open_windows) and all(float(w.get('pct') or 0) < SAT for w in open_windows)
 
 
 def claude_account_now() -> str:
-    """The Claude account that should run now (plan_accounts.current), "" when it cannot be told. The Claude meter is
-    kept for this account only: switching to another one must not show the old account's percentages and plan
-    (a Max account in first place still showed the Pro account's 71%)."""
+    """The Claude account that should run right now (plan_accounts.current), "" if unknown.
+
+    The Claude meter belongs to that account only: after a switch, the previous account's
+    numbers and plan must not show (a Max account placed first once displayed the Pro account's 71%).
+    """
     try:
         import plan_accounts
-        if not plan_accounts.in_use("anthropic-cli"):
-            return ""
-        return str(plan_accounts.current(cfgmod.read_settings().get("model") or {}, "anthropic-cli") or "")
-    except Exception:  # noqa: BLE001 - unknown: the meter behaves as before
-        return ""
+
+        account = ''
+        if plan_accounts.in_use('anthropic-cli'):
+            settings_model = config.read_settings().get('model') or {}
+            account = plan_accounts.current(settings_model, 'anthropic-cli')
+    except Exception:  # noqa: BLE001 - unknown account: the meter works as it used to
+        account = ''
+    return str(account or '')
 
 
-def ghi(brain: str, snap: dict, now: float = None, acc: str = ""):
-    """Store one brain's snapshot. A window the report leaves out keeps its last value.
+# Recording -------------------------------------------------------------------------------------
 
-    A report measured AFTER a refusal that shows the plan usable again lifts that refusal (`het`): the owner
-    reset the plan on the provider's site, or the window reopened early. Otherwise the ring stayed red and
-    Naota's own work stayed paused until the reset time the old refusal named. A report measured before the
-    refusal, or in the same second, never lifts it."""
-    if not any(k in snap for k in (NAM_GIO, TUAN)):
-        return
-    now = time.time() if now is None else now
-    with _lock:
-        d = _doc_file()
-        cu = d.get(brain) if isinstance(d.get(brain), dict) else {}
-        if acc and cu.get("acc") and cu.get("acc") != acc:
-            cu = {}        # another account's windows: start over, never mix two accounts' meters
-        moi = dict(cu)
-        moi.update({k: v for k, v in snap.items() if v not in (None, "")})
-        if acc:
-            moi["acc"] = acc
-        if "status" in snap:
-            moi["limit_type"] = str(snap.get("limit_type") or "")   # a later report naming no window clears the old one
-        moi["at"] = int(now)
-        h = moi.get("het")
-        if isinstance(h, dict) and int(now) > int(h.get("at") or 0) and _usable_again(snap, moi, now):
-            moi.pop("het", None)
-        d[brain] = moi
-        _ghi_file(d)
+
+def ghi(brain: str, snap: dict, now: float = None, acc: str = ''):
+    """Save one brain's snapshot; a window missing from the report keeps its previous value.
+
+    A report taken AFTER a refusal that shows the plan usable lifts the refusal (`het`): the owner
+    reset the plan at the provider, or the window reopened early. Without this the ring stayed red
+    and Naota's own background work stayed paused until the refusal's reset time. A report from
+    before the refusal, or from the same second, never lifts it.
+    """
+    if any(name in snap for name in _WINDOW_NAMES):
+        _merge_report(brain, snap, time.time() if now is None else now, acc)
+
+
+def _merge_report(brain: str, snap: dict, moment: float, account: str) -> None:
+    with _state_lock:
+        everything = _load_all()
+        record = _record_for(everything, brain, account)
+        record.update({field: value for field, value in snap.items() if value not in (None, '')})
+        if account:
+            record['acc'] = account
+        if 'status' in snap:
+            # A newer report that names no window clears the old one.
+            record['limit_type'] = str(snap.get('limit_type') or '')
+        record['at'] = int(moment)
+        refusal = record.get('het')
+        later = isinstance(refusal, dict) and int(moment) > int(refusal.get('at') or 0)
+        if later and _usable_again(snap, record, moment):
+            del record['het']
+        everything[brain] = record
+        _save_all(everything)
 
 
 def la_het_han_muc(loi: str) -> bool:
-    return bool(_HET_RE.search(str(loi or "")))
+    return _QUOTA_RE.search(str(loi or '')) is not None
 
 
-def ghi_het(engine: str, reset_epoch: float = 0.0, now: float = None, model: str = ""):
-    """The CLI just refused a turn for plan quota: the ring turns red until the reset (or an hour).
-    `model`: the model the refused turn ran on, "" when unknown."""
-    brain = BRAIN_THEO_ENGINE.get(str(engine or ""), "")
-    if not brain:
-        return
-    now = time.time() if now is None else now
-    reset = float(reset_epoch or 0)
-    reset = reset if reset > now else 0.0
-    acc = claude_account_now() if brain == "claude" else ""
-    with _lock:
-        d = _doc_file()
-        b = dict(d.get(brain) if isinstance(d.get(brain), dict) else {})
-        if acc and b.get("acc") and b.get("acc") != acc:
-            b = {}
-        if acc:
-            b["acc"] = acc
-        b["het"] = {"at": int(now), "reset": int(reset), "until": int(reset or now + HET_MAC_DINH_S),
-                    "model": str(model or "").strip()}
-        d[brain] = b
-        _ghi_file(d)
+def ghi_het(engine: str, reset_epoch: float = 0.0, now: float = None, model: str = ''):
+    """The CLI just refused a turn for plan quota: red ring until the reset, or for an hour.
+
+    `model` is the model of the refused turn, "" when not known.
+    """
+    refused_brain = ENGINE_BRAINS.get(str(engine or ''), '')
+    if refused_brain:
+        _mark_refusal(refused_brain, reset_epoch, time.time() if now is None else now, model)
+
+
+def _mark_refusal(brain: str, reset_epoch, moment: float, model) -> None:
+    reset_at = float(reset_epoch or 0)
+    if reset_at <= moment:
+        reset_at = 0.0
+    model_name = str(model or '').strip()
+    account = claude_account_now() if brain == 'claude' else ''
+    with _state_lock:
+        everything = _load_all()
+        record = _record_for(everything, brain, account)
+        if account:
+            record['acc'] = account
+        record['het'] = {
+            'at': int(moment),
+            'reset': int(reset_at),
+            'until': int(reset_at or moment + RED_WITHOUT_RESET_S),
+            'model': model_name,
+        }
+        everything[brain] = record
+        _save_all(everything)
 
 
 def model_key(model: str) -> str:
-    """A model id reduced to what tells two picks apart: "claude-opus-5-5[1m]" and "opus-5-5" are one model."""
-    m = str(model or "").strip().lower().split("/")[-1]
-    m = re.sub(r"\[[^\]]*\]$", "", m)
-    m = re.sub(r"[-@]\d{8}$", "", m)
-    return m[len("claude-"):] if m.startswith("claude-") else m
+    """A model id cut down to what tells picks apart: "claude-opus-5-5[1m]" equals "opus-5-5"."""
+    name = str(model or '').strip().lower().rsplit('/', 1)[-1]
+    name = re.sub(r'\[[^\]]*\]$', '', name)
+    name = re.sub(r'[-@]\d{8}$', '', name)
+    return name.removeprefix('claude-')
 
 
 def same_model(a: str, b: str) -> bool:
-    """Could `a` and `b` be the same model? An alias ("opus", "fable") matches every version of its family, since
-    the CLI resolves it on its own. Unknown ("") matches anything: no proof they differ."""
-    ka, kb = model_key(a), model_key(b)
-    if not ka or not kb or ka == kb:
-        return True
-    short, long_ = (ka, kb) if len(ka) < len(kb) else (kb, ka)
-    return "-" not in short and long_.startswith(short + "-")
+    """Might `a` and `b` be one model?
+
+    An alias ("opus", "fable") matches any version of its family, because the CLI resolves it
+    itself. An unknown model ("") matches anything: nothing proves they differ.
+    """
+    first, second = model_key(a), model_key(b)
+    return first == second or not (first and second) or _alias_of(first, second)
+
+
+def _alias_of(first: str, second: str) -> bool:
+    """True when the shorter key is a bare family alias of the longer one ("opus" / "opus-5-5")."""
+    shorter, longer = sorted((first, second), key=len)
+    return '-' not in shorter and longer.startswith(shorter + '-')
 
 
 def _brain_of(name: str) -> str:
-    n = str(name or "")
-    return n if n in BRAINS else (BRAIN_THEO_PROVIDER.get(n) or BRAIN_THEO_ENGINE.get(n) or "")
+    key = str(name or '')
+    if key in _BRAIN_KEYS:
+        return key
+    return PROVIDER_BRAINS.get(key) or ENGINE_BRAINS.get(key) or ''
+
+
+def _edit_brain(name: str, edit, unknown):
+    """Apply `edit(stored record)` to one brain's record under the lock.
+
+    `edit` returns (result, new record or None to leave the file alone). `unknown` is returned
+    for a name that maps to no brain.
+    """
+    brain_key = _brain_of(name)
+    if not brain_key:
+        return unknown
+    with _state_lock:
+        everything = _load_all()
+        result, replacement = edit(everything.get(brain_key))
+        if replacement is not None:
+            everything[brain_key] = replacement
+            _save_all(everything)
+    return result
+
+
+def _without_refusal(stored):
+    if isinstance(stored, dict) and 'het' in stored:
+        return True, {field: v for field, v in stored.items() if field != 'het'}
+    return False, None
 
 
 def clear_het(name: str) -> bool:
-    """The owner picked a model of this plan on purpose (main._clear_pin_limit): the refusal mark goes, as the routing
-    mark does. A plan that is really still out refuses the next turn at once and the mark comes back. True when one
-    was lifted. `name`: a brain key, provider id or engine name."""
-    brain = _brain_of(name)
-    if not brain:
-        return False
-    with _lock:
-        d = _doc_file()
-        b = d.get(brain)
-        if not (isinstance(b, dict) and "het" in b):
-            return False
-        b = dict(b)
-        b.pop("het", None)
-        d[brain] = b
-        _ghi_file(d)
-    return True
+    """The owner deliberately picked a model of this plan (main._clear_pin_limit): drop the refusal.
+
+    This mirrors the routing mark. A plan that is truly still out refuses the next turn at once and
+    the mark returns. True when something was cleared. `name` may be a brain key, a provider id or
+    an engine name.
+    """
+    return _edit_brain(name, _without_refusal, False)
 
 
-def lift_het(name: str, model: str = "", since: float = 0.0) -> str:
-    """A turn of this brain that STARTED at `since` just answered on `model`: the plan takes requests.
+def lift_het(name: str, model: str = '', since: float = 0.0) -> str:
+    """A turn of this brain that BEGAN at `since` just succeeded on `model`: the plan takes requests.
 
-    A refusal on the same model (or one whose model is unknown) goes. A refusal on another model stays, marked
-    `scoped`: that model hit a limit of its own, the plan does not need to look out of quota for it. A refusal
-    recorded after the turn started is left alone (it may be this very turn's first route). Returns "lifted",
-    "scoped" or ""."""
-    brain = _brain_of(name)
-    if not brain:
-        return ""
-    with _lock:
-        d = _doc_file()
-        b = d.get(brain)
-        h = b.get("het") if isinstance(b, dict) else None
-        if not isinstance(h, dict) or (since and int(h.get("at") or 0) >= int(since)):
-            return ""
-        b = dict(b)
-        if same_model(h.get("model") or "", model):
-            b.pop("het", None)
-            out = "lifted"
-        elif h.get("scoped"):
-            return "scoped"
-        else:
-            b["het"] = dict(h, scoped=True)
-            out = "scoped"
-        d[brain] = b
-        _ghi_file(d)
-    return out
+    A refusal on the same model (or on an unknown one) is removed. A refusal on another model is
+    kept but marked `scoped`: that model ran into its own limit, so the plan need not look empty
+    for the rest. A refusal noted after the turn began is left as is (it may be this turn's own
+    first route). Returns "lifted", "scoped" or "".
+    """
+
+    def settle(stored):
+        refusal = stored.get('het') if isinstance(stored, dict) else None
+        newer_than_turn = (
+            isinstance(refusal, dict) and since and int(refusal.get('at') or 0) >= int(since)
+        )
+        if not isinstance(refusal, dict) or newer_than_turn:
+            return '', None
+        if same_model(refusal.get('model') or '', model):
+            return 'lifted', {field: v for field, v in stored.items() if field != 'het'}
+        if refusal.get('scoped'):
+            return 'scoped', None
+        return 'scoped', {**stored, 'het': {**refusal, 'scoped': True}}
+
+    return _edit_brain(name, settle, '')
 
 
 def ghi_claude(info: dict, now: float = None):
-    ghi("claude", tu_claude(info), now, acc=claude_account_now())
+    ghi('claude', tu_claude(info), now, acc=claude_account_now())
 
 
 def cai_vao_claude_sdk() -> bool:
-    """Record Claude Code's rate_limit_event without editing claude_sdk_engine.py.
+    """Capture Claude Code's rate_limit_event without touching claude_sdk_engine.py.
 
-    That file is pinned by the native qualification evidence (improvement_claude.PROFILE_SOURCES,
-    *-cli310), so any edit breaks its source hash. Its run loop calls
-    the module-level `map_message` by name, so wrapping that name is enough: the wrapper stores the
-    meter and returns exactly what the original returns. Idempotent; False when the SDK is absent."""
+    That file is locked by the native qualification evidence (improvement_claude.PROFILE_SOURCES,
+    *-cli310): any change breaks its source hash. Its run loop looks up the module-level
+    `map_message` by name, so replacing that name with a wrapper is enough. The wrapper records the
+    meter and returns exactly what the original returns. Safe to call twice; False without the SDK.
+    """
     try:
-        import claude_sdk_engine as eng
-    except Exception:  # noqa: BLE001 - no SDK: Claude Code runs another way, nothing to hook
+        import claude_sdk_engine as engine
+    except Exception:  # noqa: BLE001 - no SDK: Claude Code runs some other way, nothing to wrap
         return False
-    goc = eng.map_message
-    if getattr(goc, "_plan_limits", False):
-        return True
+    original = engine.map_message
+    if not getattr(original, '_plan_limits', False):
 
-    def map_message(msg):
-        if type(msg).__name__ == "RateLimitEvent":
-            try:
-                ghi_claude(getattr(msg.rate_limit_info, "raw", None) or {})
-            except Exception:  # noqa: BLE001 - a meter must never break a turn
-                pass
-        return goc(msg)
-    map_message._plan_limits = True
-    map_message.__wrapped__ = goc
-    eng.map_message = map_message
+        def metered(msg):
+            if msg.__class__.__name__ == 'RateLimitEvent':
+                # Recording a meter must never break a turn.
+                with contextlib.suppress(Exception):
+                    ghi_claude(getattr(msg.rate_limit_info, 'raw', None) or {})
+            return original(msg)
+
+        metered._plan_limits = True
+        metered.__wrapped__ = original
+        engine.map_message = metered
     return True
 
 
 def ghi_codex(snap: dict, now: float = None):
-    ghi("codex", tu_codex(snap), now)
+    ghi('codex', tu_codex(snap), now=now)
 
 
-def _codex_dir() -> str:
-    return os.getenv("NAOTA_CODEX_SESSIONS_DIR") or os.path.expanduser("~/.codex/sessions")
+# Codex rollout files ---------------------------------------------------------------------------
 
 
-def _ngay_moi_nhat(goc: str, n: int) -> list:
-    """The newest `n` day folders under sessions/YYYY/MM/DD, without listing every file of every day."""
-    out = []
-
-    def con(p):
-        try:
-            return sorted((x for x in os.listdir(p) if x.isdigit()), reverse=True)
-        except OSError:
-            return []
-    for y in con(goc):
-        for m in con(os.path.join(goc, y)):
-            for d in con(os.path.join(goc, y, m)):
-                out.append(os.path.join(goc, y, m, d))
-                if len(out) >= n:
-                    return out
-    return out
+def _sessions_root() -> str:
+    return os.getenv('NAOTA_CODEX_SESSIONS_DIR') or os.path.expanduser('~/.codex/sessions')
 
 
-def _doc_rollout(path: str) -> Optional[dict]:
-    """The last `rate_limits` of one rollout file, read from its tail only."""
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            n = fh.tell()
-            fh.seek(max(0, n - 262144))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        if '"rate_limits"' not in line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        p = obj.get("payload") if isinstance(obj, dict) else None
-        if isinstance(p, dict) and p.get("type") == "token_count" and isinstance(p.get("rate_limits"), dict):
-            s = tu_codex(p["rate_limits"])
-            if NAM_GIO in s or TUAN in s:
-                return s
+def _digit_children(folder: str) -> list:
+    """Numeric entry names in `folder`, highest first; [] when it cannot be listed."""
+    names = []
+    with contextlib.suppress(OSError):
+        names = os.listdir(folder)
+    return sorted((name for name in names if name.isdigit()), reverse=True)
+
+
+def _day_dirs(root: str):
+    """sessions/YYYY/MM/DD folders, newest first, listed lazily (not every file of every day)."""
+    for year in _digit_children(root):
+        year_dir = os.path.join(root, year)
+        for month in _digit_children(year_dir):
+            month_dir = os.path.join(year_dir, month)
+            for day in _digit_children(month_dir):
+                yield os.path.join(month_dir, day)
+
+
+def _parsed_json(line: str):
+    with contextlib.suppress(ValueError):
+        return json.loads(line)
     return None
 
 
-def quet_codex(now: float = None) -> Optional[dict]:
-    """Newest Codex rollout files (Codex used inside or outside Naota) -> the latest snapshot, if newer
-    than what is stored. Only the 3 newest files are opened, and an unchanged file is not reread."""
-    now = time.time() if now is None else now
-    try:
-        files = []
-        for ngay in _ngay_moi_nhat(_codex_dir(), 2):   # YYYY/MM/DD folders: only the newest two days
-            files += glob.glob(os.path.join(ngay, "rollout-*.jsonl"))
-        files = sorted(files, key=os.path.getmtime, reverse=True)[:3]
-    except OSError:
-        return None
-    for f in files:
-        try:
-            mt = os.path.getmtime(f)
-        except OSError:
-            continue
-        hit = _codex_cache.get(f)
-        snap = hit[1] if hit and hit[0] == mt else _doc_rollout(f)
-        _codex_cache[f] = (mt, snap)
-        if snap:
-            cu = (_doc_file().get("codex") or {}).get("at") or 0
-            if mt > cu:
-                ghi("codex", snap, mt)
-            return snap
+def _meter_lines(path: str) -> list:
+    """Lines of a rollout file's tail that mention `rate_limits`, last line first."""
+    tail = b''
+    with contextlib.suppress(OSError), open(path, 'rb') as handle:
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, size - _ROLLOUT_TAIL_BYTES))
+        tail = handle.read()
+    lines = tail.decode('utf-8', 'replace').splitlines()
+    return [line for line in reversed(lines) if '"rate_limits"' in line]
+
+
+def _snapshot_from_line(line: str) -> dict | None:
+    event = _parsed_json(line)
+    payload = event.get('payload') if isinstance(event, dict) else None
+    is_count = isinstance(payload, dict) and payload.get('type') == 'token_count'
+    limits = payload.get('rate_limits') if is_count else None
+    parsed = tu_codex(limits) if isinstance(limits, dict) else {}
+    return parsed if any(name in parsed for name in _WINDOW_NAMES) else None
+
+
+def _rollout_snapshot(path: str) -> dict | None:
+    """The newest `rate_limits` in one rollout file, looking at its tail only."""
+    found = (_snapshot_from_line(line) for line in _meter_lines(path))
+    return next((snapshot for snapshot in found if snapshot), None)
+
+
+def _mtime(path: str) -> float | None:
+    with contextlib.suppress(OSError):
+        return os.path.getmtime(path)
     return None
+
+
+def quet_codex(now: float = None) -> dict | None:
+    """Latest snapshot from the newest Codex rollout files (Codex used in or outside Naota).
+
+    It is stored when newer than what is saved. At most 3 files are opened, and a file whose mtime
+    did not change is not read again.
+    """
+    newest = []
+    # A file vanishing while the list is sorted means no reading this time, as before.
+    with contextlib.suppress(OSError):
+        newest = _newest_rollouts()
+    stamped = [(path, stamp) for path in newest if (stamp := _mtime(path)) is not None]
+    for rollout, modified in stamped:
+        cached = _codex_cache.get(rollout)
+        fresh = cached[1] if cached and cached[0] == modified else _rollout_snapshot(rollout)
+        _codex_cache[rollout] = (modified, fresh)
+        if fresh:
+            saved_at = (_load_all().get('codex') or {}).get('at') or 0
+            if modified > saved_at:
+                ghi('codex', fresh, modified)
+            return fresh
+    return None
+
+
+def _newest_rollouts() -> list:
+    """Up to 3 most recently changed rollout files of the two latest YYYY/MM/DD day folders."""
+    candidates = []
+    for day_dir in itertools.islice(_day_dirs(_sessions_root()), 2):
+        candidates.extend(glob.glob(os.path.join(day_dir, 'rollout-*.jsonl')))
+    return sorted(candidates, key=os.path.getmtime, reverse=True)[:3]
+
+
+# What the ring shows ---------------------------------------------------------------------------
 
 
 def muc(pct: float) -> str:
-    return "bad" if pct >= SAT else ("warn" if pct >= CANH_BAO else "ok")
+    if pct >= SAT:
+        return 'bad'
+    return 'warn' if pct >= CANH_BAO else 'ok'
 
 
-# Provider ids of the Models page -> brain keys here.
-BRAIN_THEO_PROVIDER = {"anthropic-cli": "claude", "openai-oauth": "codex", "grok-cli": "grok",
-                       "antigravity-cli": "agy"}
+def side_pause(provider: str, now: float = None, model: str = '') -> dict:
+    """Should work Naota starts by itself (self-learning, suggestions, judges) wait on this plan?
 
-
-def side_pause(provider: str, now: float = None, model: str = "") -> dict:
-    """Should the work Naota starts on its own (self-learning, suggestions, judges) wait on this plan?
-
-    {"paused": bool, "pct": int, "resets_at": epoch or 0}. Paused while the 5-hour window is at SAT percent or
-    more, or while the plan has refused a turn; it lifts by itself when the window resets. That work is the
-    first thing to give up when the allowance runs low: the owner's own chat needs what is left (10/11/2026).
-    A provider with no meter (an API key, a plan that reports none) is never paused here. A refusal proven to be one
-    model's own limit (`scoped`) pauses only work on that model.
+    Returns {"paused": bool, "pct": int, "resets_at": epoch or 0}. Paused while the 5-hour window
+    is at SAT percent or above, or while the plan has refused a turn; it resumes by itself when the
+    window resets. That work is the first to step aside when the allowance runs low, since the
+    owner's own chat needs what remains (10/11/2026). A provider without a meter (an API key, a
+    plan that reports nothing) is never paused here. A refusal shown to be one model's own limit
+    (`scoped`) pauses only work on that model.
     """
-    brain = BRAIN_THEO_PROVIDER.get(str(provider or ""))
-    r = (doc(now).get(brain) if brain else None) or {}
-    w = r.get(NAM_GIO) or {}
-    pct = int(w.get("pct") or 0)
-    h = r.get("het") or {}
-    if h and not (h.get("scoped") and not (model and same_model(h.get("model") or "", model))):
-        return {"paused": True, "pct": 100, "resets_at": int((r["het"] or {}).get("reset") or 0)}
-    return {"paused": pct >= SAT, "pct": pct, "resets_at": int(w.get("resets_at") or 0)}
+    brain = PROVIDER_BRAINS.get(str(provider or ''))
+    state = (doc(now).get(brain) if brain else None) or {}
+    window = state.get(FIVE_HOUR) or {}
+    used = int(window.get('pct') or 0)
+    refusal = state.get('het') or {}
+    if refusal:
+        on_this_model = bool(model) and same_model(refusal.get('model') or '', model)
+        if not refusal.get('scoped') or on_this_model:
+            return dict(paused=True, pct=100, resets_at=int(refusal.get('reset') or 0))
+    return dict(paused=used >= SAT, pct=used, resets_at=int(window.get('resets_at') or 0))
+
+
+def _window_view(entry: dict, now: float) -> dict:
+    lapsed = bool(entry.get('resets_at')) and entry['resets_at'] <= now
+    if lapsed:
+        return dict(pct=0, resets_at=0, moi=True)
+    return dict(
+        pct=round(float(entry.get('pct') or 0)),
+        resets_at=int(entry.get('resets_at') or 0),
+        moi=False,
+    )
+
+
+def _brain_view(stored: dict, now: float) -> dict | None:
+    """What the ring draws for one brain, or None when there is nothing to draw."""
+    view = {
+        'at': int(stored.get('at') or 0),
+        'status': str(stored.get('status') or ''),
+        'goi': str(stored.get('goi') or ''),
+    }
+    for name in _WINDOW_NAMES:
+        if isinstance(stored.get(name), dict):
+            view[name] = _window_view(stored[name], now)
+    refusal = stored.get('het')
+    if isinstance(refusal, dict) and int(refusal.get('until') or 0) > now:
+        view['het'] = {
+            'at': int(refusal.get('at') or 0),
+            'reset': int(refusal.get('reset') or 0),
+            'model': str(refusal.get('model') or ''),
+            'scoped': bool(refusal.get('scoped')),
+        }
+    meters = [view[name] for name in _WINDOW_NAMES if name in view]
+    if not meters and 'het' not in view:
+        return None
+    view['max'] = max((meter['pct'] for meter in meters), default=0)
+    view['muc'] = muc(view['max'])
+    window_open = not meters or not all(meter['moi'] for meter in meters)
+    rejected = view['status'] == 'rejected'
+    if rejected and str(stored.get('limit_type') or '') in _MODEL_ONLY_WINDOWS:
+        # Only one model's window refused (Opus, Sonnet, Fable credits): the plan still runs.
+        rejected = False
+        if window_open and view['muc'] == 'ok':
+            view['muc'] = 'warn'
+    if window_open and rejected:
+        # The plan already refused a request in this window.
+        view['muc'] = 'bad'
+    elif window_open and view['status'] == 'allowed_warning' and view['muc'] == 'ok':
+        view['muc'] = 'warn'
+    # The meters' own verdict: the composer falls back to it when another model was refused.
+    view['meter_muc'], view['meter_max'] = view['muc'], view['max']
+    if 'het' in view and not view['het']['scoped']:
+        # The plan refused a turn: red and full, whatever the last meter read.
+        view['muc'], view['max'] = 'bad', 100
+    return view
 
 
 def doc(now: float = None) -> dict:
-    """What the ring draws, per brain: each window's % (0 once its reset has passed), the worst level,
-    and `het` while a refusal for plan quota is still in force. None when nothing is known yet."""
-    now = time.time() if now is None else now
-    d = _doc_file()
-    out = {}
-    cl = d.get("claude")
-    acc_now = claude_account_now() if isinstance(cl, dict) and cl.get("acc") else ""
-    for brain in BRAINS:
-        b = d.get(brain)
-        if not isinstance(b, dict):
-            out[brain] = None
-            continue
-        if brain == "claude" and acc_now and b.get("acc") != acc_now:
-            out[brain] = None      # measured on another Claude account than the one that runs now
-            continue
-        r = {"at": int(b.get("at") or 0), "status": str(b.get("status") or ""), "goi": str(b.get("goi") or "")}
-        for k in (NAM_GIO, TUAN):
-            w = b.get(k)
-            if isinstance(w, dict):
-                moi = bool(w.get("resets_at")) and w["resets_at"] <= now
-                r[k] = {"pct": 0 if moi else round(float(w.get("pct") or 0)),
-                        "resets_at": 0 if moi else int(w.get("resets_at") or 0), "moi": moi}
-        h = b.get("het")
-        if isinstance(h, dict) and int(h.get("until") or 0) > now:
-            r["het"] = {"at": int(h.get("at") or 0), "reset": int(h.get("reset") or 0),
-                        "model": str(h.get("model") or ""), "scoped": bool(h.get("scoped"))}
-        ds = [r[k]["pct"] for k in (NAM_GIO, TUAN) if k in r]
-        if not ds and "het" not in r:
-            out[brain] = None
-            continue
-        r["max"] = max(ds) if ds else 0
-        r["muc"] = muc(r["max"])
-        con_han = not ds or not all(r[k]["moi"] for k in (NAM_GIO, TUAN) if k in r)
-        rejected = r["status"] == "rejected"
-        if rejected and str(b.get("limit_type") or "") in MODEL_WINDOWS:
-            rejected = False       # one model's own window (Opus, Sonnet, Fable credits): the plan still runs
-            if con_han and r["muc"] == "ok":
-                r["muc"] = "warn"
-        if con_han and rejected:
-            r["muc"] = "bad"       # the plan already refused a request in this window
-        elif con_han and r["status"] == "allowed_warning" and r["muc"] == "ok":
-            r["muc"] = "warn"
-        # What the meters alone say: the composer falls back to these when the refusal was on another model.
-        r["meter_muc"], r["meter_max"] = r["muc"], r["max"]
-        if "het" in r and not r["het"]["scoped"]:
-            r["muc"], r["max"] = "bad", 100   # the plan refused a turn: red and full, whatever the last meter said
-        out[brain] = r
-    return out
+    """Per brain, what the ring draws: each window's % (0 once reset), the worst level, and `het`
+    while a quota refusal still applies. None for a brain nothing is known about yet.
+    """
+    moment = time.time() if now is None else now
+    everything = _load_all()
+    claude_record = everything.get('claude')
+    tracked = isinstance(claude_record, dict) and claude_record.get('acc')
+    account = claude_account_now() if tracked else ''
+
+    def view_of(brain):
+        stored = everything.get(brain)
+        if not isinstance(stored, dict):
+            return None
+        if brain == 'claude' and account and stored.get('acc') != account:
+            # Measured on a different Claude account from the one running now.
+            return None
+        return _brain_view(stored, moment)
+
+    return {brain: view_of(brain) for brain in _BRAIN_KEYS}
 
 
-def ten_goi(raw: str, nha: str = "") -> str:
-    """Name a plan CODE the provider sent ("max" -> "Max", "chatgpt_plus" -> "Plus", "SuperGrok" stays).
-
-    No name table in Naota's code: vendors rename plans (Anthropic's Max 20x became
-    Ultra on 2026-10-30 under the same code "max"; OpenAI sells the code "prolite" as Pro), so a table
-    here goes stale the day they do. Order: the vendor's own name (callers try `ten_goi_claude` first),
-    then naota-store's catalog for provider `nha` (`plan_names`, refreshed without a release), then the
-    code itself, tidied. Empty stays empty: never a guess."""
-    v = str(raw or "").strip()
-    if not v:
-        return ""
-    if any(c.isupper() for c in v):
-        return v
-    for tien_to in ("chatgpt_", "claude_"):
-        if v.lower().startswith(tien_to) and len(v) > len(tien_to):
-            v = v[len(tien_to):]
-    if nha:
-        try:
-            import plan_names
-            tu_danh_ba = plan_names.ten(nha, v)
-            if tu_danh_ba:
-                return tu_danh_ba
-        except Exception:  # noqa: BLE001
-            pass
-    return v.replace("_", " ").title()
+# Plan names ------------------------------------------------------------------------------------
 
 
-def _ten_hop_le(v) -> bool:
-    """Same rule the Claude CLI applies before it trusts `plan_display_name`: 1-40 characters, letters,
-    digits, spaces and `.+-`, starting and ending on a letter or digit (`+` may end it)."""
-    if not isinstance(v, str) or not 1 <= len(v) <= 40 or not v[0].isalnum():
+def ten_goi(raw: str, nha: str = '') -> str:
+    """Turn a plan CODE from the provider into a name ("max" -> "Max", "chatgpt_plus" -> "Plus").
+
+    Naota keeps no name table of its own: vendors rename plans (Anthropic's Max 20x became Ultra
+    on 2026-10-30 with the same code "max"; OpenAI sells code "prolite" as Pro), so such a table
+    would go stale overnight. Lookup order: the vendor's own name (callers try `ten_goi_claude`
+    first), then the naota-store catalog for provider `nha` (`plan_names`, updated without a
+    release), then the code itself, tidied up. A name already in mixed case ("SuperGrok") is kept.
+    Empty stays empty: no guessing.
+    """
+    code = str(raw or '').strip()
+    if not code or any(ch.isupper() for ch in code):
+        return code
+    for prefix in ('chatgpt_', 'claude_'):
+        if len(code) > len(prefix) and code.lower().startswith(prefix):
+            code = code[len(prefix) :]
+    catalog_name = _catalog_plan_name(nha, code) if nha else ''
+    return catalog_name or code.replace('_', ' ').title()
+
+
+def _catalog_plan_name(provider: str, code: str) -> str:
+    try:
+        import plan_names
+
+        return plan_names.ten(provider, code) or ''
+    except Exception:  # noqa: BLE001 - catalog unavailable: tidy the code instead
+        return ''
+
+
+def _valid_display_name(value) -> bool:
+    """The check the Claude CLI runs before trusting `plan_display_name`.
+
+    1 to 40 characters of letters, digits, spaces and `.+-`, starting with a letter or digit and
+    ending with one (or with `+`).
+    """
+    if not isinstance(value, str) or not 1 <= len(value) <= 40:
         return False
-    if len(v) > 1 and not (v[-1].isalnum() or v[-1] == "+"):
-        return False
-    return all(c.isalnum() or c in " .+-" for c in v)
+    tail_ok = len(value) == 1 or value[-1].isalnum() or value[-1] == '+'
+    return value[0].isalnum() and tail_ok and all(ch.isalnum() or ch in ' .+-' for ch in value)
 
 
 def _file_claude_json(config_dir=None) -> list:
-    """Where the Claude CLI keeps its global config: `$CLAUDE_CONFIG_DIR/.claude.json` when a config folder
-    is set, else `~/.claude.json`. An extra account folder is checked first, then the file next to it."""
-    d = str(config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
-    if d:
-        base = Path(d).expanduser()
-        return [base / ".claude.json", base.parent / ".claude.json"] if config_dir else [base / ".claude.json"]
-    return [Path.home() / ".claude.json"]
+    """Candidate paths of the Claude CLI's global config file.
+
+    `$CLAUDE_CONFIG_DIR/.claude.json` when a config folder is set, otherwise `~/.claude.json`.
+    For an extra account folder passed in, that folder is checked first and then its parent.
+    """
+    folder = str(config_dir or os.environ.get('CLAUDE_CONFIG_DIR') or '').strip()
+    if not folder:
+        return [Path.home().joinpath('.claude.json')]
+    base = Path(folder).expanduser()
+    paths = [base / '.claude.json']
+    if config_dir:
+        paths.append(base.parent / '.claude.json')
+    return paths
 
 
-def ten_goi_claude(config_dir=None, email: str = "") -> str:
-    """The plan's name AS ANTHROPIC NAMES IT NOW ("Ultra", "Max", "Pro"), or "" when unknown.
+def _oauth_account(config_file: Path):
+    """`oauthAccount` from one config file, or None when it is missing or unreadable."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        if config_file.is_file():
+            loaded = json.loads(config_file.read_text(encoding='utf-8')) or {}
+            return loaded.get('oauthAccount') or {}
+    return None
 
-    Claude Code fetches the account profile itself and stores `organization.plan_display_name` as
-    `oauthAccount.planDisplayName` in its config file `.claude.json`. That file holds no token (the
-    login lives in `.credentials.json` or the OS keyring), so Naota reads only that one field and never
-    touches a credential. `email`: the account `claude auth status` reports; a config written by a
-    different account is ignored instead of naming someone else's plan."""
-    for f in _file_claude_json(config_dir):
-        try:
-            if not f.is_file():
-                continue
-            acc = (json.loads(f.read_text(encoding="utf-8")) or {}).get("oauthAccount") or {}
-        except (OSError, ValueError, AttributeError):
-            continue
-        if not isinstance(acc, dict):
-            continue
-        cua = str(acc.get("emailAddress") or "").strip().lower()
-        if email and cua and cua != str(email).strip().lower():
-            continue
-        ten = acc.get("planDisplayName")
-        if _ten_hop_le(ten):
-            return ten.strip()
-        return ""
-    return ""
+
+def ten_goi_claude(config_dir=None, email: str = '') -> str:
+    """The plan name AS ANTHROPIC CALLS IT TODAY ("Ultra", "Max", "Pro"), or "" if unknown.
+
+    Claude Code fetches the account profile itself and saves `organization.plan_display_name` as
+    `oauthAccount.planDisplayName` in `.claude.json`. That file holds no token (the login sits in
+    `.credentials.json` or the OS keyring), so Naota reads this single field and never a credential.
+    `email` is the account `claude auth status` reports; a config written by another account is
+    skipped rather than naming someone else's plan.
+    """
+    expected = str(email).strip().lower() if email else ''
+    accounts = (_oauth_account(config_file) for config_file in _file_claude_json(config_dir))
+    for account in (entry for entry in accounts if isinstance(entry, dict)):
+        owner = str(account.get('emailAddress') or '').strip().lower()
+        if not (email and owner and owner != expected):
+            shown = account.get('planDisplayName')
+            return shown.strip() if _valid_display_name(shown) else ''
+    return ''

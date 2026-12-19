@@ -451,11 +451,11 @@ check(
 nj = (D / 'notifications.js').read_text(encoding='utf-8')
 check(
     'a card shows the summary line, not the title twice',
-    'function dongPhu(item)' in nj and 'item.summary' in nj,
+    'function secondLine(item)' in nj and 'dongPhu: secondLine' in nj and 'item.summary' in nj,
 )
 check(
     'a title cut at 120 characters drops its whole first line, no cut-off tail under it',
-    'than.indexOf("\\n")' in nj and 'than.slice(tieuDe.length)' not in nj,
+    "text.indexOf('\\n')" in nj and 'text.slice(title.length)' not in nj,
 )
 css = (D / 'console.css').read_text(encoding='utf-8')
 check(

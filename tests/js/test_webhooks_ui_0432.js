@@ -139,15 +139,16 @@ check(
 );
 check(
   'switching a tab does not rebuild the popup',
-  /function switchTab[\s\S]*?\n {4}\}/.exec(js)[0].indexOf('innerHTML') === -1,
+  /function switchTab[\s\S]*?\n\t\t\}/.exec(js)[0].indexOf('innerHTML') === -1,
 );
 check(
   'Esc steps back from a run before it closes',
-  js.includes('if (sub && !sub.hidden) { hideSub(); return; }'),
+  js.includes('if (sub && !sub.hidden) return hideSub();'),
 );
 check(
   'a refresh keeps the popup open and redraws its head in place',
-  js.includes('M.el.querySelector(".wh-dhead").innerHTML = headHtml(h, M.tab)'),
+  js.includes("var head = popup.el.querySelector('.wh-dhead');") &&
+    js.includes('head.innerHTML = headHtml(hook, popup.tab);'),
 );
 check(
   'leaving the page closes the popup',
@@ -158,13 +159,13 @@ check(
 );
 
 // The page draws no title of its own: the page header already says Webhook.
-check('no in-page title', !js.includes('"wh.head"') && !('wh.head' in vi) && !('wh.head' in en));
+check('no in-page title', !/['"]wh\.head['"]/.test(js) && !('wh.head' in vi) && !('wh.head' in en));
 check(
   'the stylesheet loads with the page',
   html.includes('"/static/webhooks.css?v=') && /"\/static\/webhooks\.js\?v=\d+"/.test(html),
 );
 check('nothing in the stylesheet is under 16px', !/font-size:\s*1[0-5](\.\d+)?px/.test(css));
-const used = new Set((js.match(/"wh\.[a-z0-9_]+"/g) || []).map((k) => k.slice(1, -1)));
+const used = new Set((js.match(/['"]wh\.[a-z0-9_]+['"]/g) || []).map((k) => k.slice(1, -1)));
 const missing = [...used].filter((k) => !(k in vi) || !(k in en));
 check(
   'every key in both languages' + (missing.length ? ': ' + missing.join(', ') : ''),

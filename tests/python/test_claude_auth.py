@@ -99,7 +99,7 @@ check('câu ngắn cũng không dùng em dash', '—' not in claude_auth.CANH_BA
 _sdk = (SERVER / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check('engine SDK gọi claude_auth.env_cho_cli', 'claude_auth.env_cho_cli()' in _sdk)
 # Thay nguyên env thay vì merge là tiến trình con mất PATH/HOME và chết trước khi kịp chào.
-check('env được MERGE với os.environ, không thay thế', '{**os.environ, **_env}' in _sdk)
+check('env được MERGE với os.environ, không thay thế', '{**os.environ, **auth_env}' in _sdk)
 check('có nhánh system prompt trần cho đường tiết kiệm', 'self.system_prompt_raw' in _sdk)
 
 # ---- 5. Server nhận và chuẩn hoá lựa chọn từ trang Models ----

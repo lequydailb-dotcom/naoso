@@ -1,270 +1,227 @@
-/* audio-devices.js - which microphone and which speaker a voice call uses (Settings > Voice).
+/* audio-devices.js - the microphone and speaker a voice call uses, picked in Settings > Voice.
 
-   The pickers sit in the voice card next to "Test mic" and "Test speaker". The choice lives in this browser only
-   (localStorage "naota.mic" / "naota.speaker", every access in try/catch: a private window simply keeps the defaults),
-   because a device id means nothing on another machine.
+   Both pickers live in the voice card beside "Test mic" and "Test speaker". The choice is kept
+   per browser in localStorage ("naota.mic", "naota.speaker"), since a device id is meaningless on
+   another machine. Storage errors (private windows) are swallowed and the defaults stay.
 
-   - Microphone: getMic() opens the saved device with deviceId exact. When it is gone (headset unplugged, another app
-     holds it) the call opens the default mic instead of failing. Used by the Live call (voice-live.js), the Basic call
-     (voice.js), the wake-by-voice level check (app.js) and the mic test, so the meter shows what the call hears. The
-     Basic call's browser recognition cannot pick a device and keeps the system default.
-   - Speaker: applySpeaker() calls setSinkId on an <audio> element (ChatGPT Live, read-aloud) or an AudioContext that
-     has it (Live over an API key, the speaker test). A browser without HTMLMediaElement.setSinkId (Safari, iPhone)
-     shows no speaker picker: the phone decides where sound goes. A changed speaker reaches a running call at once
-     (event "naota:audio-devices"); a changed mic is used from the next time the call opens the mic.
+   Microphone: getMic() asks for the saved device with `deviceId: { exact }`. If that device is
+   unplugged or busy, the call falls back to the default mic rather than failing. The Live call,
+   the Basic call, the wake-by-voice level check and the mic test all go through it, so the meter
+   hears what the call hears. Browser speech recognition in the Basic call cannot pick a device.
 
-   Pure helpers are exported for node tests (tests/js/test_audio_devices.js). */
-(function (root) {
+   Speaker: applySpeaker() calls setSinkId on an <audio> element or an AudioContext that offers
+   it. Browsers without HTMLMediaElement.setSinkId (Safari, iPhone) get no speaker picker. A new
+   speaker reaches a running call right away through the "naota:audio-devices" event; a new mic
+   is picked up the next time the call opens the mic.
+
+   The pure helpers are exported for tests/js/test_audio_devices.js. */
+((root) => {
 	'use strict';
 
-	var MIC_KEY = 'naota.mic',
-		SPEAKER_KEY = 'naota.speaker';
-	var EVENT = 'naota:audio-devices';
-	// Chrome on Windows adds these two aliases of a real device; "System default" already stands for them.
-	var ALIASES = { 'default': true, communications: true };
+	const MIC_KEY = 'naota.mic';
+	const SPEAKER_KEY = 'naota.speaker';
+	const EVENT = 'naota:audio-devices';
+	// Errors meaning "this device cannot be used right now", as opposed to a refused permission.
+	const UNUSABLE_DEVICE_ERRORS = ['OverconstrainedError', 'NotFoundError', 'NotReadableError'];
+	// Chrome on Windows lists these two extra ids for a real device; "System default" covers them.
+	const CHROME_ALIAS_IDS = ['default', 'communications'];
 
-	function read(key) {
+	// Run `work`; if it throws, hand back `fallback` instead.
+	const attempt = (work, fallback) => {
 		try {
-			return String((root.localStorage && root.localStorage.getItem(key)) || '');
-		} catch (e) {
-			return '';
+			return work();
+		} catch (ignored) {
+			return fallback;
 		}
-	}
-	function write(key, value) {
-		try {
-			if (!root.localStorage) return;
-			if (value) root.localStorage.setItem(key, String(value));
-			else root.localStorage.removeItem(key);
-		} catch (e) {}
-	}
+	};
 
-	// Audio constraints of a call: `base` plus the chosen device, when there is one.
-	function micConstraints(base, deviceId) {
-		var out = {};
-		Object.keys(base || {}).forEach(function (k) {
-			out[k] = base[k];
+	const loadChoice = (key) =>
+		attempt(() => (root.localStorage ? String(root.localStorage.getItem(key) || '') : ''), '');
+
+	const saveChoice = (key, deviceId) =>
+		attempt(() => {
+			const store = root.localStorage;
+			if (!store) return;
+			if (deviceId) store.setItem(key, String(deviceId));
+			else store.removeItem(key);
 		});
-		if (deviceId) out.deviceId = { exact: deviceId };
-		return out;
-	}
 
-	// The failure means "that device cannot be used", not "no permission": try the default mic.
-	function deviceGone(err) {
-		var name = err && err.name;
-		return (
-			name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'NotReadableError'
-		);
-	}
+	// A copy of the call's audio options, pinned to `deviceId` when one is given.
+	const constraintsFor = (base, deviceId) =>
+		Object.assign({}, base || {}, deviceId ? { deviceId: { exact: deviceId } } : {});
 
-	// The microphone stream of a call. `media` is navigator.mediaDevices (tests pass a fake).
-	function getMic(base, media) {
-		var md = media || (root.navigator && root.navigator.mediaDevices);
-		var id = read(MIC_KEY);
-		if (!id) return md.getUserMedia({ audio: micConstraints(base) });
-		return md.getUserMedia({ audio: micConstraints(base, id) }).catch(function (e) {
-			if (!deviceGone(e)) throw e;
-			return md.getUserMedia({ audio: micConstraints(base) });
-		});
-	}
+	const isUnusableDevice = (err) => !!err && UNUSABLE_DEVICE_ERRORS.includes(err.name);
 
-	function canPickSpeaker() {
-		var M = root.HTMLMediaElement;
-		return !!(M && M.prototype && typeof M.prototype.setSinkId === 'function');
-	}
+	// Open the call's microphone. `media` stands in for navigator.mediaDevices in tests.
+	const openMic = (base, media) => {
+		const mediaDevices = media || (root.navigator && root.navigator.mediaDevices);
+		const openDefault = () => mediaDevices.getUserMedia({ audio: constraintsFor(base) });
+		const savedId = loadChoice(MIC_KEY);
+		if (!savedId) return openDefault();
+		const retryOnDefault = (failure) => {
+			if (isUnusableDevice(failure)) return openDefault();
+			throw failure;
+		};
+		return mediaDevices
+			.getUserMedia({ audio: constraintsFor(base, savedId) })
+			.catch(retryOnDefault);
+	};
 
-	// Send `target` (an <audio> element or an AudioContext) to the chosen speaker. Resolves true when a chosen speaker
-	// is in use, false when the default is. Never rejects: a speaker that is gone leaves the default.
-	function applySpeaker(target) {
+	const speakerChoiceSupported = () => {
+		const MediaElement = root.HTMLMediaElement;
+		const proto = MediaElement && MediaElement.prototype;
+		return !!proto && typeof proto.setSinkId === 'function';
+	};
+
+	// Route `target` (an <audio> element or AudioContext) to the saved speaker. The promise
+	// resolves true when a chosen speaker is active and false on the default; it never rejects,
+	// because a missing speaker just leaves sound on the default output.
+	const routeToSpeaker = (target) => {
 		if (!target || typeof target.setSinkId !== 'function') return Promise.resolve(false);
-		var id = read(SPEAKER_KEY);
-		var current = typeof target.sinkId === 'string' ? target.sinkId : '';
-		if (current === id) return Promise.resolve(!!id);
-		function backToDefault() {
-			if (!current) return false;
-			try {
-				return Promise.resolve(target.setSinkId('')).then(
-					function () {
-						return false;
-					},
-					function () {
-						return false;
-					},
-				);
-			} catch (e) {
-				return false;
-			}
-		}
-		try {
-			return Promise.resolve(target.setSinkId(id)).then(function () {
-				return !!id;
-			}, backToDefault);
-		} catch (e) {
-			return Promise.resolve(backToDefault());
-		}
-	}
-
-	// Options of one picker: "System default" first, then each device by its name. The saved device is selected while
-	// it is plugged in; once it is gone the default shows (and is what the call uses).
-	function options(devices, kind, saved, defaultLabel, unnamedLabel) {
-		var list = [{ value: '', label: defaultLabel }],
-			n = 0,
-			seen = {};
-		(devices || []).forEach(function (d) {
-			if (!d || d.kind !== kind || !d.deviceId || ALIASES[d.deviceId] || seen[d.deviceId]) return;
-			seen[d.deviceId] = true;
-			n++;
-			list.push({ value: d.deviceId, label: d.label || unnamedLabel + ' ' + n });
-		});
-		var found =
-			!!saved &&
-			list.some(function (o) {
-				return o.value === saved;
-			});
-		list.forEach(function (o) {
-			o.selected = found ? o.value === saved : o.value === '';
-		});
-		return list;
-	}
-
-	// Before the mic permission is granted the browser lists devices without names (or not at all).
-	function needsPermission(devices) {
-		return !(devices || []).some(function (d) {
-			return d && d.kind === 'audioinput' && d.label;
-		});
-	}
-
-	var api = {
-		MIC_KEY: MIC_KEY,
-		SPEAKER_KEY: SPEAKER_KEY,
-		EVENT: EVENT,
-		micConstraints: micConstraints,
-		deviceGone: deviceGone,
-		getMic: getMic,
-		canPickSpeaker: canPickSpeaker,
-		applySpeaker: applySpeaker,
-		options: options,
-		needsPermission: needsPermission,
-		mic: function () {
-			return read(MIC_KEY);
-		},
-		speaker: function () {
-			return read(SPEAKER_KEY);
-		},
-		refresh: function () {
-			return Promise.resolve();
-		},
+		const wanted = loadChoice(SPEAKER_KEY);
+		const active = typeof target.sinkId === 'string' ? target.sinkId : '';
+		if (wanted === active) return Promise.resolve(Boolean(wanted));
+		const onDefault = () => false;
+		// The wanted speaker failed: move back to the default output if we had left it.
+		const restoreDefault = () =>
+			active
+				? attempt(() => Promise.resolve(target.setSinkId('')).then(onDefault, onDefault), false)
+				: false;
+		const switching = attempt(() => Promise.resolve(target.setSinkId(wanted)), null);
+		if (!switching) return Promise.resolve(restoreDefault());
+		return switching.then(() => Boolean(wanted), restoreDefault);
 	};
-	if (typeof module === 'object' && module.exports) module.exports = api;
-	root.NaotaAudioDevices = api;
-	var doc = root.document;
-	if (!doc || !doc.getElementById) return;
 
-	// ---- The two pickers in the voice card -------------------------------------------------------------------------
-	var t = function (k, p) {
-		try {
-			return root.t ? root.t(k, p) : k;
-		} catch (e) {
-			return k;
+	// Entries for one picker: "System default", then every device of `kind` by name (numbered
+	// when the browser hides names). The saved device is marked selected only while present.
+	const pickerOptions = (devices, kind, saved, defaultLabel, unnamedLabel) => {
+		const entries = [{ value: '', label: defaultLabel }];
+		const listed = new Set();
+		for (const device of devices || []) {
+			const id = device && device.kind === kind ? device.deviceId : '';
+			if (!id || CHROME_ALIAS_IDS.includes(id) || listed.has(id)) continue;
+			listed.add(id);
+			entries.push({ value: id, label: device.label || unnamedLabel + ' ' + listed.size });
+		}
+		const savedPresent = !!saved && entries.some((entry) => entry.value === saved);
+		const selectedValue = savedPresent ? saved : '';
+		for (const entry of entries) entry.selected = entry.value === selectedValue;
+		return entries;
+	};
+
+	// Until mic permission is granted, browsers list inputs without labels (or list none).
+	const permissionMissing = (devices) =>
+		!(devices || []).some((device) => device && device.kind === 'audioinput' && device.label);
+
+	const exported = {
+		MIC_KEY,
+		SPEAKER_KEY,
+		EVENT,
+		micConstraints: constraintsFor,
+		deviceGone: isUnusableDevice,
+		getMic: openMic,
+		canPickSpeaker: speakerChoiceSupported,
+		applySpeaker: routeToSpeaker,
+		options: pickerOptions,
+		needsPermission: permissionMissing,
+		mic: () => loadChoice(MIC_KEY),
+		speaker: () => loadChoice(SPEAKER_KEY),
+		// Swapped for the real picker refresh below when a page is present.
+		refresh: () => Promise.resolve(),
+	};
+	if (typeof module === 'object' && module.exports) module.exports = exported;
+	root.NaotaAudioDevices = exported;
+
+	const page = root.document;
+	if (!page || !page.getElementById) return;
+
+	// ---- Settings > Voice: the two <select> pickers ----
+
+	const translate = (key, params) => attempt(() => (root.t ? root.t(key, params) : key), key);
+
+	const findPickers = () => ({
+		mic: page.getElementById('vcMicSel'),
+		speaker: page.getElementById('vcSpkSel'),
+		hint: page.getElementById('vcDevHint'),
+	});
+
+	// Rebuild a <select> from `entries`, skipping the work when nothing changed.
+	const renderPicker = (select, entries) => {
+		const signature = JSON.stringify(entries);
+		if (select._devSig === signature) return;
+		select._devSig = signature;
+		select.textContent = '';
+		for (const entry of entries) {
+			const option = page.createElement('option');
+			option.value = entry.value;
+			option.textContent = entry.label;
+			option.selected = Boolean(entry.selected);
+			select.appendChild(option);
 		}
 	};
-	function el(id) {
-		return doc.getElementById(id);
-	}
 
-	function fill(sel, list) {
-		var sig = JSON.stringify(list);
-		if (sel._devSig === sig) return;
-		sel._devSig = sig;
-		while (sel.firstChild) sel.removeChild(sel.firstChild);
-		list.forEach(function (o) {
-			var op = doc.createElement('option');
-			op.value = o.value;
-			op.textContent = o.label;
-			op.selected = !!o.selected;
-			sel.appendChild(op);
-		});
-	}
-
-	function refresh() {
-		var md = root.navigator && root.navigator.mediaDevices;
-		var mic = el('vcMicSel'),
-			spk = el('vcSpkSel'),
-			hint = el('vcDevHint');
-		if (!mic && !spk) return Promise.resolve();
-		if (!md || typeof md.enumerateDevices !== 'function') {
-			if (mic) mic.hidden = true;
-			if (spk) spk.hidden = true;
-			return Promise.resolve();
-		}
-		return md.enumerateDevices().then(
-			function (devices) {
-				if (mic)
-					fill(
-						mic,
-						options(
-							devices,
-							'audioinput',
-							read(MIC_KEY),
-							t('settings.vc_dev_default'),
-							t('settings.vc_dev_mic'),
-						),
-					);
-				if (spk) {
-					spk.hidden = !canPickSpeaker();
-					if (!spk.hidden)
-						fill(
-							spk,
-							options(
-								devices,
-								'audiooutput',
-								read(SPEAKER_KEY),
-								t('settings.vc_dev_default'),
-								t('settings.vc_dev_spk'),
-							),
-						);
-				}
-				if (hint) hint.hidden = !needsPermission(devices);
-			},
-			function () {},
+	const entriesFor = (devices, kind, key, unnamedKey) =>
+		pickerOptions(
+			devices,
+			kind,
+			loadChoice(key),
+			translate('settings.vc_dev_default'),
+			translate(unnamedKey),
 		);
-	}
-	api.refresh = refresh;
 
-	function announce(kind) {
-		try {
-			root.dispatchEvent(new root.CustomEvent(EVENT, { detail: { kind: kind } }));
-		} catch (e) {}
-	}
+	const refreshPickers = () => {
+		const ui = findPickers();
+		if (!ui.mic && !ui.speaker) return Promise.resolve();
+		const mediaDevices = root.navigator && root.navigator.mediaDevices;
+		if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
+			if (ui.mic) ui.mic.hidden = true;
+			if (ui.speaker) ui.speaker.hidden = true;
+			return Promise.resolve();
+		}
+		const render = (devices) => {
+			if (ui.mic)
+				renderPicker(ui.mic, entriesFor(devices, 'audioinput', MIC_KEY, 'settings.vc_dev_mic'));
+			if (ui.speaker) ui.speaker.hidden = !speakerChoiceSupported();
+			if (ui.speaker && !ui.speaker.hidden)
+				renderPicker(
+					ui.speaker,
+					entriesFor(devices, 'audiooutput', SPEAKER_KEY, 'settings.vc_dev_spk'),
+				);
+			if (ui.hint) ui.hint.hidden = !permissionMissing(devices);
+		};
+		return mediaDevices.enumerateDevices().then(render, () => {});
+	};
+	exported.refresh = refreshPickers;
 
-	function wire() {
-		var mic = el('vcMicSel'),
-			spk = el('vcSpkSel');
-		if (mic && !mic._devWired) {
-			mic._devWired = true;
-			mic.addEventListener('change', function () {
-				write(MIC_KEY, mic.value);
-				announce('mic');
-			});
+	const broadcastChange = (kind) =>
+		attempt(() => root.dispatchEvent(new root.CustomEvent(EVENT, { detail: { kind } })));
+
+	// Save the choice and tell listeners whenever `select` changes (wired once per element).
+	const listenTo = (select, key, kind) => {
+		if (!select || select._devWired) return;
+		select._devWired = true;
+		select.addEventListener('change', () => {
+			saveChoice(key, select.value);
+			broadcastChange(kind);
+		});
+	};
+
+	let watching = false;
+	const start = () => {
+		const ui = findPickers();
+		listenTo(ui.mic, MIC_KEY, 'mic');
+		listenTo(ui.speaker, SPEAKER_KEY, 'speaker');
+		if (!watching) {
+			watching = true;
+			const mediaDevices = root.navigator && root.navigator.mediaDevices;
+			if (mediaDevices && typeof mediaDevices.addEventListener === 'function')
+				mediaDevices.addEventListener('devicechange', refreshPickers);
+			// Option labels come from the i18n dictionary, which can load after this script.
+			attempt(() => root.addEventListener('naota:i18n', refreshPickers));
 		}
-		if (spk && !spk._devWired) {
-			spk._devWired = true;
-			spk.addEventListener('change', function () {
-				write(SPEAKER_KEY, spk.value);
-				announce('speaker');
-			});
-		}
-		var md = root.navigator && root.navigator.mediaDevices;
-		if (!api._watching) {
-			api._watching = true;
-			if (md && typeof md.addEventListener === 'function')
-				md.addEventListener('devicechange', refresh);
-			// The option names come from the dictionary, which may arrive after this file ran.
-			try {
-				root.addEventListener('naota:i18n', refresh);
-			} catch (e) {}
-		}
-		refresh();
-	}
-	if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', wire);
-	else wire();
+		refreshPickers();
+	};
+
+	if (page.readyState === 'loading') page.addEventListener('DOMContentLoaded', start);
+	else start();
 })(typeof window !== 'undefined' ? window : globalThis);

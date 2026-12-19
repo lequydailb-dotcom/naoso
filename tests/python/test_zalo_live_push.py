@@ -116,8 +116,9 @@ os.environ.pop('NAOTA_ZALO_PUSH')
 store_source = (ROOT / 'server' / 'mcp_store.py').read_text(encoding='utf-8')
 check(
     'the variables are set where every caller resolves the connection (stdio zalo only)',
-    'c.get("connector_id") == "zalo" and (c.get("transport") or "http") == "stdio"' in store_source
-    and 'zalo_push.env_for(c["id"])' in store_source,
+    "if conn.get('connector_id') == 'zalo' and (conn.get('transport') or 'http') == 'stdio':\n"
+    "        _add_zalo_push_env(env, conn)" in store_source
+    and "zalo_push.env_for(conn['id'])" in store_source,
 )
 
 # ------------------------------------------------------------

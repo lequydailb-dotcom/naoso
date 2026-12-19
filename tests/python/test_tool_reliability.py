@@ -529,7 +529,7 @@ check(
 )
 check(
     'Telegram ChatGPT được gắn MCP hub đúng brain',
-    '_apply_codex_hub(ccli, _brain_root(brain))' in tg_src,
+    'root = turn.root' in tg_src and '_apply_codex_hub(runner, root)' in tg_src,
 )
 check(
     'lệnh /or không còn báo sai là không có MCP',

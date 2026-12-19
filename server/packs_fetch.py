@@ -1,29 +1,30 @@
-"""Tải gói từ mạng: chỉ HTTPS, chỉ zip, và không bao giờ trỏ được vào bên trong nhà.
+"""Downloads a pack from the network: HTTPS only, zip only, and never aimed inside the house.
 
-Vì sao có một file riêng cho việc "tải một tệp"
------------------------------------------------
-Vì đây là chỗ SERVER TỰ ĐI GỌI một địa chỉ, và địa chỉ đó không phải do server nghĩ ra. Đó là
-định nghĩa của SSRF. Naota chạy trên máy của người dùng hoặc trên VPS của họ, tức nó đang đứng
-SẴN BÊN TRONG vành đai mạng: một request đi ra từ đây tới `127.0.0.1` hay `10.0.0.5` chạm được
-những thứ mà người ngoài không chạm tới.
+Why fetching one file gets its own module
+-----------------------------------------
+This is where the SERVER ITSELF calls an address it did not choose, which is exactly what SSRF
+means. Naota runs on the user's machine or their VPS, so it already stands INSIDE the network
+perimeter: a request from here to `127.0.0.1` or `10.0.0.5` reaches things an outsider cannot.
 
-Rất cụ thể với Naota: `mcp_hub` đặt hub ở `http://127.0.0.1:7777/hub/mcp`, và hub cầm toàn bộ
-khoá của người dùng. Trên máy ảo đám mây thì `169.254.169.254` trả về credential của chính máy
-đó. Không rào thì "cài gói từ link" thành một cái loa đọc hộ.
+Concretely: `mcp_hub` serves the hub at `http://127.0.0.1:7777/hub/mcp`, and the hub holds every
+key the user has. On a cloud VM, `169.254.169.254` hands out that VM's own credentials. Without a
+fence, "install a pack from a link" becomes a loudspeaker that reads those out.
 
-Repo đã có một tiền lệ ở `ollama_local.chuan_hoa_endpoint`, nhưng nó chặn theo TÊN MÁY. Chưa
-đủ cho đường này, vì tên máy công khai vẫn phân giải được về địa chỉ nội bộ, và một chuyển
-hướng có thể đưa từ nơi lành sang nơi không lành. Nên ở đây kiểm theo ĐỊA CHỈ ĐÃ PHÂN GIẢI, và
-kiểm lại sau MỖI chặng.
+`ollama_local.chuan_hoa_endpoint` is an earlier guard in the repo, but it judges by HOST NAME.
+That is not enough here: a public name can still resolve to an internal address, and a redirect
+can lead from a harmless place to a harmful one. So this module judges the RESOLVED ADDRESS, and
+judges it again after EVERY hop.
 
-Giới hạn nói thật
------------------
-Vẫn còn một khe hẹp: giữa lúc kiểm địa chỉ và lúc thư viện HTTP tự phân giải lại để kết nối,
-một DNS do kẻ tấn công điều khiển có thể đổi câu trả lời (DNS rebinding). Bịt kín khe đó phải
-tự nối socket tới đúng IP đã kiểm rồi đặt SNI và Host bằng tay, tức viết lại tầng TLS. Không
-làm ở đây, và ghi ra để không ai tưởng chỗ này kín hơn thực tế. Chốt thật cho gói có mã vẫn là
-màn hình xác nhận cộng chữ ký nội dung, chứ không phải bộ tải này.
+The honest limit
+----------------
+One narrow gap remains: between the check and the moment the HTTP library resolves the name again
+to connect, an attacker-run DNS can change its answer (DNS rebinding). Closing it means connecting
+the socket to the checked IP and setting SNI and Host by hand, i.e. rewriting the TLS layer. That
+is not done here, and it is written down so nobody thinks this is tighter than it is. The real
+gate for packs that carry code is the confirmation screen plus the content signature, not this
+downloader.
 """
+
 from __future__ import annotations
 
 import socket
@@ -32,190 +33,249 @@ from urllib.parse import urlparse
 import ip_safety
 import localefmt
 
-MAX_TAI = 25 * 1024 * 1024      # khớp trần của pack_install.MAX_ZIP
-MAX_CHUYEN_HUONG = 3
-TIMEOUT_KET_NOI = 10.0
-TIMEOUT_TONG = 60.0
+MAX_TAI = 25 * 1024 * 1024  # same ceiling as pack_install.MAX_ZIP
+MAX_REDIRECTS = 3
+CONNECT_TIMEOUT_S = 10.0
+TOTAL_TIMEOUT_S = 60.0
 
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_AUTH_HEADERS = ('Authorization', 'PRIVATE-TOKEN')
 
-class LoiTai(ValueError):
-    """Câu chữ đã sẵn sàng hiện thẳng lên giao diện, không cần dịch lại."""
-
-
-def _dia_chi_cam(ip: str) -> bool:
-    """Địa chỉ này có nằm trong nhà không.
-
-    Gộp mọi dải KHÔNG phải Internet công cộng, chứ không liệt kê từng dải: liệt kê tay là kiểu
-    danh sách luôn thiếu một mục. `is_global` của thư viện chuẩn đã biết loopback, riêng tư,
-    link-local (gồm 169.254.169.254 của máy ảo đám mây), multicast và các dải để dành."""
-    # Text that is not an address counts as blocked; ::ffff:127.0.0.1, 64:ff9b::7f00:1 (NAT64) and the other
-    # IPv6 forms that carry an IPv4 are judged by that IPv4.
-    return not ip_safety.is_public_ip(ip)
-
-
-def _with_status(e, status: int, had_token: bool):
-    """Attach the HTTP status and whether a token rode along, so `tai` can decide to ask again without it."""
-    e.status, e.had_token = status, had_token
-    return e
-
-
-def kiem_dia_chi(url: str) -> str:
-    """Kiểm một URL trước khi gọi. Trả về host đã phân giải được, hoặc ném LoiTai.
-
-    Kiểm MỌI địa chỉ mà tên máy phân giải ra, không chỉ cái đầu tiên: một tên có thể trả về
-    nhiều bản ghi, và chỉ cần một cái trỏ vào trong là đủ."""
-    p = urlparse(str(url or "").strip())
-    if p.scheme != "https":
-        raise LoiTai(localefmt.chu("Chỉ tải được qua https://", "Downloads only work over https://"))
-    if not p.hostname:
-        raise LoiTai(localefmt.chu("Địa chỉ thiếu tên máy", "The address is missing a host name"))
-    if p.port not in (None, 443):
-        # Cổng lạ gần như luôn là dịch vụ nội bộ. Chặn thẳng thay vì đoán.
-        raise LoiTai(localefmt.chu("Chỉ tải được từ cổng 443", "Downloads only work from port 443"))
-    try:
-        thong_tin = socket.getaddrinfo(p.hostname, 443, proto=socket.IPPROTO_TCP)
-    except OSError as e:
-        raise LoiTai(localefmt.chu(f"Không phân giải được tên máy: {p.hostname}",
-                                   f"Could not resolve the host name: {p.hostname}")) from e
-    dia_chi = {x[4][0] for x in thong_tin}
-    if not dia_chi:
-        raise LoiTai(localefmt.chu(f"Không phân giải được tên máy: {p.hostname}",
-                                   f"Could not resolve the host name: {p.hostname}"))
-    cam = sorted(a for a in dia_chi if _dia_chi_cam(a))
-    if cam:
-        raise LoiTai(localefmt.chu(f"Địa chỉ này trỏ vào mạng nội bộ ({cam[0]}), không tải được.",
-                                   f"This address points into a private network ({cam[0]}), it cannot be downloaded."))
-    return p.hostname
-
-
-_AUTH_HEADERS = ("Authorization", "PRIVATE-TOKEN")
-
-# The store is public: a 401, 403 or 404 that came back while a saved token rode along is most often the token itself
-# (GitHub answers a stale or revoked token with 404, as if the file did not exist), so the same address is asked once
-# more without it.
+# The store is public, so a 401, 403 or 404 received while a saved token rode along usually means
+# the token is the problem (GitHub answers a stale or revoked token with 404, as if the file were
+# missing). The same address is then asked once more without it.
 _RETRY_WITHOUT_TOKEN = (401, 403, 404)
 
 
-async def tai(url: str, *, header: dict = None, tran: int = MAX_TAI) -> bytes:
-    """Tải nội dung một URL; gặp 401/403/404 khi có gửi kèm token thì hỏi lại một lần không kèm token."""
+class LoiTai(ValueError):
+    """The message is ready to show in the interface as it is, no translation needed."""
+
+
+def _say(vi: str, en: str) -> str:
+    return localefmt.chu(vi, en)
+
+
+def _dia_chi_cam(ip: str) -> bool:
+    """Whether this address is inside the house.
+
+    Every range that is NOT the public Internet counts, rather than a hand-made list of ranges,
+    which always misses one. The standard library's `is_global` already knows loopback, private,
+    link-local (including the cloud VM's 169.254.169.254), multicast and reserved ranges."""
+    # Text that is no address is blocked; ::ffff:127.0.0.1, 64:ff9b::7f00:1 (NAT64) and the other
+    # IPv6 forms that wrap an IPv4 are judged by that IPv4.
+    return not ip_safety.is_public_ip(ip)
+
+
+def _tagged(error: LoiTai, status: int, had_token: bool) -> LoiTai:
+    # Lets `tai` know the HTTP status and whether a token was sent, to decide on a retry.
+    error.status = status
+    error.had_token = had_token
+    return error
+
+
+def _unresolved(host: str) -> LoiTai:
+    return LoiTai(
+        _say(
+            f'Không phân giải được tên máy: {host}',
+            f'Could not resolve the host name: {host}',
+        )
+    )
+
+
+def kiem_dia_chi(url: str) -> str:
+    """Check a URL before calling it. Returns the host once it resolves safely, else raises
+    LoiTai.
+
+    EVERY address the name resolves to is checked, not just the first: a name can return many
+    records, and one pointing inside is enough."""
+    parts = urlparse(str(url or '').strip())
+    if parts.scheme != 'https':
+        raise LoiTai(_say('Chỉ tải được qua https://', 'Downloads only work over https://'))
+    host = parts.hostname
+    if not host:
+        raise LoiTai(_say('Địa chỉ thiếu tên máy', 'The address is missing a host name'))
+    if parts.port not in (None, 443):
+        # An unusual port is almost always an internal service; refuse rather than guess.
+        raise LoiTai(_say('Chỉ tải được từ cổng 443', 'Downloads only work from port 443'))
     try:
-        return await _fetch_once(url, header=header, tran=tran, token=True)
-    except LoiTai as e:
-        if getattr(e, "status", None) in _RETRY_WITHOUT_TOKEN and getattr(e, "had_token", False):
-            return await _fetch_once(url, header=header, tran=tran, token=False)
-        raise
+        answers = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise _unresolved(host) from exc
+    resolved = {answer[4][0] for answer in answers}
+    if not resolved:
+        raise _unresolved(host)
+    inside = sorted(address for address in resolved if _dia_chi_cam(address))
+    if inside:
+        raise LoiTai(
+            _say(
+                f'Địa chỉ này trỏ vào mạng nội bộ ({inside[0]}), không tải được.',
+                f'This address points into a private network ({inside[0]}), it cannot be downloaded.',
+            )
+        )
+    return host
 
 
-async def _fetch_once(url: str, *, header: dict = None, tran: int = MAX_TAI, token: bool = True) -> bytes:
-    """Tải nội dung một URL. Đi từng chặng chuyển hướng một, kiểm lại địa chỉ ở mỗi chặng.
+async def tai(url: str, *, header: dict = None, tran: int = MAX_TAI) -> bytes:
+    """Download a URL; a 401/403/404 received with a token attached is asked once more without
+    the token."""
+    try:
+        return await _download(url, header=header, tran=tran, token=True)
+    except LoiTai as exc:
+        retry = getattr(exc, 'status', None) in _RETRY_WITHOUT_TOKEN
+        if not (retry and getattr(exc, 'had_token', False)):
+            raise
+    return await _download(url, header=header, tran=tran, token=False)
 
-    KHÔNG dùng `follow_redirects` của thư viện: để nó tự đi là mất quyền kiểm tra giữa chừng,
-    mà chuyển hướng chính là đường vòng kinh điển - một tên miền công cộng trả 302 sang
-    `169.254.169.254` thì cái kiểm ở chặng đầu chẳng bảo vệ được gì.
+
+def _without_auth(headers: dict) -> dict:
+    return {name: value for name, value in headers.items() if name not in _AUTH_HEADERS}
+
+
+def _refusal(status: int, had_token: bool) -> LoiTai:
+    if status == 404:
+        message = _say(
+            'Không tìm thấy tệp ở địa chỉ này (404)', 'No file found at this address (404)'
+        )
+        return _tagged(LoiTai(message), 404, had_token)
+    if status in (401, 403):
+        template = _say(
+            'Không có quyền tải tệp này (%d)', 'No permission to download this file (%d)'
+        )
+        return _tagged(LoiTai(template % status), status, had_token)
+    return LoiTai(_say(f'Máy chủ trả lỗi {status}', f'The server returned error {status}'))
+
+
+async def _read_capped(response, limit: int) -> bytes:
+    # The ceiling counts BYTES ACTUALLY RECEIVED and ignores Content-Length: the other side
+    # declares that header, and declaring one size while sending another is common.
+    chunks = []
+    received = 0
+    async for chunk in response.aiter_bytes(1 << 16):
+        received += len(chunk)
+        if received > limit:
+            megabytes = limit // 1024 // 1024
+            raise LoiTai(
+                _say(
+                    f'Tệp quá lớn, trần {megabytes}MB',
+                    f'File too large, limit {megabytes}MB',
+                )
+            )
+        chunks.append(chunk)
+    return b''.join(chunks)
+
+
+async def _download(
+    url: str, *, header: dict = None, tran: int = MAX_TAI, token: bool = True
+) -> bytes:
+    """Fetch one URL, following redirects one hop at a time and checking the address again at
+    every hop.
+
+    The library's `follow_redirects` is NOT used: letting it walk on its own loses the check in
+    between, and a redirect is the classic detour (a public domain answering 302 to
+    `169.254.169.254` makes the first check worthless).
     """
     import httpx
 
-    hien = str(url or "").strip()
-    hd = {"User-Agent": "NAOTA pack fetcher", **(header_xac_thuc(hien) if token else {}), **(header or {})}
+    target = str(url or '').strip()
+    headers = {'User-Agent': 'NAOTA pack fetcher'}
+    if token:
+        headers.update(header_xac_thuc(target))
+    headers.update(header or {})
     if not token:
-        hd = {k: v for k, v in hd.items() if k not in _AUTH_HEADERS}
-    async with httpx.AsyncClient(follow_redirects=False,
-                                 timeout=httpx.Timeout(TIMEOUT_TONG, connect=TIMEOUT_KET_NOI)) as cl:
-        for _ in range(MAX_CHUYEN_HUONG + 1):
-            kiem_dia_chi(hien)
+        headers = _without_auth(headers)
+    limits = httpx.Timeout(TOTAL_TIMEOUT_S, connect=CONNECT_TIMEOUT_S)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=limits) as client:
+        for _ in range(MAX_REDIRECTS + 1):
+            kiem_dia_chi(target)
             try:
-                async with cl.stream("GET", hien, headers=hd) as r:
-                    if r.status_code in (301, 302, 303, 307, 308):
-                        ke = r.headers.get("location")
-                        if not ke:
-                            raise LoiTai(localefmt.chu("Máy chủ chuyển hướng nhưng không nói đi đâu",
-                                                       "The server redirected but did not say where"))
-                        truoc = httpx.URL(hien).host
-                        hien = str(httpx.URL(hien).join(ke))
-                        if httpx.URL(hien).host != truoc:
-                            # Chuyển sang host KHÁC thì bỏ header xác thực. Gửi tiếp token của
-                            # host cũ sang host mới là cách rò token kinh điển: chỉ cần một
-                            # chuyển hướng do bên kia điều khiển là token đi theo.
-                            hd = {k: v for k, v in hd.items()
-                                  if k not in ("Authorization", "PRIVATE-TOKEN")}
+                async with client.stream('GET', target, headers=headers) as response:
+                    status = response.status_code
+                    if status in _REDIRECT_CODES:
+                        location = response.headers.get('location')
+                        if not location:
+                            raise LoiTai(
+                                _say(
+                                    'Máy chủ chuyển hướng nhưng không nói đi đâu',
+                                    'The server redirected but did not say where',
+                                )
+                            )
+                        previous_host = httpx.URL(target).host
+                        target = str(httpx.URL(target).join(location))
+                        if httpx.URL(target).host != previous_host:
+                            # A different host drops the Authorization and PRIVATE-TOKEN headers:
+                            # forwarding the old host's token to a new one is the classic leak,
+                            # since one redirect the other side controls carries it along.
+                            headers = _without_auth(headers)
                             if token:
-                                hd.update(header_xac_thuc(hien))
+                                headers.update(header_xac_thuc(target))
                         continue
-                    had_token = any(k in hd for k in _AUTH_HEADERS)
-                    if r.status_code == 404:
-                        raise _with_status(LoiTai(localefmt.chu("Không tìm thấy tệp ở địa chỉ này (404)",
-                                                           "No file found at this address (404)")), 404, had_token)
-                    if r.status_code in (401, 403):
-                        raise _with_status(LoiTai(localefmt.chu("Không có quyền tải tệp này (%d)",
-                                                           "No permission to download this file (%d)") % r.status_code),
-                                      r.status_code, had_token)
-                    if r.status_code >= 400:
-                        raise LoiTai(localefmt.chu(f"Máy chủ trả lỗi {r.status_code}", f"The server returned error {r.status_code}"))
-                    # Trần áp theo BYTE THẬT NHẬN ĐƯỢC, không tin Content-Length: header đó do
-                    # bên kia khai, và khai một đằng gửi một nẻo là chuyện thường.
-                    khoi, tong = [], 0
-                    async for mieng in r.aiter_bytes(1 << 16):
-                        tong += len(mieng)
-                        if tong > tran:
-                            raise LoiTai(localefmt.chu(f"Tệp quá lớn, trần {tran // 1024 // 1024}MB",
-                                                       f"File too large, limit {tran // 1024 // 1024}MB"))
-                        khoi.append(mieng)
-                    return b"".join(khoi)
-            except httpx.HTTPError as e:
-                raise LoiTai(localefmt.chu(f"Không tải được: {type(e).__name__}",
-                                           f"Download failed: {type(e).__name__}")) from e
-    raise LoiTai(localefmt.chu("Chuyển hướng quá nhiều lần", "Too many redirects"))
+                    if status >= 400:
+                        sent_token = any(name in headers for name in _AUTH_HEADERS)
+                        raise _refusal(status, sent_token)
+                    return await _read_capped(response, tran)
+            except httpx.HTTPError as exc:
+                kind = type(exc).__name__
+                raise LoiTai(_say(f'Không tải được: {kind}', f'Download failed: {kind}')) from exc
+    raise LoiTai(_say('Chuyển hướng quá nhiều lần', 'Too many redirects'))
+
+
+def _host_of(url) -> str:
+    return (urlparse(str(url or '')).hostname or '').lower()
 
 
 def token_cho(url: str) -> str:
-    """Token đã lưu cho host của URL này, hoặc chuỗi rỗng.
+    """The token saved for this URL's host, or an empty string.
 
-    Lưu theo HOST chứ không theo từng URL: một token GitHub dùng được cho mọi repo mà nó có
-    quyền, nên bắt người dùng dán lại cho từng gói là hành hạ vô ích.
+    Saved per HOST, not per URL: one GitHub token works for every repo it can reach, so asking the
+    user to paste it again for each pack would be pointless.
 
-    Token đi bằng HEADER, không bao giờ nhét vào URL. Nhét vào URL thì nó nằm trong argv của
-    tiến trình con, trong log của proxy, và trong `Referer` khi có chuyển hướng - đó chính là
-    lý do `git_brain._redact` phải tồn tại cho đường git."""
+    The token travels in a HEADER and is never put in the URL. In a URL it would end up in a
+    child process's argv, in proxy logs and in `Referer` on a redirect, which is why
+    `git_brain._redact` exists for the git path."""
     try:
         import config as cfgmod
-        from urllib.parse import urlparse
-        host = (urlparse(str(url or "")).hostname or "").lower()
+
+        host = _host_of(url)
         if not host:
-            return ""
-        kho = (cfgmod.read_settings().get("packs") or {}).get("tokens") or {}
-        return str(kho.get(host) or "")
+            return ''
+        saved = (cfgmod.read_settings().get('packs') or {}).get('tokens') or {}
+        return str(saved.get(host) or '')
     except Exception:
-        return ""
+        return ''
 
 
 def header_xac_thuc(url: str) -> dict:
-    """Header xác thực cho host này. Rỗng nếu chưa lưu token nào.
+    """Auth header for this host, empty when no token is saved.
 
-    GitHub và GitLab nhận hai kiểu header khác nhau, nên nhận diện theo host. Host lạ thì dùng
-    `Authorization: Bearer` vì đó là kiểu phổ biến nhất."""
-    tk = token_cho(url)
-    if not tk:
+    GitHub and GitLab expect different headers, so the host decides; an unknown host gets
+    `Authorization: Bearer`, the most common form."""
+    secret = token_cho(url)
+    if not secret:
         return {}
-    from urllib.parse import urlparse
-    host = (urlparse(url).hostname or "").lower()
-    if "gitlab" in host:
-        return {"PRIVATE-TOKEN": tk}
-    return {"Authorization": "Bearer " + tk}
+    if 'gitlab' in _host_of(url):
+        return {'PRIVATE-TOKEN': secret}
+    return {'Authorization': 'Bearer ' + secret}
 
 
 def url_zip_github(raw: str) -> str:
-    """Đổi vài cách viết quen thuộc thành URL tải thẳng. Không đoán bừa, chỉ nhận dạng rõ ràng.
+    """Turn a few familiar spellings into a direct download URL. Only clear shapes are
+    recognised, nothing is guessed.
 
-    Nhận `owner/repo@ref` và link Release của GitHub, vì đó là hai cách người ta hay đưa link
-    nhất. Mọi thứ khác giữ nguyên và để `kiem_dia_chi` phán."""
-    s = str(raw or "").strip()
-    if not s:
-        raise LoiTai(localefmt.chu("Chưa nhập địa chỉ", "No address entered"))
-    if s.startswith("https://"):
-        return s
-    if "/" in s and "://" not in s and " " not in s:
-        kho, _, ref = s.partition("@")
-        if kho.count("/") == 1:
-            return f"https://codeload.github.com/{kho}/zip/refs/heads/{ref or 'main'}"
-    raise LoiTai(localefmt.chu("Địa chỉ phải là https://, hoặc dạng owner/repository@nhánh",
-                               "The address must be https://, or of the form owner/repository@branch"))
+    Accepts `owner/repo@ref` and GitHub Release links, the two forms people paste most;
+    everything else is returned unchanged for `kiem_dia_chi` to judge."""
+    text = str(raw or '').strip()
+    if not text:
+        raise LoiTai(_say('Chưa nhập địa chỉ', 'No address entered'))
+    if text.startswith('https://'):
+        return text
+    plain = '/' in text and '://' not in text and ' ' not in text
+    if plain:
+        repo, _, ref = text.partition('@')
+        if repo.count('/') == 1:
+            return f'https://codeload.github.com/{repo}/zip/refs/heads/{ref or "main"}'
+    raise LoiTai(
+        _say(
+            'Địa chỉ phải là https://, hoặc dạng owner/repository@nhánh',
+            'The address must be https://, or of the form owner/repository@branch',
+        )
+    )

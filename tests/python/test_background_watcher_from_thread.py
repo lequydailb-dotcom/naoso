@@ -51,7 +51,7 @@ def loop_watchers(event_loop):
     return [
         task
         for task in asyncio.all_tasks(event_loop)
-        if getattr(task.get_coro(), '__name__', '') == '_vong_theo_doi' and not task.done()
+        if getattr(task.get_coro(), '__name__', '') == '_watch_loop' and not task.done()
     ]
 
 
@@ -73,7 +73,7 @@ async def main():
 
     bg_mod.dat_khi_xong(on_done)
     bg_mod.khoi_dong()
-    record('startup remembers the server loop', getattr(bg_mod, '_LOOP', None) is event_loop)
+    record('startup remembers the server loop', getattr(bg_mod, '_server_loop', None) is event_loop)
     record('no job yet: no watcher', not loop_watchers(event_loop))
 
     # Case 1, the hub path: chay_nen in a worker thread, exactly like mcp_hub's _terminal.
@@ -159,7 +159,7 @@ event_loop = asyncio.run(main())
 
 record(
     'the remembered loop is closed after the run',
-    getattr(bg_mod, '_LOOP', None) is event_loop and event_loop.is_closed(),
+    getattr(bg_mod, '_server_loop', None) is event_loop and event_loop.is_closed(),
 )
 errs = []
 

@@ -57,7 +57,8 @@ check('the preview shows raw text and can be closed', () => {
   assert.ok(src.includes('preview.value = text') && src.includes('preview.readOnly = true'));
   assert.ok(!/innerHTML/.test(src), 'the pasted text is never read as HTML');
   assert.ok(
-    src.includes('setAttribute("aria-modal", "true")') && src.includes('e.key === "Escape"'),
+    /setAttribute\((["'])aria-modal\1, (["'])true\2\)/.test(src) &&
+      /e\.key === (["'])Escape\1/.test(src),
   );
   for (const k of [
     'paste.title',
@@ -67,7 +68,7 @@ check('the preview shows raw text and can be closed', () => {
     'paste.attach',
     'paste.cancel',
   ]) {
-    assert.ok(src.includes('"' + k + '"'), k);
+    assert.ok(src.includes('"' + k + '"') || src.includes("'" + k + "'"), k);
   }
 });
 if (process.exitCode) process.exit(process.exitCode);

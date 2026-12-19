@@ -22,9 +22,12 @@ function check(name, ok, extra) {
   console.log((ok ? 'ok   ' : 'FAIL ') + name + (!ok && extra ? '  [' + extra + ']' : ''));
   if (!ok) fails++;
 }
+// A function's source, from `head` to the closing brace at the same indent (spaces or a tab).
 const fn = (src, head) => {
   const i = src.indexOf(head);
-  return i < 0 ? '' : src.slice(i, src.indexOf('\n  }\n', i) + 4);
+  if (i < 0) return '';
+  const indent = head.match(/^\s*/)[0];
+  return src.slice(i, src.indexOf('\n' + indent + '}\n', i) + indent.length + 2);
 };
 // conversations.js is indented with tabs: its functions end at "\n\t}\n".
 const fnT = (src, head) => {
@@ -91,20 +94,20 @@ check(
 );
 check(
   'Enter follows the main chat (NaotaActs.enterSends), the mic goes through NaotaDictate',
-  /A\.enterSends\(e, composing\(\)\)/.test(AG) && /window\.NaotaDictate/.test(AG),
+  /acts\.enterSends\(ev, composing\(\)\)/.test(AG) && /window\.NaotaDictate/.test(AG),
 );
 check(
   "no robot icon in the inbox: the agent's own icon or the A.I. sparkles",
-  !/ic\("bot"\)/.test(AG) && /"sparkles"/.test(AG),
+  !/ic\(['"]bot['"]\)/.test(AG) && /'sparkles'/.test(AG),
 );
-const face = fn(AG, '  function agentFace(id, size) {');
+const face = fn(AG, '\tfunction agentFace(id, size) {');
 check(
   "the head and every answer show the agent's own face (NaotaAvatar, its slug and avatar), not the bot's icon first",
-  /A\.html\(\{ slug: a\.slug, avatar: a\.avatar \|\| undefined \}, size, "idle"\)/.test(face) &&
-    face.indexOf('A.html(') < face.indexOf('bot_icon') &&
+  /avatars\.html\(\s*\{ slug: agent\.slug, avatar: agent\.avatar \|\| undefined \},\s*size,\s*'idle',?\s*\)/.test(face) &&
+    face.indexOf('avatars.html(') < face.indexOf('bot_icon') &&
     /agentFace\(c\.id, 38\)/.test(AG) &&
     /agentFace\(c\.id, 24\)/.test(AG) &&
-    /agentFace\(s\.id, 24\)/.test(AG),
+    /agentFace\(discussion\.id, 24\)/.test(AG),
 );
 check(
   'the face fills its box without the tinted tile; small faces stand still',
@@ -114,58 +117,62 @@ check(
 );
 check(
   'every opening of the tab reads the agent again, so a face changed on the Partners page shows without a reload',
-  /if \(!s\.loading\) load\(c\);/.test(fn(AG, '  function mount(box, c, deps) {')) &&
-    !/if \(!s\.loaded && !s\.loading\) load\(c\);/.test(AG),
+  /if \(!discussion\.loading\) load\(c\);/.test(fn(AG, '\tfunction mount(box, c, deps) {')) &&
+    !/if \(!discussion\.loaded && !discussion\.loading\) load\(c\);/.test(AG),
 );
 check(
   "the 5-second redraw keeps an unchanged head, and the running turn's tick only updates its words",
-  /if \(h\._drawn !== html\) \{ h\._drawn = html; h\.innerHTML = html; \}/.test(AG) &&
-    /stage\.textContent = workStage\(s\);/.test(fn(AG, '  function paintWork(id) {')),
+  /if \(head\._drawn !== html\) \{\s*head\._drawn = html;\s*head\.innerHTML = html;\s*\}/.test(AG) &&
+    /stageText\.textContent = workStage\(discussion\);/.test(fn(AG, '\tfunction paintWork(id) {')),
 );
 check(
   'a turn streams its stages, as Naota soạn',
-  /\/agent-chat", \{ method: "POST", body: D\.fd\(\{ text: words, stream: "1",/.test(AG) &&
-    /D\.readStream\(r,/.test(AG),
+  /\/agent-chat', \{\s*method: 'POST',\s*body: ctx\.fd\(\{ text: words, stream: '1',/.test(AG) &&
+    /ctx\.readStream\(res,/.test(AG),
 );
 // ---- + and Stop (third pass) ----
 check(
   "+ and its picker live in the box (iOS keeps a picker that is in the page), with the reply box's chips",
-  AG.includes('class="s-btn-ghost ib-plus ag-plus"') &&
+  /'<button type="button" class="s-btn-ghost ' \+\s*classes/.test(AG) &&
+    AG.includes("ghostIconButton('ib-plus ag-plus', 'ht.file_add', 'plus')") &&
     AG.includes('<input type="file" class="ag-plus-in" hidden multiple>') &&
     AG.includes('class="ib-files ag-files"') &&
-    /addFiles\(c, Array\.prototype\.slice\.call\(plusIn\.files/.test(AG),
+    /addFiles\(c, Array\.prototype\.slice\.call\(picker\.files/.test(AG),
 );
 check(
   'files go to /upload and their staged paths ride with the message',
-  /fetch\("\/upload", \{ method: "POST"/.test(AG) &&
-    /files: atts\.length \? JSON\.stringify\(atts\.map\(function \(a\) \{ return a\.path; \}\)\)/.test(
+  /fetch\('\/upload', \{ method: 'POST'/.test(AG) &&
+    /var paths = atts\.length\s*\? JSON\.stringify\(\s*atts\.map\(function \(att\) \{\s*return att\.path;\s*\}\),?\s*\)/.test(
       AG,
-    ),
+    ) &&
+    /files: paths \}/.test(AG),
 );
 check(
   'a pasted picture joins the files',
-  /ta\.onpaste = function \(e\)/.test(AG) && /addFiles\(c, items\)/.test(AG),
+  /area\.onpaste = function \(ev\)/.test(AG) && /addFiles\(c, pasted\)/.test(AG),
 );
 check(
   'a file still uploading or failed holds the send back, never dropped silently',
-  /\{ D\.toast\(t\("ib\.ag_att_wait"\)\); return; \}/.test(AG) &&
-    /\{ D\.toast\(t\("ib\.ag_att_failed"\)\); return; \}/.test(AG),
+  /ctx\.toast\(tr\('ib\.ag_att_wait'\)\);\s*return false;/.test(AG) &&
+    /ctx\.toast\(tr\('ib\.ag_att_failed'\)\);\s*return false;/.test(AG) &&
+    /if \(!attachmentsReady\(discussion\)\) return;/.test(AG) &&
+    /if \(!spoken && !attachmentsReady\(discussion\)\) return;/.test(AG),
 );
-check("the owner's bubble shows the files it carried", /filesSentHtml\(m\.files\)/.test(AG));
-const ps = fn(AG, '  function paintSend(id) {');
+check("the owner's bubble shows the files it carried", /filesSentHtml\(message\.files\)/.test(AG));
+const ps = fn(AG, '\tfunction paintSend(id) {');
 check(
   'while the agent answers, Send turns into Stop (square, red) and calls the stop route',
-  /D\.ic\("square"\)/.test(ps) &&
-    /classList\.toggle\("is-stop", stop\)/.test(ps) &&
-    /if \(st\(c\.id\)\.busy && !hasDraft\(c\.id\)\) stop\(c\); else send\(c, ta\.value\);/.test(
+  /ctx\.ic\('square'\)/.test(ps) &&
+    /classList\.toggle\('is-stop', stop\)/.test(ps) &&
+    /if \(stateOf\(c\.id\)\.busy && !hasDraft\(c\.id\)\) stop\(c\);\s*else send\(c, area\.value\);/.test(
       AG,
     ) &&
-    /agent-chat\/stop", \{ method: "POST" \}/.test(AG) &&
+    /agent-chat\/stop', \{ method: 'POST' \}/.test(AG) &&
     /\.ib-v5 \.ib-cin \.ag-send\.is-stop \{ background: var\(--red\);/.test(CSS),
 );
 check(
   'a stopped turn says so instead of showing an error',
-  /b\.code === "stopped"/.test(AG) && /"ib\.ag_stopped"/.test(AG),
+  /body\.code === 'stopped'/.test(AG) && /'ib\.ag_stopped'/.test(AG),
 );
 check(
   'the + and Stop labels exist in both languages',
@@ -183,15 +190,16 @@ check(
   /agent-chat\/send/.test(AG) &&
     !/agent-chat\/reply/.test(AG) &&
     /agent-chat\/rule/.test(AG) &&
-    /value="all" checked/.test(AG) &&
-    /value="one"/.test(AG) &&
+    /scopeOption\(groupName, 'all', 'ib\.ag_all', 'ib\.ag_all_d', true\)/.test(AG) &&
+    /scopeOption\(groupName, 'one', 'ib\.ag_one', 'ib\.ag_one_d', false\)/.test(AG) &&
+    /\(checked \? ' checked' : ''\)/.test(AG) &&
     /ag-undo/.test(AG) &&
     /ag-copy/.test(AG),
 );
-check('the long explanation sits behind (i)', /J\.body\(D\.esc\(t\("ib\.ag_info"\)\)\)/.test(AG));
+check('the long explanation sits behind (i)', /info\.body\(ctx\.esc\(tr\('ib\.ag_info'\)\)\)/.test(AG));
 check(
   'the panel says when the chat has no bot or the bot has no agent',
-  /"ib\.ag_no_bot" : "ib\.ag_no_agent"/.test(AG),
+  /'ib\.ag_no_bot' : 'ib\.ag_no_agent'/.test(AG),
 );
 
 check(
@@ -208,46 +216,51 @@ check(
     ),
 );
 // The reply card (second pass): edited in place, sent from the card, then kept faded with a Sent mark.
-const ph = fn(AG, '  function partHtml(part, i, mi, c) {');
-const sc = fn(AG, '  async function sendCard(c, mi, pi, text) {');
+const ph = fn(AG, '\tfunction replyCardHtml(part, partIndex, messageIndex, c) {');
+const sc = fn(AG, '\tasync function sendCard(c, messageIndex, partIndex, text) {');
 check(
   'the reply card is edited in place, what is typed kept per card across redraws',
   /<textarea class="ag-q ag-edit"/.test(ph) &&
-    /s0\.edits\[k\] != null \? s0\.edits\[k\] : part\.text/.test(ph) &&
-    /st\(c\.id\)\.edits\[part\.key\] = ed\.value;/.test(AG),
+    /var hasEdit = key && discussion\.edits && discussion\.edits\[key\] != null;/.test(ph) &&
+    /var wording = hasEdit \? discussion\.edits\[key\] : part\.text;/.test(ph) &&
+    /stateOf\(c\.id\)\.edits\[part\.key\] = editor\.value;/.test(AG),
 );
 check(
   "Send sends the words in the card with the card's key, not the agent's first version",
-  /var words = ed \? ed\.value : part\.text;/.test(AG) &&
-    /if \(b\.classList\.contains\("ag-sendc"\)\) sendCard\(c, mi, pi, words\);/.test(AG) &&
-    /D\.fd\(\{ text: words, key: part\.key \}\)/.test(sc),
+  /var wording = editor \? editor\.value : part\.text;/.test(AG) &&
+    /if \(has\('ag-sendc'\)\) \{\s*sendCard\(c, messageIndex, partIndex, wording\);/.test(AG) &&
+    /ctx\.fd\(\{ text: words, key: part\.key \}\)/.test(sc),
 );
 check(
   'one send at a time; a refusal reloads the discussion',
-  /if \(!part \|\| !part\.key \|\| !words \|\| s\.sending\) return;/.test(sc) &&
+  /if \(!part \|\| !part\.key \|\| !words \|\| discussion\.sending\) return;/.test(sc) &&
     /load\(c\);/.test(sc),
 );
 check(
   'once sent the card stays, faded, with the words that went out and a Sent mark',
-  /'<div class="ag-card ag-reply sent"/.test(ph) &&
+  /cardAttrs\('ag-reply sent', messageIndex, partIndex\)/.test(ph) &&
+    /'<div class="ag-card ' \+\s*kind \+/.test(AG) &&
     /part\.sent_text \|\| part\.text/.test(ph) &&
-    /"ib\.ag_sent"\)\) \+/.test(ph) &&
+    /'ib\.ag_sent'\)\) \+/.test(ph) &&
     /\.ag-reply\.sent \{ opacity: \.62;/.test(CSS) &&
-    /q\.state = "sent"; q\.sent_text = d\.sent_text;/.test(sc),
+    /card\.state = 'sent';\s*card\.sent_text = answer\.sent_text;/.test(sc),
 );
 check(
   'on a comment thread the card says its Send replies publicly under the comment',
   /isPublic: function \(entry\) \{\s*return isComment\(entry\);\s*\}/.test(pa) &&
-    /pub \? "ib\.ag_send_pub" : "ib\.ag_send"/.test(ph) &&
-    /pub \? "ib\.ag_sent_pub" : "ib\.ag_sent"/.test(ph) &&
+    /isPublic \? 'ib\.ag_send_pub' : 'ib\.ag_send'/.test(ph) &&
+    /isPublic \? 'ib\.ag_sent_pub' : 'ib\.ag_sent'/.test(ph) &&
     vi['ib.ag_send_pub'] === 'Trả lời công khai' &&
     !!en['ib.ag_sent_pub'],
 );
 check(
   'a card being edited keeps its caret when the list is drawn again',
-  /back\.focus\(\{ preventScroll: true \}\); back\.setSelectionRange\(edAt\[0\], edAt\[1\]\);/.test(
-    fn(AG, '  function paintMsgs(id) {'),
-  ),
+  /var editing = rememberEditor\(list\);\s*list\.innerHTML = html;[\s\S]*restoreEditor\(list, editing\);/.test(
+    fn(AG, '\tfunction paintMsgs(id) {'),
+  ) &&
+    /editor\.focus\(\{ preventScroll: true \}\);\s*editor\.setSelectionRange\(saved\.range\[0\], saved\.range\[1\]\);/.test(
+      fn(AG, '\tfunction restoreEditor(list, saved) {'),
+    ),
 );
 check(
   'the head counts at most the 30 messages a turn carries',
@@ -393,42 +406,45 @@ check(
 // ---- sending more while the agent answers (the main chat's rule) ----
 check(
   'words or a file in the box turn Stop back into Send while the agent answers; an empty box brings Stop back',
-  /var more = !!s\.busy && !s\.stopping && hasDraft\(id\);/.test(ps) &&
-    /var stop = !!s\.busy && !more/.test(ps) &&
-    /"ib\.ag_steer_send"/.test(ps) &&
-    /if \(s\.busy\) paintSend\(c\.id\);/.test(AG) &&
-    /paintSend\(id\);\n  \}/.test(fn(AG, '  function paintAtts(id) {')),
+  /var addsToTurn = !!discussion\.busy && !discussion\.stopping && hasDraft\(id\);/.test(ps) &&
+    /var stop = !!discussion\.busy && !addsToTurn/.test(ps) &&
+    /'ib\.ag_steer_send'/.test(ps) &&
+    /if \(discussion\.busy\) paintSend\(c\.id\);/.test(AG) &&
+    /paintSend\(id\);\n\t\}/.test(fn(AG, '\tfunction paintAtts(id) {')),
 );
-const sd = fn(AG, '  async function send(c, text, follow, spoken) {');
+const sd = fn(AG, '\tasync function send(c, text, follow, spoken) {');
+const se = fn(AG, '\tfunction onStreamEvent(c, discussion, ev) {');
+const st = fn(AG, '\tfunction settleTurn(c, discussion, result) {');
 check(
   'Send while the agent answers goes to the work in progress, not a second turn',
-  /if \(s\.busy && !follow\) \{ steer\(c, text, spoken\); return; \}/.test(sd) &&
-    /fetch\("\/conversations\/" \+ c\.id \+ "\/agent-chat\/steer"/.test(
-      fn(AG, '  async function steer(c, text, spoken) {'),
+  /if \(discussion\.busy\) \{\s*if \(!follow\) steer\(c, text, spoken\);\s*return;\s*\}/.test(sd) &&
+    /fetch\('\/conversations\/' \+ c\.id \+ '\/agent-chat\/steer'/.test(
+      fn(AG, '\tasync function steer(c, text, spoken) {'),
     ),
 );
 check(
   'its bubble says what became of it: read, run next, being done, or dropped by Stop',
-  /ev\.type === "steer_read" \|\| ev\.type === "steer_turn"/.test(sd) &&
-    /steerState\(s, b\.dropped, "dropped"\);/.test(sd) &&
+  /onStreamEvent\(c, discussion, ev\);/.test(sd) &&
+    /ev\.type === 'steer_read' \|\| ev\.type === 'steer_turn'/.test(se) &&
+    /settleTurn\(c, discussion, result\)/.test(sd) &&
+    /steerState\(discussion, body\.dropped, 'dropped'\);/.test(st) &&
     /'<div class="ag-steer-note">'/.test(AG) &&
     /\.ag-steer-note \{/.test(CSS),
 );
 check(
   'an answer the server gives before running what was sent meanwhile is drawn above those messages',
-  /if \(ev\.type === "answer" && ev\.body && ev\.body\.message\) \{ placeAnswer\(s, ev\.body\.message\);/.test(
-    sd,
+  /if \(ev\.type === 'answer' && ev\.body && ev\.body\.message\) \{\s*placeAnswer\(discussion, ev\.body\.message\);/.test(
+    se,
   ) &&
-    /\["sent", "live", "after"\]\.indexOf\(m\.steer\.state\) < 0/.test(
-      fn(AG, '  function placeAnswer(s, msg) {'),
+    /var UNREAD_STEER = \['sent', 'live', 'after'\];/.test(AG) &&
+    /UNREAD_STEER\.indexOf\(previous\.steer\.state\) < 0/.test(
+      fn(AG, '\tfunction placeAnswer(discussion, answer) {'),
     ),
 );
 check(
   'sent in the moment the answer ended: it goes next as its own message, never lost',
-  /s\.later\.push\(m\);/.test(AG) &&
-    /send\(c, later\.map\(function \(m\) \{ return m\.steer\.body; \}\)\.join\("\\n\\n"\), later\);/.test(
-      sd,
-    ),
+  /discussion\.later\.push\(message\);/.test(AG) &&
+    /return message\.steer\.body;\s*\}\)\s*\.join\('\\n\\n'\);\s*send\(c, joined, leftover\);/.test(sd),
 );
 const sk = [
   'ib.ag_steer_send',
@@ -449,8 +465,8 @@ check(
 // ---- typing (the box lagged) ----
 check(
   'typing measures nothing per key: CSS field-sizing where the browser has it, one read per frame elsewhere',
-  /CSS\.supports\("field-sizing", "content"\)/.test(AG) &&
-    /ta\.oninput = function \(\) \{ s\.typed = ta\.value; growTyping\(ta\);/.test(AG) &&
+  /CSS\.supports\('field-sizing', 'content'\)/.test(AG) &&
+    /area\.oninput = function \(\) \{\s*discussion\.typed = area\.value;\s*growTyping\(area\);/.test(AG) &&
     /@supports \(field-sizing: content\) \{ \.ag-compose \.ib-cin textarea \{ field-sizing: content; \} \}/.test(
       CSS,
     ),
@@ -464,21 +480,24 @@ check(
 check(
   "two chips under the box open the main chat's own model list and effort slider, not a copy of them",
   /'<div class="ag-modes" hidden>'/.test(AG) &&
-    /window\.NaotaModelList\.render\(o\)/.test(fn(AG, '  function openModel(c) {')) &&
-    /E\.mount\(body, \{/.test(fn(AG, '  function openEffort(c) {')) &&
+    /window\.NaotaModelList\.render\(options\)/.test(fn(AG, '\tfunction openModel(c) {')) &&
+    /slider\.mount\(holder, \{/.test(fn(AG, '\tfunction openEffort(c) {')) &&
     /\.ag-modes \{/.test(CSS),
 );
-const sm = fn(AG, '  async function setMode(c, change) {');
+const sm = fn(AG, '\tasync function setMode(c, change) {');
+const mr = fn(AG, '\tfunction modeRequest(change) {');
 check(
   'a pick goes to this discussion only, and an empty pick follows the agent again',
-  /"\/conversations\/" \+ c\.id \+ "\/agent-chat\/mode"/.test(sm) &&
-    /back\.push\("model"\)/.test(sm) &&
-    /back\.push\("effort"\)/.test(sm) &&
-    /body\.follow = back\.join\(","\)/.test(sm),
+  /var chatUrl = '\/conversations\/' \+ c\.id \+ '\/agent-chat';/.test(sm) &&
+    /ctx\.api\(chatUrl \+ '\/mode'/.test(sm) &&
+    /var request = modeRequest\(change\);/.test(sm) &&
+    /follow\.push\('model'\)/.test(mr) &&
+    /follow\.push\('effort'\)/.test(mr) &&
+    /request\.follow = follow\.join\(','\)/.test(mr),
 );
 check(
   'the slider saves the level it rests on, not every stop it passes while dragged',
-  /me\.timer = setTimeout\(me\.flush, 350\);/.test(fn(AG, '  function openEffort(c) {')),
+  /token\.timer = setTimeout\(token\.flush, 350\);/.test(fn(AG, '\tfunction openEffort(c) {')),
 );
 check(
   'the chips read 16px in the panel (the search box too: an iPhone zooms into a smaller one)',
@@ -506,45 +525,47 @@ check(
 
 // ---- a call with the agent ----
 const APP = read('dashboard/app.js');
-const cs = fn(AG, '  function callStart(c) {');
+const cs = fn(AG, '\tfunction callStart(c) {');
 check(
   "Call talks hands-free with the agent: the owner's own voice settings, the main chat's call ended first",
   /'<button type="button" class="ag-mode ag-call"/.test(AG) &&
-    /new Voice\(\{/.test(cs) &&
-    /if \(main\) \{ try \{ main\.click\(\); \}/.test(cs) &&
-    /window\.NaotaVoiceMode\.voice/.test(cs) &&
+    /new VoiceEngine\(\{/.test(cs) &&
+    /if \(mainCall\) \{\s*try \{\s*mainCall\.click\(\);/.test(cs) &&
+    /var settings = callVoiceSettings\(\);/.test(cs) &&
+    /window\.NaotaVoiceMode\.voice/.test(fn(AG, '\tfunction callVoiceSettings() {')) &&
     /window\.NaotaVoiceMode = \{ refresh: loadVoiceSettings, get: \(\) => callMode, voice: voice \};/.test(
       APP,
     ),
 );
 check(
   'the mic opens inside the tap (an iPhone allows it only there), the screen stays awake',
-  /v\.startListening\(false\);/.test(cs) && /NaotaScreenAwake\.hold\(\)/.test(cs),
+  /voice\.startListening\(false\);/.test(cs) && /NaotaScreenAwake\.hold\(\)/.test(cs),
 );
 check(
   "a finished sentence is sent as the owner's message, and while the agent works it reaches the work in progress",
-  /send\(callConv\(me\.id\), words, null, true\);/.test(cs) &&
-    /if \(s\.busy && !follow\) \{ steer\(c, text, spoken\); return; \}/.test(AG),
+  /send\(callConv\(call\.id\), words, null, true\);/.test(cs) &&
+    /if \(discussion\.busy\) \{\s*if \(!follow\) steer\(c, text, spoken\);/.test(AG),
 );
 check(
   'a spoken message leaves what is typed in the box and the waiting files alone',
-  /if \(!follow && !spoken\) \{/.test(fn(AG, '  async function send(c, text, follow, spoken) {')) &&
-    /var atts = spoken \? \[\] :/.test(fn(AG, '  async function steer(c, text, spoken) {')),
+  /if \(!follow && !spoken\) \{/.test(sd) &&
+    /if \(!spoken\) clearComposer\(c, discussion\);/.test(sd) &&
+    /var atts = spoken \? \[\] :/.test(fn(AG, '\tasync function steer(c, text, spoken) {')),
 );
 check(
   'the answer is read aloud (proposed messages and rules said as such), a failure is said too, then it listens again',
-  /callAnswer\(s\.id, msg\);/.test(fn(AG, '  function placeAnswer(s, msg) {')) &&
-    /callAnswer\(c\.id, null, s\.err\);/.test(AG) &&
-    /"ib\.ag_call_reply"/.test(fn(AG, '  function spokenOf(msg) {')) &&
-    /listenSoon\(me, 250\);/.test(cs),
+  /callAnswer\(discussion\.id, answer\);/.test(fn(AG, '\tfunction placeAnswer(discussion, answer) {')) &&
+    /callAnswer\(c\.id, null, discussion\.err\);/.test(AG) &&
+    /'ib\.ag_call_reply'/.test(fn(AG, '\tfunction spokenOf(msg) {')) &&
+    /listenSoon\(call, 250\);/.test(cs),
 );
 check(
   'one mic at a time: a call in the main chat ends this one first (capture phase), leaving the panel hangs up',
-  /document\.addEventListener\("click", function \(e\) \{\s*if \(CALL && [^}]*closest\("#voiceBtn"\)\) callEnd\(\);\s*\}, true\);/.test(
+  /document\.addEventListener\(\s*'click',\s*function \(ev\) \{\s*if \(activeCall && [^}]*closest\('#voiceBtn'\)\) callEnd\(\);\s*\},\s*true,\s*\);/.test(
     AG,
   ) &&
-    /classList\.contains\("in-call"\)/.test(fn(AG, '  function mainCallBtn() {')) &&
-    /if \(me\.gone >= 2\) \{ callEnd\(\); return; \}/.test(cs),
+    /classList\.contains\('in-call'\)/.test(fn(AG, '\tfunction mainCallBtn() {')) &&
+    /if \(call\.gone >= 2\) \{\s*callEnd\(\);\s*return;\s*\}/.test(cs),
 );
 check(
   'app.js, loaded when the app opens, only exposes its voice: no call code there',

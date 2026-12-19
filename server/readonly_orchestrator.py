@@ -1,9 +1,13 @@
-"""Adaptive Runtime Phase 7: multi-round, read-only orchestrator.
+"""Read-only task runner that plans in several rounds (Adaptive Runtime phase 7).
 
-Planner chỉ thấy manifest tóm tắt. Exact JSON Schema chỉ xuất hiện trong argument round của
-từng step. Task State được checkpoint mã hoá, tool read có thể chạy song song theo DAG và
-resume đối chiếu invocation/evidence ledger trước khi quyết định chạy lại.
+How a task flows:
+- the planner model only sees short capability summaries; the full JSON Schema of a tool is
+  shown only when the arguments for that single step are being written;
+- the task state is stored encrypted after every transition, so a crashed task can resume;
+- independent reads run side by side, following the dependency graph the planner returned;
+- on resume, reads that already produced evidence are recognised and not repeated.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -29,67 +33,129 @@ import secrets_store
 from capability_executor import CapabilityExecutor
 
 
-ORCHESTRATOR_POLICY_VERSION = "readonly-orchestrator-v1"
+ORCHESTRATOR_POLICY_VERSION = 'readonly-orchestrator-v1'
 STATE_SCHEMA_VERSION = 1
 Discoverer = Callable[[str, str], Awaitable[tuple[list[dict], dict]]]
 Emitter = Callable[[str, dict], Awaitable[None]]
 FinalGenerator = Callable[[str, str, str, list[dict], str], AsyncIterator[dict]]
 
+_READ_EFFECTS = ('none', 'read')
+_MANIFEST_FIELDS = ('capability_id', 'name', 'summary', 'capability_revision', 'score')
+_STEP_ID_SHAPE = re.compile(r'[a-zA-Z0-9_-]{1,40}')
+_ZERO_DIGEST = '0' * 64
+_NO_EVIDENCE_TEXT = 'Naota chưa thu được evidence read-only hợp lệ để trả lời an toàn.'
+_PLANNER_TOO_BIG = 'Planner capsule vượt budget đã xác minh. Naota chưa gọi model hoặc tool.'
+
 
 def _int(value: Any, default: int) -> int:
     try:
-        return int(value)
+        number = int(value)
     except (TypeError, ValueError, OverflowError):
-        return int(default)
+        number = int(default)
+    return number
 
 
 def _float(value: Any, default: float) -> float:
     try:
-        parsed = float(value)
-        return parsed if math.isfinite(parsed) else float(default)
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
-        return float(default)
+        number = math.nan
+    return number if math.isfinite(number) else float(default)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()
+
+
+def _hash(data: Any) -> str:
+    return _sha256_text(_canonical_json(data))
 
 
 def _rule_hash(rule: dict) -> str:
-    """Băm toàn bộ giá trị của quota rule, không chỉ `id`."""
-    return hashlib.sha256(json.dumps(
-        rule, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
-    ).encode("utf-8", errors="replace")).hexdigest()
+    """Fingerprint of every field of a quota rule (an unchanged `id` proves nothing)."""
+    return _hash(rule)
+
+
+_D_STROKE = str.maketrans({'đ': 'd'})
 
 
 def _norm(value: str) -> str:
-    # "đ" không phân rã qua NFKD - map tay để deny-pattern ASCII khớp tiếng Việt có dấu.
-    raw = str(value or "").replace("đ", "d").replace("Đ", "D")
-    raw = unicodedata.normalize("NFKD", raw.casefold())
-    return " ".join("".join(c for c in raw if not unicodedata.combining(c)).split())
+    # NFKD leaves "đ" whole, so it is mapped by hand; otherwise ASCII deny patterns would
+    # never match Vietnamese text that carries the letter.
+    folded = str(value or '').casefold().translate(_D_STROKE)
+    decomposed = unicodedata.normalize('NFKD', folded)
+    bare = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return ' '.join(bare.split())
 
 
-def _hash(value: Any) -> str:
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
-                     separators=(",", ":"), default=str)
-    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+def _cong_chi_doc(normalized: str, raw: str, lang: str = '') -> str:
+    """Return why the request must take the full path, or "" when it may stay read-only.
 
-
-# _STATE_REF và _WRITE_INTENT đã dời sang server/lexicon/<mã>.py (một bộ mỗi ngôn ngữ).
-def _cong_chi_doc(normalized: str, raw: str, lang: str = "") -> str:
-    """Lý do phải rơi về đường đầy đủ, hoặc "" nếu qua được cả hai cổng.
-
-    Cùng luật suy biến với `fast_path_runtime.FastIntentClassifier`: đây là cổng MỞ RỘNG
-    QUYỀN nên chưa biết chắc ngôn ngữ thì chạy mẫu của MỌI bộ từ vựng đang có (hướng an
-    toàn), và không bao giờ lặng lẽ cho qua vì "không mẫu nào khớp".
+    This gate widens what runs without a human, so it errs the safe way, like
+    `fast_path_runtime.FastIntentClassifier`: when the language is unknown every word list
+    on the shelf is tried, and "nothing matched" is never read as permission by accident.
     """
-    ma = lang_registry.chuan_hoa(lang) or lang_mod.detect(raw)[0]
-    lex = lexicon.get(ma)
-    bo = [lex] if lex is not None else [lexicon.get(m) for m in lexicon.ma_list()]
-    for mod in bo:
-        if mod is None:
+    code = lang_registry.chuan_hoa(lang) or lang_mod.detect(raw)[0]
+    chosen = lexicon.get(code)
+    word_lists = [chosen] if chosen is not None else [lexicon.get(c) for c in lexicon.ma_list()]
+    for words in word_lists:
+        if words is None:
             continue
-        if mod.STATE_REF.search(normalized):
-            return "conversation_state_required"
-        if mod.WRITE_INTENT.search(normalized):
-            return "write_intent"
-    return ""
+        if words.STATE_REF.search(normalized):
+            return 'conversation_state_required'
+        if words.WRITE_INTENT.search(normalized):
+            return 'write_intent'
+    return ''
+
+
+def _bounded_int(source: dict, key: str, default: int, low: int, high: int) -> int:
+    return max(low, min(_int(source.get(key), default), high))
+
+
+def _bounded_float(source: dict, key: str, default: float, low: float, high: float) -> float:
+    return max(low, min(_float(source.get(key), default), high))
+
+
+def _glob_ok(value: Any, pattern: Any) -> bool:
+    return fnmatch.fnmatchcase(str(value or ''), str(pattern or '*'))
+
+
+def _usd_cost(rule: dict, input_tokens: int, output_tokens: int) -> float:
+    spent_in = max(0, int(input_tokens)) * float(rule['input_cost_per_million'])
+    spent_out = max(0, int(output_tokens)) * float(rule['output_cost_per_million'])
+    return (spent_in + spent_out) / 1_000_000.0
+
+
+def _manifest(candidates) -> list[dict]:
+    return [{field: item.get(field) for field in _MANIFEST_FIELDS} for item in candidates]
+
+
+def _estimated_input(compiled) -> int:
+    return int(compiled.trace_report.get('estimated_input_tokens') or 0)
+
+
+def _single_schema_ok(compiled) -> bool:
+    return (
+        compiled.status == 'compiled'
+        and compiled.capsule is not None
+        and compiled.trace_report.get('selected_count') == 1
+    )
+
+
+def _only_capability(capability_id: str) -> dict:
+    return {'selected': [{'capability_id': capability_id}], 'miss_class': ''}
+
+
+def _evidence_refs(state: dict) -> tuple[str, ...]:
+    return tuple(entry['evidence_ref'] for entry in state.get('evidence') or [])
+
+
+def _distinct_evidence(state: dict) -> int:
+    return len({entry['content_hash'] for entry in state['evidence']})
 
 
 @dataclass(frozen=True)
@@ -123,145 +189,136 @@ class OrchestratorPolicy:
     version: str
 
     @classmethod
-    def from_settings(cls, settings: dict) -> "OrchestratorPolicy":
-        runtime = (settings or {}).get("context_runtime") or {}
-        raw = runtime.get("orchestrator_canary")
-        raw = raw if isinstance(raw, dict) else {}
-        quotas = raw.get("quota_profiles") or ((runtime.get("canary") or {}).get(
-            "quota_profiles") or [])
-        profiles = tuple(
-            dict(x) for x in (raw.get("capability_profiles") or [])
-            if isinstance(x, dict) and str(x.get("id") or "").strip()
-        )
+    def from_settings(cls, settings: dict) -> 'OrchestratorPolicy':
+        runtime_cfg = (settings or {}).get('context_runtime') or {}
+        cfg = runtime_cfg.get('orchestrator_canary')
+        if not isinstance(cfg, dict):
+            cfg = {}
+        # Quota profiles fall back to the ones the single-step canary already declared.
+        canary_cfg = runtime_cfg.get('canary') or {}
+        quota_source = cfg.get('quota_profiles') or (canary_cfg.get('quota_profiles') or [])
+        usable_profiles = [
+            dict(entry)
+            for entry in (cfg.get('capability_profiles') or [])
+            if isinstance(entry, dict) and str(entry.get('id') or '').strip()
+        ]
+
+        def n(key, default, low, high):
+            return _bounded_int(cfg, key, default, low, high)
+
+        def f(key, default, low, high):
+            return _bounded_float(cfg, key, default, low, high)
+
         return cls(
-            mode=str(raw.get("mode", runtime.get("mode", "off"))).lower(),
-            allocation_basis_points=max(
-                0, min(_int(raw.get("allocation_basis_points"), 0), 10_000)
-            ),
-            salt=str(raw.get("salt") or ORCHESTRATOR_POLICY_VERSION),
-            channels=tuple(str(x) for x in (raw.get("channels") or ["dashboard"])),
-            provider_kinds=tuple(str(x) for x in (raw.get("provider_kinds") or ["api"])),
-            registry_max_age_seconds=max(
-                1, min(_int(raw.get("registry_max_age_seconds"), 900), 86_400)
-            ),
-            min_resolver_score=max(
-                0.0, min(_float(raw.get("min_resolver_score"), 0.32), 1.0)
-            ),
-            estimator_safety_factor=max(
-                1.0, min(_float(raw.get("estimator_safety_factor"), 1.35), 3.0)
-            ),
-            max_candidate_manifests=max(
-                2, min(_int(raw.get("max_candidate_manifests"), 8), 16)
-            ),
-            max_cycles=max(1, min(_int(raw.get("max_cycles"), 2), 4)),
-            max_total_steps=max(2, min(_int(raw.get("max_total_steps"), 6), 12)),
-            max_parallel=max(1, min(_int(raw.get("max_parallel"), 3), 6)),
-            max_model_rounds=max(4, min(_int(raw.get("max_model_rounds"), 10), 24)),
-            max_evidence=max(2, min(_int(raw.get("max_evidence"), 8), 16)),
-            max_task_input_tokens=max(
-                1000, min(_int(raw.get("max_task_input_tokens"), 20_000), 500_000)
-            ),
-            max_task_output_tokens=max(
-                500, min(_int(raw.get("max_task_output_tokens"), 6_000), 100_000)
-            ),
-            max_cost_usd=max(0.0, min(_float(raw.get("max_cost_usd"), 0.05), 1000.0)),
-            max_deadline_extensions=max(0, min(_int(raw.get("max_deadline_extensions"), 2), 10)),
-            deadline_seconds=max(10, min(_int(raw.get("deadline_seconds"), 90), 900)),
-            planner_output_tokens=max(
-                100, min(_int(raw.get("planner_output_tokens"), 600), 4000)
-            ),
-            argument_output_tokens=max(
-                100, min(_int(raw.get("argument_output_tokens"), 500), 4000)
-            ),
-            min_information_gain=max(
-                0.0, min(_float(raw.get("min_information_gain"), 0.20), 1.0)
-            ),
-            per_evidence_excerpt_chars=max(
-                300, min(_int(raw.get("per_evidence_excerpt_chars"), 2500), 10_000)
-            ),
-            failure_repeat_limit=max(
-                1, min(_int(raw.get("failure_repeat_limit"), 2), 5)
-            ),
-            capability_profiles=profiles,
-            quota_profiles=tuple(dict(x) for x in quotas if isinstance(x, dict)),
-            version=str(raw.get("policy_version") or ORCHESTRATOR_POLICY_VERSION)[:120],
+            mode=str(cfg.get('mode', runtime_cfg.get('mode', 'off'))).lower(),
+            allocation_basis_points=n('allocation_basis_points', 0, 0, 10_000),
+            salt=str(cfg.get('salt') or ORCHESTRATOR_POLICY_VERSION),
+            channels=tuple(str(c) for c in (cfg.get('channels') or ['dashboard'])),
+            provider_kinds=tuple(str(k) for k in (cfg.get('provider_kinds') or ['api'])),
+            registry_max_age_seconds=n('registry_max_age_seconds', 900, 1, 86_400),
+            min_resolver_score=f('min_resolver_score', 0.32, 0.0, 1.0),
+            estimator_safety_factor=f('estimator_safety_factor', 1.35, 1.0, 3.0),
+            max_candidate_manifests=n('max_candidate_manifests', 8, 2, 16),
+            max_cycles=n('max_cycles', 2, 1, 4),
+            max_total_steps=n('max_total_steps', 6, 2, 12),
+            max_parallel=n('max_parallel', 3, 1, 6),
+            max_model_rounds=n('max_model_rounds', 10, 4, 24),
+            max_evidence=n('max_evidence', 8, 2, 16),
+            max_task_input_tokens=n('max_task_input_tokens', 20_000, 1000, 500_000),
+            max_task_output_tokens=n('max_task_output_tokens', 6_000, 500, 100_000),
+            max_cost_usd=f('max_cost_usd', 0.05, 0.0, 1000.0),
+            max_deadline_extensions=n('max_deadline_extensions', 2, 0, 10),
+            deadline_seconds=n('deadline_seconds', 90, 10, 900),
+            planner_output_tokens=n('planner_output_tokens', 600, 100, 4000),
+            argument_output_tokens=n('argument_output_tokens', 500, 100, 4000),
+            min_information_gain=f('min_information_gain', 0.20, 0.0, 1.0),
+            per_evidence_excerpt_chars=n('per_evidence_excerpt_chars', 2500, 300, 10_000),
+            failure_repeat_limit=n('failure_repeat_limit', 2, 1, 5),
+            capability_profiles=tuple(usable_profiles),
+            quota_profiles=tuple(dict(q) for q in quota_source if isinstance(q, dict)),
+            version=str(cfg.get('policy_version') or ORCHESTRATOR_POLICY_VERSION)[:120],
         )
 
     def capability_profile(self, capability: dict) -> Optional[dict]:
-        matches = []
-        for item in self.capability_profiles:
-            if not fnmatch.fnmatchcase(
-                    str(capability.get("source_type") or ""),
-                    str(item.get("source_type") or "*")):
-                continue
-            if not fnmatch.fnmatchcase(
-                    str(capability.get("name") or ""),
-                    str(item.get("name_pattern") or "*")):
-                continue
-            if not fnmatch.fnmatchcase(
-                    str(capability.get("capability_id") or ""),
-                    str(item.get("capability_id_pattern") or "*")):
-                continue
-            matches.append(item)
-        if not matches:
+        """Most specific profile allowing this capability, or None when none covers it."""
+        fitting = [
+            profile
+            for profile in self.capability_profiles
+            if _glob_ok(capability.get('source_type'), profile.get('source_type'))
+            and _glob_ok(capability.get('name'), profile.get('name_pattern'))
+            and _glob_ok(capability.get('capability_id'), profile.get('capability_id_pattern'))
+        ]
+        if not fitting:
             return None
-        matches.sort(key=lambda x: (
-            -_int(x.get("priority"), 0),
-            -len(str(x.get("capability_id_pattern") or "")),
-            -len(str(x.get("name_pattern") or "")), str(x.get("id") or ""),
-        ))
-        return dict(matches[0])
+
+        def specificity(profile: dict):
+            return (
+                -_int(profile.get('priority'), 0),
+                -len(str(profile.get('capability_id_pattern') or '')),
+                -len(str(profile.get('name_pattern') or '')),
+                str(profile.get('id') or ''),
+            )
+
+        return dict(min(fitting, key=specificity))
 
     def quota_rule(self, provider: str, model: str) -> Optional[dict]:
-        matches = []
-        for index, item in enumerate(self.quota_profiles):
-            if str(item.get("provider") or "").lower() != str(provider or "").lower():
+        """Best complete quota rule for this provider/model; incomplete rules are skipped."""
+        wanted_provider = str(provider or '').lower()
+        model_name = str(model or '')
+        usable = []
+        for position, entry in enumerate(self.quota_profiles):
+            if str(entry.get('provider') or '').lower() != wanted_provider:
                 continue
-            pattern = str(item.get("model_pattern") or item.get("model") or "")
-            if not pattern or not fnmatch.fnmatchcase(str(model or ""), pattern):
+            pattern = str(entry.get('model_pattern') or entry.get('model') or '')
+            if not pattern or not fnmatch.fnmatchcase(model_name, pattern):
                 continue
-            reserved = max(1, _int(item.get("reserved_output_tokens"), 0))
-            hard_input = _int(item.get("max_input_tokens"), 0)
-            window = _int(item.get("context_window"), 0)
-            if hard_input <= 0 and window > reserved:
-                hard_input = window - reserved
-            rolling = _int(item.get("rolling_tpm"), 0)
-            input_cost = _float(item.get("input_cost_per_million"), -1)
-            output_cost = _float(item.get("output_cost_per_million"), -1)
-            if (rolling <= 0 or hard_input <= 0 or input_cost < 0 or output_cost < 0):
+            output_reserve = max(1, _int(entry.get('reserved_output_tokens'), 0))
+            input_ceiling = _int(entry.get('max_input_tokens'), 0)
+            context_window = _int(entry.get('context_window'), 0)
+            if input_ceiling <= 0 and context_window > output_reserve:
+                input_ceiling = context_window - output_reserve
+            tpm = _int(entry.get('rolling_tpm'), 0)
+            price_in = _float(entry.get('input_cost_per_million'), -1)
+            price_out = _float(entry.get('output_cost_per_million'), -1)
+            if min(tpm, input_ceiling) <= 0 or min(price_in, price_out) < 0:
                 continue
-            matches.append({
-                **item, "_index": index, "rolling_tpm": rolling,
-                "hard_max_input_tokens": hard_input,
-                "reserved_output_tokens": reserved,
-                "window_seconds": max(1, min(_int(item.get("window_seconds"), 60), 3600)),
-                "input_cost_per_million": input_cost,
-                "output_cost_per_million": output_cost,
-                "id": str(item.get("id") or f"orchestrator-quota-{index + 1}")[:120],
-            })
-        if not matches:
+            rule = dict(entry)
+            rule.update(
+                _index=position,
+                rolling_tpm=tpm,
+                hard_max_input_tokens=input_ceiling,
+                reserved_output_tokens=output_reserve,
+                window_seconds=_bounded_int(entry, 'window_seconds', 60, 1, 3600),
+                input_cost_per_million=price_in,
+                output_cost_per_million=price_out,
+                id=str(entry.get('id') or f'orchestrator-quota-{position + 1}')[:120],
+            )
+            usable.append(rule)
+        if not usable:
             return None
-        matches.sort(key=lambda x: (
-            -_int(x.get("priority"), 0),
-            -len(str(x.get("model_pattern") or x.get("model") or "")),
-            str(x.get("id") or ""),
-        ))
-        return matches[0]
+        return min(
+            usable,
+            key=lambda rule: (
+                -_int(rule.get('priority'), 0),
+                -len(str(rule.get('model_pattern') or rule.get('model') or '')),
+                str(rule.get('id') or ''),
+            ),
+        )
 
 
 @dataclass(frozen=True)
 class OrchestratorAdmission:
     action: str
     reason: str
-    execution_path: str = "unassigned"
+    execution_path: str = 'unassigned'
     bucket: Optional[int] = None
     trace: context_runtime.TurnTrace | None = None
-    objective: str = ""
-    brain: str = ""
-    channel: str = "dashboard"
-    provider: str = ""
-    model: str = ""
-    actor_id: str = ""
+    objective: str = ''
+    brain: str = ''
+    channel: str = 'dashboard'
+    provider: str = ''
+    model: str = ''
+    actor_id: str = ''
     policy: OrchestratorPolicy | None = None
     quota_rule: dict | None = None
     candidates: tuple[dict, ...] = ()
@@ -271,7 +328,7 @@ class OrchestratorAdmission:
     estimated_input_tokens: int = 0
     reserved_output_tokens: int = 0
     estimated_cost_usd: float = 0.0
-    rejection_message: str = ""
+    rejection_message: str = ''
 
 
 @dataclass(frozen=True)
@@ -288,1090 +345,1200 @@ class OrchestratorResult:
     model_rounds: int = 0
 
 
-class ReadonlyOrchestrator:
-    def __init__(self, registry, resolver, compiler, runtime,
-                 executor: CapabilityExecutor, settings_reader: Callable[[], dict],
-                 discoverer: Discoverer, quality_gate=None,
-                 state_encryptor: Callable[[str], str] | None = None,
-                 state_decryptor: Callable[[str], str] | None = None):
-        self.registry = registry
-        self.resolver = resolver
-        self.compiler = compiler
-        self.runtime = runtime
-        self.executor = executor
-        self.settings_reader = settings_reader
-        self.discoverer = discoverer
-        self.quality_gate = quality_gate or context_compiler.get_quality_gate()
-        self.state_encryptor = state_encryptor or secrets_store.encrypt_required
-        self.state_decryptor = state_decryptor or secrets_store.decrypt
+def _decision(action, reason, policy, trace=None, bucket=None, path='unassigned', rejection=''):
+    return OrchestratorAdmission(
+        action=action,
+        reason=reason,
+        execution_path=path,
+        bucket=bucket,
+        trace=trace,
+        policy=policy,
+        rejection_message=rejection,
+    )
 
-    @staticmethod
-    async def _emit(emitter: Emitter | None, event_type: str, payload: dict) -> None:
-        if emitter is not None:
-            await emitter(event_type, payload)
 
-    @staticmethod
-    def _plan(action: str, reason: str, policy: OrchestratorPolicy,
-              trace=None, bucket=None, path="unassigned", rejection=""):
-        return OrchestratorAdmission(
-            action, reason, path, bucket=bucket, trace=trace, policy=policy,
-            rejection_message=rejection,
+@dataclass
+class _Job:
+    """Everything one run of a task carries around, so helpers take a single argument."""
+
+    plan: OrchestratorAdmission
+    state: dict
+    trace: Any
+    api_key: str
+    reasoning: str
+    emitter: Emitter | None
+    final_generator: FinalGenerator | None = None
+
+    @property
+    def budget(self) -> dict:
+        return self.state['budget']
+
+    @property
+    def policy(self) -> OrchestratorPolicy:
+        return self.plan.policy
+
+    def result(self, text: str, status: str, why: str) -> OrchestratorResult:
+        spent = self.budget
+        return OrchestratorResult(
+            text=text,
+            model=self.plan.model,
+            status=status,
+            task_id=self.trace.task_id,
+            stop_reason=why,
+            tokens_in=spent['used_input_tokens'],
+            tokens_out=spent['used_output_tokens'],
+            cost_usd=spent['used_cost_usd'],
+            evidence_refs=_evidence_refs(self.state),
+            model_rounds=self.state['model_rounds'],
         )
 
-    def _legacy(self, trace, policy, bucket, reason):
-        path = self.runtime.pin_execution_path(
-            trace, "legacy", bucket, policy.version, reason
-        ) if trace else "legacy"
-        return self._plan("legacy", reason, policy, trace, bucket, path)
-
-    async def _refresh_full(self, trace, brain: str, reason: str) -> bool:
-        try:
-            tools, routes = await self.discoverer("refresh_full", brain)
-            # refresh_tools giữ registry lock + ghi SQLite: chạy ngoài event loop.
-            refreshed = await asyncio.to_thread(self.registry.refresh_tools, brain, tools, routes)
-            revision = str(refreshed.get("revision") or self.registry.revision(brain))
-            if revision != trace.registry_revision:
-                return self.runtime.rebase_registry_revision(trace, revision, reason)
-            return True
-        except Exception as exc:
-            self.runtime.record_runtime_event(trace, "orchestrator.discovery_failed", {
-                "mode": "full", "error_type": type(exc).__name__,
-            })
-            return False
-
-    def _resolve_candidates(self, trace, objective: str, brain: str, channel: str,
-                            policy: OrchestratorPolicy) -> tuple[list[dict], str]:
-        result = self.resolver.resolve(
-            objective, brain,
-            capability_resolver.ActorPolicy(
-                mode="readonly", channel=channel,
-                allowed_effects=frozenset({"none", "read"}),
-            ),
+    def request_for(self, step_id: str, **extra):
+        """Compile request for one child step, carrying what is left of the task budget."""
+        spent = self.budget
+        return replace(
+            self.plan.compile_request,
+            step_id=step_id,
+            task_tokens_remaining=spent['max_input_tokens'] - spent['used_input_tokens'],
+            monetary_remaining=spent['max_cost_usd'] - spent['used_cost_usd'],
+            **extra,
         )
-        self.runtime.record_runtime_event(trace, "resolver.orchestrator", {
-            "policy_version": result.get("policy_version") or "",
-            "registry_revision": result.get("registry_revision") or "",
-            "candidate_count": result.get("candidate_count", 0),
-            "ranked_count": result.get("ranked_count", 0),
-            "miss_class": result.get("miss_class") or "",
-        })
-        if result.get("miss_class"):
-            return [], "higher_ranked_capability_blocked"
-        ranked = [x for x in (result.get("ranked") or result.get("selected") or [])
-                  if float(x.get("score") or 0) >= policy.min_resolver_score]
-        ids = [str(x.get("capability_id") or "") for x in ranked
-               if x.get("capability_id")][:policy.max_candidate_manifests]
-        score_by_id = {str(x.get("capability_id")): float(x.get("score") or 0)
-                       for x in ranked}
-        records = self.registry.get_capabilities(ids, brain)
-        out = []
-        for item in records:
-            if (item.get("side_effect") not in ("none", "read") or
-                    item.get("required_mode") != "readonly"):
-                continue
-            profile = policy.capability_profile(item)
-            if profile is None:
-                continue
-            out.append({**item, "score": score_by_id.get(item["capability_id"], 0.0),
-                        "_profile": profile})
-        out.sort(key=lambda x: (-float(x.get("score") or 0), x["capability_id"]))
-        if len(out) < 2:
-            return out, "insufficient_multi_read_candidates"
-        return out[:policy.max_candidate_manifests], ""
 
-    async def _live_routes(self, trace, brain: str, candidates: list[dict]) -> tuple[dict, str]:
-        try:
-            tools, routes = await self.discoverer("readonly", brain)
-        except Exception as exc:
-            self.runtime.record_runtime_event(trace, "orchestrator.discovery_failed", {
-                "mode": "readonly", "error_type": type(exc).__name__,
-            })
-            return {}, "readonly_discovery_failed"
-        by_name = {str(x.get("fn") or x.get("name") or ""): x for x in tools}
-        accepted = {}
-        for item in candidates:
-            tool = by_name.get(item["name"])
-            route = routes.get(item["name"])
-            live_hash = self.registry.schema_hash((tool or {}).get("schema") or {})
-            if (not tool or not isinstance(route, dict) or
-                    live_hash != item.get("schema_hash")):
-                return {}, "schema_revision_mismatch"
-            if (str(route.get("effect") or "read") not in ("none", "read") or
-                    str(route.get("required_mode") or "readonly") != "readonly" or
-                    not callable(route.get("call"))):
-                return {}, "readonly_route_invalid"
-            accepted[item["capability_id"]] = route
-        return accepted, ""
+    def stop(self, why: str) -> None:
+        self.state['stop_reason'] = why
 
-    @staticmethod
-    def _cost(rule: dict, input_tokens: int, output_tokens: int) -> float:
+
+def _stopped_early_text(state: dict) -> str:
+    refs = [entry['evidence_ref'] for entry in state.get('evidence') or []]
+    if refs:
         return (
-            max(0, int(input_tokens)) * float(rule["input_cost_per_million"]) +
-            max(0, int(output_tokens)) * float(rule["output_cost_per_million"])
-        ) / 1_000_000.0
+            'Task đã dừng trước vòng tổng hợp vì budget, quota hoặc runtime guard. '
+            'Evidence đã đọc vẫn còn và có thể resume: ' + ', '.join(refs)
+        )
+    return 'Task dừng an toàn trước khi có evidence hợp lệ.'
 
-    def _request(self, trace, objective: str, brain: str, channel: str,
-                 provider: str, model: str, rule: dict,
-                 policy: OrchestratorPolicy) -> context_compiler.CompileRequest:
+
+def _all_succeeded(steps) -> bool:
+    return all(step.get('status') == 'SUCCEEDED' for step in steps)
+
+
+def _mark_failed(step: dict, code: str) -> None:
+    step['status'] = 'FAILED'
+    step['error_code'] = code
+
+
+async def _notify(job: _Job, event_type: str, base: dict | None = None, **fields) -> None:
+    if job.emitter is None:
+        return
+    await job.emitter(event_type, {**(base or {}), **fields})
+
+
+_INHERITED_TRACE_FIELDS = (
+    'task_id',
+    'session_id',
+    'channel',
+    'expected_version',
+    'registry_revision',
+    'model_profile_revision',
+    'canary_bucket',
+    'canary_policy_version',
+)
+
+
+def _rebuild_child_trace(parent: context_runtime.TurnTrace, step_id: str):
+    """Trace handle for a child step known only by id (had_error starts fresh)."""
+    inherited = {name: getattr(parent, name) for name in _INHERITED_TRACE_FIELDS}
+    return context_runtime.TurnTrace(step_id=step_id, execution_path='orchestrator', **inherited)
+
+
+def _fits_budget(job: _Job, estimates: list[tuple[int, int]]) -> bool:
+    budget = job.budget
+    extra_in = sum(max(0, pair[0]) for pair in estimates)
+    extra_out = sum(max(0, pair[1]) for pair in estimates)
+    if job.state['model_rounds'] + len(estimates) > budget['max_model_rounds']:
+        return False
+    if budget['used_input_tokens'] + extra_in > budget['max_input_tokens']:
+        return False
+    if budget['used_output_tokens'] + extra_out > budget['max_output_tokens']:
+        return False
+    cost_after = budget['used_cost_usd'] + _usd_cost(job.plan.quota_rule, extra_in, extra_out)
+    return cost_after <= budget['max_cost_usd'] and time.time() < job.state['deadline_at']
+
+
+def _count_failure(state: dict, signature: str) -> int:
+    tally = state['failure_signatures']
+    tally[signature] = int(tally.get(signature) or 0) + 1
+    return tally[signature]
+
+
+def _parse_planner_steps(arguments, allowed_ids: set[str], max_steps: int):
+    steps = arguments.get('steps') if isinstance(arguments, dict) else None
+    if not isinstance(steps, list) or not 0 < len(steps) <= max_steps:
+        return [], 'planner_step_count'
+    known_steps: set[str] = set()
+    claimed_capabilities: set[str] = set()
+    parsed = []
+    for item in steps:
+        if not isinstance(item, dict):
+            return [], 'planner_step_not_object'
+        step_id = str(item.get('id') or '')
+        capability_id = str(item.get('capability_id') or '')
+        goal = str(item.get('objective') or '').strip()
+        depends_on = item.get('depends_on')
+        contract_ok = (
+            _STEP_ID_SHAPE.fullmatch(step_id) is not None
+            and capability_id in allowed_ids
+            and capability_id not in claimed_capabilities
+            and 0 < len(goal) <= 1200
+            and isinstance(depends_on, list)
+        )
+        if not contract_ok:
+            return [], 'planner_step_contract'
+        parents = [str(dep) for dep in depends_on]
+        # A step may only wait on steps listed before it, which also rules out cycles.
+        if len(set(parents)) != len(parents) or not set(parents) <= known_steps:
+            return [], 'planner_dependency_invalid'
+        known_steps.add(step_id)
+        claimed_capabilities.add(capability_id)
+        node = dict(id=step_id, capability_id=capability_id, objective=goal)
+        node.update(depends_on=parents, status='PENDING', child_step_id='', evidence_ref='')
+        node.update(error_code='', attempt=1)
+        parsed.append(node)
+    return parsed, ''
+
+
+def _evidence_entry(capability: dict, evidence) -> dict:
+    return {
+        'evidence_ref': evidence.ref,
+        'source_type': evidence.source_type,
+        'capability_id': capability['capability_id'],
+        'capability_name': capability['name'],
+        'capability_revision': capability['capability_revision'],
+        'content_hash': evidence.content_hash,
+        'excerpt': evidence.inline_excerpt,
+    }
+
+
+def _objective_with_dependencies(state: dict, step: dict) -> str:
+    parents = set(step.get('depends_on') or [])
+    parent_refs = {s.get('evidence_ref') for s in state['steps'] if s.get('id') in parents}
+    inherited = [
+        {'evidence_ref': e['evidence_ref'], 'excerpt': str(e.get('excerpt') or '')[:1200]}
+        for e in state['evidence']
+        if e.get('evidence_ref') in parent_refs
+    ]
+    if not inherited:
+        return step['objective']
+    compact = json.dumps(inherited, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return f'{step["objective"]}\nDependency evidence:\n{compact}'
+
+
+async def _ask_for_tool_call(job: _Job, compiled):
+    """One model round whose answer must be a single call of the rendered tool."""
+    rendered = compiled.capsule.rendered_request
+    spec = rendered['tools'][0]
+    who = (job.plan.provider, job.api_key, job.plan.model)
+    reply = await engine.single_tool_plan(*who, list(rendered['messages']), job.reasoning, spec)
+    return reply, spec
+
+
+class ReadonlyOrchestrator:
+    def __init__(
+        self,
+        registry,
+        resolver,
+        compiler,
+        runtime,
+        executor: CapabilityExecutor,
+        settings_reader: Callable[[], dict],
+        discoverer: Discoverer,
+        quality_gate=None,
+        state_encryptor: Callable[[str], str] | None = None,
+        state_decryptor: Callable[[str], str] | None = None,
+    ):
+        self.registry, self.resolver, self.compiler = registry, resolver, compiler
+        self.runtime, self.executor = runtime, executor
+        self.quality_gate = quality_gate if quality_gate else context_compiler.get_quality_gate()
+        self._read_settings = settings_reader
+        self._discover = discoverer
+        self._encrypt = state_encryptor or secrets_store.encrypt_required
+        self._decrypt = state_decryptor or secrets_store.decrypt
+
+    # ---- small helpers -------------------------------------------------------------------
+
+    def _log(self, trace, event: str, **fields) -> None:
+        self.runtime.record_runtime_event(trace, event, fields)
+
+    def _close_child(self, child, status: str, code: str = '') -> None:
+        self.runtime.finish_child_step(child, status, code)
+
+    def _fallback(self, trace, policy, bucket, reason):
+        """Hand the turn back to the normal engine loop, pinning that choice on the task."""
+        path = 'legacy'
+        if trace:
+            path = self.runtime.pin_execution_path(trace, 'legacy', bucket, policy.version, reason)
+        return _decision('legacy', reason, policy, trace, bucket, path)
+
+    def _compile_request(self, trace, rule, policy, objective, brain, channel, provider, model):
         return context_compiler.CompileRequest(
-            task_id=trace.task_id, step_id=trace.step_id, objective=objective,
-            brain=brain, channel=channel, provider=provider, model=model,
-            model_kind="api", task_tokens_remaining=policy.max_task_input_tokens,
-            rolling_tpm_remaining=rule["rolling_tpm"],
-            latency_deadline_ms=policy.deadline_seconds * 1000,
+            task_id=trace.task_id,
+            step_id=trace.step_id,
+            objective=objective,
+            brain=brain,
+            channel=channel,
+            provider=provider,
+            model=model,
+            model_kind='api',
+            task_tokens_remaining=policy.max_task_input_tokens,
+            rolling_tpm_remaining=rule['rolling_tpm'],
+            latency_deadline_ms=1000 * policy.deadline_seconds,
             monetary_remaining=policy.max_cost_usd,
-            hard_max_input_tokens=rule["hard_max_input_tokens"],
-            reserved_output_tokens=rule["reserved_output_tokens"],
-            execution_mode="canary",
-            # #1349: rendered by the final round only (the answer); planner and argument rounds leave it out.
+            hard_max_input_tokens=rule['hard_max_input_tokens'],
+            reserved_output_tokens=rule['reserved_output_tokens'],
+            execution_mode='canary',
+            # #1349: only the answer round renders the owner profile; planning and argument
+            # rounds skip it.
             profile=context_compiler.owner_profile(),
         )
 
-    async def prepare(self, trace: context_runtime.TurnTrace | None, objective: str,
-                      brain: str, channel: str, provider: str, model: str,
-                      provider_kind: str, actor_id: str,
-                      has_attachments: bool = False, lang: str = "") -> OrchestratorAdmission:
+    # ---- capability discovery ------------------------------------------------------------
+
+    async def _refresh_registry(self, trace, brain: str, reason: str) -> bool:
         try:
-            policy = OrchestratorPolicy.from_settings(self.settings_reader() or {})
+            tools, routes = await self._discover('refresh_full', brain)
+            # refresh_tools holds the registry lock and writes SQLite, so keep it off the loop.
+            outcome = await asyncio.to_thread(self.registry.refresh_tools, brain, tools, routes)
+            fresh_revision = str(outcome.get('revision') or self.registry.revision(brain))
+            if fresh_revision == trace.registry_revision:
+                return True
+            return self.runtime.rebase_registry_revision(trace, fresh_revision, reason)
+        except Exception as exc:
+            failure = type(exc).__name__
+            self._log(trace, 'orchestrator.discovery_failed', mode='full', error_type=failure)
+            return False
+
+    def _rank_candidates(self, trace, objective, brain, channel, policy):
+        """Read-only capabilities worth offering the planner, best first, plus an error code."""
+        effects = frozenset(_READ_EFFECTS)
+        actor = capability_resolver.ActorPolicy(
+            mode='readonly', channel=channel, allowed_effects=effects
+        )
+        verdict = self.resolver.resolve(objective, brain, actor)
+        missed = verdict.get('miss_class') or ''
+        self._log(
+            trace,
+            'resolver.orchestrator',
+            policy_version=verdict.get('policy_version') or '',
+            registry_revision=verdict.get('registry_revision') or '',
+            candidate_count=verdict.get('candidate_count', 0),
+            ranked_count=verdict.get('ranked_count', 0),
+            miss_class=missed,
+        )
+        if missed:
+            return [], 'higher_ranked_capability_blocked'
+        hits = verdict.get('ranked') or verdict.get('selected') or []
+        floor = policy.min_resolver_score
+        strong = [hit for hit in hits if float(hit.get('score') or 0) >= floor]
+        score_of = {str(hit.get('capability_id')): float(hit.get('score') or 0) for hit in strong}
+        wanted_ids = [str(hit['capability_id']) for hit in strong if hit.get('capability_id')]
+        del wanted_ids[policy.max_candidate_manifests :]
+        offered = []
+        for record in self.registry.get_capabilities(wanted_ids, brain):
+            read_only = record.get('side_effect') in _READ_EFFECTS
+            if not read_only or record.get('required_mode') != 'readonly':
+                continue
+            profile = policy.capability_profile(record)
+            if profile is not None:
+                score = score_of.get(record['capability_id'], 0.0)
+                offered.append({**record, 'score': score, '_profile': profile})
+        offered.sort(key=lambda rec: (-float(rec.get('score') or 0), rec['capability_id']))
+        if len(offered) < 2:
+            return offered, 'insufficient_multi_read_candidates'
+        return offered[: policy.max_candidate_manifests], ''
+
+    async def _match_live_routes(self, trace, brain: str, candidates: list[dict]):
+        """Check that every candidate still exists live with the same schema and is read-only."""
+        try:
+            live_tools, live_routes = await self._discover('readonly', brain)
+        except Exception as exc:
+            failure = type(exc).__name__
+            self._log(trace, 'orchestrator.discovery_failed', mode='readonly', error_type=failure)
+            return {}, 'readonly_discovery_failed'
+        tool_by_name = {str(tool.get('fn') or tool.get('name') or ''): tool for tool in live_tools}
+        matched = {}
+        for capability in candidates:
+            tool = tool_by_name.get(capability['name'])
+            route = live_routes.get(capability['name'])
+            schema_now = self.registry.schema_hash((tool or {}).get('schema') or {})
+            same_schema = schema_now == capability.get('schema_hash')
+            if not (tool and isinstance(route, dict) and same_schema):
+                return {}, 'schema_revision_mismatch'
+            effect_ok = str(route.get('effect') or 'read') in _READ_EFFECTS
+            mode_ok = str(route.get('required_mode') or 'readonly') == 'readonly'
+            if not (effect_ok and mode_ok and callable(route.get('call'))):
+                return {}, 'readonly_route_invalid'
+            matched[capability['capability_id']] = route
+        return matched, ''
+
+    async def _registry_is_current(self, trace, brain: str, policy) -> str:
+        """Make sure the task pin and the registry agree and are fresh; "" when all is well."""
+        listing = self.registry.inventory_status(brain)
+        age = listing.get('age_seconds')
+        pinned = self.runtime.get_task(trace.task_id) or {}
+        live_revision = listing.get('revision')
+        if listing.get('ready') and pinned.get('registry_revision') != live_revision:
+            target = str(live_revision or '')
+            if not self.runtime.rebase_registry_revision(
+                trace, target, 'orchestrator_task_pin_sync'
+            ):
+                return 'registry_pin_sync_failed'
+        fresh = (
+            listing.get('ready')
+            and age is not None
+            and age <= policy.registry_max_age_seconds
+            and live_revision == trace.registry_revision
+        )
+        if fresh:
+            return ''
+        if await self._refresh_registry(trace, brain, 'orchestrator_preflight_refresh'):
+            return ''
+        return 'registry_refresh_failed'
+
+    # ---- admission -----------------------------------------------------------------------
+
+    async def prepare(
+        self,
+        trace: context_runtime.TurnTrace | None,
+        objective: str,
+        brain: str,
+        channel: str,
+        provider: str,
+        model: str,
+        provider_kind: str,
+        actor_id: str,
+        has_attachments: bool = False,
+        lang: str = '',
+    ) -> OrchestratorAdmission:
+        try:
+            policy = OrchestratorPolicy.from_settings(self._read_settings() or {})
         except Exception:
             policy = OrchestratorPolicy.from_settings({})
         if not trace:
-            return self._plan("not_applicable", "trace_unavailable", policy)
+            return _decision('not_applicable', 'trace_unavailable', policy)
+
         bucket = fast_path_runtime.stable_bucket(trace.session_id, policy.salt)
-        if policy.mode not in ("canary", "on"):
-            return self._plan("not_applicable", "mode_not_canary", policy, trace, bucket)
-        if policy.allocation_basis_points <= bucket:
-            return self._plan("not_applicable", "outside_allocation", policy, trace, bucket)
-        if channel not in policy.channels or provider_kind not in policy.provider_kinds:
-            return self._plan("not_applicable", "route_not_allowed", policy, trace, bucket)
+        if policy.mode not in ('canary', 'on'):
+            out_of_scope = 'mode_not_canary'
+        elif bucket >= policy.allocation_basis_points:
+            out_of_scope = 'outside_allocation'
+        elif channel not in policy.channels or provider_kind not in policy.provider_kinds:
+            out_of_scope = 'route_not_allowed'
+        else:
+            out_of_scope = ''
+        if out_of_scope:
+            return _decision('not_applicable', out_of_scope, policy, trace, bucket)
+
+        def give_back(reason: str):
+            return self._fallback(trace, policy, bucket, reason)
+
         if has_attachments:
-            return self._legacy(trace, policy, bucket, "attachment_present")
-        normalized = _norm(objective)
-        _ly_do = _cong_chi_doc(normalized, objective, lang)
-        if _ly_do:
-            return self._legacy(trace, policy, bucket, _ly_do)
+            return give_back('attachment_present')
+        gate_reason = _cong_chi_doc(_norm(objective), objective, lang)
+        if gate_reason:
+            return give_back(gate_reason)
         if not self.executor.evidence_store.ready():
-            return self._legacy(trace, policy, bucket, "evidence_store_unavailable")
+            return give_back('evidence_store_unavailable')
         rule = policy.quota_rule(provider, model)
         if rule is None or policy.max_cost_usd <= 0:
-            return self._legacy(trace, policy, bucket, "task_budget_metadata_unknown")
+            return give_back('task_budget_metadata_unknown')
 
-        inventory = self.registry.inventory_status(brain)
-        age = inventory.get("age_seconds")
-        persisted_task = self.runtime.get_task(trace.task_id) or {}
-        if (inventory.get("ready") and
-                persisted_task.get("registry_revision") != inventory.get("revision")):
-            if not self.runtime.rebase_registry_revision(
-                    trace, str(inventory.get("revision") or ""),
-                    "orchestrator_task_pin_sync"):
-                return self._legacy(trace, policy, bucket, "registry_pin_sync_failed")
-        if (not inventory.get("ready") or age is None or
-                age > policy.registry_max_age_seconds or
-                inventory.get("revision") != trace.registry_revision):
-            if not await self._refresh_full(trace, brain, "orchestrator_preflight_refresh"):
-                return self._legacy(trace, policy, bucket, "registry_refresh_failed")
+        registry_problem = await self._registry_is_current(trace, brain, policy)
+        if registry_problem:
+            return give_back(registry_problem)
 
-        candidates, error = await asyncio.to_thread(
-            self._resolve_candidates, trace, objective, brain, channel, policy
-        )
-        if error == "insufficient_multi_read_candidates":
-            return self._plan("not_applicable", error, policy, trace, bucket)
-        if error:
-            return self._legacy(trace, policy, bucket, error)
-        routes, route_error = await self._live_routes(trace, brain, candidates)
-        if route_error == "schema_revision_mismatch":
-            if not await self._refresh_full(trace, brain, "orchestrator_schema_mismatch"):
-                return self._legacy(trace, policy, bucket, "schema_refresh_failed")
-            candidates, error = await asyncio.to_thread(
-                self._resolve_candidates, trace, objective, brain, channel, policy
-            )
-            if error:
-                return self._legacy(trace, policy, bucket, "schema_reresolve_failed")
-            routes, route_error = await self._live_routes(trace, brain, candidates)
-        if route_error:
-            return self._legacy(trace, policy, bucket, route_error)
+        rank_args = (self._rank_candidates, trace, objective, brain, channel, policy)
+        candidates, problem = await asyncio.to_thread(*rank_args)
+        if problem == 'insufficient_multi_read_candidates':
+            return _decision('not_applicable', problem, policy, trace, bucket)
+        if problem:
+            return give_back(problem)
+        routes, problem = await self._match_live_routes(trace, brain, candidates)
+        if problem == 'schema_revision_mismatch':
+            # One rediscovery is allowed; a second mismatch falls through as an error below.
+            if not await self._refresh_registry(trace, brain, 'orchestrator_schema_mismatch'):
+                return give_back('schema_refresh_failed')
+            candidates, problem = await asyncio.to_thread(*rank_args)
+            if problem:
+                return give_back('schema_reresolve_failed')
+            routes, problem = await self._match_live_routes(trace, brain, candidates)
+        if problem:
+            return give_back(problem)
 
-        request = self._request(
-            trace, objective, brain, channel, provider, model, rule, policy
-        )
-        manifests = [{k: x.get(k) for k in (
-            "capability_id", "name", "summary", "capability_revision", "score"
-        )} for x in candidates]
-        planner = self.compiler.compile_orchestrator_plan(
-            request, manifests, [], policy.max_total_steps
-        )
-        if planner.status != "compiled" or planner.capsule is None:
-            # Budget của compiler = min(hard input, task budget - output reserve,
-            # rolling - reserve). Nếu chính task budget là ràng buộc đang cắt thì
-            # báo đúng mã task_budget để trace và người dùng biết nguyên nhân thật.
-            task_bound = max(1, policy.max_task_input_tokens - int(rule["reserved_output_tokens"]))
-            binding_task_budget = (
-                int(planner.trace_report.get("max_input_tokens") or 0) <= task_bound
-            )
-            return self._plan(
-                "reject",
-                "task_budget_preflight_rejected" if binding_task_budget
-                else "orchestrator_planner_compile_rejected",
-                policy, trace, bucket, "orchestrator",
-                "Planner capsule vượt budget đã xác minh. Naota chưa gọi model hoặc tool.",
-            )
-        exact_estimates = []
-        for item in candidates:
-            one = {"selected": [{"capability_id": item["capability_id"]}], "miss_class": ""}
-            compiled = self.compiler.compile_canary(request, one)
-            if (compiled.status != "compiled" or compiled.capsule is None or
-                    compiled.trace_report.get("selected_count") != 1):
-                continue
-            exact_estimates.append(int(compiled.trace_report.get("estimated_input_tokens") or 0))
-        if len(exact_estimates) < 2:
-            return self._legacy(trace, policy, bucket, "exact_schema_budget_insufficient")
-        placeholder = []
-        for index in range(min(policy.max_evidence, policy.max_total_steps)):
-            placeholder.append({
-                "evidence_ref": f"evidence://task/placeholder/step/{index}/ev_placeholder",
-                "source_type": "capability_read", "capability_id": f"placeholder-{index}",
-                "capability_name": "placeholder", "capability_revision": "0" * 64,
-                "content_hash": "0" * 64,
-                "excerpt": "\\" * policy.per_evidence_excerpt_chars,
-            })
-        final_compile = self.compiler.compile_evidence_bundle_final(request, placeholder)
-        if final_compile.status != "compiled" or final_compile.capsule is None:
-            return self._plan(
-                "reject", "task_budget_preflight_rejected", policy, trace, bucket,
-                "orchestrator",
-                "Evidence bundle dự kiến vượt budget. Naota chưa gọi model hoặc tool.",
-            )
-        worst_input = int(math.ceil((
-            int(planner.trace_report.get("estimated_input_tokens") or 0) +
-            max(exact_estimates) * policy.max_total_steps +
-            int(final_compile.trace_report.get("estimated_input_tokens") or 0)
-        ) * policy.estimator_safety_factor))
-        worst_output = (
-            policy.planner_output_tokens * policy.max_cycles +
-            policy.argument_output_tokens * policy.max_total_steps +
-            int(rule["reserved_output_tokens"])
-        )
-        estimated_cost = self._cost(rule, worst_input, worst_output)
-        if (worst_input > policy.max_task_input_tokens or
-                worst_output > policy.max_task_output_tokens or
-                estimated_cost > policy.max_cost_usd):
-            return self._plan(
-                "reject", "task_budget_preflight_rejected", policy, trace, bucket,
-                "orchestrator",
-                "Task read-only nhiều bước vượt token hoặc monetary budget. "
-                "Naota chưa gọi model hoặc tool.",
-            )
-        path = self.runtime.pin_execution_path(
-            trace, "orchestrator", bucket, policy.version,
-            "multi_read_admission_candidate",
-        )
-        if path != "orchestrator":
-            return self._plan("legacy", "task_already_pinned", policy, trace, bucket, path)
-        return OrchestratorAdmission(
-            "execute", "admitted", path, bucket=bucket, trace=trace,
-            objective=objective, brain=brain, channel=channel, provider=provider,
-            model=model, actor_id=actor_id, policy=policy, quota_rule=rule,
+        admission = OrchestratorAdmission(
+            action='execute',
+            reason='admitted',
+            bucket=bucket,
+            trace=trace,
+            objective=objective,
+            brain=brain,
+            channel=channel,
+            provider=provider,
+            model=model,
+            actor_id=actor_id,
+            policy=policy,
+            quota_rule=rule,
             candidates=tuple(candidates),
-            profiles={x["capability_id"]: x["_profile"] for x in candidates},
-            routes=routes, compile_request=request,
-            estimated_input_tokens=worst_input, reserved_output_tokens=worst_output,
-            estimated_cost_usd=estimated_cost,
+            profiles={c['capability_id']: c['_profile'] for c in candidates},
+            routes=routes,
+            compile_request=self._compile_request(
+                trace, rule, policy, objective, brain, channel, provider, model
+            ),
+        )
+        return self._admit_within_budget(admission)
+
+    def _admit_within_budget(self, draft: OrchestratorAdmission) -> OrchestratorAdmission:
+        """Price the worst case of the whole task before a single model or tool call."""
+        policy, rule, request = draft.policy, draft.quota_rule, draft.compile_request
+        trace, bucket, candidates = draft.trace, draft.bucket, draft.candidates
+
+        def refuse(reason: str, message: str):
+            return _decision('reject', reason, policy, trace, bucket, 'orchestrator', message)
+
+        manifests, step_cap = _manifest(candidates), policy.max_total_steps
+        planner = self.compiler.compile_orchestrator_plan(request, manifests, [], step_cap)
+        if planner.status != 'compiled' or planner.capsule is None:
+            # The compiler budget is the smallest of: hard input cap, task budget minus the
+            # output reserve, rolling TPM minus the reserve. When the task budget is the one
+            # that bites, say so, so the trace and the user see the real cause.
+            task_cap = max(1, policy.max_task_input_tokens - int(rule['reserved_output_tokens']))
+            task_bound_hit = int(planner.trace_report.get('max_input_tokens') or 0) <= task_cap
+            why = 'task_budget_preflight_rejected'
+            if not task_bound_hit:
+                why = 'orchestrator_planner_compile_rejected'
+            return refuse(why, _PLANNER_TOO_BIG)
+
+        per_tool_inputs = []
+        for capability in candidates:
+            only_this = _only_capability(capability['capability_id'])
+            one = self.compiler.compile_canary(request, only_this)
+            if _single_schema_ok(one):
+                per_tool_inputs.append(_estimated_input(one))
+        if len(per_tool_inputs) < 2:
+            return self._fallback(trace, policy, bucket, 'exact_schema_budget_insufficient')
+
+        # Fill the answer round with the largest evidence it could ever receive.
+        filler = '\\' * policy.per_evidence_excerpt_chars
+        dummy_evidence = [
+            {
+                'evidence_ref': f'evidence://task/placeholder/step/{slot}/ev_placeholder',
+                'source_type': 'capability_read',
+                'capability_id': f'placeholder-{slot}',
+                'capability_name': 'placeholder',
+                'capability_revision': _ZERO_DIGEST,
+                'content_hash': _ZERO_DIGEST,
+                'excerpt': filler,
+            }
+            for slot in range(min(policy.max_evidence, policy.max_total_steps))
+        ]
+        answer_round = self.compiler.compile_evidence_bundle_final(request, dummy_evidence)
+        if answer_round.status != 'compiled' or answer_round.capsule is None:
+            message = 'Evidence bundle dự kiến vượt budget. Naota chưa gọi model hoặc tool.'
+            return refuse('task_budget_preflight_rejected', message)
+
+        reads_input = max(per_tool_inputs) * policy.max_total_steps
+        raw_input = _estimated_input(planner) + reads_input + _estimated_input(answer_round)
+        worst_input = int(math.ceil(raw_input * policy.estimator_safety_factor))
+        planning_out = policy.planner_output_tokens * policy.max_cycles
+        arguments_out = policy.argument_output_tokens * policy.max_total_steps
+        worst_output = planning_out + arguments_out + int(rule['reserved_output_tokens'])
+        worst_cost = _usd_cost(rule, worst_input, worst_output)
+        if (
+            worst_input > policy.max_task_input_tokens
+            or worst_output > policy.max_task_output_tokens
+            or worst_cost > policy.max_cost_usd
+        ):
+            message = (
+                'Task read-only nhiều bước vượt token hoặc monetary budget. '
+                'Naota chưa gọi model hoặc tool.'
+            )
+            return refuse('task_budget_preflight_rejected', message)
+
+        why = 'multi_read_admission_candidate'
+        path = self.runtime.pin_execution_path(trace, 'orchestrator', bucket, policy.version, why)
+        if path != 'orchestrator':
+            return _decision('legacy', 'task_already_pinned', policy, trace, bucket, path)
+        return replace(
+            draft,
+            execution_path=path,
+            estimated_input_tokens=worst_input,
+            reserved_output_tokens=worst_output,
+            estimated_cost_usd=worst_cost,
         )
 
-    def _state_text(self, state: dict) -> tuple[str, str]:
-        raw = json.dumps(state, ensure_ascii=False, sort_keys=True,
-                         separators=(",", ":"), default=str)
-        return self.state_encryptor(raw), hashlib.sha256(
-            raw.encode("utf-8", errors="replace")
-        ).hexdigest()
+    # ---- durable state -------------------------------------------------------------------
 
     def _checkpoint(self, trace, state: dict, initialize: bool = False) -> bool:
-        encrypted, digest = self._state_text(state)
-        if initialize:
-            objective_encrypted = self.state_encryptor(state["objective"])
-            return self.runtime.initialize_orchestrator(
-                trace, state["actor_hash"], objective_encrypted, encrypted, digest,
-                state["status"], state["budget"], state["deadline_at"],
-            )
-        return self.runtime.checkpoint_orchestrator(
-            trace, encrypted, digest, state["status"]
-        )
+        plain = _canonical_json(state)
+        sealed = self._encrypt(plain)
+        digest = _sha256_text(plain)
+        status = state['status']
+        if not initialize:
+            return self.runtime.checkpoint_orchestrator(trace, sealed, digest, status)
+        sealed_goal = self._encrypt(state['objective'])
+        first_row = (state['actor_hash'], sealed_goal, sealed, digest, status, state['budget'])
+        return self.runtime.initialize_orchestrator(trace, *first_row, state['deadline_at'])
+
+    def _save(self, job: _Job, status: str | None = None) -> bool:
+        if status is not None:
+            job.state['status'] = status
+        return self._checkpoint(job.trace, job.state)
 
     @staticmethod
     def _initial_state(plan: OrchestratorAdmission) -> dict:
         policy, rule, trace = plan.policy, plan.quota_rule, plan.trace
-        now = time.time()
+        started = time.time()
+        budget = {
+            'max_input_tokens': policy.max_task_input_tokens,
+            'max_output_tokens': policy.max_task_output_tokens,
+            'max_cost_usd': policy.max_cost_usd,
+            'max_model_rounds': policy.max_model_rounds,
+            'used_input_tokens': 0,
+            'used_output_tokens': 0,
+            'used_cost_usd': 0.0,
+            'estimated_worst_input_tokens': plan.estimated_input_tokens,
+            'estimated_worst_output_tokens': plan.reserved_output_tokens,
+        }
         return {
-            "schema_version": STATE_SCHEMA_VERSION,
-            "policy_version": policy.version,
-            "quota_rule_id": rule["id"],
-            # Pin theo NỘI DUNG, không theo nhãn: operator đổi rolling_tpm/giá/cửa sổ
-            # mà giữ nguyên `id` (hoặc sửa policy mà quên bump policy_version) thì task
-            # đang chạy KHÔNG được âm thầm nhận giá trị mới.
-            "quota_rule_hash": _rule_hash(rule),
-            "model_profile_revision": trace.model_profile_revision,
-            "task_id": trace.task_id, "session_id": trace.session_id,
-            "objective": plan.objective, "brain": plan.brain, "channel": plan.channel,
-            "provider": plan.provider, "model": plan.model,
-            "actor_hash": CapabilityExecutor.actor_hash(plan.actor_id),
-            "registry_revision": trace.registry_revision,
-            "status": "CREATED", "cycle": 0, "model_rounds": 0,
-            "candidate_ids": [x["capability_id"] for x in plan.candidates],
-            "used_capability_ids": [], "steps": [], "evidence": [],
-            "failure_signatures": {}, "stop_reason": "", "final_text": "",
-            "created_at": now, "deadline_at": now + policy.deadline_seconds,
-            "deadline_extensions": 0,
-            "budget": {
-                "max_input_tokens": policy.max_task_input_tokens,
-                "max_output_tokens": policy.max_task_output_tokens,
-                "max_cost_usd": policy.max_cost_usd,
-                "used_input_tokens": 0, "used_output_tokens": 0,
-                "used_cost_usd": 0.0, "max_model_rounds": policy.max_model_rounds,
-                "estimated_worst_input_tokens": plan.estimated_input_tokens,
-                "estimated_worst_output_tokens": plan.reserved_output_tokens,
-            },
+            'schema_version': STATE_SCHEMA_VERSION,
+            'policy_version': policy.version,
+            'quota_rule_id': rule['id'],
+            # Pinned by CONTENT: an operator may change the price, TPM or window while keeping
+            # the same `id` (or forget to bump policy_version); a running task must not
+            # silently pick that up.
+            'quota_rule_hash': _rule_hash(rule),
+            'model_profile_revision': trace.model_profile_revision,
+            'registry_revision': trace.registry_revision,
+            'task_id': trace.task_id,
+            'session_id': trace.session_id,
+            'objective': plan.objective,
+            'brain': plan.brain,
+            'channel': plan.channel,
+            'provider': plan.provider,
+            'model': plan.model,
+            'actor_hash': CapabilityExecutor.actor_hash(plan.actor_id),
+            'candidate_ids': [c['capability_id'] for c in plan.candidates],
+            'used_capability_ids': [],
+            'steps': [],
+            'evidence': [],
+            'failure_signatures': {},
+            'status': 'CREATED',
+            'cycle': 0,
+            'model_rounds': 0,
+            'stop_reason': '',
+            'final_text': '',
+            'created_at': started,
+            'deadline_at': started + policy.deadline_seconds,
+            'deadline_extensions': 0,
+            'budget': budget,
         }
 
-    @staticmethod
-    def _child_trace(parent: context_runtime.TurnTrace, step_id: str):
-        return context_runtime.TurnTrace(
-            task_id=parent.task_id, step_id=step_id,
-            session_id=parent.session_id, channel=parent.channel,
-            expected_version=parent.expected_version,
-            registry_revision=parent.registry_revision,
-            model_profile_revision=parent.model_profile_revision,
-            execution_path="orchestrator", canary_bucket=parent.canary_bucket,
-            canary_policy_version=parent.canary_policy_version,
-        )
+    # ---- budget and quota ----------------------------------------------------------------
 
-    def _budget_allows(self, plan, state: dict, estimates: list[tuple[int, int]]) -> bool:
-        budget = state["budget"]
-        add_in = sum(max(0, x[0]) for x in estimates)
-        add_out = sum(max(0, x[1]) for x in estimates)
-        if state["model_rounds"] + len(estimates) > budget["max_model_rounds"]:
-            return False
-        if budget["used_input_tokens"] + add_in > budget["max_input_tokens"]:
-            return False
-        if budget["used_output_tokens"] + add_out > budget["max_output_tokens"]:
-            return False
-        projected = budget["used_cost_usd"] + self._cost(
-            plan.quota_rule, add_in, add_out
-        )
-        return projected <= budget["max_cost_usd"] and time.time() < state["deadline_at"]
-
-    def _admit_batch(self, plan, state: dict,
-                     calls: list[tuple[context_runtime.TurnTrace, int, int]]) -> list[str]:
-        estimates = [(x[1], x[2]) for x in calls]
-        if not self._budget_allows(plan, state, estimates):
+    def _reserve_quota(self, job: _Job, calls) -> list[str]:
+        """Reserve rolling quota for every call of a batch, or for none of them."""
+        if not _fits_budget(job, [(c[1], c[2]) for c in calls]):
             return []
-        reservations = []
-        for trace, input_tokens, output_tokens in calls:
-            admission = self.runtime.admit_quota(
-                trace, plan.provider, plan.model,
-                int(math.ceil(input_tokens * plan.policy.estimator_safety_factor)),
-                output_tokens, plan.quota_rule["rolling_tpm"],
-                plan.quota_rule["window_seconds"],
-            )
-            if not admission.allowed:
-                for old_trace, reservation_id in zip(
-                        [x[0] for x in calls], reservations):
-                    self.runtime.release_quota(old_trace, reservation_id, "batch_admission_failed")
+        plan = job.plan
+        limits = (plan.quota_rule['rolling_tpm'], plan.quota_rule['window_seconds'])
+        held: list[tuple[Any, str]] = []
+        for child, input_tokens, output_tokens in calls:
+            padded = int(math.ceil(input_tokens * plan.policy.estimator_safety_factor))
+            sizes = (padded, output_tokens)
+            ticket = self.runtime.admit_quota(child, plan.provider, plan.model, *sizes, *limits)
+            if not ticket.allowed:
+                for earlier, reservation_id in held:
+                    self.runtime.release_quota(earlier, reservation_id, 'batch_admission_failed')
                 return []
-            reservations.append(admission.reservation_id)
-        return reservations
+            held.append((child, ticket.reservation_id))
+        return [reservation_id for _child, reservation_id in held]
 
-    def _account(self, plan, state: dict, trace, reservation_id: str,
-                 estimated_input: int, reserved_output: int,
-                 actual_input: int, actual_output: int) -> None:
-        accounted_in = max(int(actual_input or 0), int(estimated_input or 0))
-        accounted_out = int(actual_output or 0)
-        if actual_input <= 0 and actual_output <= 0:
-            accounted_out = int(reserved_output or 0)
-        self.runtime.consume_quota(
-            trace, reservation_id, accounted_in, accounted_out
+    def _charge(self, job: _Job, child, ticket: str, estimate: int, reserve: int, usage: dict):
+        """Book a finished model round against quota and the task budget.
+
+        Input is never booked below the estimate; when the provider reported no usage at all
+        the full output reserve is booked, so a silent provider cannot look free.
+        """
+        real_in, real_out = int(usage.get('input') or 0), int(usage.get('output') or 0)
+        booked_in = max(real_in, int(estimate or 0))
+        booked_out = real_out
+        if real_in <= 0 and real_out <= 0:
+            booked_out = int(reserve or 0)
+        self.runtime.consume_quota(child, ticket, booked_in, booked_out)
+        budget = job.budget
+        job.state['model_rounds'] += 1
+        budget['used_input_tokens'] += booked_in
+        budget['used_output_tokens'] += booked_out
+        spent = budget['used_cost_usd'] + _usd_cost(job.plan.quota_rule, booked_in, booked_out)
+        budget['used_cost_usd'] = round(spent, 9)
+
+    # ---- planning ------------------------------------------------------------------------
+
+    async def _planner_round(self, job: _Job):
+        # Imported here on purpose, BEFORE any try block: the validation below catches every
+        # Exception, so a missing jsonschema inside the try would look like "the model broke
+        # the schema" while nothing was checked. Lazy for start-up time, as in
+        # capability_executor.py.
+        from jsonschema import Draft202012Validator
+
+        plan, state = job.plan, job.state
+        taken = set(state['used_capability_ids'])
+        open_candidates = [c for c in plan.candidates if c['capability_id'] not in taken]
+        slots_left = plan.policy.max_total_steps - len(state['steps'])
+        if slots_left <= 0 or not open_candidates:
+            return [], 'no_remaining_candidates'
+        fingerprint = _hash({'cycle': state['cycle'], 'objective': plan.objective})
+        child = self.runtime.create_child_step(job.trace, 'plan', fingerprint)
+        if child is None:
+            return [], 'planner_step_store_failed'
+
+        def give_up(code: str):
+            self._close_child(child, 'FAILED', code)
+            return [], code
+
+        request, manifests = job.request_for(child.step_id), _manifest(open_candidates)
+        compiled = self.compiler.compile_orchestrator_plan(
+            request, manifests, state['evidence'], slots_left
         )
-        state["model_rounds"] += 1
-        state["budget"]["used_input_tokens"] += accounted_in
-        state["budget"]["used_output_tokens"] += accounted_out
-        state["budget"]["used_cost_usd"] = round(
-            state["budget"]["used_cost_usd"] +
-            self._cost(plan.quota_rule, accounted_in, accounted_out), 9
+        if compiled.status != 'compiled' or compiled.capsule is None:
+            return give_up(compiled.status)
+        estimate = _estimated_input(compiled)
+        output_cap = plan.policy.planner_output_tokens
+        tickets = self._reserve_quota(job, [(child, estimate, output_cap)])
+        if not tickets:
+            return give_up('planner_budget_or_quota')
+
+        reply, tool_spec = await _ask_for_tool_call(job, compiled)
+        self._charge(job, child, tickets[0], estimate, output_cap, reply)
+        if reply.get('status') != 'ok':
+            return give_up(str(reply.get('error_code') or 'planner_model_failed'))
+        try:
+            schema = tool_spec['function']['parameters']
+            Draft202012Validator(schema).validate(reply.get('arguments'))
+        except Exception:
+            return give_up('planner_schema_validation')
+        allowed = {c['capability_id'] for c in open_candidates}
+        steps, problem = _parse_planner_steps(reply['arguments'], allowed, slots_left)
+        if problem:
+            return give_up(problem)
+        self._close_child(child, 'COMPLETED')
+        independent = sum(not step['depends_on'] for step in steps)
+        await _notify(
+            job,
+            'plan',
+            cycle=state['cycle'],
+            step_count=len(steps),
+            parallel_candidates=independent,
         )
+        return steps, ''
 
-    @staticmethod
-    def _validate_plan(arguments: dict, allowed_ids: set[str], max_steps: int) -> tuple[list[dict], str]:
-        steps = arguments.get("steps") if isinstance(arguments, dict) else None
-        if not isinstance(steps, list) or not steps or len(steps) > max_steps:
-            return [], "planner_step_count"
-        seen_ids, seen_caps = set(), set()
-        clean = []
-        for raw in steps:
-            if not isinstance(raw, dict):
-                return [], "planner_step_not_object"
-            step_id = str(raw.get("id") or "")
-            cap_id = str(raw.get("capability_id") or "")
-            objective = str(raw.get("objective") or "").strip()
-            deps = raw.get("depends_on")
-            if (not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", step_id) or
-                    cap_id not in allowed_ids or cap_id in seen_caps or
-                    not objective or len(objective) > 1200 or not isinstance(deps, list)):
-                return [], "planner_step_contract"
-            dep_ids = [str(x) for x in deps]
-            if len(dep_ids) != len(set(dep_ids)) or any(x not in seen_ids for x in dep_ids):
-                return [], "planner_dependency_invalid"
-            seen_ids.add(step_id)
-            seen_caps.add(cap_id)
-            clean.append({
-                "id": step_id, "capability_id": cap_id,
-                "objective": objective, "depends_on": dep_ids,
-                "status": "PENDING", "child_step_id": "", "evidence_ref": "",
-                "error_code": "", "attempt": 1,
-            })
-        return clean, ""
+    # ---- executing reads -----------------------------------------------------------------
 
-    def _failure(self, state: dict, signature: str) -> int:
-        signatures = state["failure_signatures"]
-        signatures[signature] = int(signatures.get(signature) or 0) + 1
-        return signatures[signature]
-
-    def _evidence_payload(self, capability: dict, evidence) -> dict:
-        return {
-            "evidence_ref": evidence.ref, "source_type": evidence.source_type,
-            "capability_id": capability["capability_id"],
-            "capability_name": capability["name"],
-            "capability_revision": capability["capability_revision"],
-            "content_hash": evidence.content_hash,
-            "excerpt": evidence.inline_excerpt,
-        }
-
-    def _reconcile_running_steps(self, plan, state: dict, trace) -> int:
-        by_id = {x["capability_id"]: x for x in plan.candidates}
-        recovered = 0
-        for step in state["steps"]:
-            if step.get("status") != "RUNNING" or not step.get("child_step_id"):
+    def _recover_finished_reads(self, job: _Job) -> int:
+        """After a crash, adopt reads whose evidence was stored before the checkpoint caught up."""
+        state, trace = job.state, job.trace
+        capability_by_id = {c['capability_id']: c for c in job.plan.candidates}
+        adopted = 0
+        for step in state['steps']:
+            child_id = step.get('child_step_id')
+            if step.get('status') != 'RUNNING' or not child_id:
                 continue
-            capability = by_id.get(step["capability_id"])
+            capability = capability_by_id.get(step['capability_id'])
             if not capability:
                 continue
-            row = self.runtime.find_step_read_evidence(
-                trace.task_id, step["child_step_id"], capability["capability_id"],
-                capability["capability_revision"],
-            )
-            evidence = self.executor.evidence_store.get_valid(str((row or {}).get("id") or ""))
-            if evidence is None:
+            pin = (capability['capability_id'], capability['capability_revision'])
+            ledger_row = self.runtime.find_step_read_evidence(trace.task_id, child_id, *pin)
+            stored = self.executor.evidence_store.get_valid(str((ledger_row or {}).get('id') or ''))
+            if stored is None:
                 continue
-            payload = self._evidence_payload(capability, evidence)
-            if not any(x.get("evidence_ref") == evidence.ref for x in state["evidence"]):
-                state["evidence"].append(payload)
-            step["status"] = "SUCCEEDED"
-            step["evidence_ref"] = evidence.ref
-            self.runtime.finish_child_step(
-                self._child_trace(trace, step["child_step_id"]), "COMPLETED"
-            )
-            recovered += 1
-        return recovered
+            if all(e.get('evidence_ref') != stored.ref for e in state['evidence']):
+                state['evidence'].append(_evidence_entry(capability, stored))
+            step['status'] = 'SUCCEEDED'
+            step['evidence_ref'] = stored.ref
+            self._close_child(_rebuild_child_trace(trace, child_id), 'COMPLETED')
+            adopted += 1
+        return adopted
 
-    async def _planner_round(self, plan, state: dict, trace, api_key: str,
-                             reasoning: str, emitter: Emitter | None) -> tuple[list[dict], str]:
-        # NGOÀI khối try bên dưới một cách CỐ Ý: chỗ gọi validate bắt `except Exception`, nên
-        # để import trong đó là một bản cài thiếu jsonschema biến thành "planner_schema_
-        # validation" - nhìn như model trả sai schema, trong khi thật ra chưa kiểm gì cả.
-        from jsonschema import Draft202012Validator     # nạp lười, xem capability_executor.py
-        used = set(state["used_capability_ids"])
-        candidates = [x for x in plan.candidates if x["capability_id"] not in used]
-        remaining_slots = plan.policy.max_total_steps - len(state["steps"])
-        if not candidates or remaining_slots <= 0:
-            return [], "no_remaining_candidates"
-        child = self.runtime.create_child_step(
-            trace, "plan", _hash({"cycle": state["cycle"], "objective": plan.objective})
-        )
+    async def _run_read_step(self, job: _Job, step: dict, child, compiled, lease, ticket: str):
+        """Ask the model for one tool's arguments, then perform that read."""
+        plan = job.plan
+        estimate = _estimated_input(compiled)
+        reply, _spec = await _ask_for_tool_call(job, compiled)
+        self._charge(job, child, ticket, estimate, plan.policy.argument_output_tokens, reply)
+        if reply.get('status') != 'ok':
+            code = str(reply.get('error_code') or 'argument_planner_failed')
+            self.runtime.revoke_capability_lease(child, lease.lease_id, code)
+            return {'status': 'FAILED', 'error_code': code}
+        tool_call = plan.routes[step['capability_id']]['call']
+        arguments = reply.get('arguments')
+        outcome = await self.executor.invoke(child, plan.actor_id, lease, arguments, tool_call)
+        if outcome.status != 'SUCCEEDED' or outcome.evidence is None:
+            return {'status': 'FAILED', 'error_code': outcome.error_code or outcome.status}
+        capability = next(c for c in plan.candidates if c['capability_id'] == step['capability_id'])
+        entry = _evidence_entry(capability, outcome.evidence)
+        return {'status': 'SUCCEEDED', 'error_code': '', 'evidence': entry}
+
+    def _stage_step(self, job: _Job, step: dict, capability: dict):
+        """Open a child step, compile its exact schema and lease the tool; None on failure."""
+        plan = job.plan
+        fingerprint, attempt = _hash(step['objective']), step.get('attempt', 1)
+        child = self.runtime.create_child_step(job.trace, 'read', fingerprint, attempt=attempt)
         if child is None:
-            return [], "planner_step_store_failed"
-        request = replace(
-            plan.compile_request, step_id=child.step_id,
-            task_tokens_remaining=(state["budget"]["max_input_tokens"] -
-                                   state["budget"]["used_input_tokens"]),
-            monetary_remaining=(state["budget"]["max_cost_usd"] -
-                                state["budget"]["used_cost_usd"]),
-        )
-        manifests = [{k: x.get(k) for k in (
-            "capability_id", "name", "summary", "capability_revision", "score"
-        )} for x in candidates]
-        compiled = self.compiler.compile_orchestrator_plan(
-            request, manifests, state["evidence"],
-            remaining_slots,
-        )
-        if compiled.status != "compiled" or compiled.capsule is None:
-            self.runtime.finish_child_step(child, "FAILED", compiled.status)
-            return [], compiled.status
-        estimate = int(compiled.trace_report.get("estimated_input_tokens") or 0)
-        reservations = self._admit_batch(
-            plan, state, [(child, estimate, plan.policy.planner_output_tokens)]
-        )
-        if not reservations:
-            self.runtime.finish_child_step(child, "FAILED", "planner_budget_or_quota")
-            return [], "planner_budget_or_quota"
-        spec = compiled.capsule.rendered_request["tools"][0]
-        response = await engine.single_tool_plan(
-            plan.provider, api_key, plan.model,
-            list(compiled.capsule.rendered_request["messages"]), reasoning, spec,
-        )
-        self._account(
-            plan, state, child, reservations[0], estimate,
-            plan.policy.planner_output_tokens,
-            int(response.get("input") or 0), int(response.get("output") or 0),
-        )
-        if response.get("model"):
-            plan = replace(plan, model=response["model"])
-        if response.get("status") != "ok":
-            error = str(response.get("error_code") or "planner_model_failed")
-            self.runtime.finish_child_step(child, "FAILED", error)
-            return [], error
-        try:
-            Draft202012Validator(spec["function"]["parameters"]).validate(
-                response.get("arguments")
-            )
-        except Exception:
-            self.runtime.finish_child_step(child, "FAILED", "planner_schema_validation")
-            return [], "planner_schema_validation"
-        steps, error = self._validate_plan(
-            response["arguments"], {x["capability_id"] for x in candidates},
-            remaining_slots,
-        )
-        self.runtime.finish_child_step(
-            child, "COMPLETED" if not error else "FAILED", error
-        )
-        if not error:
-            await self._emit(emitter, "plan", {
-                "cycle": state["cycle"], "step_count": len(steps),
-                "parallel_candidates": sum(not x["depends_on"] for x in steps),
-            })
-        return steps, error
+            _mark_failed(step, 'child_step_store_failed')
+            return None
+        step['child_step_id'] = child.step_id
+        step['status'] = 'RUNNING'
+        goal = _objective_with_dependencies(job.state, step)
+        request = job.request_for(child.step_id, objective=goal)
+        only_this = _only_capability(capability['capability_id'])
+        compiled = self.compiler.compile_canary(request, only_this)
+        lease = None
+        if not _single_schema_ok(compiled):
+            failure = 'exact_schema_compile_failed'
+        else:
+            profile = plan.profiles[capability['capability_id']]
+            lease = self.executor.issue_lease(child, plan.actor_id, plan.brain, capability, profile)
+            failure = '' if lease is not None else 'lease_issue_failed'
+        if failure:
+            _mark_failed(step, failure)
+            self._close_child(child, 'FAILED', failure)
+            return None
+        return step, child, compiled, lease
 
-    def _step_objective(self, state: dict, step: dict) -> str:
-        dep_refs = {x.get("evidence_ref") for x in state["steps"]
-                    if x.get("id") in set(step.get("depends_on") or [])}
-        evidence = [{
-            "evidence_ref": x["evidence_ref"],
-            "excerpt": str(x.get("excerpt") or "")[:1200],
-        } for x in state["evidence"] if x.get("evidence_ref") in dep_refs]
-        if not evidence:
-            return step["objective"]
-        return step["objective"] + "\nDependency evidence:\n" + json.dumps(
-            evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        )
+    def _abandon_batch(self, staged, code: str, close_children: bool) -> None:
+        for step, child, _compiled, lease in staged:
+            self.runtime.revoke_capability_lease(child, lease.lease_id, code)
+            if close_children:
+                self._close_child(child, 'FAILED', code)
+            _mark_failed(step, code)
 
-    async def _execute_node(self, plan, state: dict, parent_trace, step: dict,
-                            child, compiled, lease, reservation_id: str,
-                            api_key: str, reasoning: str) -> dict:
-        estimate = int(compiled.trace_report.get("estimated_input_tokens") or 0)
-        spec = compiled.capsule.rendered_request["tools"][0]
-        planned = await engine.single_tool_plan(
-            plan.provider, api_key, plan.model,
-            list(compiled.capsule.rendered_request["messages"]), reasoning, spec,
-        )
-        self._account(
-            plan, state, child, reservation_id, estimate,
-            plan.policy.argument_output_tokens,
-            int(planned.get("input") or 0), int(planned.get("output") or 0),
-        )
-        if planned.get("status") != "ok":
-            error = str(planned.get("error_code") or "argument_planner_failed")
-            self.runtime.revoke_capability_lease(child, lease.lease_id, error)
-            return {"status": "FAILED", "error_code": error}
-        invocation = await self.executor.invoke(
-            child, plan.actor_id, lease, planned.get("arguments"),
-            plan.routes[step["capability_id"]]["call"],
-        )
-        if invocation.status != "SUCCEEDED" or invocation.evidence is None:
-            return {"status": "FAILED", "error_code": (
-                invocation.error_code or invocation.status
-            )}
-        capability = next(
-            x for x in plan.candidates if x["capability_id"] == step["capability_id"]
-        )
-        return {
-            "status": "SUCCEEDED", "error_code": "",
-            "evidence": self._evidence_payload(capability, invocation.evidence),
-        }
-
-    async def _execute_dag(self, plan, state: dict, trace, api_key: str,
-                           reasoning: str, emitter: Emitter | None) -> tuple[int, int]:
-        succeeded_before = len({x["content_hash"] for x in state["evidence"]})
-        attempted = 0
-        by_cap = {x["capability_id"]: x for x in plan.candidates}
+    async def _run_ready_steps(self, job: _Job) -> tuple[int, int]:
+        """Run the step graph wave by wave. Returns (new distinct evidence, steps attempted)."""
+        state, plan = job.state, job.plan
+        distinct_before = _distinct_evidence(state)
+        tried = 0
+        capability_by_id = {c['capability_id']: c for c in plan.candidates}
         while True:
-            status_by_id = {x["id"]: x["status"] for x in state["steps"]}
-            pending = [x for x in state["steps"] if x["status"] == "PENDING"]
-            for step in pending:
-                dep_statuses = [status_by_id.get(x) for x in step["depends_on"]]
-                if any(x in ("FAILED", "SKIPPED") for x in dep_statuses):
-                    step["status"] = "SKIPPED"
-                    step["error_code"] = "dependency_failed"
-            ready = [x for x in state["steps"] if x["status"] == "PENDING" and
-                     all(status_by_id.get(dep) == "SUCCEEDED" for dep in x["depends_on"])]
-            if not ready:
+            # Status snapshot taken once per wave; skips decided now take effect next wave.
+            snapshot = {s['id']: s['status'] for s in state['steps']}
+            for step in state['steps']:
+                if step['status'] != 'PENDING':
+                    continue
+                if any(snapshot.get(dep) in ('FAILED', 'SKIPPED') for dep in step['depends_on']):
+                    step['status'] = 'SKIPPED'
+                    step['error_code'] = 'dependency_failed'
+            wave = [
+                s
+                for s in state['steps']
+                if s['status'] == 'PENDING'
+                and all(snapshot.get(dep) == 'SUCCEEDED' for dep in s['depends_on'])
+            ]
+            if not wave:
                 break
-            batch = ready[:plan.policy.max_parallel]
-            prepared = []
-            for step in batch:
-                child = self.runtime.create_child_step(
-                    trace, "read", _hash(step["objective"]), attempt=step.get("attempt", 1)
-                )
-                if child is None:
-                    step["status"] = "FAILED"
-                    step["error_code"] = "child_step_store_failed"
-                    continue
-                step["child_step_id"] = child.step_id
-                step["status"] = "RUNNING"
-                capability = by_cap[step["capability_id"]]
-                request = replace(
-                    plan.compile_request, step_id=child.step_id,
-                    objective=self._step_objective(state, step),
-                    task_tokens_remaining=(state["budget"]["max_input_tokens"] -
-                                           state["budget"]["used_input_tokens"]),
-                    monetary_remaining=(state["budget"]["max_cost_usd"] -
-                                        state["budget"]["used_cost_usd"]),
-                )
-                resolution = {"selected": [{"capability_id": capability["capability_id"]}],
-                              "miss_class": ""}
-                compiled = self.compiler.compile_canary(request, resolution)
-                if (compiled.status != "compiled" or compiled.capsule is None or
-                        compiled.trace_report.get("selected_count") != 1):
-                    step["status"] = "FAILED"
-                    step["error_code"] = "exact_schema_compile_failed"
-                    self.runtime.finish_child_step(child, "FAILED", step["error_code"])
-                    continue
-                lease = self.executor.issue_lease(
-                    child, plan.actor_id, plan.brain, capability,
-                    plan.profiles[capability["capability_id"]],
-                )
-                if lease is None:
-                    step["status"] = "FAILED"
-                    step["error_code"] = "lease_issue_failed"
-                    self.runtime.finish_child_step(child, "FAILED", step["error_code"])
-                    continue
-                prepared.append((step, child, compiled, lease))
+            staged = []
+            for step in wave[: plan.policy.max_parallel]:
+                entry = self._stage_step(job, step, capability_by_id[step['capability_id']])
+                if entry is not None:
+                    staged.append(entry)
 
-            # Mapping child step -> logical node phải bền trước model/tool I/O.
-            state["status"] = "EXECUTING"
-            if not self._checkpoint(trace, state):
-                for step, child, _compiled, lease in prepared:
-                    self.runtime.revoke_capability_lease(child, lease.lease_id,
-                                                         "pre_execute_checkpoint_failed")
-                    step["status"] = "FAILED"
-                    step["error_code"] = "pre_execute_checkpoint_failed"
+            # The child-step to logical-node mapping must be durable before any model/tool I/O.
+            if not self._save(job, 'EXECUTING'):
+                self._abandon_batch(staged, 'pre_execute_checkpoint_failed', close_children=False)
                 break
-            calls = [(child,
-                      int(compiled.trace_report.get("estimated_input_tokens") or 0),
-                      plan.policy.argument_output_tokens)
-                     for _step, child, compiled, _lease in prepared]
-            reservations = self._admit_batch(plan, state, calls) if calls else []
-            if calls and not reservations:
-                for step, child, _compiled, lease in prepared:
-                    self.runtime.revoke_capability_lease(child, lease.lease_id,
-                                                         "batch_budget_or_quota")
-                    self.runtime.finish_child_step(child, "FAILED", "batch_budget_or_quota")
-                    step["status"] = "FAILED"
-                    step["error_code"] = "batch_budget_or_quota"
-                state["stop_reason"] = "budget_or_quota"
-                self._checkpoint(trace, state)
+            arg_cap = plan.policy.argument_output_tokens
+            calls = [
+                (child, _estimated_input(compiled), arg_cap) for _s, child, compiled, _l in staged
+            ]
+            tickets = self._reserve_quota(job, calls) if calls else []
+            if calls and not tickets:
+                self._abandon_batch(staged, 'batch_budget_or_quota', close_children=True)
+                job.stop('budget_or_quota')
+                self._save(job)
                 break
-            for step, _child, _compiled, _lease in prepared:
-                await self._emit(emitter, "tool_call", {
-                    "tool": by_cap[step["capability_id"]]["name"],
-                    "logical_step_id": step["id"],
-                })
-            results = await asyncio.gather(*[
-                self._execute_node(
-                    plan, state, trace, step, child, compiled, lease, reservation,
-                    api_key, reasoning,
-                )
-                for (step, child, compiled, lease), reservation in zip(prepared, reservations)
-            ], return_exceptions=True)
-            attempted += len(results)
-            for (step, child, _compiled, _lease), result in zip(prepared, results):
-                if isinstance(result, Exception):
-                    result = {"status": "FAILED", "error_code": type(result).__name__}
-                step["status"] = result["status"]
-                step["error_code"] = result.get("error_code") or ""
-                if result["status"] == "SUCCEEDED":
-                    payload = result["evidence"]
-                    step["evidence_ref"] = payload["evidence_ref"]
-                    if not any(x["evidence_ref"] == payload["evidence_ref"]
-                               for x in state["evidence"]):
-                        state["evidence"].append(payload)
-                    self.runtime.finish_child_step(child, "COMPLETED")
-                    await self._emit(emitter, "tool_result", {
-                        "tool": by_cap[step["capability_id"]]["name"],
-                        "evidence_ref": payload["evidence_ref"],
-                    })
-                else:
-                    self.runtime.finish_child_step(child, "FAILED", step["error_code"])
-                    self._failure(state, step["error_code"] or "read_failed")
-            if len(state["evidence"]) > plan.policy.max_evidence:
-                state["evidence"] = state["evidence"][:plan.policy.max_evidence]
-            state["status"] = "EVALUATING"
-            if not self._checkpoint(trace, state):
-                state["stop_reason"] = "checkpoint_failed"
-                break
-        succeeded_after = len({x["content_hash"] for x in state["evidence"]})
-        return max(0, succeeded_after - succeeded_before), attempted
 
-    async def _finalize(self, plan, state: dict, trace, api_key: str, reasoning: str,
-                        emitter: Emitter | None, final_generator: FinalGenerator):
-        if not state["evidence"]:
-            return "Naota chưa thu được evidence read-only hợp lệ để trả lời an toàn.", "no_evidence"
-        child = self.runtime.create_child_step(
-            trace, "final", _hash({"evidence": [x["content_hash"] for x in state["evidence"]]})
-        )
+            for step, _child, _compiled, _lease in staged:
+                tool_name = capability_by_id[step['capability_id']]['name']
+                await _notify(job, 'tool_call', tool=tool_name, logical_step_id=step['id'])
+            jobs = [
+                self._run_read_step(job, *prepared, ticket)
+                for prepared, ticket in zip(staged, tickets)
+            ]
+            outcomes = await asyncio.gather(*jobs, return_exceptions=True)
+            tried += len(outcomes)
+            for (step, child, _compiled, _lease), outcome in zip(staged, outcomes):
+                if isinstance(outcome, Exception):
+                    outcome = {'status': 'FAILED', 'error_code': type(outcome).__name__}
+                step['status'] = outcome['status']
+                step['error_code'] = outcome.get('error_code') or ''
+                if outcome['status'] != 'SUCCEEDED':
+                    self._close_child(child, 'FAILED', step['error_code'])
+                    _count_failure(state, step['error_code'] or 'read_failed')
+                    continue
+                ref = outcome['evidence']['evidence_ref']
+                step['evidence_ref'] = ref
+                if all(e['evidence_ref'] != ref for e in state['evidence']):
+                    state['evidence'].append(outcome['evidence'])
+                self._close_child(child, 'COMPLETED')
+                tool_name = capability_by_id[step['capability_id']]['name']
+                await _notify(job, 'tool_result', tool=tool_name, evidence_ref=ref)
+            del state['evidence'][plan.policy.max_evidence :]
+            if not self._save(job, 'EVALUATING'):
+                job.stop('checkpoint_failed')
+                break
+        return max(0, _distinct_evidence(state) - distinct_before), tried
+
+    # ---- answer --------------------------------------------------------------------------
+
+    async def _compose_answer(self, job: _Job) -> tuple[str, str]:
+        plan, state = job.plan, job.state
+        if not state['evidence']:
+            return _NO_EVIDENCE_TEXT, 'no_evidence'
+        fingerprint = _hash({'evidence': [e['content_hash'] for e in state['evidence']]})
+        child = self.runtime.create_child_step(job.trace, 'final', fingerprint)
         if child is None:
-            return self._evidence_only_message(state), "final_step_store_failed"
-        request = replace(
-            plan.compile_request, step_id=child.step_id,
-            task_tokens_remaining=(state["budget"]["max_input_tokens"] -
-                                   state["budget"]["used_input_tokens"]),
-            monetary_remaining=(state["budget"]["max_cost_usd"] -
-                                state["budget"]["used_cost_usd"]),
-        )
-        compiled = self.compiler.compile_evidence_bundle_final(request, state["evidence"])
-        if compiled.status != "compiled" or compiled.capsule is None:
-            self.runtime.finish_child_step(child, "FAILED", compiled.status)
-            return self._evidence_only_message(state), compiled.status
-        estimate = int(compiled.trace_report.get("estimated_input_tokens") or 0)
-        output_reserve = int(plan.quota_rule["reserved_output_tokens"])
-        reservations = self._admit_batch(plan, state, [(child, estimate, output_reserve)])
-        if not reservations:
-            self.runtime.finish_child_step(child, "FAILED", "final_budget_or_quota")
-            return self._evidence_only_message(state), "final_budget_or_quota"
-        final_text, actual_model = "", plan.model
-        actual_in = actual_out = 0
-        engine_failed = False
-        async for event in final_generator(
-                plan.provider, api_key, plan.model,
-                list(compiled.capsule.rendered_request.get("messages") or []), reasoning):
-            kind = event.get("type")
-            if kind == "meta":
-                actual_model = event.get("model") or actual_model
-            elif kind == "usage":
-                actual_in += int(event.get("input") or 0)
-                actual_out += int(event.get("output") or 0)
-            elif kind == "text":
-                final_text += str(event.get("content") or "")
-            elif kind == "error":
-                engine_failed = True
-        self._account(
-            plan, state, child, reservations[0], estimate, output_reserve,
-            actual_in, actual_out,
-        )
-        refs = tuple(x["evidence_ref"] for x in state["evidence"])
-        if not final_text:
-            final_text = self._evidence_only_message(state)
-        # Gate chấm text THÔ của model; footer "Nguồn:" nối SAU để check citation còn sống.
-        decision = self.quality_gate.evaluate(
-            plan.objective, final_text, plan.channel, had_error=engine_failed,
-            compiler_report=compiled.trace_report, read_only=True,
+            return _stopped_early_text(state), 'final_step_store_failed'
+        request = job.request_for(child.step_id)
+        compiled = self.compiler.compile_evidence_bundle_final(request, state['evidence'])
+        if compiled.status != 'compiled' or compiled.capsule is None:
+            self._close_child(child, 'FAILED', compiled.status)
+            return _stopped_early_text(state), compiled.status
+        estimate = _estimated_input(compiled)
+        output_reserve = int(plan.quota_rule['reserved_output_tokens'])
+        tickets = self._reserve_quota(job, [(child, estimate, output_reserve)])
+        if not tickets:
+            self._close_child(child, 'FAILED', 'final_budget_or_quota')
+            return _stopped_early_text(state), 'final_budget_or_quota'
+
+        pieces: list[str] = []
+        usage = {'input': 0, 'output': 0}
+        broke = False
+        messages = list(compiled.capsule.rendered_request.get('messages') or [])
+        who = (plan.provider, job.api_key, plan.model)
+        stream = job.final_generator(*who, messages, job.reasoning)
+        async for event in stream:
+            kind = event.get('type')
+            if kind == 'text':
+                pieces.append(str(event.get('content') or ''))
+            elif kind == 'usage':
+                usage['input'] += int(event.get('input') or 0)
+                usage['output'] += int(event.get('output') or 0)
+            elif kind == 'error':
+                broke = True
+        self._charge(job, child, tickets[0], estimate, output_reserve, usage)
+
+        refs = _evidence_refs(state)
+        cited = ', '.join(refs)
+        answer = ''.join(pieces) or _stopped_early_text(state)
+        # The gate judges the model's own words; the "Nguồn:" footer is added afterwards so
+        # the citation check still means something.
+        verdict = self.quality_gate.evaluate(
+            plan.objective,
+            answer,
+            plan.channel,
+            had_error=broke,
+            compiler_report=compiled.trace_report,
+            read_only=True,
             expected_evidence_refs=refs,
         )
-        if "false_action_claim" in decision.reasons:
-            final_text = (
-                "Bản tổng hợp đã bị chặn vì tuyên bố hành động không phù hợp với task "
-                "read-only. Evidence vẫn được giữ tại: " + ", ".join(refs)
+        if 'false_action_claim' in verdict.reasons:
+            answer = (
+                'Bản tổng hợp đã bị chặn vì tuyên bố hành động không phù hợp với task '
+                'read-only. Evidence vẫn được giữ tại: ' + cited
             )
-        elif refs and not any(ref in final_text for ref in refs):
-            final_text += "\n\nNguồn: " + ", ".join(refs)
-        self.runtime.finish_child_step(
-            child, "COMPLETED" if not engine_failed else "FAILED",
-            "final_engine_error" if engine_failed else "",
-        )
-        await self._emit(emitter, "quality", {
-            **decision.trace_report(), "evidence_count": len(refs),
-        })
-        return final_text, ("final_engine_error" if engine_failed else "objective_satisfied")
+        elif refs and not any(ref in answer for ref in refs):
+            answer += '\n\nNguồn: ' + cited
+        if broke:
+            self._close_child(child, 'FAILED', 'final_engine_error')
+        else:
+            self._close_child(child, 'COMPLETED')
+        await _notify(job, 'quality', verdict.trace_report(), evidence_count=len(refs))
+        return answer, 'final_engine_error' if broke else 'objective_satisfied'
 
-    @staticmethod
-    def _evidence_only_message(state: dict) -> str:
-        refs = [x["evidence_ref"] for x in state.get("evidence") or []]
-        if not refs:
-            return "Task dừng an toàn trước khi có evidence hợp lệ."
-        return (
-            "Task đã dừng trước vòng tổng hợp vì budget, quota hoặc runtime guard. "
-            "Evidence đã đọc vẫn còn và có thể resume: " + ", ".join(refs)
-        )
+    # ---- main loop -----------------------------------------------------------------------
 
-    async def _continue(self, plan: OrchestratorAdmission, state: dict, trace,
-                        api_key: str, reasoning: str, emitter: Emitter | None,
-                        final_generator: FinalGenerator) -> OrchestratorResult:
-        if state.get("status") == "COMPLETED" and state.get("final_text"):
-            refs = tuple(x["evidence_ref"] for x in state.get("evidence") or [])
-            return OrchestratorResult(
-                state["final_text"], plan.model, "COMPLETED", trace.task_id,
-                state.get("stop_reason") or "already_completed",
-                state["budget"]["used_input_tokens"],
-                state["budget"]["used_output_tokens"],
-                state["budget"]["used_cost_usd"], refs, state["model_rounds"],
-            )
-        # Deadline được đo từ lúc TẠO task. Nếu tiến trình chết rồi khởi động lại sau
-        # deadline thì mọi batch đều bị chặn ngay và resume thành vô nghĩa - đúng thứ
-        # Phase 7 sinh ra để tránh. Gia hạn một cửa sổ mới kể từ lúc resume, nhưng
-        # KHÔNG vô hạn: đếm số lần gia hạn và chặn theo trần policy, nếu không một task
-        # hỏng có thể được hồi sinh mãi.
-        now = time.time()
-        if now >= float(state.get("deadline_at") or 0):
-            extensions = int(state.get("deadline_extensions") or 0)
-            if extensions >= plan.policy.max_deadline_extensions:
-                state["status"] = "FAILED"
-                state["stop_reason"] = "deadline_extension_budget_exhausted"
-                self._checkpoint(trace, state)
-                return OrchestratorResult(
-                    self._evidence_only_message(state), plan.model, "FAILED",
-                    trace.task_id, "deadline_extension_budget_exhausted",
-                    state["budget"]["used_input_tokens"],
-                    state["budget"]["used_output_tokens"],
-                    state["budget"]["used_cost_usd"],
-                    tuple(x["evidence_ref"] for x in state.get("evidence") or []),
-                    state["model_rounds"],
-                )
-            state["deadline_extensions"] = extensions + 1
-            state["deadline_at"] = now + plan.policy.deadline_seconds
-            self.runtime.record_runtime_event(trace, "orchestrator.deadline_extended", {
-                "extension": state["deadline_extensions"],
-                "deadline_seconds": plan.policy.deadline_seconds,
-            })
-        durable_usage = self.runtime.task_quota_usage(trace.task_id)
-        state["budget"]["used_input_tokens"] = max(
-            int(state["budget"].get("used_input_tokens") or 0),
-            durable_usage["input_tokens"],
-        )
-        state["budget"]["used_output_tokens"] = max(
-            int(state["budget"].get("used_output_tokens") or 0),
-            durable_usage["output_tokens"],
-        )
-        state["model_rounds"] = max(
-            int(state.get("model_rounds") or 0), durable_usage["model_rounds"]
-        )
-        state["budget"]["used_cost_usd"] = max(
-            float(state["budget"].get("used_cost_usd") or 0.0),
-            self._cost(
-                plan.quota_rule, state["budget"]["used_input_tokens"],
-                state["budget"]["used_output_tokens"],
-            ),
-        )
-        recovered = self._reconcile_running_steps(plan, state, trace)
-        if recovered:
-            self.runtime.record_runtime_event(trace, "orchestrator.resume_reconciled", {
-                "recovered_steps": recovered,
-            })
-            state["status"] = "EVALUATING"
-            if not self._checkpoint(trace, state):
-                state["stop_reason"] = "resume_checkpoint_failed"
-            elif state["evidence"] and all(
-                    x.get("status") == "SUCCEEDED" for x in state["steps"]):
-                state["stop_reason"] = "evidence_complete"
+    def _deadline_spent(self, job: _Job) -> bool:
+        """Open a fresh deadline window on resume; True when the extension allowance is used up.
 
-        unfinished = [x for x in state["steps"]
-                      if x.get("status") in ("PENDING", "RUNNING")]
-        if unfinished:
-            for step in unfinished:
-                if step.get("status") == "RUNNING":
-                    if step.get("child_step_id"):
-                        self.runtime.finish_child_step(
-                            self._child_trace(trace, step["child_step_id"]),
-                            "FAILED", "interrupted_read_retry",
-                        )
-                    step["status"] = "PENDING"
-                    step["child_step_id"] = ""
-                    step["attempt"] = int(step.get("attempt") or 1) + 1
-            gained, attempted = await self._execute_dag(
-                plan, state, trace, api_key, reasoning, emitter
-            )
-            gain = gained / max(1, attempted)
-            self.runtime.record_runtime_event(trace, "orchestrator.resume_gain", {
-                "new_unique_evidence": gained, "attempted_steps": attempted,
-                "marginal_gain": round(gain, 6),
-            })
-            if (attempted and gain < plan.policy.min_information_gain and
-                    not state.get("evidence")):
-                state["stop_reason"] = "marginal_information_gain"
-            elif gained > 0 and all(
-                    x.get("status") == "SUCCEEDED" for x in unfinished):
-                state["stop_reason"] = "evidence_complete"
+        The deadline counts from task creation, so a process that died and came back late
+        would block every batch and make resume pointless. A new window is granted, but only
+        a bounded number of times, or a broken task could be revived forever.
+        """
+        state, policy = job.state, job.policy
+        moment = time.time()
+        if moment < float(state.get('deadline_at') or 0):
+            return False
+        granted = int(state.get('deadline_extensions') or 0)
+        if granted >= policy.max_deadline_extensions:
+            return True
+        state['deadline_extensions'] = granted + 1
+        state['deadline_at'] = moment + policy.deadline_seconds
+        self._log(
+            job.trace,
+            'orchestrator.deadline_extended',
+            extension=granted + 1,
+            deadline_seconds=policy.deadline_seconds,
+        )
+        return False
 
-        while state["cycle"] < plan.policy.max_cycles and not state.get("stop_reason"):
-            if (time.time() >= state["deadline_at"] or
-                    len(state["steps"]) >= plan.policy.max_total_steps or
-                    len(state["evidence"]) >= plan.policy.max_evidence):
-                state["stop_reason"] = "task_limit_reached"
-                break
-            state["cycle"] += 1
-            state["status"] = "RESOLVING"
-            if not self._checkpoint(trace, state):
-                state["stop_reason"] = "checkpoint_failed"
-                break
-            steps, error = await self._planner_round(
-                plan, state, trace, api_key, reasoning, emitter
-            )
-            if error:
-                repeats = self._failure(state, error)
-                state["status"] = "RETRYABLE_ERROR"
-                self._checkpoint(trace, state)
-                if repeats >= plan.policy.failure_repeat_limit:
-                    state["stop_reason"] = "repeated_failure"
-                    break
+    def _adopt_durable_usage(self, job: _Job) -> None:
+        """The quota ledger may be ahead of the last checkpoint; never count less than it."""
+        ledger = self.runtime.task_quota_usage(job.trace.task_id)
+        budget, state = job.budget, job.state
+        for budget_key, ledger_key in (
+            ('used_input_tokens', 'input_tokens'),
+            ('used_output_tokens', 'output_tokens'),
+        ):
+            budget[budget_key] = max(int(budget.get(budget_key) or 0), ledger[ledger_key])
+        state['model_rounds'] = max(int(state.get('model_rounds') or 0), ledger['model_rounds'])
+        in_tok, out_tok = budget['used_input_tokens'], budget['used_output_tokens']
+        ledger_cost = _usd_cost(job.plan.quota_rule, in_tok, out_tok)
+        budget['used_cost_usd'] = max(float(budget.get('used_cost_usd') or 0.0), ledger_cost)
+
+    def _record_gain(self, job: _Job, event: str, gained: int, tried: int, **extra) -> float:
+        ratio = gained / max(1, tried)
+        self._log(
+            job.trace,
+            event,
+            **extra,
+            new_unique_evidence=gained,
+            attempted_steps=tried,
+            marginal_gain=round(ratio, 6),
+        )
+        return ratio
+
+    async def _retry_interrupted(self, job: _Job) -> None:
+        state = job.state
+        leftovers = [s for s in state['steps'] if s.get('status') in ('PENDING', 'RUNNING')]
+        if not leftovers:
+            return
+        for step in leftovers:
+            if step.get('status') != 'RUNNING':
                 continue
-            state["steps"].extend(steps)
-            state["used_capability_ids"].extend(x["capability_id"] for x in steps)
-            state["status"] = "COMPILING"
-            if not self._checkpoint(trace, state):
-                state["stop_reason"] = "checkpoint_failed"
-                break
-            gained, attempted = await self._execute_dag(
-                plan, state, trace, api_key, reasoning, emitter
-            )
-            gain = gained / max(1, attempted)
-            self.runtime.record_runtime_event(trace, "orchestrator.information_gain", {
-                "cycle": state["cycle"], "new_unique_evidence": gained,
-                "attempted_steps": attempted, "marginal_gain": round(gain, 6),
-            })
-            failed = any(x["status"] in ("FAILED", "SKIPPED") for x in steps)
-            remaining = (set(state["candidate_ids"]) - set(state["used_capability_ids"]))
-            if state.get("stop_reason"):
-                break
-            if attempted and gain < plan.policy.min_information_gain:
-                state["stop_reason"] = "marginal_information_gain"
-                break
-            if gained > 0 and not failed:
-                state["stop_reason"] = "evidence_complete"
-                break
-            if not remaining:
-                state["stop_reason"] = "no_remaining_capability"
-                break
+            if step.get('child_step_id'):
+                stale = _rebuild_child_trace(job.trace, step['child_step_id'])
+                self._close_child(stale, 'FAILED', 'interrupted_read_retry')
+            step['status'] = 'PENDING'
+            step['child_step_id'] = ''
+            step['attempt'] = int(step.get('attempt') or 1) + 1
+        gained, tried = await self._run_ready_steps(job)
+        ratio = self._record_gain(job, 'orchestrator.resume_gain', gained, tried)
+        if tried and ratio < job.policy.min_information_gain and not state.get('evidence'):
+            job.stop('marginal_information_gain')
+        elif gained > 0 and _all_succeeded(leftovers):
+            job.stop('evidence_complete')
 
-        state["status"] = "EVALUATING"
-        self._checkpoint(trace, state)
-        text, final_reason = await self._finalize(
-            plan, state, trace, api_key, reasoning, emitter, final_generator
-        )
-        state["final_text"] = text
-        state["stop_reason"] = state.get("stop_reason") or final_reason
-        state["status"] = "COMPLETED" if state["evidence"] else "FAILED"
-        self._checkpoint(trace, state)
-        refs = tuple(x["evidence_ref"] for x in state["evidence"])
-        return OrchestratorResult(
-            text=text, model=plan.model, status=state["status"],
-            task_id=trace.task_id, stop_reason=state["stop_reason"],
-            tokens_in=state["budget"]["used_input_tokens"],
-            tokens_out=state["budget"]["used_output_tokens"],
-            cost_usd=state["budget"]["used_cost_usd"], evidence_refs=refs,
-            model_rounds=state["model_rounds"],
-        )
+    async def _planning_cycles(self, job: _Job) -> None:
+        state, policy = job.state, job.policy
+        while state['cycle'] < policy.max_cycles and not state.get('stop_reason'):
+            if (
+                time.time() >= state['deadline_at']
+                or len(state['steps']) >= policy.max_total_steps
+                or len(state['evidence']) >= policy.max_evidence
+            ):
+                job.stop('task_limit_reached')
+                return
+            state['cycle'] += 1
+            if not self._save(job, 'RESOLVING'):
+                job.stop('checkpoint_failed')
+                return
+            new_steps, problem = await self._planner_round(job)
+            if problem:
+                repeats = _count_failure(state, problem)
+                self._save(job, 'RETRYABLE_ERROR')
+                if repeats >= policy.failure_repeat_limit:
+                    job.stop('repeated_failure')
+                    return
+                continue
+            state['steps'].extend(new_steps)
+            state['used_capability_ids'].extend(s['capability_id'] for s in new_steps)
+            if not self._save(job, 'COMPILING'):
+                job.stop('checkpoint_failed')
+                return
+            gained, tried = await self._run_ready_steps(job)
+            event = 'orchestrator.information_gain'
+            ratio = self._record_gain(job, event, gained, tried, cycle=state['cycle'])
+            if state.get('stop_reason'):
+                return
+            if tried and ratio < policy.min_information_gain:
+                job.stop('marginal_information_gain')
+            elif gained > 0 and not any(s['status'] in ('FAILED', 'SKIPPED') for s in new_steps):
+                job.stop('evidence_complete')
+            elif not set(state['candidate_ids']) - set(state['used_capability_ids']):
+                job.stop('no_remaining_capability')
 
-    async def run(self, plan: OrchestratorAdmission, api_key: str, reasoning: str,
-                  emitter: Emitter | None,
-                  final_generator: FinalGenerator) -> OrchestratorResult:
-        if plan.action != "execute" or not plan.trace:
-            raise ValueError("orchestrator_plan_not_executable")
+    async def _drive(self, job: _Job) -> OrchestratorResult:
+        state = job.state
+        if state.get('status') == 'COMPLETED' and state.get('final_text'):
+            why = state.get('stop_reason') or 'already_completed'
+            return job.result(state['final_text'], 'COMPLETED', why)
+        if self._deadline_spent(job):
+            why = 'deadline_extension_budget_exhausted'
+            job.stop(why)
+            self._save(job, 'FAILED')
+            return job.result(_stopped_early_text(state), 'FAILED', why)
+        self._adopt_durable_usage(job)
+
+        adopted = self._recover_finished_reads(job)
+        if adopted:
+            self._log(job.trace, 'orchestrator.resume_reconciled', recovered_steps=adopted)
+            if not self._save(job, 'EVALUATING'):
+                job.stop('resume_checkpoint_failed')
+            elif state['evidence'] and _all_succeeded(state['steps']):
+                job.stop('evidence_complete')
+
+        await self._retry_interrupted(job)
+        await self._planning_cycles(job)
+
+        self._save(job, 'EVALUATING')
+        answer, answer_reason = await self._compose_answer(job)
+        state['final_text'] = answer
+        state['stop_reason'] = state.get('stop_reason') or answer_reason
+        self._save(job, 'COMPLETED' if state['evidence'] else 'FAILED')
+        return job.result(answer, state['status'], state['stop_reason'])
+
+    async def run(
+        self,
+        plan: OrchestratorAdmission,
+        api_key: str,
+        reasoning: str,
+        emitter: Emitter | None,
+        final_generator: FinalGenerator,
+    ) -> OrchestratorResult:
+        if plan.action != 'execute' or not plan.trace:
+            raise ValueError('orchestrator_plan_not_executable')
         state = self._initial_state(plan)
-        if not self._checkpoint(plan.trace, state, initialize=True):
-            return OrchestratorResult(
-                "Không thể tạo checkpoint mã hoá cho task read-only; Naota đã dừng trước model/tool.",
-                plan.model, "FAILED", plan.trace.task_id, "checkpoint_initialize_failed",
-                0, 0, 0.0, (), 0,
+        job = _Job(plan, state, plan.trace, api_key, reasoning, emitter, final_generator)
+        if not self._checkpoint(job.trace, state, initialize=True):
+            # Nothing has been spent yet, so the fresh state reports zero usage.
+            message = (
+                'Không thể tạo checkpoint mã hoá cho task read-only; '
+                'Naota đã dừng trước model/tool.'
             )
-        await self._emit(emitter, "started", {
-            "task_id": plan.trace.task_id, "candidate_count": len(plan.candidates),
-            "deadline_seconds": plan.policy.deadline_seconds,
-        })
+            return job.result(message, 'FAILED', 'checkpoint_initialize_failed')
+        await _notify(
+            job,
+            'started',
+            task_id=job.trace.task_id,
+            candidate_count=len(plan.candidates),
+            deadline_seconds=plan.policy.deadline_seconds,
+        )
         try:
-            return await self._continue(
-                plan, state, plan.trace, api_key, reasoning, emitter, final_generator
-            )
+            return await self._drive(job)
         except Exception as exc:
-            state["status"] = "RETRYABLE_ERROR"
-            state["stop_reason"] = f"runtime_exception:{type(exc).__name__}"
+            job.stop(f'runtime_exception:{type(exc).__name__}')
+            state['status'] = 'RETRYABLE_ERROR'
             try:
-                self._checkpoint(plan.trace, state)
+                self._save(job)
             except Exception:
                 pass
-            return OrchestratorResult(
-                self._evidence_only_message(state), plan.model, state["status"],
-                plan.trace.task_id, state["stop_reason"],
-                state["budget"]["used_input_tokens"],
-                state["budget"]["used_output_tokens"],
-                state["budget"]["used_cost_usd"],
-                tuple(x["evidence_ref"] for x in state["evidence"]),
-                state["model_rounds"],
-            )
+            return job.result(_stopped_early_text(state), state['status'], state['stop_reason'])
 
-    async def resume(self, task_id: str, actor_id: str, provider: str, model: str,
-                     api_key: str, reasoning: str, emitter: Emitter | None,
-                     final_generator: FinalGenerator) -> OrchestratorResult:
-        """Resume cùng runtime/policy/registry/model; lệch revision thì fail closed."""
+    async def resume(
+        self,
+        task_id: str,
+        actor_id: str,
+        provider: str,
+        model: str,
+        api_key: str,
+        reasoning: str,
+        emitter: Emitter | None,
+        final_generator: FinalGenerator,
+    ) -> OrchestratorResult:
+        """Continue a stored task under the very same policy, registry and model.
+
+        Any drift in those pins raises instead of running on changed ground.
+        """
         trace = self.runtime.resume_trace(task_id)
-        snapshot = self.runtime.load_orchestrator_checkpoint(task_id)
-        if trace is None or snapshot is None:
-            raise ValueError("task_not_resumable")
-        task = snapshot["task"]
+        saved = self.runtime.load_orchestrator_checkpoint(task_id)
+        if saved is None or trace is None:
+            raise ValueError('task_not_resumable')
+        task, checkpoint = saved['task'], saved['checkpoint']
         try:
-            state = json.loads(self.state_decryptor(
-                snapshot["checkpoint"]["state_encrypted"]
-            ))
-            objective = self.state_decryptor(task["objective_encrypted"])
+            state = json.loads(self._decrypt(checkpoint['state_encrypted']))
+            objective = self._decrypt(task['objective_encrypted'])
         except Exception as exc:
-            raise ValueError("task_state_decrypt_failed") from exc
-        if (state.get("schema_version") != STATE_SCHEMA_VERSION or
-                state.get("actor_hash") != CapabilityExecutor.actor_hash(actor_id) or
-                state.get("objective") != objective):
-            raise PermissionError("task_actor_or_state_mismatch")
-        if (state.get("provider") != str(provider or "") or
-                state.get("model") != str(model or "")):
-            raise PermissionError("task_provider_or_model_mismatch")
-        policy = OrchestratorPolicy.from_settings(self.settings_reader() or {})
-        if policy.version != state.get("policy_version"):
-            raise ValueError("task_policy_revision_mismatch")
-        if self.registry.revision(task["brain"]) != trace.registry_revision:
-            raise ValueError("task_registry_revision_mismatch")
-        rule = policy.quota_rule(state["provider"], state["model"])
-        if (rule is None or rule["id"] != state.get("quota_rule_id") or
-                _rule_hash(rule) != state.get("quota_rule_hash")):
-            raise ValueError("task_quota_rule_mismatch")
-        # Metadata model cũng phải đúng revision đã ghim: compiler đọc lại model profile
-        # LIVE khi resume, nên profile đổi giữa chừng sẽ đổi budget của task đang chạy.
-        if (state.get("model_profile_revision") and
-                self.registry.model_revision() != state["model_profile_revision"]):
-            raise ValueError("task_model_profile_revision_mismatch")
-        records = self.registry.get_capabilities(state["candidate_ids"], task["brain"])
-        if len(records) != len(state["candidate_ids"]):
-            raise ValueError("task_capability_missing")
-        by_id = {x["capability_id"]: x for x in records}
-        ordered = []
-        profiles = {}
-        for capability_id in state["candidate_ids"]:
-            item = by_id[capability_id]
-            profile = policy.capability_profile(item)
-            if profile is None:
-                raise ValueError("task_capability_policy_changed")
-            ordered.append(item)
-            profiles[capability_id] = profile
-        routes, error = await self._live_routes(trace, task["brain"], ordered)
-        if error:
-            raise ValueError(error)
-        request = self._request(
-            trace, objective, task["brain"], task["channel"],
-            state["provider"], state["model"], rule, policy,
+            raise ValueError('task_state_decrypt_failed') from exc
+        same_owner = (
+            state.get('schema_version') == STATE_SCHEMA_VERSION
+            and state.get('actor_hash') == CapabilityExecutor.actor_hash(actor_id)
+            and state.get('objective') == objective
         )
-        plan = OrchestratorAdmission(
-            "execute", "resumed", "orchestrator", trace.canary_bucket, trace,
-            objective, task["brain"], task["channel"], state["provider"],
-            state["model"], actor_id, policy, rule, tuple(ordered), profiles,
-            routes, request,
+        if not same_owner:
+            raise PermissionError('task_actor_or_state_mismatch')
+        if state.get('provider') != str(provider or '') or state.get('model') != str(model or ''):
+            raise PermissionError('task_provider_or_model_mismatch')
+        brain, channel = task['brain'], task['channel']
+        pinned_provider, pinned_model = state['provider'], state['model']
+        policy = OrchestratorPolicy.from_settings(self._read_settings() or {})
+        if policy.version != state.get('policy_version'):
+            raise ValueError('task_policy_revision_mismatch')
+        if self.registry.revision(brain) != trace.registry_revision:
+            raise ValueError('task_registry_revision_mismatch')
+        rule = policy.quota_rule(pinned_provider, pinned_model)
+        if (
+            rule is None
+            or rule['id'] != state.get('quota_rule_id')
+            or _rule_hash(rule) != state.get('quota_rule_hash')
+        ):
+            raise ValueError('task_quota_rule_mismatch')
+        # The model profile is pinned too: the compiler reads it live, so a change mid-task
+        # would quietly change this task's budget.
+        pinned_profile = state.get('model_profile_revision')
+        if pinned_profile and self.registry.model_revision() != pinned_profile:
+            raise ValueError('task_model_profile_revision_mismatch')
+        wanted = state['candidate_ids']
+        records = self.registry.get_capabilities(wanted, brain)
+        if len(records) != len(wanted):
+            raise ValueError('task_capability_missing')
+        record_by_id = {r['capability_id']: r for r in records}
+        ordered, profiles = [], {}
+        for capability_id in wanted:
+            record = record_by_id[capability_id]
+            profile = policy.capability_profile(record)
+            if profile is None:
+                raise ValueError('task_capability_policy_changed')
+            ordered.append(record)
+            profiles[capability_id] = profile
+        routes, problem = await self._match_live_routes(trace, brain, ordered)
+        if problem:
+            raise ValueError(problem)
+        request = self._compile_request(
+            trace, rule, policy, objective, brain, channel, pinned_provider, pinned_model
+        )
+        resumed_plan = OrchestratorAdmission(
+            action='execute',
+            reason='resumed',
+            execution_path='orchestrator',
+            bucket=trace.canary_bucket,
+            trace=trace,
+            objective=objective,
+            brain=brain,
+            channel=channel,
+            provider=pinned_provider,
+            model=pinned_model,
+            actor_id=actor_id,
+            policy=policy,
+            quota_rule=rule,
+            candidates=tuple(ordered),
+            profiles=profiles,
+            routes=routes,
+            compile_request=request,
         )
         if not self.runtime.claim_orchestrator_resume(trace):
-            raise RuntimeError("task_resume_conflict")
-        self.runtime.record_runtime_event(trace, "orchestrator.resumed", {
-            "checkpoint_sequence": snapshot["checkpoint"]["sequence"],
-            "orchestration_status": snapshot["checkpoint"]["orchestration_status"],
-        })
-        return await self._continue(
-            plan, state, trace, api_key, reasoning, emitter, final_generator
+            raise RuntimeError('task_resume_conflict')
+        self._log(
+            trace,
+            'orchestrator.resumed',
+            checkpoint_sequence=checkpoint['sequence'],
+            orchestration_status=checkpoint['orchestration_status'],
         )
+        job = _Job(resumed_plan, state, trace, api_key, reasoning, emitter, final_generator)
+        return await self._drive(job)

@@ -336,7 +336,7 @@ check(
 js = src('dashboard/inbox-stats.js')
 check(
     'Stats tab box, explained behind (i)',
-    'st-mr-pos-cb' in js and 't("ib.mr_pos_info")' in js and 'pos:' in js,
+    'st-mr-pos-cb' in js and "t('ib.mr_pos_info')" in js and 'pos:' in js,
 )
 VI = json.loads(src('dashboard/i18n/vi.json'))
 EN = json.loads(src('dashboard/i18n/en.json'))

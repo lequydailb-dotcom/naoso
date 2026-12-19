@@ -54,13 +54,13 @@ check(
 const cdSrc = read('dashboard/composer-dictate.js');
 check(
   'main chat: the keydown listener uses enterSendsFrom, not only the text box',
-  /enterSendsFrom\(e\.target, \{ input: "chatInput", cancel: "dictCancel", stop: "dictStop" \}, card\)/.test(
-    cdSrc,
-  ) && !/sends && e\.target === \$\("chatInput"\)/.test(cdSrc),
+  /COMPOSER_IDS = \{ input: 'chatInput', cancel: 'dictCancel', stop: 'dictStop' \}/.test(cdSrc) &&
+    /enterSendsFrom\(event\.target, COMPOSER_IDS, card\)/.test(cdSrc) &&
+    !/sends && event\.target === byId\('chatInput'\)/.test(cdSrc),
 );
 check(
   'main chat: Enter still follows the phone rule (NaotaActs.enterSends)',
-  /NaotaActs\.enterSends\(e, false\)/.test(cdSrc),
+  /var acts = window\.NaotaActs;/.test(cdSrc) && /acts\.enterSends\(event, false\)/.test(cdSrc),
 );
 
 // ───────────── customer inbox ─────────────

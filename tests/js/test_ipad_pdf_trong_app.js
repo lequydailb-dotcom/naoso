@@ -50,37 +50,41 @@ check(
 );
 
 // ---- 2. Khung xem PDF ----
-const rp = (fe.match(/function renderPdf\([\s\S]*?\n  \}/) || [''])[0];
+const rp = (fe.match(/function renderPdf\([\s\S]*?\n\t\}/) || [''])[0];
 check(
   'iOS: nút Tải về là bảng chia sẻ, không có link mở tab',
-  /if \(laIOS\(\)\) elActions\.appendChild\(taiVeIOS\(url, ten\)\);/.test(rp),
+  /laIOS\(\)\s*\?\s*\[taiVeIOS\(pdfUrl, fileName\)\]/.test(rp),
 );
 check(
   'máy khác giữ nút mở tab và tải về như cũ',
-  /openLinkUrl\(url\)/.test(rp) && /dlLinkUrl\(url, ten\)/.test(rp),
+  /:\s*\[openLinkUrl\(pdfUrl\), dlLinkUrl\(pdfUrl, fileName\)\]/.test(rp),
 );
-check('khung xem có nút Đóng', /elActions\.appendChild\(closeBtn\(\)\)/.test(rp));
-const tv = (fe.match(/function taiVeIOS\([\s\S]*?\n  \}/) || [''])[0];
+check(
+  'khung xem có nút Đóng',
+  /tools\.push\(closeBtn\(\)\)/.test(rp) && /addActions\.apply\(null, tools\)/.test(rp),
+);
+const tv = (fe.match(/function taiVeIOS\([\s\S]*?\n\t\}/) || [''])[0];
 check(
   'tải sẵn PDF thành File khi khung vừa mở',
-  /fetch\(url, \{ credentials: "same-origin" \}\)/.test(tv) && /new File\(\[bl\], ten/.test(tv),
+  /fetch\(pdfUrl, \{ credentials: ['"]same-origin['"] \}\)/.test(tv) &&
+    /new File\(\[blob\], fileName/.test(tv),
 );
 check(
   'bấm Tải về: mở bảng chia sẻ ngay nếu file đã sẵn',
-  /if \(tep && navigator\.share\) \{ chiaSe\(tep\); return; \}/.test(tv),
+  /if \(readyFile && navigator\.share\) \{\s*chiaSe\(readyFile\);\s*return;\s*\}/.test(tv),
 );
 check(
   'tự đóng bảng chia sẻ thì thôi, không mở gì thêm',
-  /err\.name === "AbortError"\) return;/.test(tv),
+  /reason === ['"]AbortError['"]\) return;/.test(tv),
 );
 check(
   'iOS chặn vì quá cú bấm: báo bấm lại',
   /NotAllowedError/.test(tv) && /fedit\.dl_tap_again/.test(tv),
 );
-const op = (fe.match(/function openPdf\([\s\S]*?\n  \}/) || [''])[0];
+const op = (fe.match(/function openPdf\([\s\S]*?\n\t\}/) || [''])[0];
 check(
   'openPdf dùng chung modal (nút Back của máy đóng được)',
-  /moModal\(ten\)/.test(op) && /history\.pushState\(\{ jvfe: 1 \}/.test(fe),
+  /moModal\(title\)/.test(op) && /history\.pushState\(\{ jvfe: 1 \}/.test(fe),
 );
 check(
   'openPdf được xuất ra cho chat-render.js',

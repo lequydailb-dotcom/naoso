@@ -1,10 +1,9 @@
-"""Facebook Messenger channel (official Messenger Platform by Meta): a dedicated bot
-answers a Facebook Page's inbox through `messenger_bot.MessengerBot`, fed by the
-`/messenger/webhook` route.
+"""Facebook Messenger channel on Meta's official Messenger Platform. A dedicated bot answers a Facebook Page's
+inbox through ``messenger_bot.MessengerBot``, fed by the ``/messenger/webhook`` route.
 
-The account secret is the three credentials of one Page in one string, "<page id> <page access
-token> <app secret>", because the channel-account store keeps one encrypted secret per account.
-`messenger_bot.split_credentials` tells the parts apart by shape.
+The account secret packs one Page's three credentials into one string, "<page id> <page access token> <app
+secret>", because the channel-account store keeps a single encrypted secret per account.
+``messenger_bot.split_credentials`` recognises each part by its shape.
 """
 
 from __future__ import annotations
@@ -12,7 +11,7 @@ from __future__ import annotations
 from channels import KenhSpec
 import localefmt
 
-# The Page inbox and Instagram DMs (with comments) of the connected Pages.
+# the connected Pages' inbox, plus Instagram DMs and comments
 NETWORKS = ('facebook', 'instagram')
 
 SPEC = KenhSpec(
@@ -24,113 +23,118 @@ SPEC = KenhSpec(
     lay_token=(
         'Cần Naota có tên miền HTTPS. Ở developers.facebook.com tạo app, thêm sản phẩm Messenger, gắn '
         'Fanpage, đặt webhook bằng địa chỉ và mã xác minh hiện bên dưới (tick messages và '
-        'messaging_postbacks, message_echoes, feed), rồi dán ba thứ cách nhau dấu cách: Page ID, token Trang, App secret.'
+        'messaging_postbacks, message_echoes, feed), rồi dán ba thứ cách nhau dấu cách: Page ID, token '
+        'Trang, App secret.'
     ),
     tom_tat=(
-        'Hộp thư và bình luận Fanpage Facebook. Chỉ chat riêng; ngoài 24 giờ kể từ tin cuối của khách thì '
-        'không nhắn lại được. Trả lời người ngoài cần chuyển app Meta sang chế độ Live.'
+        'Hộp thư và bình luận Fanpage Facebook. Chỉ chat riêng; ngoài 24 giờ kể từ tin cuối của khách '
+        'thì không nhắn lại được. Trả lời người ngoài cần chuyển app Meta sang chế độ Live.'
     ),
     nang_luc={'nhom': False, 'gui_chu': True, 'gui_file': True},
     en={
         'lay_token': (
-            'Naota needs an HTTPS domain. On developers.facebook.com create an app, add the Messenger '
-            'product, connect your Facebook Page, set the webhook with the address and verify token '
-            'shown below (tick messages, messaging_postbacks, message_echoes and feed), then paste three things separated '
-            'by spaces: the Page ID, the Page token, the App secret.'
+            'Naota needs an HTTPS domain. On developers.facebook.com create an app, add the '
+            'Messenger product, connect your Facebook Page, set the webhook with the address and '
+            'verify token shown below (tick messages, messaging_postbacks, message_echoes and feed), '
+            'then paste three things separated by spaces: the Page ID, the Page token, the App '
+            'secret.'
         ),
         'tom_tat': (
-            'Your Facebook Page inbox and comments. Private chats only; no message once 24 hours have passed '
-            "since the customer's last one. Replying to the public needs the Meta app switched to Live."
+            'Your Facebook Page inbox and comments. Private chats only; no message once 24 hours '
+            "have passed since the customer's last one. Replying to the public needs the Meta app "
+            'switched to Live.'
         ),
     },
 )
 
-# The route Meta calls. The Channels form shows it with the verify token (GET /channels/webhook-info).
+# Meta calls this route; the Channels form shows it next to the verify token (GET /channels/webhook-info).
 WEBHOOK_PATH = '/messenger/webhook'
-# Step-by-step guide linked from the add-account form: file names in docs/ and docs/en/.
+# the step-by-step guide linked from the add-account form, by file name under docs/ and docs/en/
 GUIDE = {'vi': '31-messenger-tung-buoc.md', 'en': '31-messenger-step-by-step.md'}
-# The Connections page has a card that connects a Page with Facebook Login and sets the webhook up: the
-# add-account form points there, and a Page connected on that card is already a channel here.
+# A Connections page card links a Page through Facebook Login and sets up the webhook. The add-account form
+# points to it, and a Page connected there already counts as a channel here.
 CONNECT_CARD = True
-# One bot may serve up to 100 Pages (other channels keep 20). Meta pushes every Page to the
-# one webhook route, so a Page holds no connection or poller while the bot runs. The Page's linked Instagram account
-# rides on the same channel account, so this cap covers Instagram too.
+# One bot may serve up to 100 Pages (other channels allow 20). Meta delivers every Page to the same webhook route,
+# so a Page costs no connection or poller while the bot runs. A Page's linked Instagram account shares the same
+# channel account, so this limit covers Instagram as well.
 MAX_ACCOUNTS_PER_BOT = 100
 
+# (label shown when missing, key in split_credentials' result)
+_REQUIRED_PARTS = (
+    ('Page ID', 'page_id'),
+    ('Page access token', 'access_token'),
+    ('App secret', 'app_secret'),
+)
 
-def _Transport():
+
+def _bot_class():
     from messenger_bot import MessengerBot
 
     return MessengerBot
 
 
-class _Lazy:
-    def __call__(self, *a, **kw):
-        return _Transport()(*a, **kw)
+class _DeferredBot:
+    """Callable stand-in for the bot class, so messenger_bot is imported only when a bot is built."""
+
+    def __call__(self, *args, **kwargs):
+        return _bot_class()(*args, **kwargs)
 
 
-Transport = _Lazy()
+Transport = _DeferredBot()
 
 
 async def verify_token(token: str) -> dict:
     import httpx
     from messenger_bot import split_credentials, whoami
 
-    cr = split_credentials(token)
-    thieu = [
-        n
-        for n, k in (
-            ('Page ID', 'page_id'),
-            ('Page access token', 'access_token'),
-            ('App secret', 'app_secret'),
-        )
-        if not cr.get(k)
-    ]
-    if thieu:
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Còn thiếu: ' + ', '.join(thieu), 'Missing: ' + ', '.join(thieu)
-            ),
-        }
-    async with httpx.AsyncClient(timeout=15) as c:
-        info = await whoami(c, cr['page_id'], cr['access_token'], cr['app_secret'])
-    if not info.get('ok'):
-        return {'ok': False, 'error': info.get('error', '')}
+    parts = split_credentials(token)
+    missing = [label for label, key in _REQUIRED_PARTS if not parts.get(key)]
+    if missing:
+        listed = ', '.join(missing)
+        return {'ok': False, 'error': localefmt.chu('Còn thiếu: ' + listed, 'Missing: ' + listed)}
+    async with httpx.AsyncClient(timeout=15) as http:
+        page = await whoami(http, parts['page_id'], parts['access_token'], parts['app_secret'])
+    if not page.get('ok'):
+        return {'ok': False, 'error': page.get('error', '')}
     return {
         'ok': True,
-        'username': info.get('username', ''),
-        'bot_name': info.get('bot_name', ''),
+        'username': page.get('username', ''),
+        'bot_name': page.get('bot_name', ''),
         'vao_duoc_nhom': False,
         'account_type': '',
     }
 
 
-async def gui(
-    tk: dict, chat_id: str, text: str, chat_type: str = 'private', reply_comment: dict = None
-):
-    """`reply_comment` ({"id", "name"}, 2026-11-30): in a comment thread, answer under that one comment."""
-    token = str(tk.get('token') or '').strip()
-    if not token:
-        return False, localefmt.chu(
+def _account_bot(tk: dict):
+    """(bot, None) for the account, or (None, refusal) when it holds no credentials yet."""
+    secret = str(tk.get('token') or '').strip()
+    if not secret:
+        refusal = localefmt.chu(
             'tài khoản Messenger này chưa có thông tin đăng nhập',
             'this Messenger account has no credentials yet',
         )
-    bot = _Transport()(token, '', None, giau_trang_thai=True)
-    if reply_comment:
-        return await bot.send_text(chat_id, text, reply_comment=reply_comment)
-    return await bot.send_text(chat_id, text)
+        return None, (False, refusal)
+    return _bot_class()(secret, '', None, giau_trang_thai=True), None
+
+
+async def gui(
+    tk: dict, chat_id: str, text: str, chat_type: str = 'private', reply_comment: dict = None
+):
+    """Send a text. With ``reply_comment`` ({"id", "name"}, added 2026-11-30) the answer goes under that one
+    comment of a comment thread."""
+    bot, refusal = _account_bot(tk)
+    if refusal:
+        return refusal
+    if not reply_comment:
+        return await bot.send_text(chat_id, text)
+    return await bot.send_text(chat_id, text, reply_comment=reply_comment)
 
 
 async def send_file(
     tk: dict, chat_id: str, path: str, caption: str = '', chat_type: str = 'private'
 ):
-    """Send one image or file the owner picked in the inbox. `(ok, error)`, as `gui`."""
-    token = str(tk.get('token') or '').strip()
-    if not token:
-        return False, localefmt.chu(
-            'tài khoản Messenger này chưa có thông tin đăng nhập',
-            'this Messenger account has no credentials yet',
-        )
-    bot = _Transport()(token, '', None, giau_trang_thai=True)
+    """Send one image or file the owner chose in the inbox; returns ``(ok, error)`` like ``gui``."""
+    bot, refusal = _account_bot(tk)
+    if refusal:
+        return refusal
     return await bot.send_file(path, caption, chat=chat_id)

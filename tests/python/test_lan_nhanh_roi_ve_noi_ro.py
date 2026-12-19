@@ -81,9 +81,9 @@ check(
 # ---- 2. run_voice_turn: nhánh except nói ra TRƯỚC khi rơi về run_turn ----
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 i0 = src.index('async def run_voice_turn(')
-i1 = src.index('noi, ui = voice_brain.parse_ui(text)', i0)
+i1 = src.index('spoken, ui_action = voice_brain.parse_ui(reply)', i0)
 doan = src[i0:i1]
-m_exc = re.search(r'except Exception as e:(.*?)await run_turn\(', doan, re.S)
+m_exc = re.search(r'except Exception as exc:(.*?)await run_turn\(', doan, re.S)
 check('nhánh except của run_voice_turn vẫn rơi về run_turn', m_exc is not None)
 than = m_exc.group(1) if m_exc else ''
 check('nhánh except NHỚ lỗi (ghi_loi_lan_nhanh)', 'voice_brain.ghi_loi_lan_nhanh(' in than)
@@ -91,7 +91,7 @@ check(
     'nhánh except gửi bong bóng `system` (ở lại khung chat) trước run_turn',
     '"type": "system"' in than and 'cau_roi_ve_bo_nao_chinh(' in than,
 )
-sau_exc = doan[doan.index('except Exception as e:') :] if m_exc else ''
+sau_exc = doan[doan.index('except Exception as exc:') :] if m_exc else ''
 check(
     'đường trót lọt XOÁ lỗi cũ trước khi đọc marker', 'voice_brain.xoa_loi_lan_nhanh()' in sau_exc
 )

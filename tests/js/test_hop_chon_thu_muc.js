@@ -364,8 +364,8 @@ const nap = () => {
     check(
       'chỉ đứng trên hai đường /browse có sẵn, không đẻ endpoint thứ ba',
       (MA.match(/fetch\(/g) || []).length === 2 &&
-        /fetch\("\/browse\?/.test(MA) &&
-        /fetch\("\/browse\/starts\?/.test(MA),
+        /fetch\(\s*'\/browse\?/.test(MA) &&
+        /fetch\(\s*'\/browse\/starts\?/.test(MA),
     );
     check(
       'mặc bộ lớp .folder-modal/.fm-* có sẵn của style.css',

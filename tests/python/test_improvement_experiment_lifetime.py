@@ -1,4 +1,9 @@
-"""Concrete v2 Runner/dispatcher/stop integration with synthetic native packets."""
+"""Stopping an experiment while its v2 trial worker is alive, end to end.
+
+The real Runner, dispatcher and stop path run; only the native packets are synthetic.
+An adapter wrapper can freeze the packet stream at a chosen packet so the stop lands at
+a known moment.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -13,150 +18,170 @@ import improvement_store as IM
 from improvement_experiment_service import ExperimentService
 from improvement_trial_runner import TrialRunner
 from improvement_trial_service import OwnerTrialService
-import test_improvement_experiment_execution as fixtures
+import test_improvement_experiment_execution as execution_fixture
+
+EXPERIMENT_ID = 'association-experiment'
+TRIAL_CALL_SQL = (
+    'SELECT c.* FROM agent_calls c JOIN improvement_trial_attempts a ON a.call_id=c.id '
+    'WHERE a.trial_id=?'
+)
+
+
+class _PausingAdapter:
+    """Forwards to the fixture adapter but hangs forever after the test's pause packet."""
+
+    def __init__(self, inner, test):
+        self._inner = inner
+        self._test = test
+
+    def verify(self):
+        return self._inner.verify()
+
+    async def execute(self, request, workspace):
+        async with aclosing(self._inner.execute(request, workspace)) as packets:
+            async for packet in packets:
+                yield packet
+                if packet['type'] == self._test.pause_packet:
+                    self._test.paused.set()
+                    await asyncio.Future()
 
 
 class ExperimentLifetimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.f = fixtures.ExperimentExecutionTests()
-        self.f.setUp()
+        self.execution = execution_fixture.ExperimentExecutionTests()
+        self.execution.setUp()
+        self.addCleanup(self.close_execution_fixture)
+        self.owner = self.execution.owner
+        self.assets = self.execution.assets
 
-        def cleanup_fixture():
-            self.f.stack.close()
-            self.assertTrue(self.f.h.doCleanups())
-
-        self.addCleanup(cleanup_fixture)
-        self.owner, self.assets = self.f.owner, self.f.assets
-        self.trials = OwnerTrialService(self.f.host)
+        self.trials = OwnerTrialService(self.execution.host)
         self.addAsyncCleanup(self.trials.close)
-        self.service = ExperimentService(self.f.h.h.plans(), self.trials)
+        self.service = ExperimentService(self.execution.h.h.plans(), self.trials)
         self.addAsyncCleanup(self.service.close)
-        self.entered = asyncio.Event()
+
+        self.paused = asyncio.Event()
         self.pause_packet = 'engine_start_requested'
         self.trials.tasks.runner = TrialRunner(
             self.trials.trials,
-            context_loader=self.f.host.context_loader,
-            live_guard=self.f.host.live_guard,
-            adapter_factory=self.factory,
+            context_loader=self.execution.host.context_loader,
+            live_guard=self.execution.host.live_guard,
+            adapter_factory=self.pausing_adapter,
         )
 
-    def factory(self, pin, *, workspace_root, before_engine_start):
-        inner = self.f.factory(
+    def close_execution_fixture(self):
+        self.execution.stack.close()
+        self.assertTrue(self.execution.h.doCleanups())
+
+    def pausing_adapter(self, pin, *, workspace_root, before_engine_start):
+        inner = self.execution.factory(
             pin, workspace_root=workspace_root, before_engine_start=before_engine_start
         )
-        test = self
+        return _PausingAdapter(inner, self)
 
-        class Adapter:
-            def verify(self):
-                return inner.verify()
+    async def start_trial(self):
+        event_key = 'experiment-reserve-' + IM._hash([self.owner.brain_id, 'e2e-admit-baseline-v2'])
+        record = await self.trials.tasks.start(
+            self.owner, self.execution.h.request, event_key=event_key
+        )
+        return record['trial_id']
 
-            async def execute(self, request, workspace):
-                async with aclosing(inner.execute(request, workspace)) as packets:
-                    async for packet in packets:
-                        yield packet
-                        if packet['type'] == test.pause_packet:
-                            test.entered.set()
-                            await asyncio.Future()
-
-        return Adapter()
-
-    async def start_owned(self):
-        key = 'experiment-reserve-' + IM._hash([self.owner.brain_id, 'e2e-admit-baseline-v2'])
-        row = await self.trials.tasks.start(self.owner, self.f.h.request, event_key=key)
-        return row['trial_id']
-
-    async def stop(self):
+    async def stop_experiment(self):
         return await self.service.cancel(
             self.owner,
-            'association-experiment',
-            expected_generation=self.f.h.frozen['generation'],
+            EXPERIMENT_ID,
+            expected_generation=self.execution.h.frozen['generation'],
             event_key='stop-actual-v2-lifetime',
         )
 
-    def call(self, identifier):
+    def agent_call(self, trial_id):
         with closing(self.assets.store._conn()) as connection:
-            return dict(
-                connection.execute(
-                    'SELECT c.* FROM agent_calls c JOIN improvement_trial_attempts a ON a.call_id=c.id '
-                    'WHERE a.trial_id=?',
-                    (identifier,),
-                ).fetchone()
-            )
+            return dict(connection.execute(TRIAL_CALL_SQL, (trial_id,)).fetchone())
 
-    async def test_stop_during_launch_refunds_before_engine_and_drains_actual_worker(self):
+    def stored_result_count(self, trial_id):
+        with closing(self.assets.store._conn()) as connection:
+            return connection.execute(
+                'SELECT COUNT(*) FROM improvement_trial_results WHERE trial_id=?', (trial_id,)
+            ).fetchone()[0]
+
+    async def test_halt_during_launch_refunds_before_engine_and_drains_actual_worker(self):
         self.pause_packet = 'worker_ready'
-        identifier = await self.start_owned()
-        await asyncio.wait_for(self.entered.wait(), 10)
-        result = await self.stop()
-        self.assertEqual(result['current']['phase'], 'cancelled')
-        self.assertTrue(self.f.closed)
-        self.assertIsNone(self.call(identifier)['engine_at'])
-        self.assertEqual(self.call(identifier)['status'], 'refunded')
+        trial_id = await self.start_trial()
+        await asyncio.wait_for(self.paused.wait(), 10)
+
+        stopped = await self.stop_experiment()
+        self.assertEqual(stopped['current']['phase'], 'cancelled')
+        self.assertTrue(self.execution.closed)
+        # The engine never started, so the call is refunded rather than charged.
+        self.assertIsNone(self.agent_call(trial_id)['engine_at'])
+        self.assertEqual(self.agent_call(trial_id)['status'], 'refunded')
         self.assertEqual(self.trials.tasks._tasks, {})
 
-    async def test_terminal_database_row_does_not_release_experiment_before_live_worker_drains(
+    async def test_terminal_database_record_does_not_release_experiment_before_live_worker_drains(
         self,
     ):
-        identifier = await self.start_owned()
-        await asyncio.wait_for(self.entered.wait(), 10)
-        current = await asyncio.to_thread(self.trials.trials.get, self.owner, identifier)
+        trial_id = await self.start_trial()
+        await asyncio.wait_for(self.paused.wait(), 10)
+
+        # Mark the trial cancelled in the database only; the worker keeps running.
+        running = await asyncio.to_thread(self.trials.trials.get, self.owner, trial_id)
         await asyncio.to_thread(
             self.trials.trials.cancel,
             self.owner,
-            identifier,
-            expected_generation=current['generation'],
+            trial_id,
+            expected_generation=running['generation'],
             event_key='db-terminal-live-v2-worker',
         )
-        self.assertFalse(self.f.closed)
-        self.assertIsNotNone(self.call(identifier)['engine_at'])
-        result = await self.stop()
-        self.assertEqual(result['current']['phase'], 'cancelled')
-        self.assertTrue(self.f.closed)
-        self.assertEqual(self.call(identifier)['status'], 'interrupted')
-        self.assertFalse(self.f.workspace_path.exists())
+        self.assertFalse(self.execution.closed)
+        self.assertIsNotNone(self.agent_call(trial_id)['engine_at'])
+
+        stopped = await self.stop_experiment()
+        self.assertEqual(stopped['current']['phase'], 'cancelled')
+        self.assertTrue(self.execution.closed)
+        self.assertEqual(self.agent_call(trial_id)['status'], 'interrupted')
+        self.assertFalse(self.execution.workspace_path.exists())
         self.assertEqual(self.trials.tasks._tasks, {})
 
-    async def test_stop_waits_for_actual_checker_and_rejects_late_result_publication(self):
+    async def wait_for_phase(self, phase, attempts=200):
+        for _ in range(attempts):
+            record = await asyncio.to_thread(self.service.records.get, self.owner, EXPERIMENT_ID)
+            if record['phase'] == phase:
+                break
+            await asyncio.sleep(0.005)
+        return record
+
+    async def test_halt_waits_for_actual_checker_and_rejects_late_outcome_publication(self):
         self.pause_packet = None
-        entered, release = threading.Event(), threading.Event()
-        original = EVAL.evaluate_trial
+        checker_entered = threading.Event()
+        let_checker_finish = threading.Event()
+        real_evaluate = EVAL.evaluate_trial
 
-        def checker(*args, **kwargs):
-            entered.set()
-            if not release.wait(10):
+        def held_checker(*args, **kwargs):
+            checker_entered.set()
+            if not let_checker_finish.wait(10):
                 raise AssertionError('Technical checker was not released')
-            return original(*args, **kwargs)
+            return real_evaluate(*args, **kwargs)
 
-        with patch.object(EVAL, 'evaluate_trial', side_effect=checker):
-            identifier = await self.start_owned()
-            stopped = None
+        with patch.object(EVAL, 'evaluate_trial', side_effect=held_checker):
+            trial_id = await self.start_trial()
+            stop_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 10))
-                stopped = asyncio.create_task(self.stop())
-                for _ in range(200):
-                    current = await asyncio.to_thread(
-                        self.service.records.get, self.owner, 'association-experiment'
-                    )
-                    if current['phase'] == 'stopping':
-                        break
-                    await asyncio.sleep(0.005)
-                self.assertEqual(current['phase'], 'stopping')
-                self.assertFalse(stopped.done())
-                release.set()
-                self.assertEqual((await stopped)['current']['phase'], 'cancelled')
+                self.assertTrue(await asyncio.to_thread(checker_entered.wait, 10))
+                stop_task = asyncio.create_task(self.stop_experiment())
+                record = await self.wait_for_phase('stopping')
+                # The stop is waiting on the checker, not finishing around it.
+                self.assertEqual(record['phase'], 'stopping')
+                self.assertFalse(stop_task.done())
+                let_checker_finish.set()
+                self.assertEqual((await stop_task)['current']['phase'], 'cancelled')
             finally:
-                release.set()
-                if stopped is not None:
-                    await asyncio.gather(stopped, return_exceptions=True)
-        with closing(self.assets.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute(
-                    'SELECT COUNT(*) FROM improvement_trial_results WHERE trial_id=?', (identifier,)
-                ).fetchone()[0],
-                0,
-            )
-        self.assertEqual(self.call(identifier)['status'], 'interrupted')
-        self.assertFalse(self.f.workspace_path.exists())
+                let_checker_finish.set()
+                if stop_task is not None:
+                    await asyncio.gather(stop_task, return_exceptions=True)
+
+        # The checker's late verdict must not be published.
+        self.assertEqual(self.stored_result_count(trial_id), 0)
+        self.assertEqual(self.agent_call(trial_id)['status'], 'interrupted')
+        self.assertFalse(self.execution.workspace_path.exists())
 
 
 if __name__ == '__main__':

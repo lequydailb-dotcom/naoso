@@ -453,18 +453,16 @@ check(
 # `final` vẫn là câu trả lời được lưu.
 _main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 for _nhanh, _dau in (
-    ('grok-cli', 'elif prov == "grok-cli":'),
-    ('antigravity-cli', 'elif prov == "antigravity-cli":'),
+    ('grok-cli', 'async def _turn_lane_grok(t):'),
+    ('antigravity-cli', 'async def _turn_lane_antigravity(t):'),
 ):
-    _i = _main_src.find(_dau, _main_src.find('===== Gói SuperGrok') - 2000)
-    _khoi = _main_src[
-        _i : _main_src.find('            elif prov == ', _i + len(_dau))
-    ]  # đúng nhánh này thôi
+    _i = _main_src.find(_dau)
+    _khoi = _main_src[_i : _main_src.find('\nasync def ', _i + len(_dau))]  # đúng nhánh này thôi
     check(
         f'dashboard {_nhanh}: delta thành khung stream, final vẫn là câu trả lời',
-        'elif et == "delta":' in _khoi
+        'elif kind == "delta":' in _khoi
         and '"type": "stream", "content": ev["content"], "tts": False' in _khoi
-        and _khoi.find('elif et == "delta":') < _khoi.find('elif et == "final":'),
+        and _khoi.find('elif kind == "delta":') < _khoi.find('elif kind == "final":'),
     )
 
 
@@ -688,7 +686,7 @@ check(
     'CANARY: thẻ Gemini CLI đã gỡ hẳn (Google ngắt tài khoản cá nhân)',
     '_provider_card("gemini-cli"' not in _main_src,
 )
-check('có nhánh chat riêng', 'elif prov == "antigravity-cli":' in _main_src)
+check('có nhánh chat riêng', 'elif t.prov == "antigravity-cli":' in _main_src)
 check('Telegram cũng có nhánh đó', 'if prov == "antigravity-cli":' in _main_src)
 check(
     'đường chat-thuần (_api_stream) có nhánh, không rơi xuống anthropic key rỗng',
@@ -1718,13 +1716,13 @@ antigravity_cli.find_antigravity_cli = _that_find
 _sdk = (ROOT / 'server' / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check(
     'CANARY: đặt cli_path cho SDK (không thì SDK tự chọn bản Bun đóng gói)',
-    '"cli_path" in fields' in _sdk and 'kw["cli_path"]' in _sdk,
+    "'cli_path' in fields" in _sdk and "kw['cli_path']" in _sdk,
 )
 check(
     'dùng tim_binary chứ không shutil.which (tiến trình nền trên macOS có PATH tối giản)',
-    'tim_binary' in _sdk.split('"cli_path" in fields')[1][:800],
+    'tim_binary' in _sdk.split("'cli_path' in fields")[1][:800],
 )
-check('CANARY: chặn PATH trỏ nhầm về chính binary đóng gói', '"_bundled" not in' in _sdk)
+check('CANARY: chặn PATH trỏ nhầm về chính binary đóng gói', "'_bundled' not in" in _sdk)
 check('có cửa thoát NAOTA_CLAUDE_CLI cho máy cài chỗ lạ', 'NAOTA_CLAUDE_CLI' in _sdk)
 
 

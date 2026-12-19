@@ -103,7 +103,7 @@ def test_the_dashboard_drops_the_stored_thread_on_a_full_one():
     main_src = read_server('main.py')
     assert (
         'if event.get("thread_full"):' in main_src
-        and 'await asyncio.to_thread(store.clear_cli_session_id, conv_sid)' in main_src
+        and 'await asyncio.to_thread(t.store.clear_cli_session_id, t.sid)' in main_src
     )
 
 
@@ -148,10 +148,9 @@ def test_cold_turns_rerun_only_when_no_tool_ran():
 
 
 def test_installed_with_the_other_wrappers():
-    assert 'claude_thread_full.install()' in read_server('claude_cli.py')
-    assert 'yield bg.merge(claude_thread_full.after_tools(ev, ran_tool))' in read_server(
-        'claude_warm.py'
-    )
+    assert 'claude_thread_full.install()' in (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
+    warm = (SERVER / 'claude_warm.py').read_text(encoding='utf-8')
+    assert 'yield background.merge(claude_thread_full.after_tools(event, turn.ran_tool))' in warm
     claude_thread_full.install()
     layers = 0
     func = eng.map_message

@@ -1,69 +1,69 @@
-"""A paragraph break where a model's text picks up again after a tool call (2026-11-16).
+"""Keep a model's text from running together across tool calls.
 
-Owner report, 16/11/2026: Claude Code's notes between tool calls reached the chat glued together ("... cần đăng
-nhập.Xong mục 3", "... bộ nhớ Hồng Ngọc.Now the CEO ..."). Every engine sends the text written before a tool call and
-the text written after it as separate pieces, and the chat adds the pieces up as they come. Codex already put a line
-break between its messages; Claude Code, Grok Build and Antigravity did not.
+Every engine streams the words written before a tool call and the words written after it as
+separate chunks, and the chat simply appends chunks. Codex already ended each message with a line
+break, but Claude Code, Grok Build and Antigravity did not, so notes reached the owner glued
+together (for example "... cần đăng nhập.Xong mục 3").
 
-`lead` is the one rule all of them use: a new stretch of text starts on a new paragraph, unless the break is already
-there. It never touches the model's own words, only what goes between them.
-"""
+The shared rule lives in `lead`: a fresh stretch of text opens a new paragraph unless a blank
+line is already there. Only the gap between chunks is ever touched, never the model's wording."""
 
-from __future__ import annotations
-
-BREAK = '\n\n'
+PARAGRAPH = 2  # a blank line is two newlines
+TAIL_KEEP = 4  # characters of history needed to judge the gap
 
 
-def _newlines_at_end(text: str) -> int:
-    body = text.rstrip(' \t')
-    return len(body) - len(body.rstrip('\n'))
-
-
-def _newlines_at_start(text: str) -> int:
-    body = text.lstrip(' \t')
-    return len(body) - len(body.lstrip('\n'))
+def _edge_newlines(text: str, at_end: bool) -> int:
+    """Newlines touching one edge of `text`, looking past spaces and tabs on that edge."""
+    if at_end:
+        trimmed = text.rstrip(' \t')
+        return len(trimmed) - len(trimmed.rstrip('\n'))
+    trimmed = text.lstrip(' \t')
+    return len(trimmed) - len(trimmed.lstrip('\n'))
 
 
 def lead(shown: str, piece: str) -> str:
-    """What to put in front of `piece`, a new stretch of text, when the turn has shown `shown` so far.
+    """Separator to place before `piece` given that `shown` is already on screen.
 
-    Only the end of `shown` matters, so a caller may pass just its last few characters. "" before the first text of a
-    turn, for an empty piece, and when the two already meet at a blank line."""
-    if not shown or not piece or not shown.strip(' \t'):
+    Only the last few characters of `shown` matter, so callers may pass just its tail. The
+    result is empty at the start of a turn, for an empty piece, or when a blank line already
+    sits between the two."""
+    if not (piece and shown.strip(' \t')):
         return ''
-    have = _newlines_at_end(shown) + _newlines_at_start(piece)
-    return '\n' * max(0, len(BREAK) - have)
+    present = _edge_newlines(shown, True) + _edge_newlines(piece, False)
+    missing = PARAGRAPH - present
+    return '\n' * missing if missing > 0 else ''
 
 
 class Joiner:
-    """One turn's text as it reaches the chat: remembers how it ends and whether a tool call came since."""
+    """Tracks one turn's streamed text: its last characters and whether a tool ran since."""
 
     def __init__(self):
-        self.tail = ''
-        self.gap = False
+        self._recent = ''
+        self._after_tool = False
 
-    def tool(self) -> None:
-        """A tool call (or anything else that is not text) came between two stretches of text."""
-        if self.tail:
-            self.gap = True
+    def tool(self):
+        """Record a non-text event (normally a tool call) between two stretches of text."""
+        self._after_tool = self._after_tool or bool(self._recent)
 
-    def text(self, piece: str) -> str:
-        """`piece` as it should be shown: with a break in front when it starts a new stretch after a tool call."""
-        if not piece:
-            return piece
-        before = lead(self.tail, piece) if self.gap else ''
-        self.gap = False
-        self.tail = (self.tail + before + piece)[-4:]
-        return before + piece
+    def text(self, chunk: str) -> str:
+        """Return `chunk` ready to show, prefixed with a paragraph break after a tool call."""
+        if not chunk:
+            return chunk
+        prefix = lead(self._recent, chunk) if self._after_tool else ''
+        self._after_tool = False
+        out = prefix + chunk
+        self._recent = (self._recent + out)[-TAIL_KEEP:]
+        return out
 
 
-def break_after_tool(pieces: list, start: int) -> None:
-    """For the Grok Build and Antigravity readers, which collect text into a list of pieces: when a tool call came
-    before the pieces added from `start` on, put the break in front of the first of them (in the list itself, so the
-    live preview and the final text agree)."""
-    if start <= 0 or start >= len(pieces):
-        return
-    first = next((p for p in pieces[start:] if p), '')
-    br = lead(''.join(pieces[max(0, start - 4) : start])[-4:], first)
-    if br:
-        pieces.insert(start, br)
+def break_after_tool(pieces: list[str], start: int) -> None:
+    """List form of the rule for the Grok Build and Antigravity readers.
+
+    When a tool call happened before the chunks appended from index `start`, insert the break
+    into `pieces` itself just ahead of them, so the live preview and the final text match."""
+    if 0 < start < len(pieces):
+        upcoming = next(filter(None, pieces[start:]), '')
+        history = ''.join(pieces[max(start - TAIL_KEEP, 0) : start])
+        separator = lead(history[-TAIL_KEEP:], upcoming)
+        if separator:
+            pieces.insert(start, separator)

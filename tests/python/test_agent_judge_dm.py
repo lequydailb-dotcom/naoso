@@ -304,11 +304,11 @@ check(
     'hook chat riêng của host chỉ GỠ CHỜ (release_waits), không gọi judge_proactive hay model',
     'release_waits' in hook and 'judge_proactive' not in hook and 'ask(' not in hook,
 )
-ws_part = main_src[main_src.index('_judge_dm_owner_message(brain, _persona[1], conv_sid)') - 400 :]
+ws_part = main_src[main_src.index('_judge_dm_owner_message(t.brain, t.persona[1], t.sid)') - 400 :]
 ws_part = ws_part[:2000]
 check(
     'lượt chat riêng của chủ vẫn dựng prompt và trả lời như cũ (không có cổng phán xử chen vào)',
-    'judge_proactive' not in ws_part and re.search(r'_legacy_system_prompt', ws_part),
+    'judge_proactive' not in ws_part and re.search(r'await _turn_run_engine\(t\)', ws_part),
 )
 
 finish()

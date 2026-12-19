@@ -358,17 +358,22 @@ check(
     'video-script' in main._skill_turn_head(str(BRAIN), 's', 'ok làm tiếp đi', hist),
 )
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
-for lane, marker in (
-    ('Grok', '_k_sk = await _turn_skills('),
-    ('Antigravity', '_a_sk = await _turn_skills('),
-    ('Codex', '_codex_sk = await _turn_skills('),
-    ('API engines', '_api_sk = await _turn_skills('),
-    ('Claude Code', '_cc_sk = await _turn_skills('),
-    ('channels', '_text_engine = (_ch_sk'),
+def _lane(name):
+    i = src.index(f'async def {name}(')
+    return src[i : src.index('\nasync def ', i + 10)]
+
+
+for lane, body, marker in (
+    ('Grok', _lane('_turn_lane_grok'), '_with_skills(await t.skills_head(plan), current)'),
+    ('Antigravity', _lane('_turn_lane_antigravity'), '_with_skills(await t.skills_head(plan), current)'),
+    ('Codex', _lane('_turn_lane_codex'), '_with_skills(await t.skills_head(plan), current)'),
+    ('API engines', _lane('_api_full_turn'), 'skills = await t.skills_head('),
+    ('Claude Code', _lane('_turn_lane_claude'), '_with_skills(await t.skills_head(plan), prompt)'),
+    ('channels', src, 'engine_prompt = skill_head + "\\n\\n" + text'),
 ):
-    check(f'the {lane} lane puts the suggestions at the head of the turn', marker in src)
+    check(f'the {lane} lane puts the suggestions at the head of the turn', marker in body)
 check(
-    'the channel API lane keeps the plain message in its history', '_u_msg["content"] = text' in src
+    'the channel API lane keeps the plain message in its history', 'question["content"] = turn.text' in src
 )
 
 # ---- 10. Phase 8 lazy skill source ----

@@ -1,221 +1,367 @@
-"""Keeps a Naota whose address leaked out of search results and away from AI crawlers.
+"""Keeps a Naota whose address got out away from search results and AI crawlers.
 
-Purpose: block indexing and keep AI bots away from Naota when the admin link leaks out. A
-dashboard reachable from the Internet (VPS, Cloudflare Tunnel, Tailscale Funnel) does get found: its domain shows up in
-certificate transparency logs, a link pasted into a group chat gets crawled, and device search engines (Shodan, Censys)
-scan every address. The login gate already keeps the data behind a password; this module keeps the address itself out
-of search results and stops AI crawlers from reading even the login page.
+A dashboard open to the Internet (VPS, Cloudflare Tunnel, Tailscale Funnel) will be found: its
+domain appears in certificate transparency logs, a link pasted in a group chat gets crawled, and
+device search engines (Shodan, Censys) scan every address. The login gate already keeps the data
+behind a password; this module keeps the address itself out of search results and stops AI
+crawlers from reading even the login page.
 
-Three layers, each enough on its own for the bots that obey it:
+Three layers, each sufficient for the bots that respect it:
 
-1. `X-Robots-Tag: noindex, ...` on EVERY HTTP answer (the BotShield middleware), so a page a search engine does reach
-   is dropped from results: the login page, share links, error pages.
-2. `/robots.txt` (`robots_txt()`): AI crawlers, SEO tools and every unknown robot are told not to fetch anything.
-3. A 403 for a request that names itself a crawler, AI agent, SEO tool or device scanner in its User-Agent, or signs
-   itself as a bot (`Signature-Agent`, the Web Bot Auth standard used by ChatGPT agent). This stops the ones that
-   ignore robots.txt.
+1. `X-Robots-Tag: noindex, ...` on EVERY HTTP answer (the BotShield middleware), so any page a
+   search engine does reach (login, share links, error pages) is dropped from its results.
+2. `/robots.txt` (`robots_txt()`) tells AI crawlers, SEO tools and every unknown robot to fetch
+   nothing.
+3. A 403 for a request whose User-Agent says it is a crawler, AI agent, SEO tool or device
+   scanner, or that signs itself as a bot (`Signature-Agent`, the Web Bot Auth standard ChatGPT
+   agent uses). This catches the ones that ignore robots.txt.
 
-Why robots.txt does NOT disallow the big search engines: a search engine only drops a URL it is able to fetch. A URL
-blocked by robots.txt is never fetched, so its noindex is never read, and Google can still list the bare link when
-another page points at it (Google Search Central, "Block Search indexing with noindex"). Letting Googlebot fetch and
-answering it 403 plus noindex is what removes a leaked link for good. Do not "fix" this by moving the search engines
-into the Disallow group.
+robots.txt deliberately does NOT disallow the big search engines. An engine only removes a URL it
+can fetch: a URL blocked in robots.txt is never fetched, its noindex is never seen, and Google may
+still list the bare link when another page points to it (Google Search Central, "Block Search
+indexing with noindex"). Letting Googlebot in and answering 403 plus noindex is what removes a
+leaked link for good, so do not move the search engines into the Disallow group.
 
 Never blocked:
-- requests made on this machine itself (loopback, no forwarding header): Naota's own tools and engines;
-- machine endpoints that outside services must reach (webhooks, OAuth callbacks, the MCP hub, plugin routes under
-  /ext/ and /.well-known/ such as Naota Gate for ChatGPT and Claude), see `exempt()`;
-- share links under /s/: a link the owner hands out stays readable by whatever the receiver opens it with,
-  an AI assistant included (it still carries noindex, so it never lands in search results);
-- link previews (facebookexternalhit, TelegramBot, Zalo, Slackbot, Discordbot, Twitterbot...): they are on no list, so a
-  share link pasted into a chat still shows its card;
-- ordinary HTTP clients (curl, python-requests, httpx, the claude CLI): the Naota CLI and scripts use them.
+- requests from this machine itself (loopback, no forwarding header): Naota's own tools and
+  engines;
+- machine endpoints outside services must reach (webhooks, OAuth callbacks, the MCP hub, plugin
+  routes under /ext/ and /.well-known/ such as Naota Gate for ChatGPT and Claude), see `exempt()`;
+- share links under /s/: a link the owner hands out stays readable by whatever opens it, AI
+  assistants included (still with noindex, so it never reaches search results);
+- link previews (facebookexternalhit, TelegramBot, Zalo, Slackbot, Discordbot, Twitterbot...):
+  they are on no list, so a share link pasted in a chat still shows its card;
+- plain HTTP clients (curl, python-requests, httpx, the claude CLI), which the Naota CLI and
+  scripts use.
 
-`NAOTA_BLOCK_BOTS=0` turns the 403 off, an escape hatch for an integration whose User-Agent happens to match. The noindex
-header and robots.txt stay: on a private dashboard they cost nothing.
+`NAOTA_BLOCK_BOTS=0` switches the 403 off, an escape hatch for an integration whose User-Agent
+happens to match. The noindex header and robots.txt remain: on a private dashboard they are free.
 """
+
 from __future__ import annotations
 
 import os
 
-# Sent on every answer. noai/noimageai are not a formal standard but several AI crawlers read them; unknown values are
-# ignored by the engines that do not.
-ROBOTS_TAG = "noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai"
+# Sent on every answer. noai/noimageai are not a formal standard, but some AI crawlers honour
+# them and engines that do not simply ignore unknown values.
+ROBOTS_TAG = 'noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai'
 
-# AI crawlers, AI assistants fetching on a user's behalf, and dataset builders that sell to AI. Each entry is the
-# robots.txt token AND, lowercased, a substring of the User-Agent the bot sends (Google-Extended and Applebot-Extended
-# are robots.txt tokens only; listing them costs nothing). Sources: each vendor's crawler documentation and the
-# ai-robots-txt project list. Keep entries specific: a short generic word would catch real browsers.
+# AI crawlers, AI assistants fetching for a user, and dataset builders that sell to AI. Each entry
+# is the robots.txt token and, lowercased, a piece of the User-Agent the bot sends
+# (Google-Extended and Applebot-Extended exist only as robots.txt tokens; listing them is free).
+# Sources: each vendor's crawler docs and the ai-robots-txt project. Keep entries specific, since
+# a short common word would match real browsers.
 AI_AGENTS = (
     # OpenAI
-    "GPTBot", "ChatGPT-User", "OAI-SearchBot",
+    'GPTBot',
+    'ChatGPT-User',
+    'OAI-SearchBot',
     # Anthropic
-    "ClaudeBot", "Claude-Web", "Claude-User", "Claude-SearchBot", "anthropic-ai",
-    # Google's AI uses (Googlebot itself is a search engine, below)
-    "Google-Extended", "GoogleOther", "Google-CloudVertexBot",
+    'ClaudeBot',
+    'Claude-Web',
+    'Claude-User',
+    'Claude-SearchBot',
+    'anthropic-ai',
+    # Google's AI uses (Googlebot is a search engine and sits below)
+    'Google-Extended',
+    'GoogleOther',
+    'Google-CloudVertexBot',
     # Apple, Amazon, Meta, ByteDance
-    "Applebot-Extended", "Amazonbot", "NovaAct", "Meta-ExternalAgent", "Meta-ExternalFetcher", "FacebookBot",
-    "Bytespider", "TikTokSpider",
+    'Applebot-Extended',
+    'Amazonbot',
+    'NovaAct',
+    'Meta-ExternalAgent',
+    'Meta-ExternalFetcher',
+    'FacebookBot',
+    'Bytespider',
+    'TikTokSpider',
     # Perplexity, Mistral, Cohere, You.com, DuckDuckGo's assistant, Allen Institute, Phind
-    "PerplexityBot", "Perplexity-User", "MistralAI-User", "cohere-ai", "cohere-training-data-crawler", "YouBot",
-    "DuckAssistBot", "AI2Bot", "PhindBot",
-    # Dataset builders and scrapers feeding AI
-    "CCBot", "Diffbot", "omgili", "Webzio-Extended", "Timpibot", "ImagesiftBot", "img2dataset", "PanguBot",
-    "Kangaroo Bot", "iaskspider", "ICC-Crawler", "VelenPublicWebCrawler", "FriendlyCrawler", "Brightbot", "Scrapy",
-    "FirecrawlAgent",
+    'PerplexityBot',
+    'Perplexity-User',
+    'MistralAI-User',
+    'cohere-ai',
+    'cohere-training-data-crawler',
+    'YouBot',
+    'DuckAssistBot',
+    'AI2Bot',
+    'PhindBot',
+    # Dataset builders and scrapers that feed AI
+    'CCBot',
+    'Diffbot',
+    'omgili',
+    'Webzio-Extended',
+    'Timpibot',
+    'ImagesiftBot',
+    'img2dataset',
+    'PanguBot',
+    'Kangaroo Bot',
+    'iaskspider',
+    'ICC-Crawler',
+    'VelenPublicWebCrawler',
+    'FriendlyCrawler',
+    'Brightbot',
+    'Scrapy',
+    'FirecrawlAgent',
 )
 
-# Search engines and web archives. robots.txt lets the main ones fetch (see the module docstring); the 403 below then
-# answers them, which is the signal that drops a page from their index.
+# Search engines and web archives. robots.txt lets the main ones in (see the module docstring);
+# the 403 they then get is what removes a page from their index.
 SEARCH_ENGINES_UA = (
-    "googlebot", "google-inspectiontool", "storebot-google", "adsbot-google", "mediapartners-google",
-    "bingbot", "bingpreview", "adidxbot", "msnbot", "slurp", "duckduckbot", "duckduckgo-favicons-bot",
-    "yandexbot", "yandex.com/bots", "baiduspider", "applebot", "coccocbot", "seznambot", "sogou web spider",
-    "360spider", "yeti/", "daumoa", "petalbot", "qwantbot", "mojeekbot", "exabot",
-    "ia_archiver", "archive.org_bot",
+    'googlebot',
+    'google-inspectiontool',
+    'storebot-google',
+    'adsbot-google',
+    'mediapartners-google',
+    'bingbot',
+    'bingpreview',
+    'adidxbot',
+    'msnbot',
+    'slurp',
+    'duckduckbot',
+    'duckduckgo-favicons-bot',
+    'yandexbot',
+    'yandex.com/bots',
+    'baiduspider',
+    'applebot',
+    'coccocbot',
+    'seznambot',
+    'sogou web spider',
+    '360spider',
+    'yeti/',
+    'daumoa',
+    'petalbot',
+    'qwantbot',
+    'mojeekbot',
+    'exabot',
+    'ia_archiver',
+    'archive.org_bot',
 )
 
-# The search engines robots.txt names on purpose so they can fetch, read the 403 + noindex and drop the page.
-# Every one of these must also match SEARCH_ENGINES_UA (test_bot_shield.py checks it).
+# Search engines robots.txt names on purpose so they fetch, see 403 plus noindex and drop the
+# page. Each must also match SEARCH_ENGINES_UA (test_bot_shield.py checks).
 SEARCH_ENGINES_ROBOTS = (
-    "Googlebot", "Bingbot", "Slurp", "DuckDuckBot", "Applebot", "YandexBot", "Baiduspider", "coccocbot",
-    "SeznamBot", "PetalBot", "Yeti",
+    'Googlebot',
+    'Bingbot',
+    'Slurp',
+    'DuckDuckBot',
+    'Applebot',
+    'YandexBot',
+    'Baiduspider',
+    'coccocbot',
+    'SeznamBot',
+    'PetalBot',
+    'Yeti',
 )
 
-# SEO tools: they build public link databases that list the address.
+# SEO tools publish link databases that would list the address.
 SEO_TOOLS_UA = (
-    "ahrefsbot", "ahrefssiteaudit", "semrushbot", "siteauditbot", "mj12bot", "dotbot", "blexbot", "dataforseobot",
-    "serpstatbot", "barkrowler", "megaindex", "screaming frog", "rogerbot", "seokicks", "linkpadbot", "zoominfobot",
-    "awariobot",
+    'ahrefsbot',
+    'ahrefssiteaudit',
+    'semrushbot',
+    'siteauditbot',
+    'mj12bot',
+    'dotbot',
+    'blexbot',
+    'dataforseobot',
+    'serpstatbot',
+    'barkrowler',
+    'megaindex',
+    'screaming frog',
+    'rogerbot',
+    'seokicks',
+    'linkpadbot',
+    'zoominfobot',
+    'awariobot',
 )
 
-# Device search engines and Internet-wide scanners: they record the page title of every server they find, which is how
-# an exposed admin panel gets looked up later.
+# Device search engines and Internet-wide scanners record the page title of every server they
+# meet, which is how an exposed admin panel is looked up later.
 SCANNERS_UA = (
-    "censysinspect", "zgrab", "expanse, a palo alto", "internetmeasurement", "netcraftsurveyagent", "l9explore",
-    "l9tcpid", "shodan", "modatscanner",
+    'censysinspect',
+    'zgrab',
+    'expanse, a palo alto',
+    'internetmeasurement',
+    'netcraftsurveyagent',
+    'l9explore',
+    'l9tcpid',
+    'shodan',
+    'modatscanner',
 )
 
-_AI_UA = tuple(t.lower() for t in AI_AGENTS)
-_GROUPS = (("ai", _AI_UA), ("search", SEARCH_ENGINES_UA), ("seo", SEO_TOOLS_UA), ("scanner", SCANNERS_UA))
+# Checked in this order; the first family with a matching token names the bot.
+_FAMILIES = (
+    ('ai', tuple(token.lower() for token in AI_AGENTS)),
+    ('search', SEARCH_ENGINES_UA),
+    ('seo', SEO_TOOLS_UA),
+    ('scanner', SCANNERS_UA),
+)
 
-# Paths outside services must keep reaching whatever they call themselves. Mirrors the public machine endpoints of
-# main._AUTH_PUBLIC_*; none of them is a page for people to read.
-MACHINE_PREFIXES = ("/hooks/", "/ext/", "/.well-known/", "/chatbot-api/", "/s/")
-MACHINE_EXACT = frozenset({
-    "/robots.txt", "/health", "/tls-check", "/hub/mcp",
-    "/whatsapp/webhook", "/messenger/webhook", "/threads/webhook", "/zalo-oa/webhook", "/wechat/webhook",
-    "/connect/oauth/callback", "/messenger/oauth/callback", "/threads/oauth/callback", "/zalo-oa/oauth/callback",
-    "/threads/uninstall", "/threads/delete", "/messenger/privacy",
-})
+# Paths outside services must reach whatever User-Agent they send. Mirrors the public machine
+# endpoints in main._AUTH_PUBLIC_*; none is a page meant for people.
+MACHINE_PREFIXES = ('/hooks/', '/ext/', '/.well-known/', '/chatbot-api/', '/s/')
+MACHINE_EXACT = frozenset(
+    {
+        '/robots.txt',
+        '/health',
+        '/tls-check',
+        '/hub/mcp',
+        '/whatsapp/webhook',
+        '/messenger/webhook',
+        '/threads/webhook',
+        '/zalo-oa/webhook',
+        '/wechat/webhook',
+        '/connect/oauth/callback',
+        '/messenger/oauth/callback',
+        '/threads/oauth/callback',
+        '/zalo-oa/oauth/callback',
+        '/threads/uninstall',
+        '/threads/delete',
+        '/messenger/privacy',
+    }
+)
 
-# A proxy or tunnel on this machine connects from 127.0.0.1 too and adds one of these; a local tool does not.
-# main._direct_local_request uses the same tuple.
-FORWARD_HEADERS = ("x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip")
+# A proxy or tunnel on this machine also connects from 127.0.0.1 but adds one of these headers; a
+# local tool does not. main._direct_local_request shares this tuple.
+FORWARD_HEADERS = ('x-forwarded-for', 'x-real-ip', 'forwarded', 'cf-connecting-ip')
 
-_OFF = ("0", "false", "no", "off")
-_BLOCK_BODY = b"Naota is private. Automated access is not allowed.\n"
+_SWITCH_OFF = frozenset({'0', 'false', 'no', 'off'})
+_REFUSAL = b'Naota is private. Automated access is not allowed.\n'
+_LOOPBACK = ('127.0.0.1', '::1')
+_TAG_HEADER = b'x-robots-tag'
 
 
 def block_enabled() -> bool:
-    """The 403 layer is on unless NAOTA_BLOCK_BOTS says off. Read per request so a test or a restart-free env change
-    takes effect."""
-    return (os.getenv("NAOTA_BLOCK_BOTS", "") or "").strip().lower() not in _OFF
+    """The 403 layer stays on unless NAOTA_BLOCK_BOTS turns it off. Read on each request, so a
+    test or an env change applies without a restart."""
+    switch = os.getenv('NAOTA_BLOCK_BOTS', '') or ''
+    return switch.strip().lower() not in _SWITCH_OFF
 
 
-def classify(user_agent: str, signature_agent: str = "") -> str:
-    """Which kind of bot this request says it is: "ai", "search", "seo", "scanner", "signed-agent", or "" for none.
+def classify(user_agent: str, signature_agent: str = '') -> str:
+    """The kind of bot a request declares itself to be: "ai", "search", "seo", "scanner",
+    "signed-agent", or "" when it declares none.
 
-    Pure: only what the request declares about itself. A bot that pretends to be Chrome is not caught here; the login
-    gate is what stands in front of the data either way."""
-    if (signature_agent or "").strip():
-        return "signed-agent"
-    ua = (user_agent or "").lower()
-    if not ua:
-        return ""
-    for kind, tokens in _GROUPS:
-        if any(t in ua for t in tokens):
-            return kind
-    return ""
+    Pure, and based only on what the request says about itself. A bot posing as Chrome passes
+    here; the login gate is what guards the data either way."""
+    if (signature_agent or '').strip():
+        return 'signed-agent'
+    agent = (user_agent or '').lower()
+    if agent:
+        for family, tokens in _FAMILIES:
+            for token in tokens:
+                if token in agent:
+                    return family
+    return ''
+
+
+def _zalo_verifier(path: str) -> bool:
+    # Zalo's domain check fetches /zalo_verifier<code>.html at the root (see main._auth_guard).
+    if '/' in path[1:]:
+        return False
+    return path.startswith('/zalo_verifier') and path.endswith('.html')
 
 
 def exempt(path: str) -> bool:
-    """A machine endpoint (webhook, OAuth callback, MCP, plugin route) or robots.txt itself: never answered 403."""
-    if path in MACHINE_EXACT or any(path.startswith(p) for p in MACHINE_PREFIXES):
+    """Machine endpoints (webhooks, OAuth callbacks, MCP, plugin routes) and robots.txt, which
+    are never answered 403."""
+    if path in MACHINE_EXACT:
         return True
-    # Zalo's domain check fetches /zalo_verifier<code>.html (see main._auth_guard).
-    return path.startswith("/zalo_verifier") and path.endswith(".html") and "/" not in path[1:]
+    if path.startswith(MACHINE_PREFIXES):
+        return True
+    return _zalo_verifier(path)
+
+
+def _agent_block(comment: str, names, rule: str) -> list:
+    return [comment, *('User-agent: ' + name for name in names), rule, '']
 
 
 def robots_txt() -> str:
-    """The /robots.txt body. Built from the lists above so robots.txt and the 403 never disagree."""
-    lines = [
-        "# Naota is a private dashboard. Nothing here may be indexed or used to train or feed AI.",
-        "",
-        "# AI crawlers and assistants: fetch nothing.",
+    """Body of /robots.txt, built from the lists above so it always agrees with the 403."""
+    parts = [
+        '# Naota is a private dashboard. Nothing here may be indexed or used to train or feed AI.',
+        '',
     ]
-    lines += ["User-agent: " + t for t in AI_AGENTS]
-    lines += ["Disallow: /", ""]
-    lines += [
-        "# Search engines are NOT disallowed here on purpose. Every answer they get is 403 with",
-        "# X-Robots-Tag: noindex, and a crawler only drops a page it is able to fetch. A robots.txt block",
-        "# would leave a leaked link listed with no description instead of removing it.",
+    parts += _agent_block('# AI crawlers and assistants: fetch nothing.', AI_AGENTS, 'Disallow: /')
+    parts += [
+        '# Search engines are NOT disallowed here on purpose. Every answer they get is 403 with',
+        '# X-Robots-Tag: noindex, and a crawler only drops a page it is able to fetch. A robots.txt block',
     ]
-    lines += ["User-agent: " + t for t in SEARCH_ENGINES_ROBOTS]
-    lines += ["Disallow:", ""]
-    lines += ["# Everyone else, SEO tools and scanners included.", "User-agent: *", "Disallow: /", ""]
-    return "\n".join(lines)
+    parts += _agent_block(
+        '# would leave a leaked link listed with no description instead of removing it.',
+        SEARCH_ENGINES_ROBOTS,
+        'Disallow:',
+    )
+    parts += _agent_block('# Everyone else, SEO tools and scanners included.', ['*'], 'Disallow: /')
+    return '\n'.join(parts)
 
 
-def _is_direct_local(scope, headers: dict) -> bool:
-    client = scope.get("client") or ("", 0)
-    host = client[0] if client else ""
-    if host not in ("127.0.0.1", "::1"):
+def _from_this_machine(scope, headers: dict) -> bool:
+    peer = scope.get('client') or ('', 0)
+    address = peer[0] if peer else ''
+    if address not in _LOOPBACK:
         return False
-    return not any(headers.get(h) for h in FORWARD_HEADERS)
+    for name in FORWARD_HEADERS:
+        if headers.get(name):
+            return False
+    return True
+
+
+def _lower_headers(scope) -> dict:
+    found = {}
+    for key, value in scope.get('headers') or []:
+        found[key.decode('latin-1').lower()] = value.decode('latin-1')
+    return found
 
 
 class BotShield:
-    """ASGI middleware: adds X-Robots-Tag to every HTTP answer and answers declared bots 403.
+    """ASGI middleware that adds X-Robots-Tag to every HTTP answer and answers declared bots 403.
 
-    Pure ASGI rather than @app.middleware("http"): it wraps streaming answers (chat, SSE) without buffering them, and
-    it runs before the auth and CSRF gates so a blocked crawler costs no session lookup."""
+    Plain ASGI instead of @app.middleware("http"), so streaming answers (chat, SSE) pass through
+    without buffering, and it runs ahead of the auth and CSRF gates so a refused crawler costs no
+    session lookup."""
 
     def __init__(self, app, enabled=block_enabled):
         self.app = app
         self.enabled = enabled
-        self._tag = ROBOTS_TAG.encode("latin-1")
+        self._tag = ROBOTS_TAG.encode('latin-1')
+
+    def _refuses(self, scope) -> bool:
+        if exempt(scope.get('path') or '') or not self._enabled():
+            return False
+        headers = _lower_headers(scope)
+        declared = classify(headers.get('user-agent', ''), headers.get('signature-agent', ''))
+        return bool(declared) and not _from_this_machine(scope, headers)
+
+    async def _refuse(self, send) -> None:
+        head = [
+            (b'content-type', b'text/plain; charset=utf-8'),
+            (b'content-length', str(len(_REFUSAL)).encode()),
+            (b'cache-control', b'no-store'),
+            (_TAG_HEADER, self._tag),
+        ]
+        await send({'type': 'http.response.start', 'status': 403, 'headers': head})
+        await send({'type': 'http.response.body', 'body': _REFUSAL})
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http":
+        if scope.get('type') != 'http':
             await self.app(scope, receive, send)
             return
-        path = scope.get("path") or ""
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
-        if (not exempt(path) and self._enabled()
-                and classify(headers.get("user-agent", ""), headers.get("signature-agent", ""))
-                and not _is_direct_local(scope, headers)):
-            await send({"type": "http.response.start", "status": 403, "headers": [
-                (b"content-type", b"text/plain; charset=utf-8"),
-                (b"content-length", str(len(_BLOCK_BODY)).encode()),
-                (b"cache-control", b"no-store"),
-                (b"x-robots-tag", self._tag),
-            ]})
-            await send({"type": "http.response.body", "body": _BLOCK_BODY})
+        if self._refuses(scope):
+            await self._refuse(send)
             return
-
         tag = self._tag
 
-        async def send_with_tag(message):
-            if message.get("type") == "http.response.start":
-                raw = list(message.get("headers") or [])
-                # A route that set its own X-Robots-Tag keeps it (a plugin page meant to be public, say).
-                if not any(k.lower() == b"x-robots-tag" for k, _ in raw):
-                    raw.append((b"x-robots-tag", tag))
-                    message = {**message, "headers": raw}
+        async def tagged_send(message):
+            if message.get('type') == 'http.response.start':
+                head = list(message.get('headers') or [])
+                # A route that set its own X-Robots-Tag (say, a plugin page meant to be public)
+                # keeps it.
+                if all(name.lower() != _TAG_HEADER for name, _ in head):
+                    head.append((_TAG_HEADER, tag))
+                    message = dict(message, headers=head)
             await send(message)
 
-        await self.app(scope, receive, send_with_tag)
+        await self.app(scope, receive, tagged_send)
 
     def _enabled(self) -> bool:
         try:

@@ -1,8 +1,8 @@
-"""Compose admission must refuse at the real SQL layer and at the final source check.
+"""Compose admission: refusals at the real SQL layer and at the final source check.
 
-The consent and operation history that should pass always comes from the real owner fixture.
-Whatever a test injects (history rows, state changes) is a negative control that has to be
-rolled back. None of it counts as native qualification, a provider call or business evidence.
+Every legitimate consent and operation record comes from the genuine owner fixture. The history
+or state edits injected here are negative controls that roll back; none of them stands for a
+native qualification, a provider call or business evidence.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -15,118 +15,108 @@ from improvement_compose_permissions import ComposePermissions
 import test_improvement_compose_admission as admission
 
 LATE_EVENT_KEY = 'late-duplicate-compose-negative'
-# Two edits that keep the generation but change the experiment row.
-SAME_GENERATION_DRIFT = (
+STATE_DRIFT_SQL = (
     'UPDATE improvement_experiments SET updated_at=updated_at+1',
     "UPDATE improvement_experiments SET phase=CASE WHEN phase='probing' THEN 'comparing' ELSE 'probing' END",
 )
 
 
-class RollbackControl(Exception):
-    """Raised on purpose so the transaction around a negative control rolls back."""
+class _ForcedRollback(Exception):
+    """Raised on purpose so a transaction never commits."""
 
 
-class ComposeAdmissionRaceTests(unittest.TestCase):
+class ComposeAdmissionSqlBoundaryTests(unittest.TestCase):
     def setUp(self):
-        self.f = admission.ComposeAdmissionTests()
-        self.f.setUp()
-        self.addCleanup(lambda: self.assertTrue(self.f.doCleanups()))
+        self.case = admission.ComposeAdmissionTests()
+        self.case.setUp()
+        self.addCleanup(lambda: self.assertTrue(self.case.doCleanups()))
 
     def transaction(self):
-        return self.f.store._Tx(self.f.store)
+        return self.case.store._Tx(self.case.store)
 
-    def test_metadata_owner_rejects_foreign_consent_and_revoked_direct_reservation_without_host_wrapper(
-        self,
-    ):
-        fixture = self.f
-        # Straight to the record layer, skipping the host wrapper, with someone else's consent.
-        with self.assertRaises(admission.DENIED), self.transaction() as connection:
-            foreign = fixture.request(compose_authorization_id='icpa_foreign')
-            fixture.records._create_in(
-                connection,
-                fixture.owner,
+    def test_direct_records_reject_foreign_consent_and_a_revoked_reservation(self):
+        case = self.case
+        with self.assertRaises(admission.DENIED), self.transaction() as db:
+            foreign = case.request(compose_authorization_id='icpa_foreign')
+            case.records._create_in(
+                db,
+                case.owner,
                 foreign,
                 foreign['input_hash'],
-                expected_generation=fixture.saved['experiment_generation'],
+                expected_generation=case.saved['experiment_generation'],
                 event_key='direct-foreign-compose',
             )
-        self.assertEqual(fixture.f.rows('improvement_operations'), [])
+        self.assertEqual(case.f.rows('improvement_operations'), [])
 
-        operation = fixture.create()
-        fixture.f.service.revoke(
-            fixture.owner,
-            fixture.saved['authorization_id'],
+        created = case.create()
+        case.f.service.revoke(
+            case.owner,
+            case.saved['authorization_id'],
             expected_generation=1,
             event_key='direct-reserve-revoked',
         )
-        # With the consent revoked, a direct reservation must not reach the provider.
-        with self.assertRaises(admission.DENIED), self.transaction() as connection:
-            fixture.records._reserve_attempt_in(
-                connection,
-                fixture.owner,
-                operation['operation_id'],
+        with self.assertRaises(admission.DENIED), self.transaction() as db:
+            case.records._reserve_attempt_in(
+                db,
+                case.owner,
+                created['operation_id'],
                 expected_generation=1,
                 event_key='direct-reserve-no-call',
             )
-        fixture.assert_no_new_call()
+        case.assert_no_new_call()
 
-    def test_sql_forbids_same_generation_state_drift_and_current_refuses_forged_operation_row(self):
-        fixture = self.f
-        operation = fixture.create()
-        for mutation in SAME_GENERATION_DRIFT:
+    def test_state_drift_is_blocked_by_sql_and_a_forged_row_is_refused_by_current(self):
+        case = self.case
+        created = case.create()
+
+        for statement in STATE_DRIFT_SQL:
             with (
-                self.subTest(mutation=mutation),
-                self.assertRaises(RollbackControl),
-                self.transaction() as connection,
+                self.subTest(mutation=statement),
+                self.assertRaises(_ForcedRollback),
+                self.transaction() as db,
             ):
-                # The immutable-state trigger already stops these before the current() guard
-                # runs. That real boundary is what we check, so nothing bypasses it.
+                # The immutable-state trigger already refuses these edits ahead of the current
+                # guard; the test must respect that real boundary, not go around it.
                 with self.assertRaises(admission.sqlite3.IntegrityError):
-                    connection.execute(mutation)
-                raise RollbackControl()
-        with closing(fixture.store._conn()) as connection:
-            stored = dict(fixture.raw_operation(connection, operation['operation_id']))
+                    db.execute(statement)
+                raise _ForcedRollback()
+
+        with closing(case.store._conn()) as db:
+            stored = dict(case.raw_operation(db, created['operation_id']))
             forged = {**stored, 'created_at': stored['created_at'] + 1}
             with self.assertRaises(admission.DENIED):
-                fixture.f.service.current(
-                    connection, fixture.owner, fixture.saved['authorization_id'], operation=forged
+                case.f.service.current(
+                    db, case.owner, case.saved['authorization_id'], operation=forged
                 )
-        # The genuine operation is still accepted afterwards.
-        fixture.execution.guard(fixture.owner, operation['operation_id'])
+        case.execution.guard(case.owner, created['operation_id'])
 
-    def test_creation_history_mutation_later_full_source_fence_is_refused_by_final_sql_expect(self):
-        fixture = self.f
-        operation = fixture.create()
+    def test_history_written_after_the_source_fence_fails_the_final_sql_check(self):
+        case = self.case
+        created = case.create()
         real_fence = ComposePermissions._fence
 
-        def fence_then_duplicate(service, connection, principal, before, observed):
-            real_fence(service, connection, principal, before, observed)
-            # After the fence passes, add a second creation event for the same request.
+        def fence_then_duplicate(service, db, principal, before, observed):
+            real_fence(service, db, principal, before, observed)
             duplicate_payload = {
-                'request': fixture.request(),
-                'input_blob_hash': fixture.saved['input_hash'],
-                'expected_generation': fixture.saved['experiment_generation'],
+                'request': case.request(),
+                'input_blob_hash': case.saved['input_hash'],
+                'expected_generation': case.saved['experiment_generation'],
             }
-            fixture.assets._event(
-                connection,
-                principal,
-                LATE_EVENT_KEY,
-                'operation_create',
-                duplicate_payload,
-                operation,
+            case.assets._event(
+                db, principal, LATE_EVENT_KEY, 'operation_create', duplicate_payload, created
             )
 
-        with self.assertRaises(admission.DENIED), self.transaction() as connection:
+        with self.assertRaises(admission.DENIED), self.transaction() as db:
             with patch.object(ComposePermissions, '_fence', fence_then_duplicate):
-                fixture.f.service.current(
-                    connection,
-                    fixture.owner,
-                    fixture.saved['authorization_id'],
-                    operation=fixture.raw_operation(connection, operation['operation_id']),
+                case.f.service.current(
+                    db,
+                    case.owner,
+                    case.saved['authorization_id'],
+                    operation=case.raw_operation(db, created['operation_id']),
                 )
-        event_keys = [record['event_key'] for record in fixture.f.rows('improvement_events')]
+        event_keys = [row['event_key'] for row in case.f.rows('improvement_events')]
         self.assertFalse(any(key == LATE_EVENT_KEY for key in event_keys))
-        fixture.execution.guard(fixture.owner, operation['operation_id'])
+        case.execution.guard(case.owner, created['operation_id'])
 
 
 if __name__ == '__main__':

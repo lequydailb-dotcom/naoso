@@ -103,7 +103,7 @@ const js = fs.readFileSync(path.join(__dirname, '../../dashboard/webhooks.js'), 
 check('Save sends the settings with the rules', js.includes('readSettings(host)'));
 check(
   'the filter pages the log with its status',
-  js.includes('"&status=" + encodeURIComponent(status)'),
+  js.includes("'&status=' + encodeURIComponent(statusFilter)"),
 );
 
 if (fails) {

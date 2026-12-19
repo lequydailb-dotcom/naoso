@@ -203,7 +203,7 @@ async def run_fake_session_checks():
     hub_src = (ROOT / 'server' / 'mcp_hub.py').read_text(encoding='utf-8')
     expect(
         'the health check asks the server for real',
-        'pool.list_tools(spec, fresh=True)' in health_src,
+        'active.list_tools(spec, fresh=True)' in health_src,
     )
     expect(
         'the Test button asks the server for real',

@@ -34,12 +34,15 @@ const check = (name, cond) => {
 // ============================================================
 // 1. Luật: đã cài = không còn chưa đọc
 // ============================================================
-check("có hàm quyết định 'chưa đọc'", /function chuaDoc\(item\)/.test(JS));
+check("có hàm quyết định 'chưa đọc'", /function isUnreadNews\(item\)/.test(JS));
 check(
   'CANARY: bản cập nhật ĐÃ CÀI thì không tính là chưa đọc',
-  /if \(item\.kind === "update" && item\.installed\) return false;/.test(JS),
+  /if \(item\.kind === 'update' && item\.installed\) return false;/.test(JS),
 );
-check('con số trên chuông đi qua đúng hàm đó', /return state\.items\.filter\(chuaDoc\);/.test(JS));
+check(
+  'con số trên chuông đi qua đúng hàm đó',
+  /return state\.items\.filter\(isUnreadNews\);/.test(JS),
+);
 
 // ============================================================
 // 2. Chuông và thẻ phải dùng CHUNG một luật
@@ -53,11 +56,11 @@ const PANEL = require('fs').readFileSync(
 );
 check(
   'CANARY: thẻ trong danh sách dùng chung hàm với chuông',
-  /unread: A\.chuaDoc\(x\)/.test(PANEL) && /chuaDoc: chuaDoc/.test(JS),
+  /unread: A\.chuaDoc\(x\)/.test(PANEL) && /chuaDoc: isUnreadNews/.test(JS),
 );
 check(
   'CANARY: thẻ KHÔNG còn tự soi state.read',
-  !/state\.read\.has\(id\) \? "" : " unread"/.test(JS),
+  !/state\.read\.has\(id\) \? ['"]['"] : ['"] unread['"]/.test(JS),
 );
 
 // ============================================================
@@ -65,12 +68,16 @@ check(
 // ============================================================
 // Bản CHƯA cài vẫn phải báo - đó là toàn bộ lý do cái chuông tồn tại. Và tin cộng đồng /
 // marketing không có khái niệm "đã cài" nên vẫn theo luật đọc/chưa đọc như cũ.
-check("luật chỉ áp cho tin kiểu 'update'", /item\.kind === "update" && item\.installed/.test(JS));
+check("luật chỉ áp cho tin kiểu 'update'", /item\.kind === 'update' && item\.installed/.test(JS));
 check(
   'vẫn còn đường đánh dấu đã đọc thủ công',
-  /function markAll\(\)/.test(JS) && /function markRead\(/.test(JS),
+  /function readAllShown\(\)/.test(JS) && /function markNewsRead\(/.test(JS),
 );
-check('trạng thái đã đọc vẫn được lưu lại', /localStorage\.setItem\(READ_KEY/.test(JS));
+check(
+  'trạng thái đã đọc vẫn được lưu lại',
+  /writeIdSet\(READ_KEY, state\.read\)/.test(JS) &&
+    /localStorage\.setItem\(key, JSON\.stringify/.test(JS),
+);
 
 console.log('');
 if (fails.length) {

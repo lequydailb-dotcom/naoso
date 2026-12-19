@@ -1,9 +1,10 @@
-"""Observed installed release closure and externally reviewed launch admission.
+"""What an installed release actually contains, and launch admission from an outside review.
 
-Inventory and self-hashes do not authorize execution. The separate host-reviewed
-registration source is intentionally outside this fingerprint. No CLI, account,
-SDK client, process creation, .pth or discovered package code is executed here.
-Declared-file coverage is not an import sandbox or initial-section proof.
+Listing files and hashing them never authorizes running anything. The registration the host
+reviews lives in its own source file, which is deliberately left out of this fingerprint. Nothing
+here runs a CLI, touches an account, builds an SDK client, starts a process, or executes a .pth
+file or any package code it finds. Covering the declared files is neither an import sandbox nor a
+proof of which sections were loaded first.
 """
 
 from __future__ import annotations
@@ -11,21 +12,29 @@ from __future__ import annotations
 import ast
 import base64
 import csv
-from email.parser import BytesParser
 import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import stat
 import sys
 import sysconfig
-
+from email.parser import BytesParser
+from pathlib import Path, PurePosixPath
 
 _MAX_FILES = 4096
 _MAX_BYTES = 64 * 1024 * 1024
+_METADATA_CAP = 1024 * 1024
+_RECORD_CAP = 16 * 1024 * 1024
+_RECORD_ROWS = 32768
+_WALK_ENTRIES = 65536
+_SOURCE_MODULES = 16384
+_TEXT_CAP = 32766
+# The reviewed registration. It is never part of the closure it vouches for.
 _AUTHORITY = 'improvement_native_qualifications.py'
+_AUTHORITY_MODULE = _AUTHORITY[:-3]
+# Entry points of the native path; everything they import locally is pulled in after them.
 _SEEDS = (
     'improvement_native_release.py',
     'improvement_native_bootstrap.py',
@@ -45,55 +54,41 @@ _SEEDS = (
     'improvement_read_outcome_broker.py',
     'improvement_read_outcome_proof.py',
 )
-_OMIT = {
-    '__pycache__',
-    '_bundled',
-    'tests',
-    'test',
-    'testing',
-    'docs',
-    'doc',
-    'demos',
-    'demo',
-    'examples',
-    'samples',
-}
-_METADATA = {'METADATA', 'RECORD', 'WHEEL', 'top_level.txt', 'entry_points.txt'}
+# Folder names skipped both in the source tree and inside installed distributions.
+_OMIT = frozenset(
+    (
+        '__pycache__',
+        '_bundled',
+        'tests',
+        'test',
+        'testing',
+        'docs',
+        'doc',
+        'demos',
+        'demo',
+        'examples',
+        'samples',
+    )
+)
+# The only files of a .dist-info folder that are pinned.
+_METADATA = frozenset(('METADATA', 'RECORD', 'WHEEL', 'top_level.txt', 'entry_points.txt'))
+# Installed extras outside site-packages that RECORD may list next to `../Scripts`.
+_ANCILLARY_DIRS = (
+    ('share', 'man'),
+    ('share', 'doc'),
+    ('share', 'bash-completion', 'completions'),
+    ('share', 'fish', 'vendor_completions.d'),
+    ('share', 'zsh', 'site-functions'),
+)
+# Claims this module never makes; stated in every observation so nobody reads them in.
 _COVERAGE = {
     'authority': 'unknown',
     'unlisted_import_exclusion': 'unknown',
     'initial_loaded_sections': 'unknown',
     'dynamic_import_closure': 'unknown',
 }
-
-
-def _fail(reason='invalid'):
-    raise ValueError('native_release_' + reason)
-
-
-def _copy(value):
-    return json.loads(
-        json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False
-        )
-    )
-
-
-def _fingerprint(content):
-    return hashlib.sha256(
-        json.dumps(
-            content, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False
-        ).encode('utf-8')
-    ).hexdigest()
-
-
-def _digest(value):
-    if type(value) is not str or re.fullmatch('[0-9a-f]{64}', value) is None:
-        _fail()
-
-
-def _pin(value):
-    fields = {
+_PIN_FIELDS = frozenset(
+    (
         'version',
         'provider',
         'engine_id',
@@ -105,100 +100,173 @@ def _pin(value):
         'sdk_version',
         'profile_version',
         'profile_hash',
-    }
-    if (
-        type(value) is not dict
-        or any(type(key) is not str for key in value)
-        or set(value) != fields
-    ):
+    )
+)
+_LAUNCH_KINDS = ('trial', 'operation', 'preflight')
+_MANIFEST_KINDS = ('guardian', 'trial', 'operation')
+# Requirement markers are judged as on the Windows x64 host that runs the native path.
+_TARGET_MARKERS = {
+    'os_name': 'nt',
+    'sys_platform': 'win32',
+    'platform_system': 'Windows',
+    'platform_machine': 'AMD64',
+}
+
+
+def _fail(reason='invalid'):
+    raise ValueError(f'native_release_{reason}')
+
+
+def _canonical_text(value):
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False
+    )
+
+
+def _copy(value):
+    return json.loads(_canonical_text(value))
+
+
+def _fingerprint(content):
+    return hashlib.sha256(_canonical_text(content).encode('utf-8')).hexdigest()
+
+
+def _sha256(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _digest(value):
+    if type(value) is str and re.fullmatch('[0-9a-f]{64}', value):
+        return
+    _fail()
+
+
+def _pin(value):
+    keyed = (
+        type(value) is dict and all(type(key) is str for key in value) and set(value) == _PIN_FIELDS
+    )
+    if not keyed:
         _fail()
     if type(value['version']) is not int or value['version'] != 1:
         _fail()
-    for key in fields - {'version'}:
-        if (
-            type(value[key]) is not str
-            or not value[key]
-            or '\x00' in value[key]
-            or len(value[key]) > 32766
-        ):
+    for key in _PIN_FIELDS:
+        if key == 'version':
+            continue
+        text = value[key]
+        if type(text) is not str or not text or '\x00' in text or len(text) > _TEXT_CAP:
             _fail()
-    for key in ('cli_hash', 'profile_hash'):
-        _digest(value[key])
+    _digest(value['cli_hash'])
+    _digest(value['profile_hash'])
     from improvement_native_bootstrap import _absolute
 
     _absolute(value['cli_path'])
-    if (
-        value['provider'] != 'anthropic-cli'
-        or value['engine_id'] != 'claude-sdk'
-        or value['reasoning'] not in ('low', 'medium', 'high', 'xhigh', 'max')
-    ):
+    supported = (
+        value['provider'] == 'anthropic-cli'
+        and value['engine_id'] == 'claude-sdk'
+        and value['reasoning'] in ('low', 'medium', 'high', 'xhigh', 'max')
+    )
+    if not supported:
         _fail()
     return _copy(value)
 
 
 def _identity(info):
-    # Windows Python3.12 exposes different ctime semantics through stat/fstat.
-    # Compare ctime only within the same API, never as cross-API identity.
+    # On Windows, Python 3.12 reports ctime differently through stat and fstat, so ctime is only
+    # ever compared between two results of the same call, never used as identity across them.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
 def _directory(path):
     from improvement_blobs import check_ancestry
 
-    path = Path(path).absolute()
-    check_ancestry(path)
-    if not path.is_dir():
+    resolved = Path(path).absolute()
+    check_ancestry(resolved)
+    if not resolved.is_dir():
         _fail('directory_unavailable')
-    return path
+    return resolved
 
 
 def _read(path, maximum=_MAX_BYTES):
+    """Bytes of a regular file, refusing any sign that it changed while being read."""
     from improvement_blobs import check_ancestry
 
     check_ancestry(path)
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_size > maximum:
+    listed = path.lstat()
+    if not stat.S_ISREG(listed.st_mode) or listed.st_size > maximum:
         _fail('file_unavailable')
-    with path.open('rb') as reader:
-        opened = os.fstat(reader.fileno())
-        if _identity(opened) != _identity(before):
+    with path.open('rb') as handle:
+        opened = os.fstat(handle.fileno())
+        if _identity(opened) != _identity(listed):
             _fail('file_changed')
-        raw = reader.read(maximum + 1)
-        after_read = os.fstat(reader.fileno())
-        if (
-            len(raw) > maximum
-            or _identity(after_read) != _identity(opened)
-            or after_read.st_ctime_ns != opened.st_ctime_ns
-        ):
+        raw = handle.read(maximum + 1)
+        drained = os.fstat(handle.fileno())
+        steady = (
+            len(raw) <= maximum
+            and _identity(drained) == _identity(opened)
+            and drained.st_ctime_ns == opened.st_ctime_ns
+        )
+        if not steady:
             _fail('file_changed')
     check_ancestry(path)
-    after = path.lstat()
-    if _identity(after) != _identity(before) or after.st_ctime_ns != before.st_ctime_ns:
+    relisted = path.lstat()
+    if _identity(relisted) != _identity(listed) or relisted.st_ctime_ns != listed.st_ctime_ns:
         _fail('file_changed')
     return raw
 
 
+def _bad_segment(part):
+    return part in ('', '.', '..') or part.endswith((' ', '.'))
+
+
 def _relative(name):
-    if (
-        type(name) is not str
-        or not name
-        or len(name) > 1000
-        or '\\' in name
-        or ':' in name
-        or name.startswith('/')
-        or any(part in ('', '.', '..') or part.endswith((' ', '.')) for part in name.split('/'))
-    ):
+    acceptable = (
+        type(name) is str
+        and name
+        and len(name) <= 1000
+        and '\\' not in name
+        and ':' not in name
+        and not name.startswith('/')
+        and not any(_bad_segment(part) for part in name.split('/'))
+    )
+    if not acceptable:
         _fail('path')
     return name
 
 
 def _module_name(relative):
-    if relative.endswith('/__init__.py'):
-        return relative[:-12].replace('/', '.')
-    return relative[:-3].replace('/', '.')
+    stem = relative[: -len('/__init__.py')] if relative.endswith('/__init__.py') else relative[:-3]
+    return stem.replace('/', '.')
+
+
+def _from_import_prefix(node, package):
+    """Dotted module a `from ... import` names, with relative levels resolved against `package`."""
+    if not node.level:
+        return node.module or ''
+    if node.level > len(package):
+        _fail('relative_import')
+    parent = package[: len(package) - node.level + 1]
+    if node.module:
+        parent = [*parent, node.module]
+    return '.'.join(parent)
+
+
+def _dynamic_import_name(node):
+    """The constant module name of `__import__('x')` or `importlib.import_module('x')`, if any."""
+    if not node.args or not isinstance(node.args[0], ast.Constant):
+        return None
+    callee = node.func
+    plain = isinstance(callee, ast.Name) and callee.id == '__import__'
+    dotted = isinstance(callee, ast.Attribute) and callee.attr == 'import_module'
+    if not (plain or dotted):
+        return None
+    name = node.args[0].value
+    if type(name) is str and name and not name.startswith('.'):
+        return name
+    return None
 
 
 def _imports(raw, relative):
+    """Every module name the source imports, read from its syntax tree; nothing is executed."""
     try:
         tree = ast.parse(raw, filename=relative)
     except (SyntaxError, ValueError, RecursionError):
@@ -209,26 +277,15 @@ def _imports(raw, relative):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                if node.level > len(package):
-                    _fail('relative_import')
-                base = package[: len(package) - node.level + 1]
-                prefix = '.'.join([*base, *([node.module] if node.module else [])])
-            else:
-                prefix = node.module or ''
-            if prefix:
-                found.add(prefix)
-            found.update(
-                prefix + '.' + alias.name for alias in node.names if prefix and alias.name != '*'
-            )
-        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-            function = node.func
-            if (isinstance(function, ast.Name) and function.id == '__import__') or (
-                isinstance(function, ast.Attribute) and function.attr == 'import_module'
-            ):
-                name = node.args[0].value
-                if type(name) is str and name and not name.startswith('.'):
-                    found.add(name)
+            prefix = _from_import_prefix(node, package)
+            if not prefix:
+                continue
+            found.add(prefix)
+            found.update(f'{prefix}.{alias.name}' for alias in node.names if alias.name != '*')
+        elif isinstance(node, ast.Call):
+            name = _dynamic_import_name(node)
+            if name is not None:
+                found.add(name)
     return found
 
 
@@ -236,240 +293,279 @@ def _normalize(name):
     return re.sub('[-_.]+', '-', name).lower()
 
 
+def _outside_site_packages(name, parts):
+    """True for a RECORD row that installs a command or manual outside site-packages.
+
+    Those are not imports and are never followed; their bytes stay pinned through RECORD. Any
+    other row that climbs out with `..` is left for `_relative` to refuse.
+    """
+    ups = 0
+    while ups < len(parts) and parts[ups] == '..':
+        ups += 1
+    if not ups or ups >= len(parts):
+        return False
+    tail = parts[ups:]
+    if tail[0] == 'Scripts' and '..' not in tail:
+        return True
+    if tuple(name.split('/')) != parts or '..' in tail:
+        return False
+    if any(len(tail) > len(prefix) and tail[: len(prefix)] == prefix for prefix in _ANCILLARY_DIRS):
+        _relative('/'.join(tail))
+        return True
+    return False
+
+
 def _record_path(name):
-    # Installed commands/manuals/completions are not imports and are never
-    # followed outside site-packages. Their RECORD bytes remain pinned. Other
-    # traversal/absolute paths still refuse discovery.
+    """The RECORD row's path when it is pinned and followed, else None."""
     parts = PurePosixPath(name).parts
-    if parts and parts[0] == '..':
-        index = 0
-        while index < len(parts) and parts[index] == '..':
-            index += 1
-        if index and index < len(parts) and parts[index] == 'Scripts' and '..' not in parts[index:]:
-            return None
-        ancillary = (
-            ('share', 'man'),
-            ('share', 'doc'),
-            ('share', 'bash-completion', 'completions'),
-            ('share', 'fish', 'vendor_completions.d'),
-            ('share', 'zsh', 'site-functions'),
-        )
-        tail = parts[index:]
-        if (
-            index
-            and tuple(name.split('/')) == parts
-            and '..' not in tail
-            and any(
-                len(tail) > len(prefix) and tail[: len(prefix)] == prefix for prefix in ancillary
-            )
-        ):
-            _relative('/'.join(tail))
-            return None
+    if parts and parts[0] == '..' and _outside_site_packages(name, parts):
+        return None
     _relative(name)
-    if (
+    skipped = (
         any(part in _OMIT for part in parts)
         or name.endswith(('.pyc', '.pyo', '.exe'))
         or any(part.endswith('.data') for part in parts)
-    ):
+    )
+    if skipped:
         return None
     if parts[0].endswith('.dist-info') and (len(parts) != 2 or parts[1] not in _METADATA):
         return None
     return name
 
 
+def _note_top_modules(modules, relative, distribution):
+    """Record which importable top-level names `relative` provides for `distribution`."""
+    parts = relative.split('/')
+    if parts[0].endswith('.dist-info'):
+        return
+    top = parts[0].split('.')[0]
+    if top.isidentifier():
+        modules.setdefault(top, set()).add(distribution)
+    # pywin32 puts its modules in win32/ and win32/lib/, imported by their bare names.
+    if len(parts) > 1 and parts[0] == 'win32' and (len(parts) == 2 or parts[1] == 'lib'):
+        top = parts[-1].split('.')[0]
+        if top.isidentifier():
+            modules.setdefault(top, set()).add(distribution)
+
+
+def _record_rows(record, distribution, modules):
+    rows = []
+    seen = set()
+    try:
+        text = record.decode('utf-8')
+        for index, row in enumerate(csv.reader(io.StringIO(text))):
+            if index >= _RECORD_ROWS or len(row) != 3:
+                _fail('record')
+            relative = _record_path(row[0])
+            if relative is None:
+                continue
+            folded = relative.casefold()
+            if folded in seen:
+                _fail('record_collision')
+            seen.add(folded)
+            rows.append((relative, row[1], row[2]))
+            _note_top_modules(modules, relative, distribution)
+    except (UnicodeError, csv.Error):
+        _fail('record')
+    return rows
+
+
 def _catalog(packages):
-    catalog, modules = {}, {}
-    directories = sorted(packages.glob('*.dist-info'), key=lambda path: path.name.casefold())
-    if len(directories) > _MAX_FILES:
+    """Installed distributions by normalized name, and the distributions behind each module."""
+    catalog = {}
+    modules = {}
+    folders = sorted(packages.glob('*.dist-info'), key=lambda path: path.name.casefold())
+    if len(folders) > _MAX_FILES:
         _fail('distribution_limit')
-    for directory in directories:
-        _directory(directory)
-        metadata_raw = _read(directory / 'METADATA', 1024 * 1024)
+    for folder in folders:
+        _directory(folder)
+        metadata_raw = _read(folder / 'METADATA', _METADATA_CAP)
         metadata = BytesParser().parsebytes(metadata_raw)
-        if len(metadata.get_all('Name', [])) != 1 or len(metadata.get_all('Version', [])) != 1:
+        single = (
+            len(metadata.get_all('Name', [])) == 1 and len(metadata.get_all('Version', [])) == 1
+        )
+        if not single:
             _fail('metadata')
         name = _normalize(metadata['Name'])
         if name in catalog:
             _fail('distribution_collision')
-        record = _read(directory / 'RECORD', 16 * 1024 * 1024)
-        rows, folded = [], set()
-        try:
-            for index, row in enumerate(csv.reader(io.StringIO(record.decode('utf-8')))):
-                if index >= 32768 or len(row) != 3:
-                    _fail('record')
-                relative = _record_path(row[0])
-                if relative is None:
-                    continue
-                if relative.casefold() in folded:
-                    _fail('record_collision')
-                folded.add(relative.casefold())
-                rows.append((relative, row[1], row[2]))
-                parts = relative.split('/')
-                if not parts[0].endswith('.dist-info'):
-                    top = parts[0].split('.')[0]
-                    if top.isidentifier():
-                        modules.setdefault(top, set()).add(name)
-                    if len(parts) > 1 and (
-                        parts[0] == 'win32' and (len(parts) == 2 or parts[1] == 'lib')
-                    ):
-                        top = parts[-1].split('.')[0]
-                        if top.isidentifier():
-                            modules.setdefault(top, set()).add(name)
-        except (UnicodeError, csv.Error):
-            _fail('record')
-        if directory.name + '/METADATA' not in {
-            row[0] for row in rows
-        } or directory.name + '/RECORD' not in {row[0] for row in rows}:
+        record = _read(folder / 'RECORD', _RECORD_CAP)
+        rows = _record_rows(record, name, modules)
+        listed = {row[0] for row in rows}
+        record_name = folder.name + '/RECORD'
+        if folder.name + '/METADATA' not in listed or record_name not in listed:
             _fail('metadata_unrecorded')
-        catalog[name] = (
-            metadata,
-            rows,
-            directory.name + '/RECORD',
-            hashlib.sha256(record).hexdigest(),
-            hashlib.sha256(metadata_raw).hexdigest(),
-        )
+        catalog[name] = (metadata, rows, record_name, _sha256(record), _sha256(metadata_raw))
     return catalog, modules
 
 
-def _inventory(source, packages, seeds, *, sdk_version=None):
-    """Private inventory primitive; fixtures do not provide launch authority."""
-    source, packages = _directory(source), _directory(packages)
-    candidates, folded = {}, {}
+def _source_modules(source):
+    """Every .py file under `source` (omitted folders skipped) by dotted module name."""
     from improvement_blobs import check_ancestry
 
+    by_module = {}
+    by_folded = {}
     visited = 0
-    for directory, children, files in os.walk(source, followlinks=False):
-        check_ancestry(Path(directory))
+    for folder, children, files in os.walk(source, followlinks=False):
+        here = Path(folder)
+        check_ancestry(here)
         visited += 1 + len(children) + len(files)
-        if visited > 65536:
+        if visited > _WALK_ENTRIES:
             _fail('source_catalog_limit')
-        children[:] = sorted(name for name in children if name not in _OMIT)
-        for name in children:
-            check_ancestry(Path(directory) / name)
-        for name in sorted(files):
-            if not name.endswith('.py'):
+        children[:] = sorted(child for child in children if child not in _OMIT)
+        for child in children:
+            check_ancestry(here / child)
+        for file_name in sorted(files):
+            if not file_name.endswith('.py'):
                 continue
-            path = Path(directory) / name
-            relative = _relative(path.relative_to(source).as_posix())
+            relative = _relative((here / file_name).relative_to(source).as_posix())
             if relative == _AUTHORITY:
                 continue
-            if len(candidates) >= 16384:
+            if len(by_module) >= _SOURCE_MODULES:
                 _fail('source_catalog_limit')
-            if relative.casefold() in folded:
+            if relative.casefold() in by_folded:
                 _fail('source_collision')
-            folded[relative.casefold()] = relative
+            by_folded[relative.casefold()] = relative
             module = _module_name(relative)
-            if module in candidates:
+            if module in by_module:
                 _fail('module_collision')
-            candidates[module] = relative
+            by_module[module] = relative
+    return by_module
+
+
+def _source_closure(source, seeds, by_module):
+    """Hashes of the seeds and every local file they import, plus external top-level names."""
     if type(seeds) is not tuple or any(type(name) is not str for name in seeds):
         _fail('seeds')
     if len({name.casefold() for name in seeds}) != len(seeds):
         _fail('source_collision')
-    pending = set(seeds) - {_AUTHORITY}
-    sources, external = {}, set()
-    while pending:
-        relative = min(pending)
-        pending.remove(relative)
+    queue = set(seeds) - {_AUTHORITY}
+    hashes = {}
+    external = set()
+    while queue:
+        relative = min(queue)
+        queue.discard(relative)
         _relative(relative)
-        if relative in sources:
+        if relative in hashes:
             continue
         raw = _read(source / relative)
-        sources[relative] = hashlib.sha256(raw).hexdigest()
-        if len(sources) > _MAX_FILES:
+        hashes[relative] = _sha256(raw)
+        if len(hashes) > _MAX_FILES:
             _fail('file_limit')
         for name in _imports(raw, relative):
-            if name.split('.')[0] == _AUTHORITY[:-3]:
-                continue
             pieces = name.split('.')
-            local = [
-                candidates['.'.join(pieces[:index])]
-                for index in range(1, len(pieces) + 1)
-                if '.'.join(pieces[:index]) in candidates
-            ]
+            if pieces[0] == _AUTHORITY_MODULE:
+                continue
+            prefixes = ('.'.join(pieces[:end]) for end in range(1, len(pieces) + 1))
+            local = [by_module[prefix] for prefix in prefixes if prefix in by_module]
             if local:
-                pending.update(local)
+                queue.update(local)
             elif (
                 pieces[0] not in sys.stdlib_module_names
                 and pieces[0] not in sys.builtin_module_names
             ):
                 external.add(pieces[0])
-    catalog, modules = _catalog(packages)
-    if sdk_version is not None and (
-        'claude-agent-sdk' not in catalog
-        or catalog['claude-agent-sdk'][0]['Version'] != sdk_version
-    ):
-        _fail('sdk_changed')
-    pending_dist = {'claude-agent-sdk': set(), 'pywin32': set()}
+    return hashes, external
+
+
+def _distribution_closure(catalog, modules, external):
+    """Distribution name to the extras requested of it, following Requires-Dist for Windows."""
+    queue = {'claude-agent-sdk': set(), 'pywin32': set()}
     for module in external:
         if module not in modules:
             _fail('dependency_missing')
-        for name in modules[module]:
-            pending_dist.setdefault(name, set())
+        for distribution in modules[module]:
+            queue.setdefault(distribution, set())
     from packaging.requirements import Requirement, InvalidRequirement
     from packaging.markers import default_environment
 
-    environment = default_environment()
-    environment.update(
-        os_name='nt', sys_platform='win32', platform_system='Windows', platform_machine='AMD64'
-    )
-    selected = {}
-    while pending_dist:
-        name = min(pending_dist)
-        extras = pending_dist.pop(name)
+    markers = default_environment()
+    markers.update(_TARGET_MARKERS)
+    chosen = {}
+    while queue:
+        name = min(queue)
+        requested = queue.pop(name)
         if name not in catalog:
             _fail('dependency_missing')
-        old = selected.get(name)
-        if old is not None and extras <= old:
+        earlier = chosen.get(name)
+        if earlier is not None and requested <= earlier:
             continue
-        extras = extras | (old or set())
-        selected[name] = extras
-        metadata = catalog[name][0]
-        for value in metadata.get_all('Requires-Dist', []):
+        extras = requested | (earlier or set())
+        chosen[name] = extras
+        for line in catalog[name][0].get_all('Requires-Dist', []):
             try:
-                requirement = Requirement(value)
+                requirement = Requirement(line)
             except InvalidRequirement:
                 _fail('requirement')
             if requirement.url is not None:
                 _fail('requirement_url')
-            if requirement.marker and not any(
-                requirement.marker.evaluate({**environment, 'extra': extra})
-                for extra in ({''} | extras)
-            ):
-                continue
+            if requirement.marker:
+                applies = any(
+                    requirement.marker.evaluate({**markers, 'extra': extra})
+                    for extra in {''} | extras
+                )
+                if not applies:
+                    continue
             dependency = _normalize(requirement.name)
             if dependency not in catalog:
                 _fail('dependency_missing')
+            installed = catalog[dependency][0]['Version']
             if requirement.specifier and not requirement.specifier.contains(
-                catalog[dependency][0]['Version'], prereleases=True
+                installed, prereleases=True
             ):
                 _fail('dependency_version')
-            pending_dist.setdefault(dependency, set()).update(requirement.extras)
-    imports, import_folded = {}, {}
-    for name in sorted(selected):
-        metadata, rows, record_name, record_hash, metadata_hash = catalog[name]
+            queue.setdefault(dependency, set()).update(requirement.extras)
+    return chosen
+
+
+def _record_hash(digest):
+    """RECORD's spelling of a sha256: urlsafe base64 without padding."""
+    encoded = base64.urlsafe_b64encode(bytes.fromhex(digest)).decode('ascii')
+    return 'sha256=' + encoded.rstrip('=')
+
+
+def _installed_files(packages, catalog, chosen, source_count):
+    """Hash every pinned file of the chosen distributions and check it against RECORD."""
+    pinned = {}
+    seen = set()
+    for name in sorted(chosen):
+        _metadata, rows, record_name, record_hash, metadata_hash = catalog[name]
+        metadata_name = record_name.rsplit('/', 1)[0] + '/METADATA'
         for relative, recorded, size in rows:
-            if relative.casefold() in import_folded:
+            if relative.casefold() in seen:
                 _fail('import_collision')
-            if len(sources) + len(imports) >= _MAX_FILES:
+            if source_count + len(pinned) >= _MAX_FILES:
                 _fail('file_limit')
             raw = _read(packages.joinpath(*relative.split('/')))
-            digest = hashlib.sha256(raw).hexdigest()
-            if relative == record_name.rsplit('/', 1)[0] + '/METADATA' and digest != metadata_hash:
+            digest = _sha256(raw)
+            if relative == metadata_name and digest != metadata_hash:
                 _fail('metadata_changed')
             if relative == record_name:
+                # RECORD cannot hash itself; it was hashed when the catalog read it.
                 if recorded or size:
                     _fail('record_self_hash')
                 if digest != record_hash:
                     _fail('record_changed')
-            else:
-                expected = 'sha256=' + base64.urlsafe_b64encode(bytes.fromhex(digest)).decode(
-                    'ascii'
-                ).rstrip('=')
-                if recorded != expected or size != str(len(raw)):
-                    _fail('installed_file_changed')
-            imports[relative] = digest
-            import_folded[relative.casefold()] = relative
+            elif recorded != _record_hash(digest) or size != str(len(raw)):
+                _fail('installed_file_changed')
+            pinned[relative] = digest
+            seen.add(relative.casefold())
+    return pinned
+
+
+def _inventory(source, packages, seeds, *, sdk_version=None):
+    """Private inventory step; a fixture calling it gains no launch authority."""
+    source = _directory(source)
+    packages = _directory(packages)
+    by_module = _source_modules(source)
+    sources, external = _source_closure(source, seeds, by_module)
+    catalog, modules = _catalog(packages)
+    if sdk_version is not None:
+        sdk = catalog.get('claude-agent-sdk')
+        if sdk is None or sdk[0]['Version'] != sdk_version:
+            _fail('sdk_changed')
+    chosen = _distribution_closure(catalog, modules, external)
+    imports = _installed_files(packages, catalog, chosen, len(sources))
     return dict(sorted(sources.items())), dict(sorted(imports.items()))
 
 
@@ -481,52 +577,53 @@ def _runtime_pins():
     import msvcrt
 
     paths = _runtime_paths()
-    if not _same_path(paths['executable'], getattr(sys, '_base_executable', sys.executable)):
+    base_executable = getattr(sys, '_base_executable', sys.executable)
+    if not _same_path(paths['executable'], base_executable):
         _fail('base_executable_mismatch')
-    result = {}
+    pins = {}
     for name, value in paths.items():
         path = Path(value)
-        digest = hashlib.sha256(_read(path)).hexdigest()
-        with ImageReadGuard(path, digest) as guard, path.open('rb') as reader:
-            compared = guard.compare_file_handle(msvcrt.get_osfhandle(reader.fileno()))
+        digest = _sha256(_read(path))
+        with ImageReadGuard(path, digest) as guard, path.open('rb') as handle:
+            compared = guard.compare_file_handle(msvcrt.get_osfhandle(handle.fileno()))
             if compared['matches'] is not True:
                 _fail('runtime_changed')
-            result[name] = {
+            actual = compared['actual']
+            pins[name] = {
                 'path': str(path),
-                **{
-                    key: compared['actual'][key]
-                    for key in ('sha256', 'volume_serial_64', 'file_id_128')
-                },
+                'sha256': actual['sha256'],
+                'volume_serial_64': actual['volume_serial_64'],
+                'file_id_128': actual['file_id_128'],
             }
-    if set(result) != {'executable', 'dll'}:
+    if set(pins) != {'executable', 'dll'}:
         _fail('runtime')
-    return result
+    return pins
 
 
 def observe_release(pin, *, source_root=None, site_packages=None):
-    """Read a candidate. Override roots are observations, never authorization."""
+    """Read one candidate release. Overriding the roots only changes what is observed."""
     pin = _pin(pin)
     from improvement_claude import PROFILE_SOURCES
     from improvement_native_bootstrap import validate_bootstrap_manifest
 
     source = _directory(Path(__file__).parent if source_root is None else source_root)
-    packages = _directory(sysconfig.get_path('purelib') if site_packages is None else site_packages)
+    purelib = sysconfig.get_path('purelib') if site_packages is None else site_packages
+    packages = _directory(purelib)
     seeds = tuple(sorted((set(PROFILE_SOURCES) | set(_SEEDS)) - {_AUTHORITY}))
     sources, imports = _inventory(source, packages, seeds, sdk_version=pin['sdk_version'])
-    current_profile = _fingerprint(
-        {name: sources[name] for name in PROFILE_SOURCES if name != _AUTHORITY}
-    )
-    if current_profile != pin['profile_hash']:
+    profile_files = {name: sources[name] for name in PROFILE_SOURCES if name != _AUTHORITY}
+    if _fingerprint(profile_files) != pin['profile_hash']:
         _fail('profile_changed')
     runtime = _runtime_pins()
     content = {
         'version': 1,
-        'runtime': {key: value['sha256'] for key, value in runtime.items()},
+        'runtime': {name: pinned['sha256'] for name, pinned in runtime.items()},
         'source': sources,
         'imports': imports,
     }
-    manifests = {
-        kind: validate_bootstrap_manifest(
+    manifests = {}
+    for kind in _MANIFEST_KINDS:
+        manifests[kind] = validate_bootstrap_manifest(
             {
                 'version': 1,
                 'entrypoint': kind,
@@ -535,30 +632,27 @@ def observe_release(pin, *, source_root=None, site_packages=None):
                 'imports': {'site_packages': str(packages), 'files': imports},
             }
         )
-        for kind in ('guardian', 'trial', 'operation')
+    observation = {
+        'version': 1,
+        'fingerprint': _fingerprint(content),
+        'content': content,
+        'manifests': manifests,
+        'coverage': _COVERAGE,
     }
-    return _copy(
-        {
-            'version': 1,
-            'fingerprint': _fingerprint(content),
-            'content': content,
-            'manifests': manifests,
-            'coverage': _COVERAGE,
-        }
-    )
+    return _copy(observation)
 
 
 def qualified_launch(pin, *, kind, scratch):
-    """Only a matching external reviewed registration authorizes these pins."""
+    """Admit a launch only when an outside reviewed registration matches these exact pins."""
     pin = _pin(pin)
     from improvement_native_bootstrap import _absolute
     from improvement_fixed_worker_launch import _policy
     from improvement_native_qualifications import REVIEWED_RELEASES
 
-    if type(kind) is not str or kind not in ('trial', 'operation', 'preflight'):
+    if type(kind) is not str or kind not in _LAUNCH_KINDS:
         _fail()
     _absolute(scratch)
-    prefix = (
+    release_key = (
         sys.platform,
         pin['cli_version'],
         pin['cli_hash'],
@@ -566,33 +660,27 @@ def qualified_launch(pin, *, kind, scratch):
         pin['profile_version'],
         pin['profile_hash'],
     )
-    candidates = {
+    reviewed = {
         key: evidence
         for key, evidence in REVIEWED_RELEASES.items()
-        if type(key) is tuple and len(key) == 7 and key[:6] == prefix
+        if type(key) is tuple and len(key) == 7 and key[:6] == release_key
     }
-    if not candidates:
+    if not reviewed:
         raise PermissionError('native_release_unqualified')
-    for key, evidence in candidates.items():
+    for key, evidence in reviewed.items():
         _digest(key[-1])
         _digest(evidence)
     observed = observe_release(pin)
-    evidence = candidates.get((*prefix, observed['fingerprint']))
+    evidence = reviewed.get((*release_key, observed['fingerprint']))
     if evidence is None:
         raise PermissionError('native_release_unqualified')
     manifests = observed['manifests']
-    return _copy(
-        {
-            'guardian_manifest': manifests['guardian'],
-            'policy': _policy(
-                {
-                    'version': 1,
-                    'bootstrap': manifests['trial' if kind == 'preflight' else kind],
-                    'scratch': scratch,
-                }
-            ),
-            'image_policy': {'version': 1, 'path': pin['cli_path'], 'sha256': pin['cli_hash']},
-            'release_fingerprint': observed['fingerprint'],
-            'qualification_hash': evidence,
-        }
-    )
+    bootstrap = manifests['trial'] if kind == 'preflight' else manifests[kind]
+    admission = {
+        'guardian_manifest': manifests['guardian'],
+        'policy': _policy({'version': 1, 'bootstrap': bootstrap, 'scratch': scratch}),
+        'image_policy': {'version': 1, 'path': pin['cli_path'], 'sha256': pin['cli_hash']},
+        'release_fingerprint': observed['fingerprint'],
+        'qualification_hash': evidence,
+    }
+    return _copy(admission)

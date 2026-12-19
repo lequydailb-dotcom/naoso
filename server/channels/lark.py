@@ -1,13 +1,13 @@
-"""Lark / Feishu channel: a dedicated bot answers customers through `lark_bot.LarkBot`.
+"""Lark / Feishu channel: a dedicated customer bot running on `lark_bot.LarkBot`.
 
-Same transport as the owner's Lark control channel: a long connection (WebSocket) that Naota
-opens OUT to Lark, so it works on a laptop or behind NAT with no public URL.
+It uses the same transport as the owner's Lark control channel, a long-lived WebSocket that Naota
+dials OUT to Lark, so it runs on a laptop or behind NAT without any public URL.
 
-The account secret is the App ID and App Secret of one Lark custom app in one string,
-"cli_... SECRET", because the channel-account store keeps exactly one encrypted secret per account
-(the same trick as Slack's two tokens). An optional third word "lark" or "feishu" pins the cloud;
-without it Naota tries Lark (international) first and then Feishu (mainland China), because an app
-made on one platform does not exist on the other and the owner rarely knows which API host it is.
+The account secret holds one Lark custom app's App ID and App Secret in a single string,
+"cli_... SECRET", since the channel-account store keeps exactly one encrypted secret per account
+(Slack's two tokens use the same trick). An optional third word, "lark" or "feishu", pins the
+cloud. Without it Naota tries Lark (international) first and Feishu (mainland China) second: an
+app created on one platform does not exist on the other, and owners rarely know their API host.
 """
 
 from __future__ import annotations
@@ -43,32 +43,34 @@ SPEC = KenhSpec(
 )
 
 _CLOUDS = ('lark', 'feishu')
+_TOKEN_PATH = '/open-apis/auth/v3/tenant_access_token/internal'
+_BOT_INFO_PATH = '/open-apis/bot/v3/info'
 
 
 def parse_token(raw) -> dict:
-    """ "cli_x SECRET [lark|feishu]" -> {"app_id", "app_secret", "domain"}; domain "" = try both."""
-    parts = str(raw or '').split()
-    domain = ''
-    if parts and parts[-1].lower() in _CLOUDS:
-        domain = parts.pop().lower()
-    return {
-        'app_id': parts[0] if parts else '',
-        'app_secret': parts[1] if len(parts) > 1 else '',
-        'domain': domain,
-    }
+    """ "cli_x SECRET [lark|feishu]" -> {"app_id", "app_secret", "domain"}; empty domain tries both."""
+    words = str(raw or '').split()
+    cloud = words.pop().lower() if words and words[-1].lower() in _CLOUDS else ''
+    words += ['', '']
+    return {'app_id': words[0], 'app_secret': words[1], 'domain': cloud}
+
+
+def _other_cloud(domain: str) -> str:
+    return 'lark' if domain == 'feishu' else 'feishu'
 
 
 def _bot_class():
     from lark_bot import LarkBot
 
     class LarkCustomerBot(LarkBot):
-        """LarkBot fed by a channel-account token string. When the cloud is not pinned, a refused
-        tenant token on one cloud is retried once on the other, then the working cloud is kept."""
+        """LarkBot built from a channel-account token string. With no pinned cloud, a tenant token
+        refused on one cloud is tried once on the other, and the cloud that works is kept."""
 
         def __init__(self, token, *a, **kw):
-            cred = parse_token(token) if not isinstance(token, dict) else dict(token)
+            cred = dict(token) if isinstance(token, dict) else parse_token(token)
             self._domain_pinned = bool(cred.get('domain'))
-            super().__init__({**cred, 'domain': cred.get('domain') or 'lark'}, *a, **kw)
+            cred['domain'] = cred.get('domain') or 'lark'
+            super().__init__(cred, *a, **kw)
 
         async def _tenant_token(self, client) -> str:
             try:
@@ -76,19 +78,22 @@ def _bot_class():
             except RuntimeError:
                 if self._domain_pinned:
                     raise
-                import lark_bot
+            import lark_bot
 
-                self.domain = 'feishu' if self.domain == 'lark' else 'lark'
-                self.base = lark_bot.DOMAINS[self.domain]
-                self._domain_pinned = True
-                return await super()._tenant_token(client)
+            self.domain = _other_cloud(self.domain)
+            self.base = lark_bot.DOMAINS[self.domain]
+            self._domain_pinned = True
+            return await super()._tenant_token(client)
 
     return LarkCustomerBot
 
 
 class _Lazy:
+    """Builds the bot class on first call, so importing this module never imports lark_bot."""
+
     def __call__(self, *a, **kw):
-        return _bot_class()(*a, **kw)
+        bot_type = _bot_class()
+        return bot_type(*a, **kw)
 
 
 Transport = _Lazy()
@@ -98,118 +103,105 @@ def _admin_app_id() -> str:
     try:
         import config as cfgmod
 
-        return str((cfgmod.read_settings().get('lark') or {}).get('app_id') or '').strip()
-    except Exception:  # noqa: BLE001 - no settings means no admin app to clash with
+        admin = cfgmod.read_settings().get('lark') or {}
+    except Exception:  # noqa: BLE001 - without settings there is no admin app to collide with
         return ''
+    return str(admin.get('app_id') or '').strip()
 
 
 async def _check_cloud(client, domain: str, cred: dict) -> dict:
     import lark_bot
 
-    base = lark_bot.DOMAINS[domain]
-    d = (
-        await client.post(
-            base + '/open-apis/auth/v3/tenant_access_token/internal',
-            json={'app_id': cred['app_id'], 'app_secret': cred['app_secret']},
-        )
-    ).json() or {}
-    if d.get('code') != 0 or not d.get('tenant_access_token'):
-        return {'ok': False, 'why': lark_bot._explain(d)}
-    info = (
-        await client.get(
-            base + '/open-apis/bot/v3/info',
-            headers={'Authorization': f"Bearer {d['tenant_access_token']}"},
-        )
-    ).json() or {}
-    bot = info.get('bot') or {}
-    if info.get('code') != 0 or not bot.get('open_id'):
-        return {'ok': False, 'no_bot': True, 'why': lark_bot._explain(info)}
+    host = lark_bot.DOMAINS[domain]
+    login = {'app_id': cred['app_id'], 'app_secret': cred['app_secret']}
+    granted = (await client.post(host + _TOKEN_PATH, json=login)).json() or {}
+    tenant = granted.get('tenant_access_token')
+    if granted.get('code') != 0 or not tenant:
+        return {'ok': False, 'why': lark_bot._explain(granted)}
+    auth = {'Authorization': f'Bearer {tenant}'}
+    about = (await client.get(host + _BOT_INFO_PATH, headers=auth)).json() or {}
+    bot = about.get('bot') or {}
+    if about.get('code') != 0 or not bot.get('open_id'):
+        return {'ok': False, 'no_bot': True, 'why': lark_bot._explain(about)}
     return {'ok': True, 'name': str(bot.get('app_name') or '')}
 
 
+def _refusal(vi: str, en: str) -> dict:
+    return {'ok': False, 'error': localefmt.chu(vi, en)}
+
+
 async def verify_token(token: str) -> dict:
-    """Check the App ID / App Secret on Lark (or Feishu) and that the app has the Bot ability."""
+    """Check the App ID / App Secret against Lark (or Feishu) and that the app has Bot enabled."""
     cred = parse_token(token)
-    if not cred['app_id'] or not cred['app_secret']:
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'Cần App ID (cli_...) và App Secret, cách nhau một dấu cách.',
-                'Both are needed: the App ID (cli_...) and the App Secret, separated by a space.',
-            ),
-        }
+    if not (cred['app_id'] and cred['app_secret']):
+        return _refusal(
+            'Cần App ID (cli_...) và App Secret, cách nhau một dấu cách.',
+            'Both are needed: the App ID (cli_...) and the App Secret, separated by a space.',
+        )
     if cred['app_id'] == _admin_app_id():
-        return {
-            'ok': False,
-            'error': localefmt.chu(
-                'App này đang chạy kênh admin Lark của bạn. Bot chuyên trách phải dùng một app Lark RIÊNG, '
-                'không thì tin nhắn bị chia ngẫu nhiên giữa hai bên.',
-                'This app runs your Lark admin channel. A dedicated bot needs a SEPARATE Lark app, otherwise '
-                'messages are split at random between the two.',
-            ),
-        }
-    clouds = (cred['domain'],) if cred['domain'] else _CLOUDS
-    lan = []
+        return _refusal(
+            'App này đang chạy kênh admin Lark của bạn. Bot chuyên trách phải dùng một app Lark RIÊNG, '
+            'không thì tin nhắn bị chia ngẫu nhiên giữa hai bên.',
+            'This app runs your Lark admin channel. A dedicated bot needs a SEPARATE Lark app, otherwise '
+            'messages are split at random between the two.',
+        )
+    candidates = (cred['domain'],) if cred['domain'] else _CLOUDS
+    reasons = []
     try:
-        async with httpx.AsyncClient(timeout=15) as c:
-            for domain in clouds:
-                r = await _check_cloud(c, domain, cred)
-                if r['ok']:
-                    nhan = 'Feishu' if domain == 'feishu' else 'Lark'
+        async with httpx.AsyncClient(timeout=15) as client:
+            for domain in candidates:
+                outcome = await _check_cloud(client, domain, cred)
+                if outcome['ok']:
                     return {
                         'ok': True,
                         'username': cred['app_id'],
-                        'bot_name': r['name'] or cred['app_id'],
+                        'bot_name': outcome['name'] or cred['app_id'],
                         'vao_duoc_nhom': True,
-                        'account_type': nhan,
+                        'account_type': 'Feishu' if domain == 'feishu' else 'Lark',
                     }
-                if r.get('no_bot'):
-                    return {
-                        'ok': False,
-                        'error': localefmt.chu(
-                            f"App đúng nhưng chưa bật tính năng Bot ({r['why']}). Vào Lark Developer, mục "
-                            "Features, bật Bot rồi phát hành lại phiên bản app.",
-                            f"The app is right but its Bot feature is off ({r['why']}). In the Lark Developer "
-                            "console, Features, turn on Bot and publish a new app version.",
-                        ),
-                    }
-                lan.append(r['why'])
-    except Exception as e:  # noqa: BLE001 - the owner gets a sentence, never a traceback
-        return {
-            'ok': False,
-            'error': localefmt.chu(f'Không nối được Lark: {e}', f'Could not reach Lark: {e}'),
-        }
-    return {
-        'ok': False,
-        'error': localefmt.chu(
-            f"Lark từ chối App ID / App Secret ({'; '.join(lan)}). Kiểm tra lại hai giá trị, và app tạo ở "
-            "Lark hay Feishu (thêm chữ feishu ở cuối nếu là Feishu).",
-            f"Lark refused the App ID / App Secret ({'; '.join(lan)}). Check both values, and whether the app "
-            "was made on Lark or Feishu (add the word feishu at the end for Feishu).",
-        ),
-    }
+                why = outcome['why']
+                if outcome.get('no_bot'):
+                    return _refusal(
+                        f'App đúng nhưng chưa bật tính năng Bot ({why}). Vào Lark Developer, mục '
+                        'Features, bật Bot rồi phát hành lại phiên bản app.',
+                        f'The app is right but its Bot feature is off ({why}). In the Lark Developer '
+                        'console, Features, turn on Bot and publish a new app version.',
+                    )
+                reasons.append(why)
+    except Exception as e:  # noqa: BLE001 - the owner reads a sentence, not a traceback
+        return _refusal(f'Không nối được Lark: {e}', f'Could not reach Lark: {e}')
+    joined = '; '.join(reasons)
+    return _refusal(
+        f'Lark từ chối App ID / App Secret ({joined}). Kiểm tra lại hai giá trị, và app tạo ở '
+        'Lark hay Feishu (thêm chữ feishu ở cuối nếu là Feishu).',
+        f'Lark refused the App ID / App Secret ({joined}). Check both values, and whether the app '
+        'was made on Lark or Feishu (add the word feishu at the end for Feishu).',
+    )
 
 
-async def gui(tk: dict, chat_id: str, text: str, chat_type: str = 'private'):
+def _account_bot(tk: dict):
+    """(bot, "") for an account with credentials, or (None, reason) without them."""
     token = str(tk.get('token') or '').strip()
     if not token:
-        return False, localefmt.chu(
+        return None, localefmt.chu(
             'tài khoản Lark này chưa có App ID / App Secret',
             'this Lark account has no App ID / App Secret yet',
         )
-    bot = Transport(token, '', None, giau_trang_thai=True)
+    return Transport(token, '', None, giau_trang_thai=True), ''
+
+
+async def gui(tk: dict, chat_id: str, text: str, chat_type: str = 'private'):
+    bot, missing = _account_bot(tk)
+    if bot is None:
+        return False, missing
     return await bot.send_text(chat_id, text)
 
 
 async def send_file(
     tk: dict, chat_id: str, path: str, caption: str = '', chat_type: str = 'private'
 ):
-    """Send one image or file the owner picked in the inbox. `(ok, error)`, as `gui`."""
-    token = str(tk.get('token') or '').strip()
-    if not token:
-        return False, localefmt.chu(
-            'tài khoản Lark này chưa có App ID / App Secret',
-            'this Lark account has no App ID / App Secret yet',
-        )
-    bot = Transport(token, '', None, giau_trang_thai=True)
+    """Send one image or file the owner chose in the inbox; `(ok, error)` like `gui`."""
+    bot, missing = _account_bot(tk)
+    if bot is None:
+        return False, missing
     return await bot.send_file(path, caption, chat=chat_id)

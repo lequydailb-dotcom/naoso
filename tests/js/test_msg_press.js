@@ -60,23 +60,26 @@ check(
 
 check(
   'hold time is short (Zalo feel) and finger jitter cancels it',
-  MP.HOLD_MS <= 400 && /var MOVE_TOL = 10;/.test(src),
+  MP.HOLD_MS <= 400 &&
+    /const MOVE_TOL = 10;/.test(src) &&
+    /if \(holdTimer && drift > MOVE_TOL\) cancelHold\(\);/.test(src),
 );
 check(
   'touch events, not pointer events (iOS cancels the pointer stream when its own long press starts)',
-  /addEventListener\("touchstart", onStart, \{ passive: true \}\)/.test(src) &&
-    /addEventListener\("touchmove", onMove, \{ passive: false \}\)/.test(src) &&
+  /root\.addEventListener\('touchstart', onTouchStart, \{ passive: true \}\)/.test(src) &&
+    /\['touchmove', onTouchMove, \{ passive: false \}\]/.test(src) &&
     !/pointerdown/.test(src),
 );
 check(
   'slide to pick: the emoji under the finger grows, lifting on it reacts, scrolling is held',
-  /elementFromPoint\(p\.clientX, p\.clientY\)/.test(src) &&
-    /if \(hot\) return pick\(hot\.getAttribute\("data-mp-react"\)\)/.test(src) &&
-    /if \(e\.cancelable\) e\.preventDefault\(\);\s*var under/.test(src),
+  /elementFromPoint\(touch\.clientX, touch\.clientY\)/.test(src) &&
+    /if \(hotPick\) return react\(hotPick\.getAttribute\('data-mp-react'\)\)/.test(src) &&
+    /if \(ev\.cancelable\) ev\.preventDefault\(\);\s*const below/.test(src),
 );
 check(
   'the click iOS fires after lifting does not close the card it just opened',
-  /Date\.now\(\) - openedAt > 350/.test(src),
+  /const FRESH_CARD_MS = 350;/.test(src) &&
+    /Date\.now\(\) - cardOpenedAt > FRESH_CARD_MS/.test(src),
 );
 check(
   'CSS: Teams messages and reaction buttons not selectable on touch screens (no iOS callout), hot emoji grows with its name',
@@ -88,28 +91,29 @@ check(
 );
 check(
   'the held message is drawn bright above the dim layer, with its own classes and a solid backing',
-  /function lift\(el\)/.test(src) &&
-    /copy\.className = String\(el\.className\)/.test(src) &&
-    /lift\(el\);/.test(src) &&
+  /function liftCopy\(el\)/.test(src) &&
+    /wrap\.className = String\(el\.className\)/.test(src) &&
+    /liftCopy\(el\);/.test(src) &&
     /\.mp-layer \.mp-lift \{[^}]*background: var\(--bg\)/.test(css),
 );
 check(
   'an action can say it is done (Copy shows a short note)',
-  /toast\(a\.done\)/.test(src) && css.includes('.mp-toast {'),
+  /showToast\(action\.done\)/.test(src) && css.includes('.mp-toast {'),
 );
 const cr = fs.readFileSync(path.join(D, 'chat-reactions.js'), 'utf8');
 const tm = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
 check(
   'main chat and Teams name their bubble for the lifted copy',
-  /bubble: "\.bubble",/.test(cr) && /bubble: '\.tm-bubble',/.test(tm),
+  /bubble: ['"]\.bubble['"],/.test(cr) && /bubble: '\.tm-bubble',/.test(tm),
 );
 const ccss = fs.readFileSync(path.join(D, 'console.css'), 'utf8');
 //
 check(
   'holding the reaction button opens the menu too (main chat and Teams), its tap is swallowed',
-  /var onBtn = opts\.holdOn && t\.closest\(opts\.holdOn\);/.test(src) &&
-    /if \(!onBtn && t\.closest\("button, a,/.test(src) &&
-    /holdOn: "\.jr-rx-btn",/.test(cr) &&
+  /const onHoldButton = cfg\.holdOn && origin\.closest\(cfg\.holdOn\);/.test(src) &&
+    /if \(!onHoldButton && origin\.closest\(OWN_TAP\)\) return;/.test(src) &&
+    /const OWN_TAP = 'button, a,/.test(src) &&
+    /holdOn: ['"]\.jr-rx-btn['"],/.test(cr) &&
     /holdOn: '\.tm-rx-btn',/.test(tm),
 );
 check(
@@ -145,25 +149,25 @@ check(
 );
 check(
   "iPhone: a hold in progress or an open card refuses iOS's selection and clears one already made",
-  /function onSelect\(e\) \{ if \(timer \|\| \(layer && !inLift\(e\.target\)\)\) e\.preventDefault\(\); \}/.test(
+  /if \(holdTimer \|\| \(overlay && !insideFreeCopy\(ev\.target\)\)\) ev\.preventDefault\(\);/.test(
     src,
   ) &&
-    /document\.addEventListener\("selectstart", onSelect\)/.test(src) &&
-    /document\.removeEventListener\("selectstart", onSelect\)/.test(src) &&
-    /sliding = !!bar;\s*unselect\(\);/.test(src) &&
+    /\['selectstart', refuseOutsideCopy\]/.test(src) &&
+    /document\.removeEventListener\(type, handler\)/.test(src) &&
+    /picking = Boolean\(bar\);\s*clearSelection\(\);/.test(src) &&
     /removeAllRanges\(\)/.test(src),
 );
 check(
   'Android: the browser menu is refused on the whole document (it lands on the card, not on root)',
-  /document\.addEventListener\("contextmenu", onMenu\)/.test(src) &&
-    /document\.removeEventListener\("contextmenu", onMenu\)/.test(src) &&
-    !/root\.addEventListener\("contextmenu"/.test(src),
+  /\['contextmenu', refuseOutsideCopy\]/.test(src) &&
+    /document\.addEventListener\(type, handler, options\)/.test(src) &&
+    !/root\.addEventListener\(['"]contextmenu/.test(src),
 );
 check(
   'every browser: html.mp-holding while the card is open (not on every scroll start, no page-wide restyle)',
-  /classList\.toggle\("mp-holding", !!layer\)/.test(src) &&
-    /sliding = !!bar;\s*unselect\(\);\s*holding\(\);/.test(src) &&
-    /document\.removeEventListener\("keydown", onEsc, true\);\s*holding\(\);/.test(src),
+  /classList\.toggle\('mp-holding', !!overlay\)/.test(src) &&
+    /picking = Boolean\(bar\);\s*clearSelection\(\);\s*syncPageLock\(\);/.test(src) &&
+    /document\.removeEventListener\('keydown', onEscape, true\);\s*syncPageLock\(\);/.test(src),
 );
 // (Zalo): Copy only took the whole message. Hold the lifted copy a second time to select part.
 let f = MP.frame(300, 120, 560);
@@ -187,26 +191,31 @@ check(
 check('lifted copy: never scrolled past its end', MP.frame(-3000, 1500, 560).scroll === 1500 - 552);
 check(
   'second hold: the lifted copy turns selectable only once the first finger is off',
-  /if \(layer && \(!e\.touches \|\| !e\.touches\.length\)\) setFree\(\);/.test(src) &&
-    /document\.addEventListener\("touchstart", onAnyStart, \{ passive: true \}\)/.test(src) &&
-    /document\.removeEventListener\("touchstart", onAnyStart\)/.test(src) &&
-    /layer\.classList\.add\("is-free"\)/.test(src),
+  /const lastFingerUp = !ev\.touches \|\| !ev\.touches\.length;\s*if \(overlay && lastFingerUp\) releaseCopy\(\);/.test(
+    src,
+  ) &&
+    /\['touchstart', onAnyTouchStart, \{ passive: true \}\]/.test(src) &&
+    /for \(const \[type, handler\] of listeners\) document\.removeEventListener\(type, handler\);/.test(
+      src,
+    ) &&
+    /overlay\.classList\.add\('is-free'\)/.test(src),
 );
 check(
   'second hold: selection and the browser menu are allowed inside the lifted copy, still refused elsewhere',
-  /function onSelect\(e\) \{ if \(timer \|\| \(layer && !inLift\(e\.target\)\)\) e\.preventDefault\(\); \}/.test(
+  /if \(holdTimer \|\| \(overlay && !insideFreeCopy\(ev\.target\)\)\) ev\.preventDefault\(\);/.test(
     src,
   ) &&
-    /function onMenu\(e\) \{ if \(timer \|\| \(layer && !inLift\(e\.target\)\)\) e\.preventDefault\(\); \}/.test(
+    /\['contextmenu', refuseOutsideCopy\]/.test(src) &&
+    /\['selectstart', refuseOutsideCopy\]/.test(src) &&
+    /if \(!copyFreed \|\| !element \|\| !element\.closest\) return false;\s*return !!element\.closest\('\.mp-lift'\);/.test(
       src,
-    ) &&
-    /free && node && node\.closest && node\.closest\("\.mp-lift"\)/.test(src),
+    ),
 );
 check(
   'second hold: a tap in the copy does not follow its links, closing clears the selection',
-  /if \(inLift\(e\.target\)\) \{ e\.preventDefault\(\); e\.stopPropagation\(\); return; \}/.test(
+  /if \(insideFreeCopy\(ev\.target\)\) \{\s*ev\.preventDefault\(\);\s*ev\.stopPropagation\(\);\s*return;\s*\}/.test(
     src,
-  ) && /layer\.remove\(\); layer = null; unselect\(\);/.test(src),
+  ) && /overlay\.remove\(\);\s*overlay = null;\s*clearSelection\(\);/.test(src),
 );
 check(
   "CSS: the free copy is selectable with the phone's callout and scrolls when long",
@@ -228,8 +237,8 @@ check(
 // phone's own selection and Copy again; only the reaction corner opens the emoji row there. Teams keeps the full menu.
 check(
   "main chat: only the reaction corner opens the menu, no action card, messages selectable with the phone's callout",
-  /if \(opts\.holdOnly && !onBtn\) return;/.test(src) &&
-    /holdOn: "\.jr-rx-btn",\s*holdOnly: true,/.test(cr) &&
+  /if \(cfg\.holdOnly && !onHoldButton\) return;/.test(src) &&
+    /holdOn: ['"]\.jr-rx-btn['"],\s*holdOnly: true,/.test(cr) &&
     !/actions:/.test(cr) &&
     !/pressActions|mpress\./.test(cr) &&
     !/holdOnly/.test(tm) &&

@@ -96,18 +96,12 @@ class CodexUsageAccounting(unittest.TestCase):
 
     def test_rotation_uses_measured_context_then_turn_total(self):
         source = main_source()
-        block_start = source.index(
-            '                _codex_do = _row0.get("last_context_provider") == "codex"'
-        )
-        block_end = source.index(
-            '                ccli.session_id = stored_codex_thread or None', block_start
-        )
+        block_start = source.index('    measured = t.row.get("last_context_provider") == "codex"')
+        block_end = source.index('    codex.session_id = thread or None', block_start)
         rotation_block = source[block_start:block_end]
         self.assertIn('last_context_input_tokens', rotation_block)
         self.assertIn('last_input_tokens', rotation_block)  # used when no measurement exists
-        self.assertIn(
-            'compaction.nen_mach_thue_bao(\n                        _codex_ctx,', rotation_block
-        )
+        self.assertIn('if thread and t.thread_full(used):', rotation_block)
 
     def test_rotation_has_no_opt_in_gate(self):
         # A past change hid every rotation behind an opt-in and a compact_summary that subscription
@@ -119,9 +113,10 @@ class CodexUsageAccounting(unittest.TestCase):
             return (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr == 'nen_mach_thue_bao'
+                and node.func.attr in ('nen_mach_thue_bao', 'thread_full')
             )
 
+        # The engines rotate through _ChatTurn.thread_full, which wraps compaction.nen_mach_thue_bao.
         rotation_calls = [node for node in ast.walk(ast.parse(source)) if is_rotation_call(node)]
         self.assertGreaterEqual(len(rotation_calls), 3)
 

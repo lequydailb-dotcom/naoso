@@ -317,7 +317,7 @@ for _lang, _dir in (('vi', 'docs'), ('en', os.path.join('docs', 'en'))):
     )
 check(
     'the logo is drawn in icons.js',
-    'wechat: {' in open(os.path.join(ROOT, 'dashboard', 'icons.js'), encoding='utf-8').read(),
+    'wechat: channel(' in open(os.path.join(ROOT, 'dashboard', 'icons.js'), encoding='utf-8').read(),
 )
 check('bot store accepts wechat', 'wechat' in chatbot_store.KENH, chatbot_store.KENH)
 check('an OpenID passes the chat id check', bool(chatbot_store._CHAT_ID_RE.match(OPENID)))
